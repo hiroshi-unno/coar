@@ -1,0 +1,26 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, FinMemoryControl, Eq. (51)
+# (App. B.10; the noise and the start from the authors' artifact). Written from the paper's equation: with memory b =
+# 1, x' = x + a + w and b' = [l x <= m]; with b = 0, x' = x + w - 1 and b' = [p x <= q]; w = +0.1 or -0.1 with
+# probability 1/2 each; x0 = 50 with memory 0 (from the artifact); property GF(x <= 0) -> GF(x >= 100); each step
+# emits lo, hi or mid. The controller is declared (rparam) and not assigned, so it is universally quantified, where
+# the file (and the paper) asks whether some controller works: pGCL has no existential parameter.
+int b
+real x
+real w
+rparam a
+rparam l
+rparam m
+rparam p
+rparam q
+x := 50.0
+b := 0
+while (true) {
+  if (x <= 0.0) { event(lo) } else { if (x >= 100.0) { event(hi) } else { event(mid) } }
+  { w := 0.1 } [1/2] { w := 0.0 - 0.1 }
+  if (b = 1) {
+    if (l * x <= m) { x := x + a + w; b := 1 } else { x := x + a + w; b := 0 }
+  } else {
+    if (p * x <= q) { x := x + w - 1.0; b := 1 } else { x := x + w - 1.0; b := 0 }
+  }
+}
+?Omega["G F lo -> G F hi"] >= 1

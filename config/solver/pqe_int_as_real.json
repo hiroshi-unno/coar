@@ -1,0 +1,11 @@
+[
+    "PolyQEnt",
+    {
+        "backend": [
+            "Native"
+        ],
+        "int_reading": [
+            "As_real"
+        ]
+    }
+]

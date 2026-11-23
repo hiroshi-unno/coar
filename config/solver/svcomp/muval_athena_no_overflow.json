@@ -1,0 +1,19 @@
+[
+    "MuVal",
+    {
+        "definitional_binders_subst": true,
+        "pcsp_solver_primal": [
+            "Filename",
+            "./config/solver/svcomp/pcsat_muval_fp_sums.json"
+        ],
+        "pcsp_solver_dual": [
+            "Filename",
+            "./config/solver/svcomp/pcsat_muval_fp_sums.json"
+        ],
+        "output_iteration": false,
+        "output_yes_no": true,
+        "var_refinement": ["Shared_and_main_first"],
+        "ground_query_solve": ["Ground_solve", {"finite_binder_combos": 16}],
+        "path_search": ["Path_search_first", {"budget_s": 10}]
+    }
+]

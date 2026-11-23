@@ -1,0 +1,7 @@
+; termination-sensitive GNI with no post condition: whenever one copy
+; terminates, the other can.  The reference is
+; benchmarks/pfwnCSP/cav2021rel/InfBranchTS_GNI_sat.clp, whose copy 1 is the angelic
+; one; the universal copy comes first here.
+(property tsgni)
+(copies (P1 "InfBranchTS_GNI.t2") (P2 "InfBranchTS_GNI.t2"))
+(pre (= x_1 x_2))

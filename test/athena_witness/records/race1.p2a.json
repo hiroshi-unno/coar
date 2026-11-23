@@ -1,0 +1,440 @@
+{
+ "input": {
+  "path": "race1.c",
+  "sha256": "b8464c95238e94f96ab7019eb66b035b561eb2599ddc910d01c871109d1f393d",
+  "frama_c": "33.0 (Arsenic)",
+  "args": [],
+  "machdep": "gcc_x86_32"
+ },
+ "source_map": {
+  "input_file": "race1.c",
+  "statements": [
+   {
+    "output_line": 27,
+    "output_column": 3,
+    "function": "writer",
+    "role": "other",
+    "input": {
+     "line": 4,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 28,
+    "output_column": 3,
+    "function": "writer",
+    "role": "other",
+    "input": {
+     "line": 4,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 28,
+    "output_column": 24,
+    "function": "writer",
+    "role": "target",
+    "input": {
+     "line": 4,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": "no-data-race",
+    "callee": "reach_error",
+    "cond_negated": null
+   },
+   {
+    "output_line": 29,
+    "output_column": 3,
+    "function": "writer",
+    "role": "other",
+    "input": {
+     "line": 4,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 30,
+    "output_column": 3,
+    "function": "writer",
+    "role": "other",
+    "input": {
+     "line": 4,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 31,
+    "output_column": 3,
+    "function": "writer",
+    "role": "other",
+    "input": {
+     "line": 4,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 32,
+    "output_column": 3,
+    "function": "writer",
+    "role": "other",
+    "input": {
+     "line": 4,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 33,
+    "output_column": 3,
+    "function": "writer",
+    "role": "other",
+    "input": {
+     "line": 4,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 34,
+    "output_column": 3,
+    "function": "writer",
+    "role": "other",
+    "input": {
+     "line": 4,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 35,
+    "output_column": 3,
+    "function": "writer",
+    "role": "other",
+    "input": {
+     "line": 5,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 36,
+    "output_column": 3,
+    "function": "writer",
+    "role": "other",
+    "input": {
+     "line": 5,
+     "column": 3,
+     "function": "writer"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 43,
+    "output_column": 3,
+    "function": "main",
+    "role": "call",
+    "input": {
+     "line": 9,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 44,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 10,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 45,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 10,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 45,
+    "output_column": 24,
+    "function": "main",
+    "role": "target",
+    "input": {
+     "line": 10,
+     "column": 3,
+     "function": "main"
+    },
+    "property": "no-data-race",
+    "callee": "reach_error",
+    "cond_negated": null
+   },
+   {
+    "output_line": 46,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 10,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 47,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 10,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 48,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 10,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 49,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 10,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 50,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 10,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 51,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 10,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 52,
+    "output_column": 3,
+    "function": "main",
+    "role": "call",
+    "input": {
+     "line": 11,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 53,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 12,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 54,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 12,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "callee": null,
+    "cond_negated": null
+   }
+  ]
+ },
+ "names": [
+  {
+   "name": "x",
+   "original": "x",
+   "kind": "global",
+   "role": "program",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": true
+   }
+  },
+  {
+   "name": "__p2a_dr_x",
+   "original": null,
+   "kind": "global",
+   "role": "shadow",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": true
+   }
+  },
+  {
+   "name": "reach_error",
+   "original": null,
+   "kind": "function",
+   "role": "marker"
+  },
+  {
+   "name": "writer",
+   "original": "writer",
+   "kind": "function",
+   "role": "program"
+  },
+  {
+   "name": "a",
+   "original": "a",
+   "kind": "formal",
+   "role": "index",
+   "function": "writer",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": true
+   }
+  },
+  {
+   "name": "__retres",
+   "original": "__retres",
+   "kind": "local",
+   "role": "index",
+   "function": "writer",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": true
+   }
+  },
+  {
+   "name": "main",
+   "original": "main",
+   "kind": "function",
+   "role": "program"
+  },
+  {
+   "name": "t",
+   "original": "t",
+   "kind": "local",
+   "role": "program",
+   "function": "main",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": false
+   }
+  },
+  {
+   "name": "__retres",
+   "original": "__retres",
+   "kind": "local",
+   "role": "program",
+   "function": "main",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": true
+   }
+  }
+ ]
+}

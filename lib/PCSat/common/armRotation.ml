@@ -28,8 +28,9 @@
    change a verdict.  Only quantifier-free top-level conjuncts with at least
    two disjuncts are considered, at most one disjunction is rotated per call,
    and a model that leaves a variable of an arm unassigned makes that
-   disjunction's arm undecided and the disjunction skipped.  The state (the
-   last arm per printed disjunction) is process-global. *)
+   disjunction's arm undecided and the disjunction skipped.  A [t] belongs to
+   one validator, so the last arm per printed disjunction is not shared by
+   independent solves. *)
 
 open Core
 open Common.Ext
@@ -38,10 +39,29 @@ open Ast.LogicOld
 
 type model = ((Ident.tvar * Sort.t) * Term.t option) list
 
-let state : (string, int) Hashtbl.t = Hashtbl.create (module String)
-let reset () = Hashtbl.clear state
-let asked = ref 0
-let moved = ref 0
+type t = {
+  state : (string, int) Hashtbl.t;
+  lock : Stdlib.Mutex.t;
+  asked : int ref;
+  moved : int ref;
+}
+
+let create () =
+  {
+    state = Hashtbl.create (module String);
+    lock = Stdlib.Mutex.create ();
+    asked = ref 0;
+    moved = ref 0;
+  }
+
+let reset t =
+  Stdlib.Mutex.protect t.lock (fun () ->
+      Hashtbl.clear t.state;
+      t.asked := 0;
+      t.moved := 0)
+
+let stats t =
+  Stdlib.Mutex.protect t.lock (fun () -> (!(t.asked), !(t.moved)))
 
 (* the index of the first arm the model makes true, if the model decides one *)
 let arm_of (model : model) arms =
@@ -55,8 +75,8 @@ let arm_of (model : model) arms =
       with exn when not (Common.Timer.is_async exn) -> false)
   |> Option.map ~f:fst
 
-let reask ~(ask : Formula.t -> model option) (phi : Formula.t) (model : model) :
-    model =
+let reask_unlocked t ~(ask : Formula.t -> model option) (phi : Formula.t)
+    (model : model) : model =
   let disjunctions =
     List.filter_map (Formula.conjuncts_list_of phi) ~f:(fun c ->
         let arms = Formula.disjuncts_list_of c in
@@ -67,9 +87,10 @@ let reask ~(ask : Formula.t -> model option) (phi : Formula.t) (model : model) :
   (* the first recurring disjunction whose arm repeats the last one *)
   let repeating =
     List.find disjunctions ~f:(fun (key, _, i) ->
-        match Hashtbl.find state key with Some j -> i = j | None -> false)
+        match Hashtbl.find t.state key with Some j -> i = j | None -> false)
   in
-  List.iter disjunctions ~f:(fun (key, _, i) -> Hashtbl.set state ~key ~data:i);
+  List.iter disjunctions ~f:(fun (key, _, i) ->
+      Hashtbl.set t.state ~key ~data:i);
   match repeating with
   | None -> model
   | Some (key, arms, i) ->
@@ -78,12 +99,15 @@ let reask ~(ask : Formula.t -> model option) (phi : Formula.t) (model : model) :
         if k >= n then model
         else
           let j = (i + k) mod n in
-          incr asked;
+          incr t.asked;
           match ask (Formula.mk_and phi (List.nth_exn arms j)) with
           | Some model' ->
-              incr moved;
-              Hashtbl.set state ~key ~data:j;
+              incr t.moved;
+              Hashtbl.set t.state ~key ~data:j;
               model'
           | None -> try_arm (k + 1)
       in
       try_arm 1
+
+let reask t ~ask phi model =
+  Stdlib.Mutex.protect t.lock (fun () -> reask_unlocked t ~ask phi model)

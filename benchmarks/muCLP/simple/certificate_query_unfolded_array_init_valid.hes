@@ -1,0 +1,17 @@
+/* Valid: the muCLP problem the Athena route (-p csafe, the SV-COMP wrapper's
+   unreach-call configuration, ILP32) makes of sv-benchmarks
+   array-examples/standard_init1_ground-2.i, printed by the Printer backend:
+   a loop writes 42 to a[0 .. 99999], a second loop asserts a[x] == 42.
+   MuVal's optimizer replaces the query's S_main_1 0 n2 by one step of
+   S_main_1's body, S_main_1 1 (store m0 0 42), so a solution of the
+   optimized problem may state m0[0] = 42 of S_main_1, which every state the
+   optimized problem reaches satisfies and the received S_main_1 0 n2 does
+   not: read back over this problem, such an assignment fails the
+   post-fixpoint check although each predicate's own equation is closed. */
+false \/ S_main_0
+s.t.
+S_main_1 (x1:int) (m0:int ->> int): bool =nu (not (x1 < 100000) \/ x1 < 0 \/ 100000 < x1 + 1 \/ not (x1 + 1 >= -2147483648) \/ not (x1 + 1 < 2147483648) \/ S_main_1 (x1 + 1) (store m0 x1 42)) /\ (x1 < 100000 \/ S_main_4 0 m0);
+S_main_4 (x4:int) (m0:int ->> int): bool =nu (not (x4 < 100000) \/ x4 < 0 \/ 100000 < x4 + 1 \/ (not (m0[x4] < 0) \/ (not (m0[x4] + 4294967296 = 42) \/ S___VERIFIER_assert_0 1 /\ (T___VERIFIER_assert_0 1 \/ not (x4 + 1 >= -2147483648) \/ not (x4 + 1 < 2147483648) \/ S_main_4 (x4 + 1) m0)) /\ (m0[x4] + 4294967296 = 42 \/ S___VERIFIER_assert_0 0 /\ (T___VERIFIER_assert_0 0 \/ not (x4 + 1 >= -2147483648) \/ not (x4 + 1 < 2147483648) \/ S_main_4 (x4 + 1) m0))) /\ (m0[x4] < 0 \/ (not (m0[x4] = 42) \/ S___VERIFIER_assert_0 1 /\ (T___VERIFIER_assert_0 1 \/ not (x4 + 1 >= -2147483648) \/ not (x4 + 1 < 2147483648) \/ S_main_4 (x4 + 1) m0)) /\ (m0[x4] = 42 \/ S___VERIFIER_assert_0 0 /\ (T___VERIFIER_assert_0 0 \/ not (x4 + 1 >= -2147483648) \/ not (x4 + 1 < 2147483648) \/ S_main_4 (x4 + 1) m0)))) /\ (x4 < 100000 \/ true);
+S_main_0: bool =nu forall (n1:int ->> int). forall (n2:int ->> int). S_main_1 0 n2;
+S___VERIFIER_assert_0 (x9:int): bool =nu (not (x9 < 0) \/ (x9 + 4294967296 = 0 \/ true) /\ (not (x9 + 4294967296 = 0) \/ false)) /\ (x9 < 0 \/ (x9 = 0 \/ true) /\ (not (x9 = 0) \/ false));
+T___VERIFIER_assert_0 (x9:int): bool =nu (not (x9 < 0) \/ (x9 + 4294967296 = 0 \/ false) /\ (not (x9 + 4294967296 = 0) \/ true)) /\ (x9 < 0 \/ (x9 = 0 \/ false) /\ (not (x9 = 0) \/ true));

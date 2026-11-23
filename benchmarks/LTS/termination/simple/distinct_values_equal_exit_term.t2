@@ -1,0 +1,6 @@
+// The loop at 1 copies y into x and leaves once they are equal: from any start it ends after at most one turn.
+// expected: -p ltsterm YES, -p ltsnterm NO
+START: 0;
+FROM: 0; x := nondet(); y := nondet(); TO: 1;
+FROM: 1; assume(x != y); x := y; TO: 1;
+FROM: 1; assume(x = y); TO: 2;

@@ -1,0 +1,5 @@
+/* an array that is zero everywhere stays zero under writes of zero; a[x] = 0 is an invariant of
+   Inv, so no invariant quantified over the cells is needed: valid */
+forall (x: int). Inv (const 0) x
+s.t.
+Inv (a: int ->> int) (x: int): bool =nu a[x] = 0 /\ Inv (store a (x + 1) 0) (x + 1);

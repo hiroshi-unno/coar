@@ -458,11 +458,18 @@ let unfold_target (received : MuCLP.Problem.t) (w : MuCLP.Pred.t) d depth =
                 Map.Poly.set sub ~key:x ~data:(Term.mk_var x' s))
           in
           go sub body
-      | Formula.LetFormula (x, s, def, body, _) ->
-          let x' = Ident.mk_fresh_tvar () in
-          let def = Term.subst sub def in
-          let body = go (Map.Poly.set sub ~key:x ~data:(Term.mk_var x' s)) body in
-          Formula.mk_and (Formula.eq (Term.mk_var x' s) def) body
+      | Formula.LetFormula (x, _, def, body, _) ->
+          (* the definition is substituted for the bound variable.  Naming it by a
+             free variable [x'] with [x' = def /\ body] in place would be
+             exact only at a position that is negative here: the question asked is the
+             satisfiability of the negated unfolding, whose free variables are
+             existential, and at a positive position (the usual one) the negation reads
+             [x' <> def \/ not body], which any [x'] other than [def] satisfies, so the
+             model would be a candidate the replay rejects; the model readers also value
+             only the binders, so an instance argument mentioning [x'] has no value.
+             The substitution is exact in either polarity, and [def] cannot be
+             captured: every binder above it has been replaced by a free variable. *)
+          go (Map.Poly.set sub ~key:x ~data:(Term.subst sub def)) body
       | phi -> raise (Invalid_argument ("the shape of " ^ Formula.str_of phi))
     in
     let phi = go sub phi in
@@ -474,7 +481,8 @@ let stem_max_depth = 64
 
 (* [stem ~id ~print received w d]: a replayed path from the query to an
    application of [w] at a state in [d], with that state *)
-let stem ~id ~print (received : MuCLP.Problem.t) (w : MuCLP.Pred.t) d =
+let stem ?(skipped_depths = false) ~id ~print (received : MuCLP.Problem.t)
+    (w : MuCLP.Pred.t) d =
   let fenv = LogicOld.get_fenv () in
   let holds vs =
     let env =
@@ -483,7 +491,7 @@ let stem ~id ~print (received : MuCLP.Problem.t) (w : MuCLP.Pred.t) d =
     match V.ground_eval env d with Some true -> true | _ -> false
   in
   let last = ref "no stem was found within the search budget" in
-  let rec go depth =
+  let rec go ?(linear = false) ?(prev = 0) depth =
     if depth > stem_max_depth then Error !last
     else
       let r =
@@ -528,8 +536,13 @@ let stem ~id ~print (received : MuCLP.Problem.t) (w : MuCLP.Pred.t) d =
               | `Too_large -> "too large"));
       match r with
       | `Found x -> Ok x
-      | `Too_large -> Error (!last ^ " (the unfolding grew too large)")
-      | `No -> go (if depth < 8 then depth + 1 else depth * 2)
+      | `Too_large ->
+          (* with [skipped_depths], the depths the last doubling skipped are
+             asked one at a time, as in [Violation.search] *)
+          if skipped_depths && (not linear) && depth > prev + 1 then
+            go ~linear:true ~prev (prev + 1)
+          else Error (!last ^ " (the unfolding grew too large)")
+      | `No -> go ~linear ~prev:depth (V.next_depth ~linear depth)
   in
   go 1
 
@@ -537,17 +550,43 @@ let stem ~id ~print (received : MuCLP.Problem.t) (w : MuCLP.Pred.t) d =
 
 let max_walk_steps = 2_000
 
+(* [seed_value seed sort]: the walk's value for a binder of [sort] that no
+   dual term names: [seed] itself for an integer, [seed <> 0] for a Boolean,
+   [seed] modulo [2^w] for a bit-vector of width [w] (so [-1] is all ones), and
+   for an array the constant array of the element sort's value at [0] (fresh
+   memory read as zeroes); [None] for any other sort.  Bit-vectors and arrays
+   matter: a C program read through bit-vectors has no integer binder at all,
+   and its entry point binds fresh memory regions as arrays, so without them
+   the walk stopped at the first configuration of every such problem ("the
+   body is not false at the chosen values").  Any value is sound here: the
+   walk's candidate is replayed before it is used. *)
+let rec seed_value seed = function
+  | T_int.SInt -> Some (Value.Int (Z.of_int seed))
+  | T_bool.SBool -> Some (Value.Bool (seed <> 0))
+  | T_bv.SBV (Some n) when n > 0 ->
+      Some (Value.BV (Some n, Z.erem (Z.of_int seed) (Z.shift_left Z.one n)))
+  | T_array.SArray (si, se) -> (
+      match (seed_value 0 si, seed_value 0 se) with
+      | Some i, Some e -> Some (Value.Arr (i, e, Map.Poly.empty))
+      | _ -> None)
+  | _ -> None
+
 (* [walk received dual ~seed]: from the query, at each configuration the
    body's binders chosen by the dual's term for them by name (evaluated at
-   the values in scope) or else [seed] (an integer; [seed <> 0] for a
-   Boolean), the body falsified reading every application false, and the
-   one application it reads followed.  [Ok (cand, visits)] when a
+   the values in scope) or else [seed_value seed], the body falsified
+   reading every application false, and the one application it reads
+   followed.  [Ok (cand, visits)] when a
    configuration repeats: a lasso candidate (the configurations from the
    first visit of the repeated one on, each the only child of the one
    before, the last reading the first by its back edge); [Error (why,
    visits)] when the body is not false (the choices let the run end), reads
    several applications (a call), or the budget runs out.  [visits] counts
-   the visits per predicate. *)
+   the visits per predicate.  An [Error] also carries, past the query, where
+   the walk got stuck: [Some (qbinders, path, (q, vs))], the query's binders,
+   the configurations visited in order with their binders (each the only
+   child of the one before, the first the query's), and the configuration
+   [(q, vs)] whose step failed (the last one's only child); [None] when the
+   query's own step failed. *)
 let walk (received : MuCLP.Problem.t) dual ~seed =
   let visits = Hashtbl.Poly.create () in
   let choose (p : Ident.pvar) env x s =
@@ -583,13 +622,7 @@ let walk (received : MuCLP.Problem.t) dual ~seed =
                 with exn_ when not (Common.Timer.is_async exn_) -> None))
       | _ -> None
     in
-    match from_term with
-    | Some v -> Some v
-    | None -> (
-        match s with
-        | T_int.SInt -> Some (Value.Int (Z.of_int seed))
-        | T_bool.SBool -> Some (Value.Bool (seed <> 0))
-        | _ -> None)
+    match from_term with Some v -> Some v | None -> seed_value seed s
   in
   (* one step: the binders met and the one application read false *)
   let step (p : Ident.pvar option) env body =
@@ -601,11 +634,7 @@ let walk (received : MuCLP.Problem.t) dual ~seed =
     let choose env x s =
       match p with
       | Some p -> choose p env x s
-      | None -> (
-          match s with
-          | T_int.SInt -> Some (Value.Int (Z.of_int seed))
-          | T_bool.SBool -> Some (Value.Bool (seed <> 0))
-          | _ -> None)
+      | None -> seed_value seed s
     in
     match V.falsify_gen ~choose ~child env 0 body with
     | None -> Error "the body is not false at the chosen values"
@@ -629,7 +658,7 @@ let walk (received : MuCLP.Problem.t) dual ~seed =
     Ident.name_of_pvar q ^ "(" ^ String.concat_map_list ~sep:"," vs ~f:Value.str_of ^ ")"
   in
   match step None Map.Poly.empty received.query with
-  | Error why -> Error ("query: " ^ why, visits)
+  | Error why -> Error ("query: " ^ why, visits, None)
   | Ok (qbinders, first) ->
       let seen = Hashtbl.Poly.create () in
       (* [path]: the configurations visited, newest first, with their
@@ -653,10 +682,12 @@ let walk (received : MuCLP.Problem.t) dual ~seed =
             in
             Ok (V.{ qbinders; roots = nest_stem stem }, visits)
         | None -> (
-            if n >= max_walk_steps then Error ("the step budget ran out", visits)
+            let stuck = Some (qbinders, List.rev path, (q, vs)) in
+            if n >= max_walk_steps then
+              Error ("the step budget ran out", visits, stuck)
             else
               match V.find_pred received q with
-              | None -> Error ("not a received predicate", visits)
+              | None -> Error ("not a received predicate", visits, stuck)
               | Some pr -> (
                   Hashtbl.Poly.set seen ~key:(key q vs) ~data:n;
                   let env =
@@ -665,12 +696,47 @@ let walk (received : MuCLP.Problem.t) dual ~seed =
                   in
                   match step (Some q) env pr.body with
                   | Error why ->
-                      Error (sprintf "at %s: %s" (key q vs) why, visits)
+                      Error (sprintf "at %s: %s" (key q vs) why, visits, stuck)
                   | Ok (b, next) -> go (n + 1) ((q, vs, b) :: path) next))
       in
       go 0 [] first
 
 let walk_seeds = [ 1; 0; 2; -1 ]
+
+(* [walk_frontier spine stuck]: where the linear path search may take over
+   from a walk that got stuck: the last configuration of [stuck] (the path,
+   then the configuration whose step failed) at a spine predicate, with the
+   function that puts the path before it in front of a tree from it
+   ([LassoPath.search ~from]); [None] when no configuration is at one.
+
+   Why: the walk follows one application per step, so it stops at the first
+   call (a callee's termination and its return summary are two
+   applications; reading every application false it walks into the callee,
+   whose body is [true] where the callee always returns), while the linear
+   search, which reads return summaries as obligations, asks a question
+   with one copy of every reachable body per step from the query, and a
+   stem of a few hundred steps of initialisation loops puts the lasso past
+   the largest question it asks.  The walk's stem up to its last spine
+   configuration is a path of the received problem (each step falsified
+   with one application read false), and the search from there needs only
+   the rest.  Sound whatever the walk chose: the candidate, stem included,
+   is replayed before it is used. *)
+let walk_frontier spine (qbinders, path, (q, vs)) =
+  let configs = path @ [ (q, vs, Map.Poly.empty) ] in
+  match
+    List.foldi configs ~init:None ~f:(fun i acc (p, _, _) ->
+        if Hash_set.mem spine p then Some i else acc)
+  with
+  | None -> None
+  | Some i ->
+      let p, vals, _ = List.nth_exn configs i in
+      let rec nest tail = function
+        | [] -> tail
+        | (q, vs, b) :: rest ->
+            [ V.{ cpred = q; cvals = vs; binders = b; children = nest tail rest } ]
+      in
+      let prefix = List.take configs i in
+      Some (p, vals, fun nodes -> V.{ qbinders; roots = nest nodes prefix })
 
 (* -- The entry ------------------------------------------------------------- *)
 
@@ -689,7 +755,8 @@ type evidence =
    with its stem, the cycle head), with the reasons the earlier sources gave
    nothing; [Error (reason, detail)] when there is none.  Never raises except
    an asynchronous exception. *)
-let witness ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t) ~solved
+let witness ?skipped_depths ~id ?(print = fun _ -> ())
+    ~(received : MuCLP.Problem.t) ~solved
     ~(refutation : PCSP.Problem.refutation option) ~solution () =
   if not (V.is_nontermination_shape received) then
     Error
@@ -732,15 +799,26 @@ let witness ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t) ~solved
     (* N1 *)
     match
       protect (fun () ->
-          match V.search_lasso ~id ~print ~source received hints with
+          match
+            V.search_lasso ?skipped_depths ~id ~print ~source received hints
+          with
           | Ok v -> Ok v
           | Error (_, d) -> Error d)
     with
     | Ok v -> Ok (Lasso v, List.rev !reasons)
     | Error why -> (
         note "lasso search" why;
+        (* N1', the linear path search: a lasso whose stem or round is too
+           long for the unfolding *)
+        match
+          protect (fun () -> LassoPath.search ~id ~print received)
+        with
+        | Ok v -> Ok (Lasso v, List.rev !reasons)
+        | Error why -> (
+        note "lasso path" why;
         (* N2 *)
         let visits = Hashtbl.Poly.create () in
+        let stucks = ref [] in
         let walked =
           List.find_map walk_seeds ~f:(fun seed ->
               match protect (fun () ->
@@ -751,11 +829,12 @@ let witness ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t) ~solved
                           Hashtbl.Merge_into_action.Set_to
                             (a + Option.value b ~default:0));
                       V.replay_lasso ~source:"walk" received cand
-                  | Error (why, vs) ->
+                  | Error (why, vs, stuck) ->
                       Hashtbl.Poly.merge_into ~src:vs ~dst:visits
                         ~f:(fun ~key:_ a b ->
                           Hashtbl.Merge_into_action.Set_to
                             (a + Option.value b ~default:0));
+                      Option.iter stuck ~f:(fun st -> stucks := st :: !stucks);
                       Error why)
               with
               | Ok v -> Some v
@@ -782,7 +861,7 @@ let witness ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t) ~solved
                     protect (fun () ->
                         Result.bind (recurrent ~id ~print received dual w)
                           ~f:(fun (d, _) ->
-                            Result.map (stem ~id ~print received w d)
+                            Result.map (stem ?skipped_depths ~id ~print received w d)
                               ~f:(fun (v, entry) -> (d, v, entry))))
                   with
                   | Ok (set, stem, entry) -> Some (Recurrent { w; set; stem; entry })
@@ -793,6 +872,35 @@ let witness ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t) ~solved
             match n3 ws with
             | Some e -> Ok (e, List.rev !reasons)
             | None -> (
+            (* N2', the linear path search from where a walk got stuck,
+               each distinct place once, in the order of the seeds *)
+            let spine = LassoPath.spine received in
+            let frontiers =
+              List.rev !stucks
+              |> List.filter_map ~f:(walk_frontier spine)
+              |> List.remove_consecutive_duplicates ~which_to_keep:`First
+                   ~equal:(fun (p1, v1, _) (p2, v2, _) ->
+                     Ident.pvar_equal p1 p2
+                     && List.length v1 = List.length v2
+                     && List.for_all2_exn v1 v2 ~f:V.veq)
+            in
+            let from_walk =
+              List.find_map frontiers ~f:(fun ((p, vals, _) as from) ->
+                  match
+                    protect (fun () -> LassoPath.search ~from ~id ~print received)
+                  with
+                  | Ok v -> Some v
+                  | Error why ->
+                      note
+                        (sprintf "lasso path from the walk's %s(%s)"
+                           (Ident.name_of_pvar p)
+                           (String.concat_map_list ~sep:"," vals ~f:Value.str_of))
+                        why;
+                      None)
+            in
+            match from_walk with
+            | Some v -> Ok (Lasso v, List.rev !reasons)
+            | None -> (
                 (* N0 *)
                 match V.cycle_head received with
                 | Ok w -> Ok (Head w, List.rev !reasons)
@@ -800,4 +908,4 @@ let witness ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t) ~solved
                     note "cycle head" (r ^ ": " ^ d);
                     Error
                       ( "no-lasso-found",
-                        String.concat ~sep:"; " (List.rev !reasons) ))))
+                        String.concat ~sep:"; " (List.rev !reasons) ))))))

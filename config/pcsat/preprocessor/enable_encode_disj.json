@@ -1,0 +1,9 @@
+{
+    "elimination": {
+        "resolution_threshold": 4,
+        "bool_vars": 0
+    },
+    "clauses": {
+        "encode_head_disjunctions": true
+    }
+}

@@ -1,0 +1,11 @@
+[
+    "Printer",
+    {
+        "lts_format": [
+            "QFL",
+            [
+                "Plain"
+            ]
+        ]
+    }
+]

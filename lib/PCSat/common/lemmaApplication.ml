@@ -88,9 +88,9 @@ let max_questions = 64
 let max_questions_extended = 192
 
 (* what this process asked and proved, read by the trace and the tests *)
-let questions_asked = ref 0
-let pieces_tried = ref 0
-let pieces_proved = ref 0
+let questions_asked = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
+let pieces_tried = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
+let pieces_proved = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
 
 (* The extended route, set by the coordinator from its configuration;
    process-wide, as [SeqInstantiation]'s switches are.  With it on, [prove]
@@ -102,6 +102,40 @@ let pieces_proved = ref 0
    facts relate ([rank_by_cooccurrence]).  Every one of these changes only
    which questions are asked, never what a proof is. *)
 let extended = ref false
+
+type policy = {
+  extended : bool;
+  goal_first_probe : int option;
+  offer_read_maps : bool;
+  offer_map_lengths : bool;
+  retry_with_laws : bool;
+  keep_after_fact : bool;
+  index_universals : bool;
+  trace_disjuncts : bool;
+  skip_redundant : bool;
+  partial_index_instances : bool;
+  extract_reads : bool;
+  fork_unreturning : bool;
+  remember_outcomes : bool;
+}
+
+let policy_key : policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_policy policy = Domain.DLS.set policy_key (Some policy)
+let configured_policy () = Domain.DLS.get policy_key
+
+let extended_enabled () =
+  Option.value_map (configured_policy ()) ~default:!extended ~f:(fun p ->
+      p.extended)
+
+let with_extended enabled f =
+  match configured_policy () with
+  | None -> Ref.set_temporarily extended enabled ~f
+  | Some policy ->
+      let saved = Domain.DLS.get policy_key in
+      Domain.DLS.set policy_key (Some { policy with extended = enabled });
+      Exn.protect ~f ~finally:(fun () -> Domain.DLS.set policy_key saved)
 
 (* [Some n] (set by the coordinator; [None] by default): with the extended
    route on, a piece some of whose goal pieces have a witness goal that only
@@ -119,13 +153,30 @@ let extended = ref false
    questions per piece). *)
 let goal_first_probe = ref None
 
+let current_goal_first_probe () =
+  Option.value_map (configured_policy ()) ~default:!goal_first_probe ~f:(fun p ->
+      p.goal_first_probe)
+
 (* the question cap of one [prove_one] call: the probe's while it runs *)
 let question_cap_override = ref None
 
+let question_cap_override_key : int option option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let current_question_cap_override () =
+  Option.value (Domain.DLS.get question_cap_override_key)
+    ~default:!question_cap_override
+
+let with_question_cap_override value f =
+  let saved = Domain.DLS.get question_cap_override_key in
+  Domain.DLS.set question_cap_override_key (Some value);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set question_cap_override_key saved)
+
 let question_cap () =
-  match !question_cap_override with
+  match current_question_cap_override () with
   | Some n -> n
-  | None -> if !extended then max_questions_extended else max_questions
+  | None -> if extended_enabled () then max_questions_extended else max_questions
 
 (* Whether an index map binder is also offered the free maps the facts read
    ([read_map_candidates]); set by the coordinator from its configuration,
@@ -133,9 +184,13 @@ let question_cap () =
    which questions are asked, never what a proof is. *)
 let offer_read_maps = ref false
 
+let offer_read_maps_enabled () =
+  Option.value_map (configured_policy ()) ~default:!offer_read_maps ~f:(fun p ->
+      p.offer_read_maps)
+
 (* how many such maps were offered beyond the paired ones, read by the
    trace and the census *)
-let read_map_offers = ref 0
+let read_map_offers = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
 
 (* Whether an integer binder of a hypothesis that also binds an index map is
    offered, beside its matched terms, the lengths [seq.len v] that the facts
@@ -145,10 +200,14 @@ let read_map_offers = ref 0
    ones), so it changes which questions are asked, never what a proof is. *)
 let offer_map_lengths = ref false
 
+let offer_map_lengths_enabled () =
+  Option.value_map (configured_policy ()) ~default:!offer_map_lengths ~f:(fun p ->
+      p.offer_map_lengths)
+
 let max_map_lengths = 4
 
 (* how many such instances were offered, read by the trace and the census *)
-let map_length_offers = ref 0
+let map_length_offers = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
 
 (* Whether a disjunct the facts leave undecided is asked again, once per
    candidate, beside one partial instance of a hypothesis that binds exactly
@@ -156,6 +215,10 @@ let map_length_offers = ref 0
    partial instance is a consequence of the negation as every instance is,
    so only which questions are asked changes. *)
 let retry_with_laws = ref false
+
+let retry_with_laws_enabled () =
+  Option.value_map (configured_policy ()) ~default:!retry_with_laws ~f:(fun p ->
+      p.retry_with_laws)
 
 let max_law_retries = 2
 
@@ -169,16 +232,139 @@ let max_law_retries = 2
    hypothesis feed each other only across rounds. *)
 let keep_after_fact = ref false
 
-(* how many such questions were asked, read by the trace and the census *)
-let law_retries = ref 0
+let keep_after_fact_enabled () =
+  Option.value_map (configured_policy ()) ~default:!keep_after_fact ~f:(fun p ->
+      p.keep_after_fact)
 
-(* whether the trace prints each disjunct the facts do not refute (a
-   census's diagnosis; off in the solver) *)
+(* Whether a universal over an integer that indexes a sequence is also a
+   hypothesis.  Set by the coordinator, process-wide; off by default.  Such a
+   conjunct, [forall i (k ...). ... seq.nth S i ...] binding no array or
+   sequence, is otherwise only a fact, handed whole to the solver; with this on
+   it is also instantiated here (it stays among the facts as well, so every
+   question is asked as before plus the new ones).  Its integer binder [i] read
+   as [seq.nth S i] with [S] a closed concatenation [p ++ [e1] ++ ...] is
+   offered only the positions of the concatenation's later parts ([len p],
+   [len (p ++ [e1])], ...), and such universals are tried before every other
+   hypothesis: the positions of the items a window [p ++ [a] ++ [b]] adds,
+   where a step's precondition for its next item is read.  A universal with
+   no such position is tried after every other hypothesis, at its
+   [max_index_instances] best matched instances.  Why the restriction: tried
+   at every matched scalar, each instance's range guard was a question the
+   facts left undecided, and the piece's question budget ran out before the
+   positions were reached.  Its other binders take matched terms as for any
+   hypothesis, so a universal over a collection's indices meets the index
+   terms that the positional instance just stated as facts.  Every instance of a universal
+   follows from it, so only which questions are asked changes, never what a
+   proof is.  Why: a closure-preservation goal over [p ++ [a] ++ [b]] needs
+   per-item facts assumed for every index of the collection ([forall i k. 0 <=
+   i < len s /\ index_is k i -> wf k (nth s i)]) at the index of [b]; z3 and
+   cvc5 leave the goal undecided ("incomplete (theory seq)") with the universal
+   as given, and z3 proves it in 0.05 s with that one instance added. *)
+let index_universals = ref false (* global-ok: a process-wide config switch, set once by the coordinator as its siblings *)
+
+let index_universals_enabled () =
+  Option.value_map (configured_policy ()) ~default:!index_universals ~f:(fun p ->
+      p.index_universals)
+
+(* the integer binders of [senv] that [body] reads a sequence at, each with
+   the sequence it indexes *)
+let int_nth_binders senv body =
+  let ints =
+    List.filter_map senv ~f:(fun (x, s) ->
+        if Stdlib.( = ) s T_int.SInt then Some x else None)
+  in
+  if List.is_empty ints then []
+  else
+    Set.to_list
+      (Formula.filtered_terms_of body ~f:(function
+        | Term.FunApp (T_seq.SqNth _, [ _; Term.Var (x, _, _) ], _) ->
+            List.mem ints x ~equal:Ident.tvar_equal
+        | _ -> false))
+    |> List.filter_map ~f:(function
+      | Term.FunApp (T_seq.SqNth _, [ s; Term.Var (x, _, _) ], _) -> Some (x, s)
+      | _ -> None)
+
+(* how many such questions were asked, read by the trace and the census *)
+let law_retries = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
+
+(* whether the trace prints each question (facts kept by [usable], whether
+   [z3_outcome] refuses it unasked, the answer) and each disjunct the facts
+   do not refute in full; a diagnostic that changes no question, set from
+   [zero_unknown.lemmas.trace_disjuncts] (default off) *)
 let trace_disjuncts = ref false
+
+let trace_disjuncts_enabled () =
+  Option.value_map (configured_policy ()) ~default:!trace_disjuncts ~f:(fun p ->
+      p.trace_disjuncts)
+
+(* Whether the route leaves out the questions whose answer it can already
+   tell, set by the coordinator; process-wide, as its siblings.  With it on:
+   an instance is simplified once more after its sequence reads are split
+   ([instance_of]); an instance one of whose disjuncts is valid on its face
+   ([valid_on_its_face]) is skipped unasked; a disjunct that is the literal
+   [false] is refuted unasked; and within one [prove] call (one piece) the
+   answer to a question already asked is reused, the question identified up
+   to the names of its bound variables ([question_key]).  Every one of these
+   changes only which questions are asked, never what a proof is: a skipped
+   instance is valid, so it follows from anything and can only ever leave a
+   [true] fact, and a reused answer is the one the same question got.
+   Why: on Rust-derived layout goals whose pieces the route proved at 63-64
+   of its 64 questions, or failed at the cap, about 10-12 of the 64 were
+   instances with a guard such as [0 > -1 + len x - len x], the literal
+   [true] as a disjunct, the same disjunct asked again under the same facts,
+   and [ite]s guarded by [len x < len x] that the split had produced after
+   the last simplification. *)
+let skip_redundant = ref false (* global-ok: a process-wide config switch, set once by the coordinator as its siblings *)
+
+let skip_redundant_enabled () =
+  Option.value_map (configured_policy ()) ~default:!skip_redundant ~f:(fun p ->
+      p.skip_redundant)
+
+(* how many questions [skip_redundant] answered from a piece's memory, and
+   how many instances it skipped unasked, read by the trace and the census *)
+let questions_reused = Atomic.make 0 (* global-ok: a process-wide tally, as [questions_asked] *)
+let instances_skipped = Atomic.make 0 (* global-ok: a process-wide tally, as [questions_asked] *)
+
+(* [valid_on_its_face d]: [true] only when [d] is valid -- [d] with its
+   linear arithmetic atoms put in normal form simplifies to [true].  The
+   normal form cancels [len x - len x], which [Evaluator.simplify] alone
+   leaves; a formula the normaliser does not handle is not valid on its
+   face. *)
+let valid_on_its_face d =
+  try Formula.is_true (Evaluator.simplify (Normalizer.normalize d))
+  with exn_ when not (Common.Timer.is_async exn_) -> false
+
+(* [question_key ~law q]: [q] with its bound variables renamed by position
+   from names no input carries, paired with which outcome asks it, so that
+   two questions get equal keys exactly when they are the same question up to
+   the names of their bound variables and are asked the same way. *)
+let question_key ~law q =
+  let n = ref 0 (* global-ok: local to one key *) in
+  ( law,
+    Formula.aconv_tvar_norm_scoped
+      (fun () ->
+        incr n;
+        Ident.Tvar (sprintf "#lemma_question%d" !n))
+      q )
+
+(* structural equality of two keys; a value that cannot be compared
+   structurally is taken as different, which only asks a question again *)
+let same_key (l1, q1) (l2, q2) =
+  Bool.equal l1 l2
+  && (try Stdlib.( = ) q1 q2
+      with exn_ when not (Common.Timer.is_async exn_) -> false)
 
 let binds_collection senv =
   List.exists senv ~f:(fun (_, s) ->
       Term.is_array_sort s || SeqInstantiation.is_seq_sort s)
+
+(* a universal binding no array or sequence that reads a sequence at one of
+   its integer binders ([index_universals]) *)
+let is_index_universal = function
+  | Formula.Bind (Formula.Forall, senv, body, _) ->
+      (not (binds_collection senv))
+      && not (List.is_empty (int_nth_binders senv body))
+  | _ -> false
 
 let is_index_map_sort = function
   | T_array.SArray (T_int.SInt, _) -> true
@@ -207,7 +393,9 @@ let concat_lengths u =
   | Term.FunApp (T_seq.SqConcat se, _, _) ->
       let ops = SeqInstantiation.flatten_concat u in
       List.init
-        (List.length ops - 1)
+        (* [flatten_concat] drops empty operands, so a chain of empty
+           sequences has no operand and no proper prefix *)
+        (Int.max 0 (List.length ops - 1))
         ~f:(fun p ->
           T_seq.mk_len se
             (SeqInstantiation.concat_of se (List.take ops (p + 1))))
@@ -216,6 +404,22 @@ let concat_lengths u =
 let is_concat = function
   | Term.FunApp (T_seq.SqConcat _, _, _) -> true
   | _ -> false
+
+(* [index_universals]: the positions offered to the integer binders of
+   [forall senv. body] that it reads a sequence at, as (binder, position):
+   the lengths of the proper prefixes of each closed concatenation it reads
+   there ([concat_lengths]) *)
+let index_positions senv body =
+  let bound = Set.Poly.of_list (List.map senv ~f:fst) in
+  List.concat_map (int_nth_binders senv body) ~f:(fun (x, s) ->
+      if is_concat s && Set.is_empty (Set.inter (Term.tvs_of s) bound) then
+        List.map (concat_lengths s) ~f:(fun t -> (x, t))
+      else [])
+  |> List.dedup_and_sort ~compare:Stdlib.compare
+
+(* how many matched instances an index universal with no position is
+   tried at, after ranking ([index_universals]) *)
+let max_index_instances = 2
 
 (** the terms offered to the index map binder [f] of sort [sort] in [body]
     (already instantiated at every other binder), [free] deciding which
@@ -439,6 +643,236 @@ let rank_by_cooccurrence ~facts subs =
 
 (** the substitutions of all of [senv] tried for the hypothesis
     [forall senv. body], at most [max_instances] *)
+(* Whether [prove_one] tries a hypothesis that is an index universal in shape
+   (an integer binder reads a sequence, [int_nth_binders]) and has no complete
+   instance at a partial instance ([partial_substitutions]) instead of leaving
+   it untried.  Set by the coordinator; process-wide, as its siblings. *)
+let partial_index_instances = ref false (* global-ok: a process-wide config switch, set once by the coordinator as its siblings *)
+
+let partial_index_instances_enabled () =
+  Option.value_map (configured_policy ()) ~default:!partial_index_instances
+    ~f:(fun p -> p.partial_index_instances)
+
+(* at most this many partial instances are asked per hypothesis *)
+let max_partial_instances = 2
+
+(* how many substitutions are searched when the caller asks for more than
+   [max_partial_instances] and then keeps those [at] accepts *)
+let max_partial_matches_wide = 64
+
+(** the partial substitutions of the hypothesis [forall senv. body] against
+    the ground terms of [facts], each with the binders it leaves out: the
+    binders some pattern of [body] matches a ground term at
+    ([SeqInstantiation.pattern_matches]) are searched as
+    [SeqInstantiation.matched_substitutions] searches all of them, the others
+    are left bound (possibly none: the expanded ground terms below can give a
+    complete substitution the plain matching does not find).  Only when every
+    integer binder that reads a sequence ([int_nth_binders]) is among the
+    matched ones; [[]] otherwise.  Only substitutions that give every such
+    integer binder a term [at] accepts (all, by default); at most [max]
+    ([max_partial_instances] by default), in the search's order.
+    Contract: each [(sub, rest)] has [dom sub] and [rest] partitioning
+    [senv], and [forall rest. body[sub]] follows from the hypothesis, whatever
+    terms [sub] gives (an instance of a universal at some of its binders);
+    the caller may simplify it by any equivalence (it applies the one-point
+    rule, which removes a binder a disjunct [x <> t] fixes).
+    Why: a premise over a collection's items, [forall dl i l n s. dl_of dl /    0 <= i < len fs /\ deref fs[i] l /\ l.niche = Some n /\ size_in n dl s ->
+    n.offset + s <= l.size], has a binder ([s], the niche's size) that only
+    arithmetic and an existential's equalities read, so no ground term
+    matches it and no complete substitution exists; the route then left the
+    premise untried, and a Rust layout goal whose proof is that premise at the
+    goal's field stayed undecided (z3 5.1 proves it in 0.1 s with the size
+    left universal). *)
+(** [t] with each subterm [u] of a datatype with one constructor [C] (of at
+    least one field) that is not itself an application of [C], and that sits
+    as an argument of a function application, replaced by [C (sel_1 u, ..,
+    sel_n u)], the fields expanded the same way, at most [depth] levels down.
+    Contract: equal to [t] in every model (surjective pairing: every value of
+    such a datatype is [C] of its selectors), and with the same variables.
+    What it is for: preprocessing splits a premise's binder of such a sort
+    into one binder per field, so the premise's pattern reads [C (x_1, ..,
+    x_n)] where the ground term the goal writes has a variable of that sort;
+    the expanded term is matched field by field. *)
+let rec cons_expanded ?(depth = 3) t =
+  match t with
+  | Term.FunApp (T_bool.Formula _, _, _) -> t
+  | Term.FunApp (f, args, info) ->
+      Term.mk_fsym_app ~info f
+        (List.map args ~f:(fun a ->
+             if single_cons_dt a then expand_one ~depth a
+             else cons_expanded ~depth a))
+  | _ -> t
+
+(* whether [a] is of a datatype with one constructor of at least one field
+   and is not an application of it *)
+and single_cons_dt a =
+  match Term.sort_of a with
+  | T_dt.SDT dt when not (T_dt.is_cons a) -> (
+      match Datatype.conses_of dt with
+      | [ cons ] -> not (List.is_empty (Datatype.sels_of_cons cons))
+      | _ -> false)
+  | _ -> false
+
+(* [a], of such a datatype, as its constructor applied to its selectors, each
+   expanded the same way, [depth] levels down *)
+and expand_one ~depth a =
+  match Term.sort_of a with
+  | T_dt.SDT dt when depth > 0 && single_cons_dt a -> (
+      match Datatype.conses_of dt with
+      | [ cons ] ->
+          let name = Datatype.name_of_cons cons in
+          T_dt.mk_cons dt name
+            (List.mapi (Datatype.sels_of_cons cons) ~f:(fun i _ ->
+                 expand_one ~depth:(depth - 1)
+                   (T_dt.mk_sel_by_cons dt name i a)))
+      | _ -> a)
+  | _ -> a
+
+let partial_substitutions ?(max = max_partial_instances) ?(at = fun _ -> true) ~facts senv body =
+  let nth = int_nth_binders senv body in
+  if List.is_empty nth then []
+  else
+    let ground = SeqInstantiation.ground_funapps (Formula.and_of facts) in
+    (* beside the ground terms, each with (a) every variable [v] the facts
+       define as a constructor application ([v = C(..)] or [not (v <> C(..))]
+       as a conjunct) replaced by it, and (b) its single-constructor arguments
+       expanded ([cons_expanded]): a premise that preprocessing rewrote by
+       such an equation, or whose binder it split into fields, reads [C(..)]
+       where the goal writes a variable.  More candidate terms change only
+       which substitutions are found *)
+    let defs =
+      List.concat_map facts ~f:Formula.conjuncts_list_of
+      |> List.filter_map ~f:(fun c ->
+          match c with
+          | Formula.UnaryOp
+              ( Formula.Not,
+                Formula.Atom
+                  (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _),
+                _ )
+          | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _)
+            -> (
+            match (t1, t2) with
+            | Term.Var (v, _, _), c when T_dt.is_cons c -> Some (v, c)
+            | c, Term.Var (v, _, _) when T_dt.is_cons c -> Some (v, c)
+            | _ -> None)
+          | _ -> None)
+      |> List.dedup_and_sort ~compare:(fun (a, _) (b, _) ->
+             Ident.tvar_compare a b)
+    in
+    let defined g =
+      if List.is_empty defs then g else Term.subst (Map.Poly.of_alist_exn defs) g
+    in
+    let ground =
+      ground
+      @ List.filter_map ground ~f:(fun g ->
+          let g' = cons_expanded (defined g) in
+          if Stdlib.( = ) g' g then None else Some g')
+    in
+    let matches = SeqInstantiation.pattern_matches ~ground senv body in
+    let covered =
+      List.fold matches ~init:Set.Poly.empty ~f:(fun acc (_, ms) ->
+          List.fold ms ~init:acc ~f:(fun acc m ->
+              Set.union acc (Set.Poly.of_list (Map.Poly.keys m))))
+    in
+    let matched, rest =
+      List.partition_tf senv ~f:(fun (x, _) -> Set.mem covered x)
+    in
+    if
+      List.is_empty matched
+      || not (List.for_all nth ~f:(fun (x, _) -> Set.mem covered x))
+    then []
+    else
+      SeqInstantiation.matched_substitutions_of_matches ~open_scalars:false
+        ~max:(if max > max_partial_instances then max_partial_matches_wide else max)
+        ~matches matched body
+      |> List.filter ~f:(fun sub ->
+          List.for_all nth ~f:(fun (x, _) ->
+              match Map.Poly.find sub x with Some t -> at t | None -> false))
+      |> (fun subs -> List.take subs max)
+      |> List.map ~f:(fun sub -> (sub, rest))
+
+(** whether the negated piece [nnf (not phi)] has a universal conjunct [forall
+    xs. b] an integer binder of which reads a sequence [s] ([int_nth_binders])
+    and an existential conjunct -- the negated goal, whose binders the route
+    skolemizes -- that reads the same [s] at one of its binders (or at a binder
+    nested in it), or a quantifier-free conjunct reading [s] at a variable (a
+    goal already skolemized): a goal
+    about one item of a collection that a premise describes item by item, the
+    shape on which the route, with [partial_index_instances], finds the
+    premise's instance at the goal's item.  A test of shape only: it asks
+    nothing, and its answer changes only the order in which the route and the
+    forms are asked.  Why the existential's read: the test that only asked
+    whether some premise had a partial instance held for 70 of a Rust layout
+    input's pieces, and the route, asked first on all of them, spent 194 s of
+    the run's 300. *)
+let partial_index_shape phi =
+  let conjuncts = Formula.conjuncts_list_of (Formula.nnf_of (Formula.negate phi)) in
+  let indexed =
+    List.concat_map conjuncts ~f:(function
+      | Formula.Bind (Formula.Forall, senv, body, _) ->
+          List.map (int_nth_binders senv body) ~f:snd
+      | _ -> [])
+  in
+  (not (List.is_empty indexed))
+  &&
+  (* a variable of the existential that is not free in [phi] is one of its
+     own binders or of a binder nested in it *)
+  let reads_indexed ~ok body =
+    not
+      (Set.is_empty
+         (Formula.filtered_terms_of body ~f:(function
+           | Term.FunApp (T_seq.SqNth _, [ s; Term.Var (y, _, _) ], _) ->
+               ok y && List.mem indexed s ~equal:Stdlib.( = )
+           | _ -> false)))
+  in
+  let free = Formula.tvs_of phi in
+  List.exists conjuncts ~f:(function
+    | Formula.Bind (Formula.Exists, _, body, _) ->
+        reads_indexed ~ok:(fun y -> not (Set.mem free y)) body
+    | Formula.Bind (Formula.Forall, _, _, _) -> false
+    | c ->
+        (* a goal already skolemized: a quantifier-free conjunct that reads
+           the collection at a constant *)
+        reads_indexed ~ok:(fun _ -> true) c)
+
+(* Whether [prove_one] reads every read of an extraction in the negated piece
+   through it ([read_through_extract]) before it tells facts from hypotheses.
+   Set by the coordinator; process-wide, as its siblings. *)
+let extract_reads = ref false (* global-ok: a process-wide config switch, set once by the coordinator as its siblings *)
+
+let extract_reads_enabled () =
+  Option.value_map (configured_policy ()) ~default:!extract_reads ~f:(fun p ->
+      p.extract_reads)
+
+(** [phi] with every read [nth (extract s o n) j] replaced by
+    [if 0 <= j < len (extract s o n) then nth s (o + j) else nth (extract s o
+    n) j], once, under binders too.
+    Contract: equal to [phi] in every model, and the same free variables.  In
+    the first branch the extraction is nonempty and [j] is inside it, so by
+    the SMT-LIB definition of [seq.extract] both [0 <= o] and [o + j < len s]
+    hold and its [j]-th element is [s]'s [(o + j)]-th; outside, the kept
+    read is the same term.  The unguarded [nth s (o + j)] is not an identity:
+    an out-of-range read is underspecified per sequence, so reads of two
+    different sequences may differ there.  The traversal is bottom-up and
+    does not revisit what it returns, so one application terminates.
+    Why: the zero-unknown question of a Rust layout goal reads a prefix
+    [order[..end]] of a collection whose items the premises describe by their
+    index in [order]; z3 5.1 left three such questions undecided at 30 s and
+    proved each in 0.1 s with the one equation this rewrite states. *)
+let read_through_extract phi =
+  Formula.map_term phi ~f:(function
+    | Term.FunApp
+        ( T_seq.SqNth se,
+          [ (Term.FunApp (T_seq.SqExtract _, [ s; o; _ ], _) as e); j ],
+          _ ) as t ->
+        T_bool.mk_if_then_else
+          (T_bool.of_formula
+          @@ Formula.and_of
+               [ Formula.leq (T_int.zero ()) j; Formula.lt j (T_seq.mk_len se e) ])
+          (T_seq.mk_nth se s (T_int.mk_add o j))
+          t
+    | t -> t)
+
 let instances ~free ~facts senv body =
   let fact_phi = Formula.and_of facts in
   let ground = SeqInstantiation.ground_funapps fact_phi in
@@ -459,8 +893,14 @@ let instances ~free ~facts senv body =
   let firsts =
     if List.is_empty others then [ Map.Poly.empty ]
     else
+      let positions =
+        if not (index_universals_enabled ()) then []
+        else index_positions others body
+      in
       let extra =
-        if not !extended then []
+        positions
+        @
+        if not (extended_enabled ()) then []
         else
           List.concat_map others ~f:(fun (x, s) ->
               match SeqInstantiation.elem_of_seq s with
@@ -469,9 +909,36 @@ let instances ~free ~facts senv body =
                     ~f:(fun t -> (x, t))
               | None -> [])
       in
+      let index_hyp =
+        index_universals_enabled () && List.is_empty maps
+        && not (binds_collection senv)
+      in
       (* with no extension to offer, the instances and their order are the
          plain route's *)
-      if not (List.is_empty extra) then
+      if index_hyp && not (List.is_empty positions) then (
+        (* the firing census's event: positions offered *)
+        Common.PhaseTime.event_here "lemma-index-position";
+        (* an index universal with positions is tried at them only: a
+           matched scalar there was a guess whose range guard the facts
+           neither refute nor contradict, and such questions came back
+           undecided and spent the piece's question budget before the
+           positions were reached *)
+        SeqInstantiation.matched_substitutions ~extra:positions
+          ~max:(4 * max_instances) ~open_scalars:false ~ground others body
+        |> List.filter ~f:(fun sub ->
+            List.exists positions ~f:(fun (x, t) ->
+                match Map.Poly.find sub x with
+                | Some t' -> Stdlib.( = ) t t'
+                | None -> false)))
+      else if index_hyp then
+        (* without positions: the built terms first (an index the facts
+           state, such as [off + len p] of a positional fact gained
+           before), at most [max_index_instances] *)
+        SeqInstantiation.matched_substitutions ~open_scalars:false ~ground
+          others body
+        |> rank_by_cooccurrence ~facts
+        |> fun subs -> List.take subs max_index_instances
+      else if not (List.is_empty extra) then
         SeqInstantiation.matched_substitutions ~extra ~max:(4 * max_instances)
           ~open_scalars:false ~ground others body
         |> rank_by_cooccurrence ~facts
@@ -490,13 +957,13 @@ let instances ~free ~facts senv body =
             (* the read maps after the paired ones, those not offered already:
                bounded by the free maps the facts read, one each *)
             let read =
-              if not !offer_read_maps then []
+              if not (offer_read_maps_enabled ()) then []
               else
                 List.filter (read_maps sort) ~f:(fun t ->
                     not (List.mem paired t ~equal:Stdlib.( = )))
             in
             if not (List.is_empty read) then (
-              read_map_offers := !read_map_offers + List.length read;
+              ignore (Atomic.fetch_and_add read_map_offers (List.length read) : int);
               List.iter read ~f:(fun _ ->
                   Common.PhaseTime.event_here "lemma-read-map-offer"));
             List.concat_map (paired @ read) ~f:(fun t ->
@@ -513,7 +980,10 @@ let instances ~free ~facts senv body =
      Rust-derived collect's postcondition needs was reached only after the
      budget had run out *)
   let ints = List.filter others ~f:(fun (_, s) -> Stdlib.( = ) s T_int.SInt) in
-  if (not !offer_map_lengths) || List.is_empty ints || List.is_empty maps then
+  if
+    (not (offer_map_lengths_enabled ()))
+    || List.is_empty ints || List.is_empty maps
+  then
     main
   else
     let lengths_of =
@@ -568,7 +1038,7 @@ let instances ~free ~facts senv body =
       |> fun vs -> List.take vs max_instances
     in
     if not (List.is_empty variants) then (
-      map_length_offers := !map_length_offers + List.length variants;
+      ignore (Atomic.fetch_and_add map_length_offers (List.length variants) : int);
       List.iter variants ~f:(fun _ ->
           Common.PhaseTime.event_here "lemma-map-length-offer"));
     variants @ main
@@ -892,11 +1362,19 @@ let index_cases ~fresh e =
     split nothing, the piece's last top-level witness-goal disjunct; its
     negation is tried first among the hypotheses.  [goal] changes only that
     order. *)
-let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
+let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome
+    ~memo phi =
   let n = Formula.nnf_of (Formula.negate phi) in
   let conjuncts =
     subst_projection_definitions
     @@ (if skolemize then skolemize_existential_facts else Fn.id)
+    @@ (if extract_reads_enabled () then
+          List.map ~f:(fun c ->
+              let c' = read_through_extract c in
+              if not (Stdlib.( = ) c' c) then
+                Common.PhaseTime.event_here "lemma-extract-read";
+              c')
+        else Fn.id)
     @@ Formula.conjuncts_list_of n
   in
   (* the negated goal first: it is [goal]'s own conjunct of the negation, and
@@ -941,39 +1419,87 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
       (Formula.tvs_of n)
   in
   let hyps, facts = List.partition_tf conjuncts ~f:is_hyp in
+  (* [index_universals]: such universals are hypotheses too, and stay facts *)
+  let hyps =
+    if index_universals_enabled () then
+      (* those with positions first: their few instances state the facts
+         (an item's index) that the instances of the others match; those
+         without after every other hypothesis *)
+      let iu = List.filter facts ~f:is_index_universal in
+      let with_pos, without =
+        List.partition_tf iu ~f:(function
+          | Formula.Bind (_, senv, body, _) ->
+              not (List.is_empty (index_positions senv body))
+          | _ -> false)
+      in
+      with_pos @ hyps @ without
+    else hyps
+  in
   let free_vars = Formula.tvs_of n in
   let free x = Set.mem free_vars x in
   let asked = ref 0 in
   (* [facts /\ e] unsatisfiable, asked as the validity of its negation *)
-  let ask ?(o = outcome) facts e =
-    if !asked >= question_cap () then `Unknown
-    else (
-      incr asked;
-      incr questions_asked;
+  let ask ?(o = outcome) ?(law = false) facts e =
+    if skip_redundant_enabled () && Formula.is_false e then (
+      (* [facts /\ false] is unsatisfiable whatever the facts *)
+      Atomic.incr questions_reused;
+      Common.PhaseTime.event_here "lemma-question-reused";
+      `Valid)
+    else if !asked >= question_cap () then `Unknown
+    else
       let fs = List.filter facts ~f:usable in
       let q = Formula.negate (Formula.and_of (e :: fs)) in
+      let key =
+        if skip_redundant_enabled () then Some (question_key ~law q) else None
+      in
+      match
+        Option.bind key ~f:(fun k ->
+            List.Assoc.find !memo k ~equal:same_key)
+      with
+      | Some r ->
+          Atomic.incr questions_reused;
+          Common.PhaseTime.event_here "lemma-question-reused";
+          if trace_disjuncts_enabled () then
+            trace
+              (lazy
+                (sprintf
+                   "lemma application: question of size %d answered as before, \
+                    %s"
+                   (Formula.ast_size e)
+                   (match r with
+                    | `Valid -> "refuted"
+                    | `Invalid -> "satisfiable"
+                    | `Unknown -> "open")));
+          r
+      | None -> (
+      incr asked;
+      Atomic.incr questions_asked;
+      Common.PhaseTime.event_here "lemma-question";
       let r =
         match o with
         | Some o -> o q
         | None -> if valid q then `Valid else `Unknown
       in
-      if !trace_disjuncts then
+      Option.iter key ~f:(fun k -> memo := (k, r) :: !memo);
+      if trace_disjuncts_enabled () then
         trace
           (lazy
             (sprintf
-               "lemma application: question %d: %d facts (%d quantified), \
-                size %d, %s"
-               !asked (List.length fs)
+               "lemma application: question %d: %d of %d facts usable (%d \
+                quantified), size %d,%s %s"
+               !asked (List.length fs) (List.length facts)
                (List.count fs ~f:(Fn.non Formula.is_quantifier_free))
                (Formula.ast_size e)
+               (* refused unasked by [z3_outcome] for its shape *)
+               (if Z3Smt.Z3interface.may_not_return q then " refused," else "")
                (match r with
                 | `Valid -> "refuted"
                 | `Invalid -> "satisfiable"
                 | `Unknown -> "open")));
       r)
   in
-  let refuted ?o facts e =
-    match ask ?o facts e with `Valid -> true | _ -> false
+  let refuted ?o ?law facts e =
+    match ask ?o ?law facts e with `Valid -> true | _ -> false
   in
   (* [`Proved], [`Fact e] (the one disjunct left), or [`Nothing] *)
   (* with the extended route, a disjunct the facts do not refute whole is
@@ -991,7 +1517,7 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
     List.exists tiers ~f:(fun t -> refuted t c)
   in
   let refuted_by_cases ~focus facts e =
-    !extended
+    extended_enabled ()
     &&
     let fresh, cases = case_questions e in
     trace
@@ -1038,7 +1564,7 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
      beside either of two such instances in about a second and left it
      undecided at 20 s beside both. *)
   let refuted_with_laws facts e =
-    !retry_with_laws
+    retry_with_laws_enabled ()
     && (not (List.is_empty laws))
     &&
     (* only reads at an index that mentions a variable [e] binds itself: a
@@ -1068,11 +1594,11 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
       |> fun ps -> List.take ps max_law_retries
     in
     List.exists partials ~f:(fun p ->
-        incr law_retries;
+        Atomic.incr law_retries;
         Common.PhaseTime.event_here "lemma-law-retry";
         (* under the law question's own budget when the caller gave one *)
         let r =
-          refuted
+          refuted ~law:true
             ~o:(match law_outcome with Some _ -> law_outcome | None -> outcome)
             (p :: facts) e
         in
@@ -1102,13 +1628,21 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
               (sprintf "lemma application: disjunct of size %d %s%s"
                  (Formula.ast_size e)
                  (if r then "refuted" else "not refuted")
-                 (if r || not !trace_disjuncts then ""
+                 (if r || not (trace_disjuncts_enabled ()) then ""
                   else ": " ^ Formula.str_of e)));
           if r then go left rest
           else if List.length left >= 1 then `Nothing
           else go [ e ] rest
     in
-    go [] (Formula.disjuncts_list_of inst)
+    let ds = Formula.disjuncts_list_of inst in
+    if skip_redundant_enabled () && List.exists ds ~f:valid_on_its_face then (
+      (* a valid instance follows from anything: it can neither prove the
+         piece nor leave a fact other than [true] *)
+      Atomic.incr instances_skipped;
+      Common.PhaseTime.event_here "lemma-instance-skipped";
+      trace (lazy "lemma application: an instance with a valid disjunct, skipped");
+      `Nothing)
+    else go [] ds
   in
   let tried = ref [] in
   (* an instance's own sequences and arrays, and the opened existentials
@@ -1139,7 +1673,10 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
       then Evaluator.simplify (Evaluator.decide_contextual_ites phi)
       else phi
     in
-    Evaluator.split_seq_reads_for_validity phi
+    let phi = Evaluator.split_seq_reads_for_validity phi in
+    (* the split leaves guards such as [len x < len x] where it read a
+       concatenation at the length of its own prefix *)
+    if skip_redundant_enabled () then Evaluator.simplify phi else phi
   in
   let rec round k facts hyps =
     if
@@ -1159,6 +1696,48 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
                    "lemma application: a hypothesis over %d binders, %d \
                     instances"
                    (List.length senv) (List.length insts)));
+            (* [partial_index_instances]: with no complete instance, the
+               hypothesis at a partial one, its unmatched binders left
+               universal, asked as one question beside the facts; it follows
+               from the negated piece, so an unsatisfiable answer proves the
+               piece, as any refuted instance does *)
+            let partial_proof () =
+              partial_index_instances_enabled () && List.is_empty insts
+              && List.exists (partial_substitutions ~facts senv body)
+                   ~f:(fun (sub, rest) ->
+                     Common.PhaseTime.event_here "lemma-partial-instance";
+                     (* the one-point rule, an equivalence, removes a
+                        binder left out that a disjunct [x <> t] fixes (a
+                        second name the premise gives a matched term) *)
+                     let inst =
+                       Evaluator.elim_onepoint_and_split_binders
+                         (Formula.mk_forall_if_bounded rest
+                            (Formula.subst sub body))
+                     in
+                     trace
+                       (lazy
+                         (sprintf
+                            "lemma application: partial instance at %d of %d \
+                             binders, left universal: %s"
+                            (Map.Poly.length sub) (List.length senv)
+                            (String.concat ~sep:" "
+                               (List.map rest ~f:(fun (x, s) ->
+                                    Ident.name_of_tvar x ^ ":"
+                                    ^ Term.str_of_sort s)))));
+                     if trace_disjuncts_enabled () then
+                       trace
+                         (lazy
+                           (sprintf
+                              "lemma application: partial instance: %s"
+                              (Formula.str_of inst)));
+                     let ok = refuted facts inst in
+                     if ok then
+                       Common.PhaseTime.event_here
+                         "lemma-partial-instance-proved";
+                     ok)
+            in
+            if partial_proof () then `Proved
+            else
             (* with the extended route an instance that leaves a fact ends
                the hypothesis's turn, as in the plain route, but the
                hypothesis is kept for the next round, whose instances are
@@ -1178,7 +1757,7 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
                            (String.concat ~sep:", "
                            @@ List.map (Map.Poly.to_alist sub) ~f:(fun (x, t) ->
                                Ident.name_of_tvar x ^ " := " ^ Term.str_of t))));
-                    if !trace_disjuncts then
+                    if trace_disjuncts_enabled () then
                       trace
                         (lazy
                           (sprintf "lemma application: focus %s"
@@ -1215,18 +1794,18 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
                              Ident.name_of_tvar x ^ " := " ^ Term.str_of t))));
                   let inst = instance_of body sub in
                   if
-                    !keep_after_fact
+                    keep_after_fact_enabled ()
                     && List.mem !tried inst ~equal:Stdlib.( = )
                   then try_insts more
                   else (
-                    if !keep_after_fact then tried := inst :: !tried;
+                    if keep_after_fact_enabled () then tried := inst :: !tried;
                     match apply facts inst with
                     | `Proved -> `Proved
                     | `Fact e -> `Fact e
                     | `Nothing -> try_insts more))
             in
             match
-              if !extended then try_insts_ext facts false insts
+              if extended_enabled () then try_insts_ext facts false insts
               else try_insts insts
             with
             | `Gained facts ->
@@ -1242,7 +1821,7 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
                    there not asked again *)
                 over_hyps
                   (facts @ Formula.conjuncts_list_of e)
-                  (if !keep_after_fact then h :: kept else kept)
+                  (if keep_after_fact_enabled () then h :: kept else kept)
                   rest
             | `Keep -> over_hyps facts (h :: kept) rest)
         | h :: rest -> over_hyps facts (h :: kept) rest
@@ -1255,13 +1834,20 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
      conclusion is often a consequence of the premises that needs no
      hypothesis at all *)
   let proved =
-    (!extended && refuted facts (Formula.mk_true ())) || round 1 facts hyps
+    (extended_enabled () && refuted facts (Formula.mk_true ()))
+    || round 1 facts hyps
   in
+  if (not proved) && !asked >= question_cap () then
+    Common.PhaseTime.event_here "lemma-question-cap";
   trace
     (lazy
-      (sprintf "lemma application: %s after %d questions"
+      (sprintf "lemma application: %s after %d questions%s"
          (if proved then "proved" else "not proved")
-         !asked));
+         !asked
+         (if skip_redundant_enabled () then
+            sprintf " (process-wide: %d reused, %d instances skipped)"
+              (Atomic.get questions_reused) (Atomic.get instances_skipped)
+          else "")));
   proved
 
 (** [true] only when [phi] is valid; [valid psi] must be [true] only when [psi]
@@ -1279,17 +1865,23 @@ let prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome phi =
     only after [`Unknown]. [law_outcome], when given, is used in place of [outcome] for
     the questions asked beside a law instance ([retry_with_laws]), with the
     same promise. *)
-let prove ?(trace = fun (_ : string lazy_t) -> ()) ?(skolemize = !extended)
+let prove ?(trace = fun (_ : string lazy_t) -> ())
+    ?(skolemize = extended_enabled ())
     ?outcome ?law_outcome ~usable ~valid phi =
-  incr pieces_tried;
+  Atomic.incr pieces_tried;
+  (* the answers of this piece's questions ([skip_redundant]), shared by the
+     probe, the plain route and the extended route, which ask the same
+     question again where their orders meet *)
+  let memo = ref [] (* global-ok: local to one [prove] call *) in
   trace
     (lazy
       (sprintf "lemma application: a piece of size %d: %s"
          (Formula.ast_size phi)
          (String.prefix (Formula.str_of phi) 600)));
   let plain () =
-    Ref.set_temporarily extended false ~f:(fun () ->
-        prove_one ~trace ~skolemize:false ~goal:None ~usable ~valid ~outcome ~law_outcome phi)
+    with_extended false (fun () ->
+        prove_one ~trace ~skolemize:false ~goal:None ~usable ~valid ~outcome
+          ~law_outcome ~memo phi)
   in
   (* the goal pieces of the extended route, each with its goal and whether
      that goal was found by the last-witness-disjunct rule *)
@@ -1352,7 +1944,7 @@ let prove ?(trace = fun (_ : string lazy_t) -> ()) ?(skolemize = !extended)
      proved piece is valid, whichever pass proved it) *)
   let probe_proved = ref [] in
   let probe () =
-    match !goal_first_probe with
+    match current_goal_first_probe () with
     | None -> false
     | Some n ->
         let gps = goal_pieces_of () in
@@ -1364,11 +1956,11 @@ let prove ?(trace = fun (_ : string lazy_t) -> ()) ?(skolemize = !extended)
                         piece"
                  n));
           let proved =
-            Ref.set_temporarily question_cap_override (Some n) ~f:(fun () ->
+            with_question_cap_override (Some n) (fun () ->
                 List.for_all gps ~f:(fun (p, goal, _) ->
                     let ok =
                       prove_one ~trace ~skolemize ~goal ~usable ~valid
-                        ~outcome ~law_outcome p
+                        ~outcome ~law_outcome ~memo p
                     in
                     if ok then probe_proved := p :: !probe_proved;
                     ok))
@@ -1380,9 +1972,9 @@ let prove ?(trace = fun (_ : string lazy_t) -> ()) ?(skolemize = !extended)
           proved)
   in
   let proved =
-    if !extended && probe () then true
-    else if !extended && plain () then true
-    else if !extended then
+    if extended_enabled () && probe () then true
+    else if extended_enabled () && plain () then true
+    else if extended_enabled () then
       (* the plain route first: it asks at most [max_questions] questions and
          proves what it proves in the same order as without the extension, so
          the extension's larger budget and its case questions are spent only on
@@ -1392,10 +1984,13 @@ let prove ?(trace = fun (_ : string lazy_t) -> ()) ?(skolemize = !extended)
          hands over a coarse piece that is a conjunction of its sub-pieces *)
       List.for_all (goal_pieces_of ()) ~f:(fun (p, goal, _) ->
           List.mem !probe_proved p ~equal:phys_equal
-          || prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome ~law_outcome p)
-    else prove_one ~trace ~skolemize ~goal:None ~usable ~valid ~outcome ~law_outcome phi
+          || prove_one ~trace ~skolemize ~goal ~usable ~valid ~outcome
+               ~law_outcome ~memo p)
+    else
+      prove_one ~trace ~skolemize ~goal:None ~usable ~valid ~outcome
+        ~law_outcome ~memo phi
   in
-  if proved then incr pieces_proved;
+  if proved then Atomic.incr pieces_proved;
   proved
 
 (** The route's question as the zero-unknown verdict asks it: the validity of
@@ -1419,7 +2014,7 @@ let prove ?(trace = fun (_ : string lazy_t) -> ()) ?(skolemize = !extended)
    written as [dir/lN-PID_k.smt2] before it is asked, with its answer appended
    ([Z3interface.with_query_dump]).  A diagnostic: nothing is written and the
    answer is unchanged without the variable. *)
-let lemma_dump_count = Atomic.make 0
+let lemma_dump_count = Atomic.make 0 (* global-ok: process-wide dump-name allocator *)
 
 let with_lemma_dump f =
   match Sys.getenv "COAR_DUMP_LEMMA_QUESTIONS" with
@@ -1431,25 +2026,353 @@ let with_lemma_dump f =
            (Common.ForkGuard.self_pid ()))
         f
 
-let z3_outcome ~ms ?rlimits psi =
-  if Z3Smt.Z3interface.may_not_return psi then `Unknown
+(* [lemmas.fork_unreturning]: [true] asks a question on which Z3 may ignore
+   its own timeout and resource limit ([Z3interface.may_ignore_timeout]: a
+   quantifier and a sequence read) in a forked copy killed after twice the
+   question's budget and one second more (the native question and the
+   sequence-axiom fallback are each given [ms]; the second covers the copy's
+   own work), [ForkedQuery.first_in_copy]; the answer comes back as it is,
+   since [z3_outcome]'s answers carry no model.  A copy killed, dead or not
+   made in time is [`Unknown], which the route reads as it reads a timeout,
+   so only proofs Z3 would have given after the kill are lost.  A WORKAROUND
+   for Z3 5.1.0: in a context that has been in a scope, its sequence theory
+   can loop in propagation (each round building new [seq.at] axioms) without
+   reading its [timeout] or its [rlimit]; one route question over an instance
+   of a universal at a concatenation's index, with a 2 s budget and a 300,000
+   unit count, grew to a 6 GB memory cap in about 90 s in every run, every
+   sample of its stack inside [theory_seq::propagate], while the z3 binary
+   given the dumped question alone answered [unsat] in 0.03 s.  Remove it
+   with the other callers of [may_ignore_timeout] when the reproducer for
+   [benchmarks/SMT/simple/z3_seq_pin_scoped_timeout_unsat.smt2] reports the
+   defect gone for the z3 that opam installs.  Process-wide, set once by the
+   coordinator as its siblings. *)
+let fork_unreturning = ref false (* global-ok: a process-wide config switch, set once by the coordinator as its siblings *)
+
+let fork_unreturning_enabled () =
+  Option.value_map (configured_policy ()) ~default:!fork_unreturning ~f:(fun p ->
+      p.fork_unreturning)
+
+let fork_margin_ms = 1000
+
+(* [z3_outcome_with ~refuse_unreturning]: with [true], a question of the
+   shape Z3 may not return on ([Z3interface.may_not_return]) is answered
+   [`Unknown] unasked, as [z3_outcome] does; with [false] it is asked, in a
+   killed copy when [fork_unreturning] is set *)
+let rec z3_outcome ~ms ?rlimits psi =
+  z3_outcome_with ~refuse_unreturning:true ~ms ?rlimits psi
+
+and z3_outcome_with ~refuse_unreturning ~ms ?rlimits psi =
+  if refuse_unreturning && Z3Smt.Z3interface.may_not_return psi then `Unknown
   else
-    with_lemma_dump @@ fun () ->
-    let native, fallback =
-      match rlimits with None -> (None, None) | Some (n, f) -> (Some n, Some f)
+    let ask ~timeout:_ =
+      with_lemma_dump @@ fun () ->
+      let native, fallback =
+        match rlimits with None -> (None, None) | Some (n, f) -> (Some n, Some f)
+      in
+      let fenv =
+        Z3Smt.Z3interface.fenv_reached_by (Ast.LogicOld.get_fenv ()) psi
+      in
+      match
+        Z3Smt.Z3interface.with_rlimit ~label:"lemma" native @@ fun () ->
+        Z3Smt.Z3interface.with_seq_axiom_rlimit fallback @@ fun () ->
+        Z3Smt.Z3interface.with_seq_axiom_fallback_base
+          (Option.map fallback ~f:(fun _ -> ms))
+        @@ fun () ->
+        Z3Smt.Z3interface.check_valid ~timeout:(Some ms) ~fresh_solver:true
+          ~id:None fenv psi
+      with
+      | `Valid -> `Valid
+      | `Invalid _ -> `Invalid
+      | _ -> `Unknown
     in
-    let fenv =
-      Z3Smt.Z3interface.fenv_reached_by (Ast.LogicOld.get_fenv ()) psi
-    in
-    match
-      Z3Smt.Z3interface.with_rlimit ~label:"lemma" native @@ fun () ->
-      Z3Smt.Z3interface.with_seq_axiom_rlimit fallback @@ fun () ->
-      Z3Smt.Z3interface.with_seq_axiom_fallback_base
-        (Option.map fallback ~f:(fun _ -> ms))
-      @@ fun () ->
-      Z3Smt.Z3interface.check_valid ~timeout:(Some ms) ~fresh_solver:true
-        ~id:None fenv psi
-    with
-    | `Valid -> `Valid
-    | `Invalid _ -> `Invalid
-    | _ -> `Unknown
+    if fork_unreturning_enabled () && Z3Smt.Z3interface.may_ignore_timeout psi then
+      ForkedQuery.first_in_copy ~copy_timeout:(Some ms)
+        ~ms:((2 * ms) + fork_margin_ms)
+        ~event:"lemma-fork" ~ask
+        ~here_for:(fun _ -> false)
+        ~label:(function
+          | `Valid -> "valid" | `Invalid -> "invalid" | `Unknown -> "unknown")
+        ~lost:`Unknown
+    else ask ~timeout:None
+
+(* [z3_outcome_remembered ~ms ?rlimits psi]: [z3_outcome ~ms ?rlimits psi],
+   answered from memory when the same question was asked before in this
+   domain (or, for a forked copy, before its fork).
+
+   The key is [(ms, rlimits, D, psi')]: [psi'] is [psi] with its bound
+   variables renamed by position ([Formula.aconv_tvar_norm_scoped]), and [D]
+   the definitions of the recursive functions [psi] reaches, as an
+   association list, which is what gives the question its meaning besides
+   [psi] itself.  Two keys are compared structurally; a key that cannot be
+   compared (a lookup that raises) is a miss.
+
+   Contract: every answer returned is one [z3_outcome] gave to a question
+   with an equal key, hence about the same formula under the same
+   definitions; [`Valid] and [`Invalid] are facts about that formula, and
+   [`Unknown] carries nothing, so a caller that reads only those facts
+   (the route reads [`Valid] as a proof and [`Invalid] as a countermodel)
+   draws no conclusion it could not draw by asking again.  Each question
+   is still asked by the caller ([prove_one] counts it against its cap
+   as before), so the route's questions and their order are unchanged
+   whenever a second asking would get the first answer; this holds when the
+   answer is decided by Z3 within its resource counts in a fresh solver, and
+   can fail only where the wall clock or a forked copy's kill ended the
+   first asking.  On the route's questions that is rare: every undecided
+   answer in the run described below came back well inside the 2 s wall clock (a
+   resource count exhausted, or the sequence theory or the quantifier
+   instantiation incomplete, after at most 1.8 s), so the remembered answer
+   is the one Z3's own count gives again.
+   Why: on a Rust layout goal's zero-unknown verdict, 689 of 1,116 route
+   checks dumped in one 300 s run were repeats of an earlier check's text,
+   mostly [`Unknown] answers (560), each of which costs a forked copy's wait;
+   the same pieces are handed to the route again by the ladder's later
+   stages, and every [prove] call starts its own question memory. *)
+let outcome_memory_limit = 20_000
+
+let outcome_memory_key :
+    ( int * (int * int) option * (Ident.tvar * _) list * Formula.t,
+      [ `Valid | `Invalid | `Unknown ] )
+    Hashtbl.t
+    Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> Hashtbl.PolyDeep.create ())
+
+let outcomes_remembered = Atomic.make 0 (* global-ok: a process-wide tally, as [questions_asked] *)
+
+(* [lemmas.remember_outcomes]: whether [z3_outcome_remembered] remembers; with
+   [false] it is [z3_outcome].  Process-wide, set once by the coordinator as
+   its siblings. *)
+let remember_outcomes = ref false (* global-ok: a process-wide config switch, set once by the coordinator as its siblings *)
+
+let remember_outcomes_enabled () =
+  Option.value_map (configured_policy ()) ~default:!remember_outcomes ~f:(fun p ->
+      p.remember_outcomes)
+
+let z3_outcome_remembered ~ms ?rlimits psi =
+  if not (remember_outcomes_enabled ()) then z3_outcome ~ms ?rlimits psi
+  else
+  let key =
+    try
+      let n = ref 0 (* global-ok: local to one key *) in
+      Some
+        ( ms,
+          rlimits,
+          Map.Poly.to_alist
+            (Z3Smt.Z3interface.fenv_reached_by (Ast.LogicOld.get_fenv ()) psi),
+          Formula.aconv_tvar_norm_scoped
+            (fun () ->
+              incr n;
+              Ident.Tvar (sprintf "#lemma_outcome%d" !n))
+            psi )
+    with exn_ when not (Common.Timer.is_async exn_) -> None
+  in
+  let table = Stdlib.Domain.DLS.get outcome_memory_key in
+  let found =
+    Option.bind key ~f:(fun k ->
+        try Hashtbl.find table k
+        with exn_ when not (Common.Timer.is_async exn_) -> None)
+  in
+  match found with
+  | Some r ->
+      Atomic.incr outcomes_remembered;
+      Common.PhaseTime.event_here "lemma-outcome-remembered";
+      r
+  | None ->
+      let r = z3_outcome ~ms ?rlimits psi in
+      Option.iter key ~f:(fun k ->
+          if Hashtbl.length table < outcome_memory_limit then
+            try Hashtbl.set table ~key:k ~data:r
+            with exn_ when not (Common.Timer.is_async exn_) -> ());
+      r
+
+(** a question whose validity implies [phi]'s, or [None] when it would add
+    nothing: the negation [N = nnf (not phi)], its existential conjuncts
+    opened over fresh variables ([skolemize_existential_facts]) and selector
+    reads of defined values replaced ([subst_projection_definitions], exact
+    where the defining conjunct holds, which it keeps), every read of
+    an extraction read through it ([read_through_extract]), then, beside the
+    conjuncts [usable] keeps, for each universal conjunct an integer binder
+    of which reads a sequence, its partial instances against the other
+    conjuncts at the items the opened existentials name
+    ([partial_substitutions ~at], the one-point rule applied) that
+    [usable] keeps too; the question is the negation of their conjunction.
+    Contract: if the result is valid, [phi] is valid in every model.  Proof:
+    opening an existential conjunct preserves unsatisfiability of [N]; the
+    extraction rewrite is an identity; every instance follows from its
+    universal, so the conjunction of [N]'s conjuncts and the instances is
+    equisatisfiable with [N]; dropping the conjuncts [usable] refuses only
+    weakens it, so its unsatisfiability -- the validity of the question --
+    implies [N]'s, which is [phi]'s validity.  Nothing is read from an
+    invalid answer.
+    Why: a Rust layout goal's residual clause is valid by two per-item
+    premises at the goal's item and a read of a prefix through its source;
+    asked whole with those instances and that equation, z3 5.1 proves each of
+    the input's three residual clauses in 0.1 s, while asked as pieces the
+    instances are found only after the forms of every piece have spent their
+    budgets. *)
+(** [phi] with its top run of directly nested universals merged into one
+    block ([forall xs. forall ys. b] is [forall (xs @ ys). b]); [phi] itself
+    when it is not such a nest or a variable is bound twice along the run.
+    Equal to [phi] in every model.  Why: the clause as the ladder holds it
+    writes a premise over a collection's items as single-binder universals
+    one inside the other, so its outermost block binds no integer that reads
+    the collection and no instance was sought (the route's pieces are
+    simplified first, which merges the blocks) *)
+let merge_universal_nest phi =
+  let rec run acc = function
+    | Formula.Bind (Formula.Forall, senv, body, _) -> run (acc @ senv) body
+    | body -> (acc, body)
+  in
+  match phi with
+  | Formula.Bind (Formula.Forall, _, Formula.Bind (Formula.Forall, _, _, _), _)
+    ->
+      let senv, body = run [] phi in
+      if
+        List.contains_dup (List.map senv ~f:fst) ~compare:Ident.tvar_compare
+      then phi
+      else Formula.mk_forall senv body
+  | _ -> phi
+
+let instanced_clause_question ~usable phi =
+  let n = Formula.nnf_of (Formula.negate phi) in
+  let conjuncts =
+    List.map ~f:(fun c -> merge_universal_nest (read_through_extract c))
+    @@ subst_projection_definitions
+    @@ skolemize_existential_facts
+    @@ Formula.conjuncts_list_of n
+  in
+  let facts =
+    List.filter conjuncts ~f:(function
+      | Formula.Bind (Formula.Forall, _, _, _) -> false
+      | _ -> true)
+  in
+  (* the variables the opened existentials introduced: the goal's items.  A
+     premise is instantiated at an item the goal names, not at whichever item
+     the search meets first, since the clause's premises name others *)
+  let skolems =
+    Set.diff
+      (Set.Poly.union_list (List.map conjuncts ~f:Formula.tvs_of))
+      (Formula.tvs_of n)
+  in
+  (* the instances, violation by violation: the negated conclusion is a
+     disjunction, each disjunct one requirement violated at one item; for
+     each, the premises are matched against the other facts and that
+     disjunct's own conjuncts, at the items the disjunct reads, as the lemma
+     route matches them in the piece the disjunct would be.  Matching the
+     whole clause, or every piece, at every item kept about 140 instances
+     per premise, and z3 5.1 left the clause undecided at 120 s *)
+  let disjunctive = function
+    | Formula.BinaryOp (Formula.Or, _, _, _) -> true
+    | _ -> false
+  in
+  let base_facts = List.filter facts ~f:(Fn.non disjunctive) in
+  let reads_items d =
+    Formula.filtered_terms_of d ~f:(function
+      | Term.FunApp (T_seq.SqNth _, [ _; Term.Var _ ], _) -> true
+      | _ -> false)
+    |> Set.fold ~init:Set.Poly.empty ~f:(fun acc t ->
+        match t with
+        | Term.FunApp (T_seq.SqNth _, [ _; Term.Var (y, _, _) ], _) ->
+            Set.add acc y
+        | _ -> acc)
+  in
+  let hyps =
+    List.filter conjuncts ~f:(function
+      | Formula.Bind (Formula.Forall, _, _, _) -> true
+      | _ -> false)
+  in
+  let insts =
+    List.concat_map (List.filter facts ~f:disjunctive) ~f:Formula.disjuncts_list_of
+    |> List.concat_map ~f:(fun d ->
+        let dfacts = base_facts @ Formula.conjuncts_list_of d in
+        let items = reads_items d in
+        let at = function
+          | Term.Var (x, _, _) -> Set.mem items x || Set.mem skolems x
+          | _ -> false
+        in
+        List.concat_map hyps ~f:(function
+          | Formula.Bind (_, senv, body, _) ->
+              List.map
+                (partial_substitutions ~max:2 ~at ~facts:dfacts senv body)
+                ~f:(fun (sub, rest) ->
+                  Common.PhaseTime.event_here
+                    (sprintf "instanced-clause/violation-instance-%d-binders"
+                       (List.length senv));
+                  Evaluator.elim_onepoint_and_split_binders
+                    (Formula.mk_forall_if_bounded rest (Formula.subst sub body)))
+          | _ -> []))
+    |> List.dedup_and_sort ~compare:Stdlib.compare
+    |> List.filter ~f:(fun i ->
+        let ok = usable i in
+        Common.PhaseTime.event_here
+          (if ok then "instanced-clause/instance" else "instanced-clause/instance-unusable");
+        ok)
+  in
+  if List.is_empty insts then None
+  else (
+    Common.PhaseTime.event_here "instanced-clause-question";
+    Some
+      (Formula.negate
+         (Formula.and_of (List.filter conjuncts ~f:usable @ insts))))
+
+(* [lemmas.instanced_clauses_once]: the instanced-clause questions that came
+   back without a proof in this domain (or, for a forked copy, before its
+   fork), keyed as [z3_outcome_remembered] keys a question: the formula with
+   its bound variables renamed by position, the definitions of the recursive
+   functions it reaches, and the budget it was given.
+   Contract: [instanced_unproved_before ~ms psi] is [true] only when a
+   question with an equal key was asked with [ms] (the stage's resource
+   count is fixed by the configuration for the whole process) and was not
+   proved ([remember_instanced_unproved] was called on it).  The
+   caller skips such a question; since only a proof of it is ever read, a
+   skip loses at most a proof that the same solver, asked the same question
+   with the same budget, did not give the first time, and no answer can
+   become wrong.  A key that cannot be built (a conversion that raises) is
+   never remembered, so that question is asked as before.  Bounded by
+   [outcome_memory_limit] entries; past it nothing new is remembered. *)
+let instanced_unproved_key :
+    ( int * (Ident.tvar * _) list * Formula.t, unit ) Hashtbl.t
+    Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> Hashtbl.PolyDeep.create ())
+
+let instanced_once_key ~ms psi =
+  try
+    let n = ref 0 (* global-ok: local to one key *) in
+    Some
+      ( ms,
+        Map.Poly.to_alist
+          (Z3Smt.Z3interface.fenv_reached_by (Ast.LogicOld.get_fenv ()) psi),
+        Formula.aconv_tvar_norm_scoped
+          (fun () ->
+            incr n;
+            Ident.Tvar (sprintf "#instanced_once%d" !n))
+          psi )
+  with exn_ when not (Common.Timer.is_async exn_) -> None
+
+let instanced_unproved_before ~ms psi =
+  match instanced_once_key ~ms psi with
+  | None -> false
+  | Some k -> (
+      try Hashtbl.mem (Stdlib.Domain.DLS.get instanced_unproved_key) k
+      with exn_ when not (Common.Timer.is_async exn_) -> false)
+
+let remember_instanced_unproved ~ms psi =
+  Option.iter (instanced_once_key ~ms psi) ~f:(fun k ->
+      let table = Stdlib.Domain.DLS.get instanced_unproved_key in
+      if Hashtbl.length table < outcome_memory_limit then
+        try Hashtbl.set table ~key:k ~data:()
+        with exn_ when not (Common.Timer.is_async exn_) -> ())
+
+(* [lemmas.instanced_clauses_total_ms]: the seconds the instanced-clauses
+   stage has spent in this domain (or, for a forked copy, before its fork),
+   over all ladder calls.  [instanced_spent_s ()] reads it,
+   [add_instanced_spent_s dt] adds a question's wall-clock time to it.  Read
+   only to decide whether to ask a further question, so it changes which
+   questions are asked and never an answer. *)
+let instanced_spent_key : float ref Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> ref 0.)
+
+let instanced_spent_s () = !(Stdlib.Domain.DLS.get instanced_spent_key)
+
+let add_instanced_spent_s dt =
+  let r = Stdlib.Domain.DLS.get instanced_spent_key in
+  r := !r +. dt

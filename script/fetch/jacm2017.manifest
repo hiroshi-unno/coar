@@ -1,0 +1,21 @@
+# LTS/ctl/jacm2017: the T2 transition systems of Fig. 6 of Cook, Khlaaf and Piterman, Verifying Increasingly Expressive
+# Temporal Logics for Infinite-State Systems, J. ACM 64(2), 2017, https://doi.org/10.1145/3060257, from
+# github.com/hkhlaaf/T2 (test/), upstream's bytes.  A source is <commit>:<path>: the paper's CTL* rows at
+# 0fa2003cb366 (2015-07-19, the last commit whose src/programTests.fs registers them in the paper's order), the
+# Cancel I/O program (past.t2) at fcfcac2c5c65 (2016-03-07, master), and under master/ the three files master changed.
+fcfcac2c5c65cb474264e8de2feea9696e861454:test/past.t2	benchmarks/LTS/ctl/jacm2017/past.t2	003a67eb75cb2da750b41fcc65c6d7962baddb4eed9fc09a0c8d86111281f098
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/1394complete-succeed-2.t2	benchmarks/LTS/ctl/jacm2017/1394complete-succeed-2.t2	3921a063b95810795813702a781e8afccd34f68e4c06bfd152ac65a4ebe70c04
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/1394-succeed-2.t2	benchmarks/LTS/ctl/jacm2017/1394-succeed-2.t2	007ae6a4ba9bb49ef49b8d917329a5babfb94050fa7f769d8dce54a58686d822
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/ppblock.t2	benchmarks/LTS/ctl/jacm2017/ppblock.t2	e2ff176530b77febff1f79b7c4a006fbc65f5e19abb320d12a1d96f5b7e8b80a
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/e-pgarch-succeed.t2	benchmarks/LTS/ctl/jacm2017/e-pgarch-succeed.t2	1062e3fa884d6a3679d69f72004e3042c8db7502943b15c6b3f6ba7bad5b1855
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/pgarch-succeed.t2	benchmarks/LTS/ctl/jacm2017/pgarch-succeed.t2	db07fdac0014dd824ef3ae8373dea238a2220e6b4bec8c1630810cde274e5110
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/testsuite/ctlstar_5.t2	benchmarks/LTS/ctl/jacm2017/testsuite/ctlstar_5.t2	3d30d93fc5e792e930c5de641ad7f3adab941ba6bb0f569b76da3d876ddeef43
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/testsuite/ctlstar_3.t2	benchmarks/LTS/ctl/jacm2017/testsuite/ctlstar_3.t2	3b60521b84c946e19eb20f1a3839ed98988e9580e59d7c213795aa73a331554c
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/testsuite/ctlstar_6.t2	benchmarks/LTS/ctl/jacm2017/testsuite/ctlstar_6.t2	2003c432e31bc5f1c762f63a4d19e9de0a71985f93a4222bf3832353579c6b0d
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/testsuite/example9.t2	benchmarks/LTS/ctl/jacm2017/testsuite/example9.t2	7e44b8f130b92b227bae66b82c1e3f85fc310fbe49236e36360a2cef7b87fc86
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/testsuite/ctlstar_4.t2	benchmarks/LTS/ctl/jacm2017/testsuite/ctlstar_4.t2	5fa9eb680df260a37205fd90505c9360b6d6cdd57454ec5929de3ef53bb76fe1
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/testsuite/example10.t2	benchmarks/LTS/ctl/jacm2017/testsuite/example10.t2	8a98ea183d749f82cd2813c807a2f0d46048786b05a26388092e30acbc9a3e37
+0fa2003cb36664e24eddbcd73491bee0f20d7d0d:test/ctlstar_test.t2	benchmarks/LTS/ctl/jacm2017/ctlstar_test.t2	b5536ff6c29b872b2774e81b38dda4162a9ae15731876e7ea23f4ae0e3299251
+fcfcac2c5c65cb474264e8de2feea9696e861454:test/e-pgarch-succeed.t2	benchmarks/LTS/ctl/jacm2017/master/e-pgarch-succeed.t2	2ed8b02f22776d9a53fcc87ab99d0384fd1267081e405c730855e1cb6b1d86b8
+fcfcac2c5c65cb474264e8de2feea9696e861454:test/testsuite/ctlstar_5.t2	benchmarks/LTS/ctl/jacm2017/master/testsuite/ctlstar_5.t2	c43fa0920aa183f78c8760b30a3b193aa10772fc53b9148a3bcc5ff10786a8f9
+fcfcac2c5c65cb474264e8de2feea9696e861454:test/testsuite/ctlstar_3.t2	benchmarks/LTS/ctl/jacm2017/master/testsuite/ctlstar_3.t2	c0ae04787c3d63df5faa60489ad70b223500e025b104ee62a150d07a723651e7

@@ -1,0 +1,17 @@
+/* As split_gf_a_certificate_lb_valid, with the bound 0.6, above the probability 1/2, and a wrong
+   certificate: l = 1 everywhere.  It is a post-fixed point of the greatest-fixpoint reading (the
+   b-loop read as a greatest fixpoint has value 1), but its region keeps the b-loop, a least fixpoint
+   of value 0, where no progress measure exists: the check must fail, and the certificate must not
+   make the false bound valid. */
+forall (n : real). n >= 0.0 => Main n >= 0.6
+where
+Main (n : real) : real certificate 1.0 requires n >= 0.0 =mu
+  (((1.0 / 2.0) * (X_l1_q1_m5 0.0)) + ((1.0 - (1.0 / 2.0)) * (X_l0_q1_m5 0.0)));
+X_l1_q1_m2 (n : real) : real certificate 1.0 requires n >= 0.0 =nu
+  (if true then (X_l1_q1_m2 n) else 0.0);
+X_l0_q0_m3 (n : real) : real certificate 1.0 requires n >= 0.0 =mu
+  (if true then (X_l0_q0_m3 n) else 0.0);
+X_l0_q1_m5 (n : real) : real certificate 1.0 requires n >= 0.0 =mu
+  (if true then (X_l0_q0_m3 n) else 0.0);
+X_l1_q1_m5 (n : real) : real certificate 1.0 requires n >= 0.0 =mu
+  (if true then (X_l1_q1_m2 n) else 0.0);

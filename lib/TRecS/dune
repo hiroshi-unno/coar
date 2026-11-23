@@ -3,5 +3,5 @@
  (public_name CoAR.TRecS)
  (preprocess
   (pps ppx_deriving_yojson CoAR.ppx_config_full_json))
- (libraries core CoAR.HOMC)
+ (libraries core CoAR.HOMC CoAR.ExternalSmt)
  (modules config solver))

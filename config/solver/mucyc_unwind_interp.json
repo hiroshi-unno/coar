@@ -11,7 +11,9 @@
         "expansion_solver": [
             "Interpolation",
             [
-                "Single_refutation"
+                [
+                    "Single_refutation"
+                ]
             ],
             [
                 [

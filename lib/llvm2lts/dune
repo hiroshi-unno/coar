@@ -1,0 +1,22 @@
+; The translation of LLVM IR to a labelled transition system (T2), run by
+; Athena's llvm2lts route inside main.exe (lib/Athena/llvm2ltsEntry.llvm.ml)
+; and by the standalone tool in bin/.  The reading of the input, the getters
+; the bindings lack and the failure kinds are shared with the direct
+; translation (lib/llvmBind).  (optional): the LLVM 19 OCaml bindings (opam
+; llvm.19-static) are not a dependency of CoAR, so a build without them skips
+; this library instead of failing.
+
+(library
+ (name llvm2lts)
+ (public_name CoAR.llvm2lts)
+ (optional)
+ (libraries
+  CoAR.LLVMBind
+  llvm
+  llvm.irreader
+  llvm.debuginfo
+  llvm.analysis
+  llvm.passbuilder
+  llvm.target
+  llvm_X86)
+ (synopsis "LLVM IR to labelled transition systems"))

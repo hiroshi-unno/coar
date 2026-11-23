@@ -70,7 +70,7 @@ def validate(artifact, stage):
                 if verdict == '(excluded)':
                     if len(row) != 2 or row[0] not in excluded:
                         raise ValueError(f'{arm}: malformed exclusion row')
-                elif verdict in ('sat', 'unsat', 'unknown', 'abort', 'refused', 'timeout'):
+                elif verdict in ('valid', 'invalid', 'sat', 'unsat', 'unknown', 'abort', 'refused', 'timeout'):
                     if len(row) not in (3, 4) or row[0] not in selected:
                         raise ValueError(f'{arm}: malformed result row')
                     if row[2] or verdict != 'timeout':

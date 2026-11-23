@@ -82,10 +82,36 @@ type t = {
   candidate_atoms : (Ident.tvar, candidate_atoms) Map.Poly.t;
       (* atoms the input declared as candidates for an unknown (hints for the
          hypothesis space, never constraints); see [candidate_atoms_at] *)
+  template_tiers : (Ident.tvar, int list) Map.Poly.t;
+      (* a tier per argument position of an unknown, lower to be read first by
+         the first candidate solutions (a hint for the hypothesis space, never
+         a constraint; see [template_tiers_at]).  Empty for every problem no
+         caller gave a priority to. *)
+  template_shapes : (Ident.tvar, int * int) Map.Poly.t;
+      (* for a well-founded unknown, the shape [(nl, np)] -- lexicographic
+         components and pieces -- its ranking template starts from instead of
+         the configured one when the configured one is smaller (a hint for the
+         order in which the hypothesis space is searched, never a constraint;
+         see [template_shape_at]).  Empty for every problem no caller gave a
+         shape to. *)
   dq_universals : dq_universals;
       (* the dependency structure of a problem built in memory with universal
          symbols (a functor verified against its signature); see
          [dq_universals] *)
+  refuted_leaf : (LogicOld.Formula.t * LogicOld.model) option;
+      (* the evidence behind a constraint [false] that preprocessing put in
+         place of a refuted one, when the refuting step kept it: a formula
+         without an unknown, read with its free variables universal, which
+         the step found false in every model and had derived from the problem
+         by steps that preserve unsatisfiability (resolution, the substitution
+         of an eliminated predicate's definition, unfolding), with the
+         countermodel the solver gave for it ([[]] when the step kept none, as
+         when the eliminator drops a pure clause found not valid).  So it is a
+         refutation of the problem it travels with exactly as certain as the
+         [unsat] that rests on it.  Set once, by the first step that refutes
+         ([with_refuted_leaf]); read only to build the payload of an [unsat]
+         answer, never to decide one.  [None] for every problem no such step
+         refuted, and a reader may not conclude anything from its absence. *)
 }
 
 (* The candidate atoms declared for one unknown: a parameter list and atoms
@@ -187,7 +213,10 @@ let empty =
     partial_sol_targets = Map.Poly.empty;
     dep_graph = Map.Poly.empty;
     candidate_atoms = Map.Poly.empty;
+    template_tiers = Map.Poly.empty;
+    template_shapes = Map.Poly.empty;
     dq_universals = empty_dq_universals;
+    refuted_leaf = None;
   }
 
 let make ?(arg_original_names = Map.Poly.empty) ?(kind_map = Map.Poly.empty)
@@ -197,8 +226,8 @@ let make ?(arg_original_names = Map.Poly.empty) ?(kind_map = Map.Poly.empty)
     ?(elimination_reasons = Map.Poly.empty) ?(sol_for_resolved = Map.Poly.empty)
     ?(erasure_trail = Map.Poly.empty) ?(stable_clauses = Set.Poly.empty)
     ?(partial_sol_targets = Map.Poly.empty) ?(dep_graph = Map.Poly.empty)
-    ?(candidate_atoms = Map.Poly.empty)
-    ?(dq_universals = empty_dq_universals) senv =
+    ?(candidate_atoms = Map.Poly.empty) ?(template_tiers = Map.Poly.empty)
+    ?(template_shapes = Map.Poly.empty) ?(dq_universals = empty_dq_universals) ?(refuted_leaf = None) senv =
   let kind_map =
     Map.Poly.fold senv ~init:kind_map ~f:(fun ~key ~data:_ acc ->
         if Map.Poly.mem acc key then acc
@@ -222,8 +251,22 @@ let make ?(arg_original_names = Map.Poly.empty) ?(kind_map = Map.Poly.empty)
     partial_sol_targets;
     dep_graph;
     candidate_atoms;
+    template_tiers;
+    template_shapes;
     dq_universals;
+    refuted_leaf;
   }
+
+(* [params] recording [leaf] as the evidence of a refutation
+   ([refuted_leaf]), unless an earlier step recorded one: the first refutation
+   is the one whose [false] the problem carries.  The caller guarantees that
+   [leaf]'s formula was derived from the problem [params] belongs to and is
+   false in every model, which [leaf]'s countermodel, when not empty,
+   witnesses. *)
+let with_refuted_leaf params leaf =
+  match params.refuted_leaf with
+  | Some _ -> params
+  | None -> { params with refuted_leaf = Some leaf }
 
 (* Drop the positions [keep] rejects from a candidate-atom entry: the parameter
    list loses them and so does every atom that mentions one, since an atom about
@@ -275,4 +318,46 @@ let move_candidate_atoms t ~(from : Ident.tvar) ~(sorts : LogicOld.Sort.t list)
         candidate_atoms =
           Map.Poly.set t.candidate_atoms ~key:to_
             ~data:(restrict_candidate_atoms entry ~keep);
+      }
+
+(* The tiers of [p] read against its current arity [arity]: as for
+   [candidate_atoms_at], the positions a reducer erased ([args_record], by
+   position in the signature the entry was made for) are dropped first, then
+   the length compared.  [None] when there is no entry or the lengths
+   disagree: a signature change nothing recorded, after which a positional
+   reading would give a tier to the wrong argument.  Since the tiers are a
+   hint, [None] only means that every argument is read from the start. *)
+let template_tiers_at t (p : Ident.tvar) ~(arity : int) : int list option =
+  match Map.Poly.find t.template_tiers p with
+  | None -> None
+  | Some tiers ->
+      let tiers =
+        match Map.Poly.find t.args_record (Ident.tvar_to_pvar p) with
+        | Some (arr, _) when Array.length arr = List.length tiers ->
+            List.filteri tiers ~f:(fun i _ -> arr.(i))
+        | _ -> tiers
+      in
+      if List.length tiers = arity then Some tiers else None
+
+(* The shape [(nl, np)] recorded for [p] in [template_shapes], if any.  Only
+   a hint: a template that reads it starts its search at a shape at least as
+   large, and every candidate is still checked against the clauses, so
+   [None] and any [Some] admit the same answers. *)
+let template_shape_at t (p : Ident.tvar) : (int * int) option =
+  Map.Poly.find t.template_shapes p
+
+(* [q] replaces [p] over the positions of [p]'s current signature (of arity
+   [arity]) that [keep] accepts, in order: [q]'s tiers are [p]'s at those
+   positions; nothing changes when [p] has no readable entry.  The companion
+   of [move_candidate_atoms], called where it is. *)
+let move_template_tiers t ~(from : Ident.tvar) ~(arity : int) ~(to_ : Ident.tvar)
+    ~(keep : int -> bool) =
+  match template_tiers_at t from ~arity with
+  | None -> t
+  | Some tiers ->
+      {
+        t with
+        template_tiers =
+          Map.Poly.set t.template_tiers ~key:to_
+            ~data:(List.filteri tiers ~f:(fun i _ -> keep i));
       }

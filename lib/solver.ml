@@ -177,6 +177,38 @@ module Config = struct
         in
         solver_of (List.nth_exn stages i)
     | cfg -> cfg
+
+  (* Whether the configuration a run solves with asks for Z3 objects to be
+     held until their context is deleted ([Z3interface.hold_objects]): a
+     top-level PCSat, MuVal or MuCyc configuration, or the one an Athena
+     configuration names as its solver (the SV-COMP route); never a solver
+     nested deeper, since the setting is process-wide and must be made before
+     any solver domain exists.  Assumes [cfg] is instantiated
+     ([load_config]); an Athena solver file that cannot be read asks for
+     nothing (its reading fails later, where it is solved). *)
+  let hold_z3_objects = function
+    | PCSat c -> c.PCSat.Config.z3.hold_objects
+    | MuVal c -> c.MuVal.Config.hold_z3_objects
+    | MuCyc c -> c.MuCyc.Config.hold_z3_objects
+    | Athena c -> (
+        match Common.Util.ExtFile.unwrap c.Athena.Config.solver with
+        | Ok (FixpointSolver.Config.MuVal m) -> m.MuVal.Config.hold_z3_objects
+        | Ok (FixpointSolver.Config.PCSat p) -> p.PCSat.Config.z3.hold_objects
+        | Ok _ | Error _ -> false)
+    | _ -> false
+
+  (* The backend a muCLP/LTS solver configuration names, as this
+     configuration's constructor of the same name with the same payload.
+     Contract: the identity on payloads, and every constructor of
+     [FixpointSolver.Config.t] has its namesake here, so a route that names its
+     backend with that type (Athena) is solved here exactly as a top-level
+     configuration naming the same backend would be. *)
+  let of_fixpoint_solver : FixpointSolver.Config.t -> t = function
+    | FixpointSolver.Config.MuVal c -> MuVal c
+    | MuCyc c -> MuCyc c
+    | MuStrat c -> MuStrat c
+    | PCSat c -> PCSat c
+    | Printer c -> Printer c
 end
 
 (* Which backends solve which problem class — the one table behind
@@ -191,17 +223,18 @@ end
    different problem; it declined every such input with an [error:] line.
    Reaching that problem through PolyQEnt is a template reduction, which
    would be a configuration of the predicate constraint solver, not this
-   backend, so [PolyQEnt] is offered for no class here and the pairing is
-   refused up front; the arms are kept, though no command line reaches them.
+   backend, so [PolyQEnt] is offered for no predicate constraint class and
+   the pairing is refused up front; the arms are kept, though no command line
+   reaches them.  [PolyQEnt]'s own class is [-p pqe] ([solve_pqe]).
    That reduction is [PolyQEntTempl], offered for [-p pcsp] only: it declines
    (answers [unknown]) every problem whose unknowns its templates do not cover.
    A third: [Portfolio] has no [solve_*] arm, since main.ml replaces it before
    selecting a solving arm by the stage a forked copy runs, separately for
    each SMT session check ([Config.stage_to_run]); it is offered what all
    its stages are offered.
-   Keep this table and the [solve_*] arms in step: a pair accepted here
-   without an arm ends in [unimplemented], and an arm missing here is
-   refused before it is reached. *)
+   [script/check_dispatch.sh] is the oracle that this table and the [solve_*]
+   arms agree: it runs every (backend, problem) pair and reports any accepted
+   pair that ends in [unimplemented] or an exception. *)
 let rec supports (cfg : Config.t) (p : ProblemKind.t) =
   let open ProblemKind in
   let sat_backends = function
@@ -210,8 +243,7 @@ let rec supports (cfg : Config.t) (p : ProblemKind.t) =
   in
   let pcsp_backends = function
     | Config.PCSat _ | SPACER _ | Hoice _ | MuVal _ | MuCyc _ | MuStrat _
-    | Printer _ ->
-        true
+    | Printer _ -> true
     | _ -> false
   in
   let muclp_backends = function
@@ -248,20 +280,37 @@ let rec supports (cfg : Config.t) (p : ProblemKind.t) =
   | PPCSP -> (
       match cfg with Config.PolyQEntTempl _ -> true | _ -> pcsp_backends cfg)
   | PCHCMax -> ( match cfg with Config.OptPCSat _ -> true | _ -> false)
-  | PMuCLP | PCLTL | PCCTL -> muclp_backends cfg
-  | PMuCLPInter | PLTSTermInter _ -> (
+  (* a PQE system read from PolyQEnt's input language is what the PolyQEnt
+     backend decides, whichever of its back ends the configuration selects *)
+  | PPQE -> ( match cfg with Config.PolyQEnt _ -> true | _ -> false)
+  (* a temporal specification of a T2 program ([.mucal]) is reduced to a
+     muCLP problem before any backend sees it *)
+  | PMuCLP | PCLTL | PCCTL | PLTSMuCal -> muclp_backends cfg
+  | PMuCLPInter | PLTSTermInter -> (
       match cfg with Config.MuVal _ -> true | _ -> false)
   (* the printer prints the QFL problem the input reduces to, in the syntax
      of [-p qfl], solving nothing *)
-  | PQFL | PPGCL | PSGCL -> (
+  | PPGCL | PSGCL -> (
       match cfg with Config.MuVal _ | Printer _ -> true | _ -> false)
-  | PLTSSafe _ | PLTSNSafe _ | PLTSTerm _ | PLTSNTerm _ | PLTSBuchi _
-  | PLTSExBuchi _ | PLTSMuCal _
-  | PLTSRel _ | PPLTSTerm | PPLTSNTerm | PLLVMTerm _ ->
+  (* MuCyc answers QFL when its config sets [stochastic_horn] (the stochastic
+     Horn clause search) or [qfl_bounded_eval] (exact bounded evaluation, a
+     refutation baseline), and refuses otherwise *)
+  | PQFL -> (
+      match cfg with
+      | Config.MuVal _ | Printer _ -> true
+      | MuCyc c -> c.MuCyc.Config.stochastic_horn || c.MuCyc.Config.qfl_bounded_eval
+      | _ -> false)
+  | PLTSSafe | PLTSNSafe | PLTSTerm | PLTSNTerm | PLTSBuchi | PLTSExBuchi
+  | PPLTSTerm | PPLTSNTerm | PLLVMTerm | PLLVMConc ->
       muclp_backends cfg
+  (* a relational specification is reduced to a predicate constraint problem
+     with well-founded and functional unknowns and head disjunctions, which
+     PCSat solves; the printer prints it as a [.clp] file *)
+  | PLTSRel -> (
+      match cfg with Config.PCSat _ | Printer _ -> true | _ -> false)
   (* PCSat takes the safety problem only, whose predicates are all greatest
      fixpoints, and returns its solution, which the witness is built from *)
-  | PLLVMSafe _ -> (
+  | PLLVMSafe -> (
       muclp_backends cfg || match cfg with Config.PCSat _ -> true | _ -> false)
   | POCaml -> (
       match cfg with Config.RCaml _ | EffCaml _ -> true | _ -> false)
@@ -276,6 +325,7 @@ let rec supports (cfg : Config.t) (p : ProblemKind.t) =
   (* Athena's route reads a C program its own way; the C frontend's MuVal
      configurations keep [-p cltl]/[-p cctl] *)
   | PCTerm | PCSafe | PCMemSafe | PCTermMemSafe | PCNoOverflow | PCMemCleanup
+  | PCNoDataRace
     -> (
       match cfg with Config.Athena _ -> true | _ -> false)
   | PBTOR2 -> (
@@ -310,11 +360,17 @@ module type SolverType = sig
   val solve_chcopt :
     ?filename:string option -> CHCOpt.Problem.t -> unit Or_error.t
 
+  val solve_pqe : PCSP.Problem.t -> unit Or_error.t
+  (** a polynomial quantified entailment problem ([-p pqe]), answered in
+      PolyQEnt's report shape *)
+
   val solve_muclp : MuCLP.Problem.t -> unit Or_error.t
 
   val solve_muclp_lts :
     ?after_verdict:
       (Common.Verdict.t -> LLVMWitness.Certificate.t option -> unit) ->
+    ?inexact:string ->
+    ?template_tiers:(Ast.Ident.pvar * int list) list ->
     MuCLP.Problem.t ->
     unit Or_error.t
   (** a muCLP problem stated by a program frontend, answered in the LTS
@@ -323,22 +379,84 @@ module type SolverType = sig
       verdict and, from a backend that returns it, the evidence of the side
       that decided it, in the terms of the problem as given
       (LLVMWitness.Certificate: invariants and transitions for a YES, the
-      path for a NO).  PCSat returns the invariants of a YES; MuVal, when
-      its configuration asks for its certificate, the invariants and the
-      checked rankings' transitions of a YES and the replayed path of a NO
-      its primal (or ground decision) gave, and then writes its own
-      certificate lines to standard error, not after the verdict. *)
+      path for a NO).  PCSat returns the invariants of a YES, and the path
+      of a NO when its refutation records the examples (not when its
+      preprocessing alone refuted the problem); MuVal, when its
+      configuration asks for its certificate, the invariants and the checked
+      rankings' transitions of a YES and the replayed path of a NO its
+      primal (or ground decision) gave, and then writes its own certificate
+      lines to standard error, not after the verdict.  [inexact], the reason
+      the problem over-approximates the program, turns a NO into MAYBE (with
+      the reason on stderr, and no evidence passed on), since only a YES of
+      such a problem is an answer.  [template_tiers], a tier per argument
+      position of some predicates of the problem (lower to be read first by
+      the first candidate solutions), is a hint the MuVal backend takes when
+      its configuration's [template_tiers] asks; every other backend, and
+      MuVal by default, ignores it, and no answer depends on it. *)
+
+  val solve_muclp_obligations :
+    approximate:string option ->
+    derived:(string * string list) list ->
+    (string * MuCLP.Problem.t) list ->
+    unit Or_error.t
+  (** several named problems of one input, one [name: YES|NO|MAYBE] line
+      each, then the answers [derived] from them (valid when all the named
+      ones are, invalid when one is); with [approximate], the reason an
+      invalid answer may not be one of the program, an invalid answer is
+      MAYBE *)
+
   val solve_muclp_interactive : MuCLP.Problem.t -> unit Or_error.t
   val solve_qfl : ?header:string -> QFL.Problem.t list -> unit Or_error.t
   (** solved, or printed as [.qhes] by the printer after [header] as a
       comment *)
 
+  val automaton_route : unit -> LTS.Problem.automaton_route
+  (** how [-p ltsmucal] reduces a linear-time property to an automaton
+      product, as the backend's configuration states it *)
+
+  val muclp_of_lts :
+    print:(string lazy_t -> unit) -> LTS.Problem.t -> MuCLP.Problem.t
+  (** the muCLP problem [solve_lts] solves for a transition system and a
+      mode with a fixpoint backend: the system simplified by
+      [LTS.Problem.analyze] with the backend's options, then
+      [MuCLP.Util.of_lts] *)
+
+  val muclp_of_parity_lts :
+    print:(string lazy_t -> unit) ->
+    priority:(string, int) Map.Poly.t ->
+    top:int ->
+    LTS.Problem.lts ->
+    MuCLP.Problem.t
+  (** the muCLP problem stating that every run of a transition system meets
+      the min-even parity condition that gives each location in [priority]
+      its value and every other location [top] (at least every value in
+      [priority]): the system simplified as [muclp_of_lts] does, keeping the
+      locations of [priority], then [MuCLP.Util.parity_of_lts] *)
+
   val lts_division : unit -> LTS.Problem.division
   (** how the T2 reader reads [/] in a file with a [BUCHI] line, as the
       backend's configuration states it *)
 
+  val frontend : unit -> Common.FrontendConfig.t
+  (** how the input is read before it is solved, as the backend's
+      configuration states it; [Common.FrontendConfig.default] for a backend
+      whose configuration has no [frontend] member *)
+
+  val lts_integers : unit -> Ast.IntegerReading.t Or_error.t
+  (** how the T2 reader reads a file's integers, as the backend's
+      configuration states it ([t2_integers]); an error when a portfolio's
+      stages state different readings *)
+
+  val temporal_semantics : unit -> LTS.TemporalSemantics.t
+  (** the reading of a temporal property of a program, as the backend's
+      configuration states it; [LTS.TemporalSemantics.default] for a backend
+      whose configuration has no such field *)
+
   val solve_lts :
-    print:(string lazy_t -> unit) -> LTS.Problem.t -> unit Or_error.t
+    print:(string lazy_t -> unit) -> ?inexact:string -> LTS.Problem.t -> unit Or_error.t
+  (** [inexact], the reason the LTS over-approximates the program it was
+      translated from, turns a NO into MAYBE (with the reason on stderr),
+      as for [solve_muclp_lts] *)
 
   val solve_lts_interactive :
     print:(string lazy_t -> unit) -> LTS.Problem.lts -> unit Or_error.t
@@ -355,7 +473,6 @@ module type SolverType = sig
   (** an OCaml file in an expectation mode, by its file name *)
   val solve_c :
     print:(string lazy_t -> unit) ->
-    ?signed_overflow:Athena.Config.signed_overflow ->
     data_model:Athena.Pipeline.data_model ->
     property:Athena.Pipeline.property ->
     string ->
@@ -363,10 +480,12 @@ module type SolverType = sig
   (** a C program by Athena's route, answered in the LTS vocabulary
       ([YES]/[NO]/[MAYBE]) the competition wrappers read; termination of a
       memory-safe program answers [UNSAFE] for a reachable violation, which
-      termCOMP scores as MAYBE but tells apart from a lack of answer.
-      [signed_overflow], when given, replaces the configuration's reading of
-      signed overflow (the command line's choice); a no-overflow question
-      reads none, its answer being decided at the first overflow.  Notes on
+      termCOMP scores as MAYBE but tells apart from a lack of answer; under
+      [undefined_behaviour] [Three_valued] an answer that depends on how
+      undefined behaviour is compiled is [UB-DEPENDENT].
+      The configuration's [signed_overflow] is the reading of signed
+      overflow; a no-overflow question reads none, its answer being decided
+      at the first overflow.  Notes on
       standard error, before solving: under [Arbitrary_value] that a NO or a
       violation may rest on a value chosen for an overflowing operation;
       under [Wraps] with [Mathematical] integers that they are read as
@@ -508,7 +627,7 @@ module Base (Config : Config.ConfigType) = struct
       Ok ()
 
   (* One run prints one answer.  A backend called with [~print_sol:true]
-     (PCSat, MuVal, MuStrat, MuCyc, PolyQEnt) prints its verdict
+     (PCSat, MuVal, MuStrat, MuCyc, Mu2CHC, PolyQEnt) prints its verdict
      itself, in its configured format -- under PCSat's SyGuS format the
      [define-fun]s alone -- so its arm prints nothing more; an arm that adds a
      line of its own calls its backend without [~print_sol].  Printing in both
@@ -584,7 +703,7 @@ module Base (Config : Config.ConfigType) = struct
      treatment for the backends that raise it at the entry the dispatcher calls. *)
   let rec solve_pcsp ?(bpvs = Set.Poly.empty) ?(filename = None)
       ?(require_context_model = false) pcsp =
-    try
+    let run () = try
       (* SMT-LIB file contexts require a model of definitions AND assertions.
          Clause validity alone is vacuous for an inconsistent environment.
          Internal pCSP calls keep their per-background-structure semantics;
@@ -771,12 +890,6 @@ module Base (Config : Config.ConfigType) = struct
             c.PCSat.Config.context_admission.skip_whole_questions_when_total
         | _ -> false
       in
-      (* the configured collection rule before a new Z3 context applies to
-         the admission's fresh contexts too, which are made before the
-         solver that would otherwise install it *)
-      (match Config.config with
-      | PCSat c -> PCSat.Solver.set_z3_collector_policy c
-      | _ -> ());
       (* [context_admission.full_major_every] (PCSat): see the field *)
       let admission_full_major_every =
         match Config.config with
@@ -827,7 +940,9 @@ module Base (Config : Config.ConfigType) = struct
           require_context_model
           && skip_whole_questions_when_total ()
           && Lazy.force total_context
-        then None
+        then (
+          Common.PhaseTime.event "context-admission/skip-whole-total";
+          None)
         else if require_context_model && not (Map.Poly.is_empty fenv) then
           (try
              match
@@ -925,6 +1040,18 @@ module Base (Config : Config.ConfigType) = struct
       print_endline "unknown";
       prerr_endline ("unsupported input: " ^ reason);
       Ok ()
+    in
+    match Config.config with
+    | PCSat c ->
+        PCSat.Solver.with_seq_axiom_fork_runner c (fun () ->
+            PCSat.Solver.with_left_to_right_creation c (fun () ->
+            PCSat.Solver.with_fp_policy c (fun () ->
+            PCSat.Solver.with_int_to_bv_policy c (fun () ->
+            PCSat.Solver.with_words_policy c (fun () ->
+            PCSat.Solver.with_flat_connective_policy c (fun () ->
+                PCSat.Solver.with_z3_context_policy c (fun () ->
+                    PCSat.Solver.with_seq_axiom_policy c run)))))))
+    | _ -> run ()
 
   and solve_pcsp_aux ?(bpvs = Set.Poly.empty) ?(filename = None) pcsp =
     match Config.config with
@@ -990,6 +1117,28 @@ module Base (Config : Config.ConfigType) = struct
         OptPCSat.solve ~filename ~print_sol:true chcopt |> fun _ -> Ok ()
     | _ -> Or_error.unimplemented "Solver.solve_chcopt"
 
+  (* A polynomial quantified entailment problem read from PolyQEnt's input
+     language ([-p pqe]), decided by the PolyQEnt backend -- CoAR's own
+     encoding with [Native], the external tool with [External] -- and its
+     answer printed in PolyQEnt's report shape ([PolyQEnt.Report]), and the
+     completeness of the last encoding on stderr.  With [Native]: [sat] only
+     with values checked against every assertion, [unsat] only where the
+     encoding is complete (every case affine in real universals, emptiness
+     certificates included: Farkas/Motzkin at degree 1), [unknown] otherwise
+     (an unsatisfiable encoding elsewhere refutes only a degree-bounded
+     relaxation).  The external PolyQEnt's [unsat] stays [unknown]. *)
+  let solve_pqe pqe =
+    match Config.config with
+    | PolyQEnt cfg ->
+        let module PolyQEnt' = PolyQEnt.Solver.Make (struct
+          let config = cfg
+        end) in
+        PolyQEnt'.solve_standalone pqe >>= fun (sol, account) ->
+        if not (String.is_empty account) then prerr_endline account;
+        print_endline (PolyQEnt.Report.str_of_solution pqe sol);
+        Ok ()
+    | _ -> Or_error.unimplemented "Solver.solve_pqe"
+
   let solve_muclp muclp =
     match Config.config with
     | MuVal cfg ->
@@ -1007,12 +1156,42 @@ module Base (Config : Config.ConfigType) = struct
           let config = cfg
         end) in
         MuStrat.solve ~print_sol:true muclp >>= fun _ -> Ok ()
-    | Printer cfg ->
+    | Printer cfg -> (
+        let pfwcsp_side =
+          match cfg.Printer.Config.muclp_format with
+          | Printer.Config.PfwCSP_primal -> Some true
+          | PfwCSP_dual -> Some false
+          | MuCLP | ECHC | UCHC -> None
+        in
         let module Printer = Printer.Solver.Make (struct
           let config = cfg
         end) in
-        Printer.print_muclp muclp;
-        Ok ()
+        match pfwcsp_side with
+        | Some primal ->
+            (* the problem MuVal solves, reduced by MuVal itself under the
+               configuration the printer names *)
+            (SolverConfig.load_config cfg.muval_config >>= function
+             | SolverConfig.MuVal mcfg -> Ok mcfg
+             | _ ->
+                 Or_error.errorf
+                   "the printer's muval_config %s is not a MuVal configuration"
+                   cfg.muval_config)
+            >>= fun mcfg ->
+            let module MuVal = MuVal.Solver.Make (struct
+              let config = mcfg
+            end) in
+            MuVal.pfwcsp_of_query ~primal muclp >>= fun pcsp ->
+            (* a reduction can give a clause with a disjunctive head, which
+               the SMT-LIB2 printer refuses (a Horn clause has one head
+               atom); a refusal, not a crash *)
+            (try Printer.print_pcsp pcsp
+             with PCSP.Problem.NoTemplate reason ->
+               Common.Refusal.refuse "no SMT-LIB2 form of the %s pfwCSP: %s"
+                 (if primal then "primal" else "dual")
+                 reason)
+        | None ->
+            Printer.print_muclp muclp;
+            Ok ())
     | _ -> Or_error.unimplemented "Solver.solve_muclp"
 
   (* A muCLP problem whose predicates are all greatest fixpoints (or [Fix],
@@ -1187,47 +1366,35 @@ module Base (Config : Config.ConfigType) = struct
               | _ -> None))
     | _ -> None
 
-  let solve_muclp_lts ?after_verdict muclp =
-    let hooked = Option.is_some after_verdict in
-    let after_verdict = Option.value after_verdict ~default:(fun _ _ -> ()) in
-    let answer verdict solution =
-      print_endline @@ Common.Verdict.lts_str_of verdict;
-      after_verdict verdict solution;
-      Ok ()
-    in
+  (* The verdict of a muCLP problem stated by a program frontend, by the
+     configured fixpoint solver, with the evidence of the side that decided
+     it from a backend that returns it (as [after_verdict] receives it) and
+     MuVal's own certificate lines (empty for every other backend, and for
+     MuVal unless its configuration asks for its certificate); [None] under
+     the printer, which prints the problem instead. *)
+  let muclp_verdict ?template_tiers muclp =
     match Config.config with
     | MuVal cfg ->
         let module MuVal = MuVal.Solver.Make (struct
           let config = cfg
         end) in
-        (* With a caller's [after_verdict] the caller writes what follows the
-           verdict, so MuVal's own lines (empty unless the configuration asks
-           for its certificate) go to standard error; without one they follow
-           the verdict on standard output. *)
-        MuVal.solve_witnessed ~print_sol:false muclp
+        MuVal.solve_witnessed ~print_sol:false ?template_tiers muclp
         >>= fun (solution, _, _, witness) ->
-        let lines =
-          Option.value_map witness ~default:[] ~f:muval_witness_lines
-        in
-        print_endline @@ Common.Verdict.lts_str_of solution;
-        if hooked then (
-          List.iter lines ~f:prerr_endline;
-          after_verdict solution
-            (Option.bind witness ~f:(certificate_of_muval_witness solution)))
-        else List.iter lines ~f:print_endline;
-        Ok ()
+        Ok
+          (Some
+             ( solution,
+               Option.bind witness ~f:(certificate_of_muval_witness solution),
+               Option.value_map witness ~default:[] ~f:muval_witness_lines ))
     | MuCyc cfg ->
         let module MuCyc = MuCyc.Solver.Make (struct
           let config = cfg
         end) in
-        MuCyc.solve ~print_sol:false muclp >>= fun solution ->
-        answer solution None
+        MuCyc.solve ~print_sol:false muclp >>= fun solution -> Ok (Some (solution, None, []))
     | MuStrat cfg ->
         let module MuStrat = MuStrat.Solver.Make (struct
           let config = cfg
         end) in
-        MuStrat.solve ~print_sol:false muclp >>= fun (solution, _, _) ->
-        answer solution None
+        MuStrat.solve ~print_sol:false muclp >>= fun (solution, _, _) -> Ok (Some (solution, None, []))
     | PCSat cfg -> (
         let module PCSat = PCSat.Solver.Make (struct
           let config = cfg
@@ -1236,20 +1403,107 @@ module Base (Config : Config.ConfigType) = struct
         PCSat.solve ~print_sol:false pcsp >>= fun (solution, _) ->
         match solution with
         | PCSP.Problem.Sat sub ->
-            answer Common.Verdict.Valid
+            Ok
               (Some
-                 (LLVMWitness.Certificate.of_invariants
-                    (muclp_solution_of muclp sub)))
-        | Unsat _ -> answer Common.Verdict.Invalid None
-        | Timeout -> answer Common.Verdict.Timeout None
-        | Unknown | OutSpace _ -> answer Common.Verdict.Unknown None)
+                 ( Common.Verdict.Valid,
+                   Some
+                     (LLVMWitness.Certificate.of_invariants
+                        (muclp_solution_of muclp sub)),
+                   [] ))
+        | Unsat (Some (PCSP.Problem.Proof r)) -> (
+            let preds =
+              List.map muclp.preds ~f:(fun (pred : MuCLP.Pred.t) ->
+                  (pred.name, List.map pred.args ~f:fst))
+            in
+            match LLVMWitness.Certificate.path_of_refutation ~preds r with
+            | [] -> Ok (Some (Common.Verdict.Invalid, None, []))
+            | path ->
+                Ok
+                  (Some
+                     ( Common.Verdict.Invalid,
+                       Some (LLVMWitness.Certificate.Fails { path; violated_in = None }),
+                       [] )))
+        | Unsat _ -> Ok (Some (Common.Verdict.Invalid, None, []))
+        | Timeout -> Ok (Some (Common.Verdict.Timeout, None, []))
+        | Unknown | OutSpace _ -> Ok (Some (Common.Verdict.Unknown, None, [])))
     | Printer cfg ->
         let module Printer = Printer.Solver.Make (struct
           let config = cfg
         end) in
         Printer.print_muclp muclp;
-        Ok ()
+        Ok None
     | _ -> Or_error.unimplemented "Solver.solve_muclp_lts"
+
+  let solve_muclp_lts ?after_verdict ?inexact ?template_tiers muclp =
+    muclp_verdict ?template_tiers muclp >>= function
+    | Some (verdict, evidence, lines) ->
+        (* a NO of a problem that over-approximates the program is no
+           answer: MAYBE, with no evidence passed on *)
+        let verdict, evidence, lines =
+          match (verdict, inexact) with
+          | Common.Verdict.Invalid, Some reason ->
+              prerr_endline
+                ("unknown: a refutation of an over-approximation (" ^ reason
+               ^ ")");
+              (Common.Verdict.Unknown, None, [])
+          | _ -> (verdict, evidence, lines)
+        in
+        print_endline @@ Common.Verdict.lts_str_of verdict;
+        (* With a caller's [after_verdict] the caller writes what follows the
+           verdict, so MuVal's own lines go to standard error; without one
+           they follow the verdict on standard output. *)
+        (match after_verdict with
+        | Some after_verdict ->
+            List.iter lines ~f:prerr_endline;
+            after_verdict verdict evidence
+        | None -> List.iter lines ~f:print_endline);
+        Ok ()
+    | None -> Ok ()
+
+  (* Several named problems of one input, answered in order, one line each
+     ([name: YES|NO|MAYBE]) as soon as it is decided, so that a run stopped
+     from outside keeps the answers it reached; then the answers made from
+     them ([derived]: valid when all its parts are, invalid when one is).
+     With [approximate] an invalid answer may come from a run the program
+     does not have (an interleaving, or an over-approximated value), so it
+     is answered MAYBE, with the reason on standard error.  The printer prints
+     each problem after a comment line naming it. *)
+  let solve_muclp_obligations ~approximate ~derived problems =
+    let report name verdict =
+      print_endline (name ^ ": " ^ Common.Verdict.lts_str_of verdict);
+      Out_channel.flush stdout
+    in
+    let rec go answers = function
+      | [] -> Ok (List.rev answers)
+      | (name, muclp) :: rest -> (
+          (match Config.config with Printer _ -> print_endline ("; " ^ name) | _ -> ());
+          muclp_verdict muclp >>= function
+          | None -> go answers rest
+          | Some (verdict, _, lines) ->
+              (* MuVal's certificate lines would interleave with the answer
+                 lines; the answers are what this output is read for *)
+              List.iter lines ~f:prerr_endline;
+              let verdict =
+                match (verdict, approximate) with
+                | Common.Verdict.Invalid, Some reason ->
+                    prerr_endline (name ^ ": invalid answered MAYBE: " ^ reason);
+                    Common.Verdict.Unknown
+                | v, _ -> v
+              in
+              report name verdict;
+              go ((name, verdict) :: answers) rest)
+    in
+    go [] problems >>= fun answers ->
+    List.iter derived ~f:(fun (name, parts) ->
+        match Option.all (List.map parts ~f:(List.Assoc.find answers ~equal:String.equal)) with
+        | None -> ()
+        | Some verdicts ->
+            report name
+              (if List.for_all verdicts ~f:(function Common.Verdict.Valid -> true | _ -> false) then Common.Verdict.Valid
+               else if List.exists verdicts ~f:(function Common.Verdict.Invalid -> true | _ -> false) then
+                 Common.Verdict.Invalid
+               else Common.Verdict.Unknown));
+    Ok ()
 
   let solve_muclp_interactive muclp =
     match Config.config with
@@ -1272,6 +1526,11 @@ module Base (Config : Config.ConfigType) = struct
           let config = cfg
         end) in
         Printer.print_qfl ?header qfl
+    | MuCyc cfg ->
+        let module MuCyc = MuCyc.Solver.Make (struct
+          let config = cfg
+        end) in
+        MuCyc.solve_qfl ~print_sol:true qfl >>= fun _ -> Ok ()
     | _ -> Or_error.unimplemented "Solver.solve_qfl"
 
   (* Hands the backend's options of the transition-system conversion to [LTS]
@@ -1280,14 +1539,26 @@ module Base (Config : Config.ConfigType) = struct
   let set_lts_conversion_options () =
     match Config.config with
     | MuVal cfg ->
-        LTS.Problem.set_wp_share_choice cfg.wp_share_choice;
-        LTS.Problem.set_wp_share_choice_min_size cfg.wp_share_choice_min_size
+        LTS.Problem.set_wp_share_choice_policy cfg.wp_share_choice
+          cfg.wp_share_choice_min_size
     | MuStrat cfg ->
-        LTS.Problem.set_wp_share_choice cfg.wp_share_choice;
-        LTS.Problem.set_wp_share_choice_min_size cfg.wp_share_choice_min_size
+        LTS.Problem.set_wp_share_choice_policy cfg.wp_share_choice
+          cfg.wp_share_choice_min_size
+    | MuCyc cfg ->
+        LTS.Problem.set_wp_share_choice_policy cfg.wp_share_choice
+          cfg.wp_share_choice_min_size
     | _ ->
-        LTS.Problem.set_wp_share_choice false;
-        LTS.Problem.set_wp_share_choice_min_size 256
+        LTS.Problem.set_wp_share_choice_policy false 256
+
+  (* How [-p ltsmucal] reduces a linear-time property to an automaton
+     product: MuVal's and MuStrat's configurations carry it (MuVal's default
+     is the existential route, MuStrat's the universal one), and the other
+     backends take the existential route. *)
+  let automaton_route () =
+    match Config.config with
+    | MuVal cfg -> cfg.automaton.route
+    | MuStrat cfg -> cfg.automaton.route
+    | _ -> LTS.Problem.default_automaton.route
 
   (* How the T2 reader reads [/] in a file with a [BUCHI] line: MuVal's and
      MuStrat's configurations carry it, and the other backends read it
@@ -1296,7 +1567,71 @@ module Base (Config : Config.ConfigType) = struct
     match Config.config with
     | MuVal cfg -> cfg.t2_division
     | MuStrat cfg -> cfg.t2_division
+    (* the QFL translation reads [/] itself, as exact division by a constant
+       over the reals; the integer rewriting of [Exact] would put a
+       nondeterministic value in its place *)
+    | Printer { lts_format = QFL _; _ } -> LTS.Problem.Truncate
     | _ -> LTS.Problem.Exact
+
+  (* How the input is read before it is solved: the configuration's
+     [frontend] member, for every backend that takes an input some frontend
+     reads (a T2 file, a C program for the C frontend, a pGCL program, a
+     relational specification, a BTOR2 model, LLVM IR); every other backend
+     reads the defaults.  A portfolio has been replaced by the stage this copy
+     runs before this is asked. *)
+  let frontend () =
+    match Config.config with
+    | MuVal cfg -> cfg.frontend
+    | MuCyc cfg -> cfg.frontend
+    | MuStrat cfg -> cfg.frontend
+    | PCSat cfg -> cfg.frontend
+    | SPACER cfg -> cfg.frontend
+    | Printer cfg -> cfg.frontend
+    | _ -> Common.FrontendConfig.default
+
+  (* How the T2 reader reads a file's integers ([Ast.IntegerReading]): the
+     configuration's [t2_integers], which every configuration of a backend
+     that takes a transition system carries (MuVal, MuStrat, MuCyc and the
+     printer), every other backend reading [Mathematical]; a
+     portfolio reads what its stages state, which must be one reading since
+     the file is read once, before any stage runs.  Guarantees: [Ok
+     Mathematical] for every configuration that does not state
+     [Bit_vector], which is the reading of every plain [-p] name before the
+     field existed. *)
+  let lts_integers () =
+    let rec stated = function
+      | SolverConfig.MuVal cfg -> [ cfg.MuVal.Config.t2_integers ]
+      | MuStrat cfg -> [ cfg.MuStrat.Config.t2_integers ]
+      | MuCyc cfg -> [ cfg.MuCyc.Config.t2_integers ]
+      | Printer cfg -> [ cfg.Printer.Config.t2_integers ]
+      | Portfolio { stages } ->
+          List.concat_map stages ~f:(fun stage ->
+              match stage.SolverConfig.solver with
+              | Common.Util.ExtFile.Instance cfg -> stated cfg
+              | Common.Util.ExtFile.Filename _ -> [])
+      | _ -> [ Ast.IntegerReading.default ]
+    in
+    match
+      List.dedup_and_sort ~compare:Stdlib.compare (stated Config.config)
+    with
+    | [] -> Ok Ast.IntegerReading.default
+    | [ reading ] ->
+        Result.map_error (Ast.IntegerReading.validate reading)
+          ~f:(fun msg -> Error.of_string ("t2_integers: " ^ msg))
+    | _ ->
+        Or_error.error_string
+          "the stages of this portfolio read a T2 file's integers \
+           differently (t2_integers); the file is read once for every \
+           stage, so they must agree"
+
+  (* The reading of a temporal property: MuVal's and MuStrat's configurations
+     carry it, as they carry [t2_division]; every other backend reads the
+     default. *)
+  let temporal_semantics () =
+    match Config.config with
+    | MuVal cfg -> cfg.temporal_semantics
+    | MuStrat cfg -> cfg.temporal_semantics
+    | _ -> LTS.TemporalSemantics.default
 
   (* Which cut set the termination encoding of a transition system uses:
      MuVal's and MuStrat's configurations carry it, and the other backends
@@ -1306,6 +1641,16 @@ module Base (Config : Config.ConfigType) = struct
     | MuVal cfg -> cfg.lts_cut_point_choice
     | MuStrat cfg -> cfg.lts_cut_point_choice
     | _ -> LTS.Problem.Graph_order
+
+  (* Whether the termination encoding of a transition system first moves its
+     constant-valued variables into the control ([LTS.Problem.analyze]'s
+     [finite_control]): MuVal's configuration carries it, for the
+     termination and non-termination questions only. *)
+  let lts_finite_control mode =
+    match (Config.config, mode) with
+    | MuVal cfg, (LTS.Problem.Term | LTS.Problem.NonTerm) ->
+        cfg.lts_finite_control
+    | _ -> false
 
   (* [compact_after_conversion ()]: one compaction of the major heap between
      reading and converting a transition system and solving the converted
@@ -1342,8 +1687,184 @@ module Base (Config : Config.ConfigType) = struct
     if compact then
       Common.PhaseTime.with_phase "compact-after-conversion" Gc.compact
 
-  let solve_lts ~print (lts, mode) =
+  (* [lts_scc_precheck_yes ~print (lts, mode)]: whether MuVal's
+     [lts_scc_precheck] proves [lts] terminating by its strongly connected
+     components alone.  Asked only for [Term] with MuVal, the option on, and
+     no error or Buechi location; [false] otherwise.  The restriction of
+     [lts] to its components ([LTS.Problem.scc_restriction]) is converted and
+     solved as [solve_lts] would solve a whole system, in a forked copy (the
+     solver may spawn domains and fork copies of its own, which this process
+     must not have done before its own solve) limited to
+     [lts_scc_precheck_limit] seconds; the copy prints a marker line only when
+     the answer is [YES].  Sound for [true] by the argument stated at
+     [scc_restriction]; [false] decides nothing, and the caller then solves
+     the whole system as it would have.  Assumes no domain has been spawned
+     yet (the conversion of the whole system has not run). *)
+  let lts_scc_precheck_marker = "scc-precheck: the components terminate"
+
+  let lts_scc_precheck_yes ~print (((_, _, e, _, _, b) as lts), mode) =
+    match (Config.config, mode) with
+    | MuVal cfg, LTS.Problem.Term
+      when cfg.lts_scc_precheck && Option.is_none e && Option.is_none b -> (
+        Common.PhaseTime.with_phase "lts-scc-precheck" @@ fun () ->
+        match LTS.Problem.scc_restriction lts with
+        | None ->
+            print @@ lazy "scc pre-check: no cycle, the system terminates";
+            true
+        | Some sub ->
+            let solve () =
+              let module MuVal = MuVal.Solver.Make (struct
+                let config = cfg
+              end) in
+              let lvs, cps, sub =
+                LTS.Problem.analyze ~print
+                  ~cut_point_choice:(lts_cut_point_choice ())
+                  ~finite_control:cfg.lts_finite_control sub
+              in
+              let muclp =
+                MuCLP.Util.of_lts ~print ~live_vars:(Some lvs)
+                  ~cut_points:(Some cps) (sub, LTS.Problem.Term)
+              in
+              match MuVal.solve_certified ~print_sol:false muclp with
+              | Ok (solution, _, _, _)
+                when String.equal (Common.Verdict.lts_str_of solution) "YES"
+                ->
+                  lts_scc_precheck_marker
+              | Ok (solution, _, _, _) ->
+                  "scc-precheck: " ^ Common.Verdict.lts_str_of solution
+              | Error err -> "scc-precheck: " ^ Error.to_string_hum err
+            in
+            let out =
+              Common.SequentialPortfolio.run_in_copy
+                ~limit:(Some cfg.lts_scc_precheck_limit) solve
+            in
+            let answered =
+              match out with
+              | Some out ->
+                  List.exists (String.split_lines out)
+                    ~f:(String.equal lts_scc_precheck_marker)
+              | None -> false
+            in
+            print
+            @@ lazy
+                 (sprintf "scc pre-check: %s"
+                    (if answered then "the components terminate"
+                     else
+                       sprintf "undecided (%s), solving the whole system"
+                         (match out with
+                         | Some o -> String.prefix (String.strip o) 200
+                         | None -> "stopped by a signal")));
+            answered)
+    | _ -> false
+
+  (* [lts_explicit_answer ~print (lts, mode)]: [Some "YES"] or [Some "NO"]
+     when MuVal's [lts_explicit_states] is positive, [mode] is [Term], no
+     certificate is asked for, and [LTS.ExplicitSearch.decide] decides [lts]
+     within that many configurations; [None] otherwise, and the caller then
+     solves [lts] as it would have.  The answer is exact on the shape the
+     search accepts (its header), so it is the system's verdict. *)
+  let lts_explicit_answer ~print (lts, mode) =
+    match (Config.config, mode) with
+    | MuVal cfg, LTS.Problem.Term
+      when cfg.lts_explicit_states > 0
+           && (match cfg.print_certificates with
+              | MuVal.Config.No_certificates -> true
+              | _ -> false)
+      -> (
+        Common.PhaseTime.with_phase "lts-explicit" @@ fun () ->
+        match LTS.ExplicitSearch.decide ~max_states:cfg.lts_explicit_states lts with
+        | Some (v, n) ->
+            (* one stderr line per decided input: what a census counts *)
+            prerr_endline
+              (sprintf "explicit-search: %s after %d configurations"
+                 (match v with
+                 | LTS.ExplicitSearch.Terminates -> "every run is finite"
+                 | Infinite_run -> "a reachable cycle")
+                 n);
+            Some
+              (match v with
+              | LTS.ExplicitSearch.Terminates -> "YES"
+              | Infinite_run -> "NO")
+        | None ->
+            print @@ lazy "explicit search: not in its shape, or past its bound";
+            None)
+    | _ -> None
+
+  (* [muclp_of_lts ~print (lts, mode)]: the system simplified by
+     [LTS.Problem.analyze] (contraction keeping the start and the Buechi
+     locations, live variables, a cut set) with the backend's options, then
+     reduced by [MuCLP.Util.of_lts]; the one conversion of a transition
+     system for the fixpoint backends, which [-p ltsmucal]'s automaton
+     products also take. *)
+  let analyzed_lts ~print (lts, mode) =
     set_lts_conversion_options ();
+    Common.DagCensus.report "lts-to-muclp: input" lts;
+    let lvs, cps, lts =
+      LTS.Problem.analyze ~print
+        ~cut_point_choice:(lts_cut_point_choice ())
+        ~finite_control:(lts_finite_control mode)
+        lts
+    in
+    Common.DagCensus.report "lts-to-muclp: analyzed" lts;
+    print @@ lazy "************* converting LTS to muCLP ***************";
+    (lvs, cps, lts)
+
+  let muclp_of_lts ~print (lts, mode) =
+    let lvs, cps, lts = analyzed_lts ~print (lts, mode) in
+    MuCLP.Util.of_lts ~print ~live_vars:(Some lvs) ~cut_points:(Some cps)
+      (lts, mode)
+
+  (* [muclp_of_parity_lts ~print ~priority ~top lts]: requires [lts]'s
+     Buechi field to name exactly the locations of [priority], which
+     [LTS.Problem.analyze] then keeps as vertices, as the parity encoding
+     needs of its significant locations *)
+  let muclp_of_parity_lts ~print ~priority ~top lts =
+    let _, _, _, _, _, b = lts in
+    if
+      not
+        (Set.equal
+           (Set.Poly.of_list (Option.value b ~default:[]))
+           (Map.Poly.key_set priority))
+    then failwith "muclp_of_parity_lts: the Buechi field must name the prioritised locations";
+    let lvs, cps, lts = analyzed_lts ~print (lts, LTS.Problem.Buchi) in
+    MuCLP.Util.parity_of_lts ~print ~live_vars:(Some lvs)
+      ~cut_points:(Some cps) ~significant:(Map.Poly.key_set priority)
+      ~priority:(fun l -> Option.value (Map.Poly.find priority l) ~default:top)
+      lts
+
+  (* [inexact]: why a NO of [lts] is not one of the program it was
+     translated from, when the translation over-approximates it (a float
+     read as an arbitrary value); such a NO is answered MAYBE *)
+  let solve_lts ~print ?inexact (lts, mode) =
+    let refuted answer =
+      match inexact with
+      | Some reason when String.equal answer "NO" ->
+          prerr_endline ("unknown: a refutation of an over-approximation (" ^ reason ^ ")");
+          true
+      | _ -> false
+    in
+    let say answer = print_endline (if refuted answer then "MAYBE" else answer) in
+    (* the Buechi modes read a final state as [temporal_semantics] says:
+       [Stutter] gives a location without outgoing transitions a self-loop,
+       [No_run] leaves it a dead end that ends no run *)
+    let lts =
+      match mode with
+      | LTS.Problem.Buchi | LTS.Problem.ExBuchi -> (
+          let sem = temporal_semantics () in
+          LTS.TemporalSemantics.check
+            ~mode:
+              (match mode with
+              | LTS.Problem.Buchi -> "ltsbuchi"
+              | _ -> "ltsexbuchi")
+            sem;
+          match sem.terminating with
+          | LTS.TemporalSemantics.Terminating.Stutter ->
+              LTS.Problem.stutter_dead_ends lts
+          | _ -> lts)
+      | _ -> lts
+    in
+    set_lts_conversion_options ();
+    let explicit = lts_explicit_answer ~print (lts, mode) in
     match Config.config with
     | PCSat cfg ->
         let module PCSat = PCSat.Solver.Make (struct
@@ -1351,20 +1872,16 @@ module Base (Config : Config.ConfigType) = struct
         end) in
         PCSat.solve ~print_sol:false (PCSP.Problem.of_lts (lts, mode))
         >>= fun (sol, _) ->
-        print_endline @@ PCSP.Problem.lts_str_of_solution sol;
+        say @@ PCSP.Problem.lts_str_of_solution sol;
+        Ok ()
+    | MuVal _ when Option.is_some explicit ->
+        say (Option.value_exn explicit);
+        Ok ()
+    | MuVal _ when lts_scc_precheck_yes ~print (lts, mode) ->
+        say "YES";
         Ok ()
     | MuVal _ | MuCyc _ | MuStrat _ -> (
-        let muclp =
-          Common.DagCensus.report "lts-to-muclp: input" lts;
-          let lvs, cps, lts =
-            LTS.Problem.analyze ~print
-              ~cut_point_choice:(lts_cut_point_choice ()) lts
-          in
-          Common.DagCensus.report "lts-to-muclp: analyzed" lts;
-          print @@ lazy "************* converting LTS to muCLP ***************";
-          MuCLP.Util.of_lts ~print ~live_vars:(Some lvs) ~cut_points:(Some cps)
-            (lts, mode)
-        in
+        let muclp = muclp_of_lts ~print (lts, mode) in
         compact_after_conversion ~print ();
         (* with COAR_SHARE_CENSUS set, the sharing of the muCLP the conversion
            made (an instrument: prints only) *)
@@ -1378,23 +1895,26 @@ module Base (Config : Config.ConfigType) = struct
             end) in
             MuVal.solve_certified ~print_sol:false muclp
             >>= fun (solution, _, _, cert_lines) ->
-            print_endline @@ Common.Verdict.lts_str_of solution;
-            (* empty unless the config asks for the certificate *)
-            List.iter cert_lines ~f:print_endline;
+            let answer = Common.Verdict.lts_str_of solution in
+            let refuted = refuted answer in
+            print_endline (if refuted then "MAYBE" else answer);
+            (* empty unless the config asks for the certificate, and none
+               for a NO answered MAYBE *)
+            if not refuted then List.iter cert_lines ~f:print_endline;
             Ok ()
         | MuCyc cfg ->
             let module MuCyc = MuCyc.Solver.Make (struct
               let config = cfg
             end) in
             MuCyc.solve ~print_sol:false muclp >>= fun solution ->
-            print_endline @@ Common.Verdict.lts_str_of solution;
+            say @@ Common.Verdict.lts_str_of solution;
             Ok ()
         | MuStrat cfg ->
             let module MuStrat = MuStrat.Solver.Make (struct
               let config = cfg
             end) in
             MuStrat.solve ~print_sol:false muclp >>= fun (solution, _, _) ->
-            print_endline @@ Common.Verdict.lts_str_of solution;
+            say @@ Common.Verdict.lts_str_of solution;
             Ok ()
         | _ -> assert false)
     | Printer cfg ->
@@ -1542,6 +2062,32 @@ module Base (Config : Config.ConfigType) = struct
           let config = cfg
         end) in
         RCaml.solve_from_file ~print_sol:true filename >>= fun _ -> Ok ()
+    | EffCaml cfg when CPS.Pipeline.has_check_ltl filename ->
+        (* a linear-time property ([check_ltl]): the CPS framework's order-1
+           route to one muCLP problem per attribute, each answered on its own
+           line by the solver [ltl_solver] names *)
+        CPS.Pipeline.buchi_of_ml_file ~verbose:cfg.verbose ~mbcsol:cfg.mbcsol
+          filename
+        >>= fun problems ->
+        SolverConfig.load_config cfg.ltl_solver >>= fun nested ->
+        Or_error.combine_errors_unit
+        @@ List.map problems ~f:(fun (_ltl, muclp) ->
+            match nested with
+            | SolverConfig.MuVal mcfg ->
+                let module MuVal = MuVal.Solver.Make (struct
+                  let config = mcfg
+                end) in
+                MuVal.solve ~print_sol:true muclp >>= fun _ -> Ok ()
+            | SolverConfig.Printer pcfg ->
+                let module Printer = Printer.Solver.Make (struct
+                  let config = pcfg
+                end) in
+                Printer.print_muclp muclp;
+                Ok ()
+            | _ ->
+                Or_error.errorf
+                  "EffCaml's ltl_solver %s is neither MuVal nor the printer"
+                  cfg.ltl_solver)
     | EffCaml cfg ->
         let module EffCaml = EffCaml.Solver.Make (struct
           let config = cfg
@@ -1635,29 +2181,20 @@ module Make (Config : Config.ConfigType) : SolverType = struct
   include Base (Config)
   open Or_error.Monad_infix
 
-  (* Athena's route builds the problem to solve, and the nested MuVal
-     configuration solves it exactly as [-p ltsterm]/[-p ltssafe] solve a T2
+  (* Athena's route builds the problem to solve, and the nested solver
+     configuration (MuVal by default) solves it exactly as [-p ltsterm]/[-p ltssafe] solve a T2
      file (the llvm2lts route) and [-p llvmterm]/[-p llvmsafe] a translation
      of LLVM IR (the direct route).  The intermediate files may be removed
      once the problem is read, so each callback reads its file and leaves the
      solving for later. *)
-  let solve_c ~print ?signed_overflow ~data_model ~property filename =
+  let solve_c ~print ~data_model ~property filename =
     match Config.config with
     | Athena cfg ->
-        let cfg =
-          match (signed_overflow, property) with
-          | None, _ | Some _, Athena.Pipeline.No_overflow -> cfg
-          | Some so, _ -> { cfg with signed_overflow = Some so }
-        in
         Athena.Config.reading cfg >>= fun (_, so) ->
         if Athena.Config.wraps_mathematical cfg then
           prerr_endline
-            (if Option.is_some signed_overflow then
-               "note: --c-signed-overflow wrap reads integers as Wrapping (the \
-                Mathematical reading has no wrap-around)"
-             else
-               "note: signed_overflow Wraps reads integers as Wrapping (the \
-                Mathematical reading has no wrap-around)");
+            "note: signed_overflow Wraps reads integers as Wrapping (the \
+             Mathematical reading has no wrap-around)";
         (match (so, property) with
         | ( Some Athena.Config.Arbitrary_value,
             ( Athena.Pipeline.Termination | Unreach_call | Memory_safety
@@ -1668,59 +2205,158 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                its type; a NO or a violation may rest on such a value"
         | _ -> ());
         Common.Util.ExtFile.unwrap cfg.solver
-        >>= fun (Athena.Config.Solver.MuVal muval) ->
+        >>= fun nested ->
+        let nested = SolverConfig.of_fixpoint_solver nested in
         let module Nested = Base (struct
-          let config = SolverConfig.MuVal muval
+          let config = nested
         end) in
-        let lts ~bv_mode file =
-          LTS.Parser.from_file ~bv_mode file >>| fun lts ->
+        (* whether [property] asks termination (else a safety question) *)
+        let term_of_property =
+          match property with
+          | Athena.Pipeline.Termination | Termination_memory_safe -> true
+          | Unreach_call | Memory_safety | No_overflow | Memory_cleanup
+          | No_data_race ->
+              false
+        in
+        (* [file] is a translation of the program into T2, written for T2's
+           sequential reading of a block, so it is read that way whatever
+           reading the user chose for the T2 files they name *)
+        let lts_for ~term ~bv_mode ?inexact file =
+          LTS.Parser.from_file ~blocks:LTS.Problem.Sequential
+            ~integers:(Ast.IntegerReading.of_bit_vector bv_mode) file
+          >>| fun lts ->
           Athena.Pipeline.Problem
             (fun () ->
-              Nested.solve_lts ~print
-                ( lts,
-                  match property with
-                  | Athena.Pipeline.Termination | Termination_memory_safe ->
-                      LTS.Problem.Term
-                  | Unreach_call | Memory_safety | No_overflow
-                  | Memory_cleanup ->
-                      LTS.Problem.Safe ))
+              Nested.solve_lts ~print ?inexact
+                (lts, if term then LTS.Problem.Term else LTS.Problem.Safe))
         in
+        let lts = lts_for ~term:term_of_property in
         (* an input the frontend cannot read ends the run with MAYBE, as the
            competition script answers when CoAR fails on it *)
-        let direct ~bv_mode ~config ~overrides file =
+        let direct_for ~term ~bv_mode ~config ~overrides file =
           match
-            LlvmEntry.translate ~witness:cfg.witness ~overrides ~bv_mode
-              ~property:
-                (match property with
-                | Athena.Pipeline.Termination | Termination_memory_safe ->
-                    LlvmEntry.Termination
-                | Unreach_call | Memory_safety | No_overflow | Memory_cleanup ->
-                    LlvmEntry.Unreach_call)
+            LlvmEntry.translate ~witness:cfg.witness
+              ~overrides:(Athena.Pipeline.llvmfront_overrides ~bv_mode overrides)
+              ~property:(if term then LlvmEntry.Termination else LlvmEntry.Unreach_call)
               ~config:(Some config) file
           with
-          | Ok (LlvmEntry.Problem (muclp, map)) ->
+          | Ok (LlvmEntry.Problem (muclp, map, refutation, var_priority)) ->
+              (* the variable priority is read only when MuVal's
+                 configuration's [template_tiers] asks *)
               Ok
                 (Athena.Pipeline.Problem
                    (fun () ->
                      Nested.solve_muclp_lts
                        ?after_verdict:
-                         (Option.map map ~f:LLVMWitness.Cinvariant.after_verdict)
-                       muclp))
+                         (match map with
+                         | Some map ->
+                             Some (LLVMWitness.Cinvariant.after_verdict map)
+                         | None when cfg.witness ->
+                             (* No map from the encoding's predicates to C
+                                locations (a program that creates threads,
+                                encoded other than as the product of its
+                                threads): MuVal's certificate names predicates
+                                the witness writer cannot place, so nothing
+                                follows the verdict and the witness is written
+                                without invariants (a TRUE) or with the target
+                                alone (a FALSE). *)
+                             Some (fun _ _ -> ())
+                         | None -> None)
+                       ?inexact:
+                         (match refutation with
+                         | LlvmEntry.Sound -> None
+                         | Unsound reason -> Some reason)
+                       ~template_tiers:var_priority muclp))
+          | Ok (LlvmEntry.Problems _) ->
+              (* several named problems come only from the per-thread
+                 obligations, which this route does not ask for *)
+              Ok (Athena.Pipeline.Unknown "the frontend answered with several problems")
           | Ok (LlvmEntry.Unknown reason) -> Ok (Athena.Pipeline.Unknown reason)
           | Error err -> Ok (Athena.Pipeline.Unknown (Error.to_string_hum err))
         in
+        let direct = direct_for ~term:term_of_property in
         let unknown reason =
           prerr_endline ("unknown: " ^ reason);
           print_endline "MAYBE";
           Ok ()
         in
         (match property with
+        | _
+          when (match cfg.undefined_behaviour with
+               | Athena.Config.Three_valued -> true
+               | Path_stops | Is_violation -> false) -> (
+            (* two runs of this executable, as for [Termination_memory_safe];
+               each reads its answer off its run's standard output, so a
+               solver that prints a problem instead of answering has none *)
+            match nested with
+            | Printer _ ->
+                Or_error.error_string
+                  "Athena: undefined_behaviour Three_valued reads the answers of \
+                   two runs, and a Printer configuration prints a problem \
+                   instead of answering; use Is_violation or Path_stops to \
+                   print each"
+            | _ ->
+                let solver_config =
+                  Filename_unix.temp_file "athena_solver" ".json"
+                in
+                Exn.protect
+                  ~finally:(fun () ->
+                    try Sys_unix.remove solver_config
+                    with exn when not (Common.Timer.is_async exn) -> ())
+                  ~f:(fun () ->
+                    Yojson.Safe.to_file solver_config
+                      (SolverConfig.to_yojson nested);
+                    Athena.Pipeline.run_three_valued cfg ~data_model ~property
+                      ~direct_available:LlvmEntry.available ~solver_config
+                      filename)
+                >>| function
+                | Athena.Pipeline.Robust_yes -> print_endline "YES"
+                | Robust_no -> print_endline "NO"
+                | Ub_dependent ->
+                    prerr_endline
+                      "UB-DEPENDENT: the property holds when every undefined \
+                       operation stops the execution (as under a trapping \
+                       build) and fails under some compilation that exploits \
+                       undefined behaviour";
+                    print_endline "UB-DEPENDENT"
+                | Undecided -> print_endline "MAYBE")
+        | Termination_memory_safe when (match nested with Printer _ -> true | _ -> false) ->
+            (* the side-by-side runs read each side's standard output as its
+               answer, so a printed problem would be dropped: the two sides
+               are prepared as those runs prepare them and printed in turn,
+               each under a heading *)
+            Athena.Pipeline.show_term_memsafe cfg ~data_model
+              ~direct_available:LlvmEntry.available
+              ~show:(fun ~term prepared ->
+                print_endline
+                  (if term then
+                     "; termination side (a memory violation ends the execution)"
+                   else "; memory-safety side");
+                let problem =
+                  match prepared with
+                  | Athena.Pipeline.Declined reason ->
+                      Ok (Athena.Pipeline.Unknown reason)
+                  | Holds_unchecked -> Ok Athena.Pipeline.Holds
+                  | Lts_file { file; bv_mode; inexact } ->
+                      lts_for ~term ~bv_mode ?inexact file
+                  | Ir_file { file; bv_mode; config; overrides } ->
+                      direct_for ~term ~bv_mode ~config ~overrides file
+                in
+                problem >>= function
+                | Athena.Pipeline.Problem print_it -> print_it ()
+                | Unknown reason ->
+                    print_endline ("; not translated: " ^ reason);
+                    Ok ()
+                | Holds ->
+                    print_endline "; no check of the property was placed";
+                    Ok ())
+              filename
         | Termination_memory_safe ->
-            (* each side is a run of this executable, given the nested MuVal
+            (* each side is a run of this executable, given the nested solver
                configuration as a file: the instance written out, which a
                configuration reads back as the same instance *)
             let solver_config =
-              Filename_unix.temp_file "athena_muval" ".json"
+              Filename_unix.temp_file "athena_solver" ".json"
             in
             Exn.protect
               ~finally:(fun () ->
@@ -1728,8 +2364,9 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 with exn when not (Common.Timer.is_async exn) -> ())
               ~f:(fun () ->
                 Yojson.Safe.to_file solver_config
-                  (SolverConfig.to_yojson (SolverConfig.MuVal muval));
-                Athena.Pipeline.run_term_memsafe cfg ~data_model ~solver_config
+                  (SolverConfig.to_yojson nested);
+                Athena.Pipeline.run_term_memsafe cfg ~data_model
+                  ~direct_available:LlvmEntry.available ~solver_config
                   filename)
             >>= (function
             | `Unknown reason -> unknown reason
@@ -1740,7 +2377,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 print_endline answer;
                 Ok ())
         | Termination | Unreach_call | Memory_safety | No_overflow
-        | Memory_cleanup -> (
+        | Memory_cleanup | No_data_race -> (
             Athena.Pipeline.run cfg ~data_model ~property
               ~direct_available:LlvmEntry.available ~direct ~lts filename
             >>= function

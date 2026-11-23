@@ -1,0 +1,24 @@
+/* Three real state variables (x, y and a round counter c) and an adversary that allocates each draw.  In each
+   of two rounds the adversary chooses, before the draw, whether a uniform z on [0, 1] is added to x or to y;
+   after the two rounds the run fails iff x >= 1 or y >= 1/2.  Start (0, 0, 2).
+   Exact value: x and y only grow, so the terminal test can be read at the end.  Round 2 from (x, y): adding
+   to x fails with probability Pr(x + z >= 1 or y >= 1/2), adding to y with Pr(x >= 1 or y + z >= 1/2).
+   Round 1 on x reaches (z1, 0), from which round 2 is worth max(z1, 1/2) (x: Pr(z >= 1 - z1) = z1; y: 1/2),
+   in expectation 1/4 + 3/8 = 5/8.  Round 1 on y reaches (0, z1): for z1 >= 1/2 failure is certain; otherwise
+   round 2 on y is worth 1/2 + z1 (on x it is worth 0), in expectation over z1 in [0, 1/2] 1/4 + 1/8 = 3/8.
+   So round 1 on y is worth 1/2 + 3/8 = 7/8 > 5/8, and the value is 7/8.  The maximum on the x branch
+   switches at z1 = 1/2, a root of a linear polynomial in the drawn variable.
+   The draws are uniform (a density whose tail is linear) on purpose: with the density 2z the round-2
+   comparison 1 - (1 - z1)^2 against 3/4 puts a piece boundary at a root of a degree-2 polynomial in the
+   drawn variable.  The closure assumption is expected to hold.
+   Simulation (4 * 10^6 runs, seed 20261110): the optimal strategy estimates 0.874952, 99 % interval
+   [0.874526, 0.875378], containing 7/8; starting on x (then adaptive) 0.625154 (exact 5/8), always on x
+   0.4998. */
+/* The bound 7/8 holds with equality; the sibling three_var_adversarial_allocation_below_seven_eighths_invalid.qhes
+   asks 85/100. */
+P 0.0 0.0 2.0 <= 0.875
+s.t.
+P (x : real) (y : real) (c : real) : real =mu
+  if c <= 0.0 then (if x >= 1.0 or y >= 0.5 then 1.0 else 0.0)
+  else max (rnd z in [0.0, 1.0]. P (x + z) y (c - 1.0))
+           (rnd z in [0.0, 1.0]. P x (y + z) (c - 1.0));

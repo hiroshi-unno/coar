@@ -1,0 +1,7 @@
+; SAS 2019, Example 4 (benchmarks/muCLP/popl2023mod/sas2019_ex4.hes): some run
+; has x + y >= 0 after every even number of steps, from x = y = 0 at 0.
+(lts "sas2019_ex4.t2")
+(init (and (= x 0) (= y 0)))
+(mucal
+  (nu X (and (>= (+ x y) 0) (dia Y)))
+  (nu Y (dia X)))

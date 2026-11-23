@@ -1,0 +1,15 @@
+HOA: v1
+name: "G F (x > 0) -> G F (y > 0) as a one-state Streett automaton, written by hand"
+States: 1
+Start: 0
+AP: 2 "x > 0" "y > 0"
+acc-name: Streett 1
+Acceptance: 2 Fin(0) | Inf(1)
+properties: trans-labels explicit-labels trans-acc deterministic complete
+--BODY--
+State: 0
+[0&1] 0 {0 1}
+[0&!1] 0 {0}
+[!0&1] 0 {1}
+[!0&!1] 0
+--END--

@@ -1,0 +1,16 @@
+HOA: v1
+name: "FG\"x = 1\""
+States: 2
+Start: 0
+AP: 1 "x = 1"
+acc-name: Buchi
+Acceptance: 1 Inf(0)
+properties: trans-labels explicit-labels state-acc stutter-invariant
+properties: very-weak
+--BODY--
+State: 0
+[t] 0
+[0] 1
+State: 1 {0}
+[0] 1
+--END--

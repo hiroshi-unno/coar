@@ -1,0 +1,12 @@
+# A walk x := x - 2 + n with n ~ Poisson(1), emitting a each step, until x <= 0.
+# By hand: the steps have mean -1 and finite variance, so the walk stops with probability 1 and the run emits
+# finitely many events: Pr(G F a) = 0.  Query Pr(G F a) <= 0.01. Expected: valid.
+int x
+int n
+x := 5
+while (x > 0) {
+  n := poisson(1)
+  x := x - 2 + n
+  event(a)
+}
+?Omega["G F a"] <= 0.01

@@ -1,0 +1,11 @@
+// From the Buechi location 1 the program moves to location 2, which has no
+// outgoing transition.  With terminating = Stutter (the default) location 2
+// repeats for ever and the run visits BUCHI once: -p ltsbuchi NO, -p ltsexbuchi NO.
+// With terminating = No_run (config/solver/muval_tl_terminating_no_run.json)
+// there is no infinite run: -p ltsbuchi YES (vacuously), -p ltsexbuchi NO.
+START: 1;
+BUCHI: {1};
+
+FROM: 1;
+x := x + 1;
+TO: 2;

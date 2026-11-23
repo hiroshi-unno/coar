@@ -1,0 +1,10 @@
+[
+    "PolyQEnt",
+    {
+        "config_path": "./config/solver/polyqent-config-deg1.json",
+        "backend": [
+            "Native_then_external"
+        ],
+        "verbose": true
+    }
+]

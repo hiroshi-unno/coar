@@ -745,7 +745,9 @@ struct
                (Logic.Sort.args_of (Map.Poly.find_exn exi_senv k0)))
         in
         let xs = List.map params ~f:fst in
-        let same t1 t2 = try Stdlib.(t1 = t2) with _ -> false in
+        let same t1 t2 =
+          try Stdlib.(t1 = t2) with Invalid_argument _ -> false
+        in
         let classes =
           List.foldi members ~init:[] ~f:(fun i classes (_, _, body_of) ->
               let body = body_of xs in

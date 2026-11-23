@@ -1,0 +1,12 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, PersistRW (arXiv
+# 2405.17304v1, App. B.3). Written from the paper: x_{t+1} = x - 0.5 + (2w - 1)/10, w ~ Bernoulli(0.5), property FG(x
+# <= 10); x0 = 50. Each step emits lo (x <= 10) or hi.
+real x
+real w
+x := 50.0
+while (true) {
+  if (x <= 10.0) { event(lo) } else { event(hi) }
+  { w := 1.0 } [1/2] { w := 0.0 }
+  x := x - 0.5 + 0.1 * (2.0 * w - 1.0)
+}
+?Omega["F G lo"] >= 1

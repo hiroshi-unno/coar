@@ -1,0 +1,5 @@
+# Reproducers named in this tree that are files of the qsmt-lra corpus byte for byte: after fetching (or when the
+# corpus is already present) each source is copied to its alias, which must have the sha256 given.
+# source	alias	sha256
+benchmarks/QSMT/LRA/2010-Monniaux-QE/mjollnir2/formula_061.smt2	benchmarks/QSMT/simple/lra_twelve_alternations_selected_digits_sat.smt2	2396f6711182976d5302e3b3c179307acb0f9cef2171eb323fa16525469c4b69
+benchmarks/QSMT/LRA/keymaera/water_tank-node11756.smt2	benchmarks/QSMT/simple/lra_water_tank_midpoint_two_rounds_unsat.smt2	874020cde477f3db332ae4aa5c3ba437b61e69d9604d04c7dae871b39d747dbd

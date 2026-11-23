@@ -106,6 +106,12 @@ let rec to_pw r body t =
     match t with
     | Term.Var (x, _, _) when Ident.tvar_equal x r ->
         Poly [ T_real.rzero (); T_real.rone () ]
+    (* an integer sample read as a real ([int_to_real z]): the same value, so
+       the same polynomial (a pGCL program that samples into a [nat] variable
+       and asks its expectation reads it so) *)
+    | FunApp (T_irb.IntToReal, [ Term.Var (x, _, _) ], _) when Ident.tvar_equal x r
+      ->
+        Poly [ T_real.rzero (); T_real.rone () ]
     | FunApp ((T_real.RAdd | T_num.NAdd _), [ a; b ], _) ->
         lift2 padd (to_pw r body a) (to_pw r body b)
     | FunApp ((T_real.RSub | T_num.NSub _), [ a; b ], _) ->
@@ -269,11 +275,21 @@ let integral r body =
    unknown function applied to an argument that mentions [r] (an integral is
    integrated only after the unknowns are replaced by templates), and a guard
    whose coefficient of [r] is a template parameter. *)
-let integrate =
-  Term.map_term true ~f:(fun t ->
-      match let_unif t with Some (r, body) -> integral r body | None -> t)
+let integrate_node t =
+  match let_unif t with Some (r, body) -> integral r body | None -> t
 
-let integrate_formula = Formula.map_term ~f:integrate
+let integrate = Term.map_term true ~f:integrate_node
+
+(* [Formula.map_term ~f] already applies [f] at every subterm, innermost
+   first, so it is given the rewrite of one node.  Given [integrate], which
+   traverses its argument again, it re-traversed every subterm at every node
+   above it: quadratic in a term's depth, and a sum of a thousand summands is
+   a thousand deep -- a bound check over a body with 1,024 weighted
+   applications spent more than 79 s here on constraints with no integral.
+   The result is the same: below the node being rewritten every subterm has
+   already been rewritten and holds no integral, so the second traversal
+   changed nothing but the node itself. *)
+let integrate_formula = Formula.map_term ~f:integrate_node
 
 (** {2 Detection} *)
 

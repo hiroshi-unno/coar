@@ -2,8 +2,8 @@
 
 # Test script for llvm2kittel in Docker container
 
-# test_c_filepath="/root/coar/benchmarks/term-comp/C/AProVE_numeric/svcomp_gcd01_true-unreach-call_true-termination_modified.c"
-test_c_filepath="/root/coar/benchmarks/term-comp/C/SV-COMP_Mixed_Categories/sum_non_eq_false-unreach-call.c"
+# test_c_filepath="/root/coar/benchmarks/upstream/term-comp/C/AProVE_numeric/svcomp_gcd01_true-unreach-call_true-termination_modified.c"
+test_c_filepath="/root/coar/benchmarks/upstream/term-comp/C/SV-COMP_Mixed_Categories/sum_non_eq_false-unreach-call.c"
 base_name=$(basename $test_c_filepath ".c")
 
 export PATH="/opt/llvm-3.6.2/bin:$PATH"

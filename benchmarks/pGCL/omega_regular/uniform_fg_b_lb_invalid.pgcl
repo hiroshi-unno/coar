@@ -1,0 +1,9 @@
+# Each round draws y uniformly from [0, 1] and emits a when y <= 0.3:
+# a recurs with probability 1 (continuous sampling), so F G b has probability 0 and the lower bound 0.5 fails.
+real y
+y := 0
+while (true) {
+  y := unif_c(0, 1)
+  if (y <= 0.3) { event(a) } else { event(b) }
+}
+?Omega["F G b"] >= 0.5

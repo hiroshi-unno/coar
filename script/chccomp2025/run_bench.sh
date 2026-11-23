@@ -6,7 +6,7 @@ IFS=$'\n\t'
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
-BENCHMARKS_DIR="${SCRIPT_DIR}/../benchmarks/chc-comp25"
+BENCHMARKS_DIR="${SCRIPT_DIR}/../benchmarks/upstream/chc-comp25"
 PATHS_LIST_FILE="${BENCHMARKS_DIR}/$1.set"
 
 # get array of .yml paths

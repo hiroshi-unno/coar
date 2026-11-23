@@ -102,7 +102,7 @@ module Make (Cfg : WFPredicate.Config.ConfigType) (Arg : ArgType) :
               ubdd = Option.map config.bounds.disc.const.initial ~f:Z.of_int;
               ds =
                 (match config.bounds.disc.const.seeds with
-                | None -> Set.Poly.singleton Z.zero
+                | None -> Vocabulary.default_seeds
                 | Some ds -> Set.Poly.of_list @@ List.map ds ~f:Z.of_int);
             }
           in
@@ -128,7 +128,7 @@ module Make (Cfg : WFPredicate.Config.ConfigType) (Arg : ArgType) :
       ubrd = Some Z.zero;
       ubdc = Some Z.one;
       ubdd = Some Z.zero;
-      ds = Set.Poly.singleton Z.zero;
+      ds = Vocabulary.default_seeds;
     }
 
   let name_of () = Arg.name
@@ -188,12 +188,14 @@ module Make (Cfg : WFPredicate.Config.ConfigType) (Arg : ArgType) :
       (String.concat_map_set ~sep:"," !param.ds ~f:Z.to_string)
 
   let in_space () = true (* TODO *)
-  let adjust_quals_terms = Fn.id
+  let adjust_quals_terms = Vocabulary.Adjust.identity
 
   let update_hspace hspace =
-    HypSpace.qualifiers_of ~fenv:Arg.fenv !param.depth hspace
+    Vocabulary.complete ~fenv:Arg.fenv !param.depth hspace
 
   let last_cert : Templ.kind_cert_templ option ref = ref None
+  let reads_generated_qualifiers () = true
+
   let kind_cert_template () = Option.map !last_cert ~f:List.return
 
   let gen_template ~ucore:_ (hspace : HypSpace.hspace) =
@@ -634,7 +636,19 @@ module Make (Cfg : WFPredicate.Config.ConfigType) (Arg : ArgType) :
         | Some n, None | None, Some n -> Some n
         | None, None -> None)
 
+  (* act census: a family over real-sorted coordinates exists, so the
+     orthant growth can act on it at its first shape failure *)
+  let () =
+    if Common.ActCensus.on () && Option.is_some orthant_pieces then
+      Common.ActCensus.note "shape_growth(real_template)"
+
   let increase_lexico_piece_conj ((param, _) as pa) =
+    (* act census: the first growth of a real-sorted family is decided *)
+    (if Common.ActCensus.on () then
+       match orthant_pieces with
+       | Some n when param.nl <= 1 && param.np <= 1 && n > param.np ->
+           Common.ActCensus.note "shape_growth(reached)"
+       | _ -> ());
     match config.shape_growth with
     | Diagonal -> diagonal_step pa
     | Cost_ordered_lexicos_first -> cost_step ~lexicos_first:true pa
@@ -642,6 +656,8 @@ module Make (Cfg : WFPredicate.Config.ConfigType) (Arg : ArgType) :
     | Orthant_pieces -> (
         match orthant_pieces with
         | Some n when param.nl <= 1 && param.np <= 1 && n > param.np ->
+            (* act census: report that the orthant growth acted *)
+            Common.ActCensus.note "shape_growth(orthant_pieces)";
             Debug.print
             @@ lazy
                  (sprintf "************* orthant pieces for %s: %d pieces"

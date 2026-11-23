@@ -1,0 +1,4 @@
+; G F (x > 0) -> G F (y > 0) as a generalised Buchi automaton (Inf(0) & Inf(1)) of the runs that violate it, which
+; is no parity condition: Spot's autfilt converts it first.
+(lts "unfair_response.t2")
+(automaton "fair_response_negation_gba.hoa" rejects)

@@ -1,0 +1,8 @@
+// Two values that only ever meet each other: x and y are drawn once and the loop at 1 runs while they differ, so
+// every pair of distinct values is an infinite run.  Reading every value outside the numerals as one value would make
+// them always equal and the system terminate.
+// expected: -p ltsterm NO, -p ltsnterm YES
+START: 0;
+FROM: 0; x := nondet(); y := nondet(); TO: 1;
+FROM: 1; assume(x != y); TO: 1;
+FROM: 1; assume(x = y); TO: 2;

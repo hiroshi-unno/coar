@@ -1,0 +1,15 @@
+/* Additive uniform noise and a gap to jump over:
+   x advances by 1/2 + z per step with z drawn on [0, 1/2]; landing in the gap [1, 5/4) is failure and reaching
+   x >= 5/4 a safe exit.  Start x = 0.  Every step advances by at least 1/2, so from 0 every run ends within two
+   steps (the first lands in [1/2, 9/8], the second at 1 or more), and the least fixed point at 0 is the
+   two-step value computed below.
+   Exact value: from x1 in [1/2, 1) the second step lands in the gap iff z < 3/4 - x1, with probability
+   max(0, 3/2 - 2 x1) (density 2); the first step gives x1 = 1/2 + z1, so the value is the integral over
+   z1 in [0, 1/4] of 2 (1/2 - 2 z1), which is 1/8. */
+/* The bound 1/8 holds with equality; the sibling gap_jump_uniform_noise_below_eighth_invalid.qhes asks 3/25. */
+P 0.0 <= 0.125
+s.t.
+P (x : real) : real =mu
+  if x >= 1.25 then 0.0
+  else if x >= 1.0 then 1.0
+  else (rnd z in [0.0, 0.5]. P (x + 0.5 + z));

@@ -1,0 +1,6 @@
+W 0.0 n phase temp >= 0.0
+s.t.
+X (i:real) (n:real) (phase:real) (temp:real): real =mu if (1.0 < i \/ phase = 1.0) then if (phase = 0.0) then Z i 0.0 1.0 0.0 else if (0.0 < n) then 1.0 / 2.0 * (if (i >= 1.0) then X (i - 1.0) (n - 1.0) phase temp else X 0.0 (n - 1.0) phase temp) + (1.0 - 1.0 / 2.0) * X i (n - 1.0) phase temp else X i n 0.0 temp else i;
+Y (i:real) (n:real) (phase:real) (temp:real): real =mu if (temp > 0.0) then Y (i + 1.0) (n + 1.0) phase (temp - 1.0) else X i n phase temp;
+Z (i:real) (n:real) (phase:real) (temp:real): real =mu if (i > 0.0) then Z (i - 1.0) n phase (temp + 1.0) else Y i n phase temp;
+W (i:real) (n:real) (phase:real) (temp:real): real =mu (1.0 - 1.0 / 2.0) * W (i + 1.0) n phase temp + (1.0 - (1.0 - 1.0 / 2.0)) * X i 0.0 0.0 temp;

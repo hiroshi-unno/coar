@@ -1,0 +1,7 @@
+/* Derived from benchmarks/QHFL/icfp24/two_coin_conditioning.ml (Kura and Unno, ICFP 2024), the first component of f: with probability 1/4 recurse, 1/4 score 1, 1/4 diverge (least fixpoint 0), 1/4 score 0; F = F/4 + 1/4, least solution 1/3. The bound 1/3 holds with equality; the sibling conditioned_coin_below_third_invalid.qhes asks 3/10. */
+/* The weighted twin of benchmarks/QFL/stochastic_horn/conditioned_coin_third_valid.qhes: its discrete draw
+   `rnd u in [0.0, 1.0]. if u <= a1 then C1 else ...` written as the weighted sum a1 * C1 + (a2 - a1) * C2 + ...,
+   which is the draw's expectation since no branch mentions u (the same equations, so the same least fixpoint). */
+F <= 1.0 / 3.0
+s.t.
+F : real =mu (0.25 * (F) + 0.25 * (1.0) + 0.5 * (0.0));

@@ -141,7 +141,7 @@ let readable_sort_names text =
             @@ String.init (String.length hex / 2) ~f:(fun i ->
                    Char.of_int_exn
                    @@ Int.of_string ("0x" ^ String.sub hex ~pos:(2 * i) ~len:2)))
-        with _ -> None
+        with exn_ when not (Common.Timer.is_async exn_) -> None
     in
     let rec render ~top = function
       | Sexp.List [ Sexp.Atom "int" ] -> "Int"
@@ -234,8 +234,164 @@ let readable_sort_names text =
     Buffer.add_substring buffer text ~pos:!copied ~len:(String.length text - !copied);
     Buffer.contents buffer
 
+(* SMT-LIB 2.6 reserves the symbols beginning with '@' or '.' for solvers,
+   quoted or not, and a conforming reader (this tool's among them) refuses to
+   declare one.  An unknown named after an operator -- [@], list append, in a
+   problem RCaml generates -- prints as such a symbol, and the file then does
+   not read back.  [rename_reserved_symbols text] renames every reserved
+   symbol of a printed text to the same name behind a prefix ([coar!]) that
+   makes it an ordinary symbol, in its declaration and every use alike.  The
+   prefix is lengthened with [!] until no renamed symbol equals a symbol
+   already in the text, so the renaming is injective and captures nothing.
+   Guarantees: the result declares no reserved symbol and is the same problem
+   up to that renaming of uninterpreted names; a text with no reserved symbol
+   is returned unchanged, so printing a printed file is a fixed point.  Only
+   symbol atoms are rewritten: string literals and comments are left alone (a
+   keyword begins with ':' and a numeral with a digit, so neither is
+   reserved). *)
+let rename_reserved_symbols text =
+  let slice a b = String.sub text ~pos:a ~len:(b - a) in
+  let unquote raw =
+    if String.length raw >= 2 && Char.equal raw.[0] '|' then
+      String.sub raw ~pos:1 ~len:(String.length raw - 2)
+    else raw
+  in
+  let rec atoms = function
+    | Common.Smtlib.Atom (a, b) ->
+        let raw = slice a b in
+        if String.is_prefix raw ~prefix:"\"" then [] else [ (a, b, unquote raw) ]
+    | Common.Smtlib.List (_, _, children) -> List.concat_map children ~f:atoms
+  in
+  let atoms = List.concat_map (Common.Smtlib.parse text) ~f:atoms in
+  let reserved n =
+    String.is_prefix n ~prefix:"@" || String.is_prefix n ~prefix:"."
+  in
+  if not (List.exists atoms ~f:(fun (_, _, n) -> reserved n)) then text
+  else
+    let symbols = Hash_set.Poly.of_list (List.map atoms ~f:(fun (_, _, n) -> n)) in
+    let names = List.filter (Hash_set.to_list symbols) ~f:reserved in
+    let rec fresh prefix =
+      if List.exists names ~f:(fun n -> Hash_set.mem symbols (prefix ^ n)) then
+        fresh (prefix ^ "!")
+      else prefix
+    in
+    let prefix = fresh "coar!" in
+    let buffer = Buffer.create (String.length text) in
+    let copied = ref 0 in
+    List.iter atoms ~f:(fun (a, b, n) ->
+        if reserved n then (
+          Buffer.add_substring buffer text ~pos:!copied ~len:(a - !copied);
+          Buffer.add_string buffer ("|" ^ prefix ^ n ^ "|");
+          copied := b));
+    Buffer.add_substring buffer text ~pos:!copied
+      ~len:(String.length text - !copied);
+    Buffer.contents buffer
+
+(* [colliding_datatypes pcsp text]: the names of the datatypes the printed
+   [text] declares, when two of them spell a constructor or an accessor the
+   same, and [None] otherwise.  Two datatypes can carry constructors of the
+   same name -- one parametric datatype instantiated twice gives [int Lst]
+   and [bool Lst], each with [nil] -- and a printed file has only the name:
+   [nil] there stands for two
+   constructors of two sorts and no reader can tell them apart.  Z3 says
+   "ambiguous constant reference ... use a qualified expression
+   (as nil <sort>)" and then answers about the assertions it could read.
+   Only the file matters, so the check is made on the file: the datatypes it
+   actually declares are collected from it, and if two of those spell a
+   constructor or accessor the same the problem is printed again with those
+   names made distinct.  A file that declares one datatype, or two that do
+   not collide, is printed exactly as before.  Every sort a
+   [declare-datatypes] command declares is collected, not only its first: a
+   mutually recursive group declares several in one command, and a member
+   after the first that was left out kept its constructors unqualified in
+   two instances of the group, which Z3, cvc5 and this tool's reader all
+   reject as ambiguous. *)
+let colliding_datatypes pcsp text =
+  let declared =
+    let slice a b = String.sub text ~pos:a ~len:(b - a) in
+    (* a sort name is quoted when it contains a space, which an
+       instantiated datatype's name does: |int Lst| *)
+    let unquote s =
+      if String.length s >= 2 && Char.equal s.[0] '|' then
+        String.sub s ~pos:1 ~len:(String.length s - 2)
+      else s
+    in
+    List.concat_map (Common.Smtlib.parse text) ~f:(function
+      | Common.Smtlib.List
+          ( _,
+            _,
+            Common.Smtlib.Atom (a, b)
+            :: Common.Smtlib.List (_, _, sorts)
+            :: _ )
+        when String.equal (slice a b) "declare-datatypes" ->
+          List.filter_map sorts ~f:(function
+            | Common.Smtlib.List (_, _, Common.Smtlib.Atom (a, b) :: _) ->
+                Some (unquote (slice a b))
+            | _ -> None)
+      | _ -> [])
+  in
+  let collides =
+    let dtenv = PCSP.Problem.dtenv_of pcsp in
+    let names = Stdlib.Hashtbl.create 32 in
+    let dup = ref false in
+    List.iter (Map.Poly.data dtenv) ~f:(fun data ->
+        List.iter (Datatype.full_dts_of data) ~f:(fun dt ->
+            if
+              List.mem declared
+                (Datatype.instance_name (Datatype.update_name data (Datatype.name_of_dt dt)))
+                ~equal:String.equal
+            then
+              List.iter (Datatype.conses_of_dt dt) ~f:(fun cons ->
+                  let note n =
+                    match Stdlib.Hashtbl.find_opt names n with
+                    | Some owner
+                      when not
+                             (String.equal owner
+                                (Datatype.instance_name (Datatype.update_name data (Datatype.name_of_dt dt)))) ->
+                        dup := true
+                    | Some _ -> ()
+                    | None ->
+                        Stdlib.Hashtbl.replace names n
+                          (Datatype.instance_name (Datatype.update_name data (Datatype.name_of_dt dt)))
+                  in
+                  note (Datatype.name_of_cons cons);
+                  List.iter (Datatype.sels_of_cons cons) ~f:(function
+                      | Datatype.Sel (n, _) | Datatype.InSel (n, _, _) ->
+                      note n))));
+    !dup
+  in
+  if collides then Some declared else None
+
+(* [refuse_disjunctive_heads_early pcsp]: raises the refusal [of_pcsp_plain]
+   gives a clause with two or more head atoms when some formula of a problem
+   not yet in clausal form would have such a clause, decided on the formula
+   ([Logic.ExtTerm.cnf_has_disjunctive_head], linear) instead of on its
+   clausal form; returns otherwise, including when that decision is not
+   claimed (a formula with a [let]).  Exact: the walk takes the decisions the
+   clausal form [PCSP.Problem.to_cnf] builds takes, so it raises iff that form
+   has such a clause, and the printer then refuses that problem anyway.  Why:
+   the clausal form of a disjunction of [k] conjunctions that each apply an
+   unknown has at least [2^k] clauses (a choice of one literal per
+   conjunction), and the dual of a game or transition system is such a
+   disjunction over each state's successors; built only to be refused, it
+   took more than 6 GB on a dual of 23 guarded successors. *)
+let refuse_disjunctive_heads_early pcsp =
+  if PCSP.Problem.is_raw pcsp then
+    let pcsp = PCSP.Problem.to_nnf pcsp in
+    let exi_senv = PCSP.Problem.senv_of pcsp in
+    Set.iter (PCSP.Problem.formulas_of ~full_clauses:false pcsp)
+      ~f:(fun (uni_senv, phi) ->
+        match Logic.ExtTerm.cnf_has_disjunctive_head exi_senv uni_senv phi with
+        | Some true ->
+            raise
+              (PCSP.Problem.NoTemplate
+                 "a disjunctive head cannot be written as a constrained Horn \
+                  clause: the format allows at most one head atom")
+        | Some false | None -> ())
+
 let of_pcsp_plain ~id ?(add_missing_forall = false) (*~print*) pcsp =
   let defining_context = has_supported_defining_context (exported_fenv pcsp) in
+  refuse_disjunctive_heads_early pcsp;
   let rec go disambiguate_among =
     let ctx = Z3.mk_context [] in
     let solver = Z3.Fixedpoint.mk_fixedpoint ctx in
@@ -360,6 +516,7 @@ let of_pcsp_plain ~id ?(add_missing_forall = false) (*~print*) pcsp =
             | Kind.Adm Kind.Adm_conditional -> Some "declare-admcp"
             | Kind.Adm Kind.Adm_probability -> Some "declare-admpp"
             | Kind.Adm Kind.Adm_liberal -> Some "declare-admlp"
+            | Kind.Adm Kind.Adm_finite -> Some "declare-admfp"
             | Kind.NWF (nwf, tags) -> Some (member "declare-nwfp" nwf tags)
             | Kind.Parity (nwf, tags) -> Some (member "declare-parityp" nwf tags)
             (* an ordinary predicate needs no command of its own, and a non-Bool
@@ -657,80 +814,15 @@ let of_pcsp_plain ~id ?(add_missing_forall = false) (*~print*) pcsp =
           ~len:(String.length text - !copied);
         Buffer.contents buffer
     in
-    (* Two datatypes can carry constructors of the same name -- one parametric
-     datatype instantiated twice gives [int Lst] and [bool Lst], each with
-     [nil] -- and a printed file has only the name: [nil] there stands for two
-     constructors of two sorts and no reader can tell them apart.  Z3 says
-     "ambiguous constant reference ... use a qualified expression
-     (as nil <sort>)" and then answers about the assertions it could read.
-     Only the file matters, so the check is made on the file: the datatypes it
-     actually declares are collected from it, and if two of those spell a
-     constructor or accessor the same the problem is printed again with those
-     names made distinct.  A file that declares one datatype, or two that do
-     not collide, is printed exactly as before.  Every sort a
-     [declare-datatypes] command declares is collected, not only its first: a
-     mutually recursive group declares several in one command, and a member
-     after the first that was left out kept its constructors unqualified in
-     two instances of the group, which Z3, cvc5 and this tool's reader all
-     reject as ambiguous. *)
+    (* a file whose datatypes collide is printed again with the colliding
+       names qualified ([colliding_datatypes]) *)
     if not (List.is_empty disambiguate_among) then text
     else
-      let declared =
-        let slice a b = String.sub text ~pos:a ~len:(b - a) in
-        (* a sort name is quoted when it contains a space, which an
-           instantiated datatype's name does: |int Lst| *)
-        let unquote s =
-          if String.length s >= 2 && Char.equal s.[0] '|' then
-            String.sub s ~pos:1 ~len:(String.length s - 2)
-          else s
-        in
-        List.concat_map (Common.Smtlib.parse text) ~f:(function
-          | Common.Smtlib.List
-              ( _,
-                _,
-                Common.Smtlib.Atom (a, b)
-                :: Common.Smtlib.List (_, _, sorts)
-                :: _ )
-            when String.equal (slice a b) "declare-datatypes" ->
-              List.filter_map sorts ~f:(function
-                | Common.Smtlib.List (_, _, Common.Smtlib.Atom (a, b) :: _) ->
-                    Some (unquote (slice a b))
-                | _ -> None)
-          | _ -> [])
-      in
-      let collides =
-        let dtenv = PCSP.Problem.dtenv_of pcsp in
-        let names = Stdlib.Hashtbl.create 32 in
-        let dup = ref false in
-        List.iter (Map.Poly.data dtenv) ~f:(fun data ->
-            List.iter (Datatype.full_dts_of data) ~f:(fun dt ->
-                if
-                  List.mem declared
-                    (Datatype.instance_name (Datatype.update_name data (Datatype.name_of_dt dt)))
-                    ~equal:String.equal
-                then
-                  List.iter (Datatype.conses_of_dt dt) ~f:(fun cons ->
-                      let note n =
-                        match Stdlib.Hashtbl.find_opt names n with
-                        | Some owner
-                          when not
-                                 (String.equal owner
-                                    (Datatype.instance_name (Datatype.update_name data (Datatype.name_of_dt dt)))) ->
-                            dup := true
-                        | Some _ -> ()
-                        | None ->
-                            Stdlib.Hashtbl.replace names n
-                              (Datatype.instance_name (Datatype.update_name data (Datatype.name_of_dt dt)))
-                      in
-                      note (Datatype.name_of_cons cons);
-                      List.iter (Datatype.sels_of_cons cons) ~f:(function
-                          | Datatype.Sel (n, _) | Datatype.InSel (n, _, _) ->
-                          note n))));
-        !dup
-      in
-      if collides then go declared else text
+      match colliding_datatypes pcsp text with
+      | Some declared -> go declared
+      | None -> text
   in
-  readable_sort_names (go [])
+  rename_reserved_symbols (readable_sort_names (go []))
 
 (* A problem that records its universal symbols ([PCSP.Params.dq_universals]),
    written in the reader's dependency-quantified syntax: [DQHORN],
@@ -764,11 +856,21 @@ type dq_node = A of string | L of dq_node list
 
 exception Dq_mismatch of string
 
-let dq_solver_text ~id pcsp =
+(* the reason of the last refusal of [dq_text_of], printed in the plain
+   form's header line so that a fallback says why the dependency structure
+   was not written *)
+let last_dq_mismatch_key : string Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> "")
+
+let set_last_dq_mismatch reason = Domain.DLS.set last_dq_mismatch_key reason
+let get_last_dq_mismatch () = Domain.DLS.get last_dq_mismatch_key
+
+let dq_solver_text ~id ?(disambiguate_among = []) pcsp =
   let ctx = Z3.mk_context [] in
   let pcsp = PCSP.Problem.to_cnf @@ PCSP.Problem.to_nnf pcsp in
   let dtenv =
-    Z3Smt.Z3interface.z3_dtenv_of_dtenv ctx @@ PCSP.Problem.dtenv_of pcsp
+    Z3Smt.Z3interface.z3_dtenv_of_dtenv ~disambiguate_among ctx
+    @@ PCSP.Problem.dtenv_of pcsp
   in
   let fenv = exported_fenv pcsp in
   if not (Map.Poly.is_empty fenv) then
@@ -807,9 +909,9 @@ let dq_solver_text ~id pcsp =
       in
       Z3.Solver.add solver
         [ convert [] (Formula.mk_forall_if_bounded senv (Formula.mk_imply body head)) ]);
-  readable_sort_names
-  @@ Common.Smtlib.strip_annotations
-  @@ Z3.Solver.to_string solver
+  (* encoded datatype names are made readable by [dq_text_of], once, over the
+     whole file *)
+  Common.Smtlib.strip_annotations @@ Z3.Solver.to_string solver
 
 let dq_text_of ~sort_name pcsp text =
   let u = (PCSP.Problem.params_of pcsp).PCSP.Params.dq_universals in
@@ -855,7 +957,10 @@ let dq_text_of ~sort_name pcsp text =
     |> List.map ~f:(fun (p, xs) ->
            (Ident.name_of_tvar p, List.map xs ~f:Ident.name_of_tvar))
   in
-  let dep_of name = List.Assoc.find deps ~equal:String.equal (unquote name) in
+  (* by the name the problem knows: a reserved name is renamed only in the
+     finished text ([rename_reserved_symbols], applied by [of_pcsp]) *)
+  let original = unquote in
+  let dep_of name = List.Assoc.find deps ~equal:String.equal (original name) in
   let decl_of (x, s) =
     let rec args_ret s =
       if T_array.is_sarray s then
@@ -907,7 +1012,20 @@ let dq_text_of ~sort_name pcsp text =
     if
       List.length (List.dedup_and_sort taken ~compare:String.compare)
       <> List.length taken
-    then raise (Dq_mismatch "two binders, one universal");
+    then
+      raise
+        (Dq_mismatch
+           (sprintf "two binders, one universal: %s"
+           @@ String.concat ~sep:"; "
+           @@ List.filter_map (List.dedup_and_sort taken ~compare:String.compare)
+                ~f:(fun d ->
+                  match
+                    Hashtbl.fold ren ~init:[] ~f:(fun ~key ~data acc ->
+                        if String.equal data d then key :: acc else acc)
+                  with
+                  | _ :: _ :: _ as bs ->
+                      Some (d ^ " <- " ^ String.concat ~sep:", " bs)
+                  | _ -> None)));
     let add_bound bound bs =
       List.fold bs ~init:bound ~f:(fun acc -> function
         | L (A b :: _) -> Set.add acc b
@@ -946,7 +1064,7 @@ let dq_text_of ~sort_name pcsp text =
   in
   let unknown_decl p sorts ret =
     let kind =
-      Map.Poly.find kind_map (Ident.Tvar (unquote p))
+      Map.Poly.find kind_map (Ident.Tvar (original p))
       |> Option.value ~default:Kind.Ord
     in
     match (kind, dep_of p) with
@@ -986,12 +1104,22 @@ let dq_text_of ~sort_name pcsp text =
         | `Unknown d -> First d
         | `Other a -> Second a)
     in
+    (* the declarations written here take their sorts from [sort_name], Z3's
+       spelling, in which an instantiated datatype is its encoded name
+       ([#dt_<hex>]), as in the serialised clauses; the renaming to readable
+       names is applied once, to the whole file, so that a declaration and
+       every use of a sort get the same name (renaming the clauses first and
+       these declarations afterwards left a universal over [int list] naming
+       a sort the file never declares, and the reader refused the file) *)
     Some
-      (String.concat ~sep:"\n"
-         ([ "(set-logic DQHORN)" ] @ decls
-         @ List.map unis ~f:decl_of
-         @ unknowns @ asserts @ [ "(check-sat)"; "(exit)" ]))
-  with Dq_mismatch _ -> None
+      (readable_sort_names
+      @@ String.concat ~sep:"\n"
+           ([ "(set-logic DQHORN)" ] @ decls
+           @ List.map unis ~f:decl_of
+           @ unknowns @ asserts @ [ "(check-sat)"; "(exit)" ]))
+  with Dq_mismatch reason ->
+    set_last_dq_mismatch reason;
+    None
 
 (* An SMT problem -- one formula whose free variables are existential --
    written as an SMT-LIB2 script: a declaration per free symbol, the formula
@@ -1041,12 +1169,75 @@ let of_pcsp ~id ?(add_missing_forall = false) pcsp =
            s
     in
     match
-      try dq_text_of ~sort_name pcsp (dq_solver_text ~id pcsp)
-      with Dq_mismatch _ -> None
+      try
+        (* two instances of one datatype ([int list] and [int list list], or
+           a list of integers beside a list of functions) share constructor
+           and accessor names; as in [of_pcsp_plain], the file is printed
+           again with the colliding names qualified by their datatype, or the
+           reader resolves every [::] to the first datatype and refuses the
+           file with a sort mismatch *)
+        let text = dq_solver_text ~id pcsp in
+        let text =
+          match colliding_datatypes pcsp text with
+          | Some declared -> dq_solver_text ~id ~disambiguate_among:declared pcsp
+          | None -> text
+        in
+        dq_text_of ~sort_name pcsp text
+      with Dq_mismatch reason ->
+        set_last_dq_mismatch reason;
+        None
     with
-    | Some text -> text
+    | Some text -> rename_reserved_symbols text
     | None ->
-        "; the dependency structure could not be written in the \
-         dependency-quantified syntax; the problem is printed with \
-         dependencies as ordinary arguments\n"
+        sprintf
+          "; the dependency structure could not be written in the \
+           dependency-quantified syntax (%s); the problem is printed with \
+           dependencies as ordinary arguments\n"
+          (get_last_dq_mismatch ())
         ^ of_pcsp_plain ~id ~add_missing_forall pcsp
+
+(* [of_clause_system ~id sys]: the clauses of [sys] ([MuCLP.ToChc]) as an
+   SMT-LIB2 script of logic HORN, one universally closed assertion
+   [premise => conclusion] each, the unknowns declared as Boolean functions.
+   The conclusions may be existential and the premises universal (ECHC and
+   UCHC), which the constraint reader of this tool takes and a plain CHC
+   solver does not. *)
+let of_clause_system ~id (sys : MuCLP.ToChc.t) =
+  (* Z3 names a subterm met twice with a [let]; the constraint reader takes a
+     [let] over an unknown's application as a Boolean value, not as the
+     application (an ECHC fact came back as a formula it could not put in
+     clausal form, a UCHC premise as [true = Down ...]), so the script is
+     printed with no aliases, Z3's settings restored after (they are read
+     when a context is made, hence set first) *)
+  let alias = Z3.get_global_param "pp.min_alias_size" in
+  let depth = Z3.get_global_param "pp.max_depth" in
+  Z3.set_global_param "pp.min_alias_size" "1000000000";
+  Z3.set_global_param "pp.max_depth" "1000000000";
+  Exn.protect
+    ~finally:(fun () ->
+      Option.iter alias ~f:(Z3.set_global_param "pp.min_alias_size");
+      Option.iter depth ~f:(Z3.set_global_param "pp.max_depth"))
+    ~f:(fun () ->
+      let ctx = Z3.mk_context [] in
+      let phis =
+        List.map sys.clauses ~f:(fun (c : MuCLP.ToChc.clause) ->
+            Formula.forall c.vars (Formula.mk_imply c.premise c.conclusion))
+      in
+      let dtenv =
+        Z3Smt.Z3interface.z3_dtenv_of_formula ctx (Formula.and_of phis)
+      in
+      let penv =
+        List.map sys.unknowns ~f:(fun (p, sorts) ->
+            ( p,
+              Z3.FuncDecl.mk_func_decl_s ctx (Ident.name_of_pvar p)
+                (List.map sorts ~f:(Z3Smt.Z3interface.of_sort ctx dtenv))
+                (Z3.Boolean.mk_sort ctx) ))
+      in
+      let solver = Z3.Solver.mk_solver ctx None in
+      Z3.Solver.add solver
+        (List.map phis
+           ~f:(Z3Smt.Z3interface.of_formula ~id ctx [] penv Map.Poly.empty
+                 dtenv));
+      readable_sort_names
+      @@ Common.Smtlib.strip_annotations
+      @@ "(set-logic HORN)\n" ^ Z3.Solver.to_string solver ^ "(check-sat)\n")

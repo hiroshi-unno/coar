@@ -85,8 +85,9 @@ let rec formula_of_phi prev_env env phi stmt =
 let next_formula_of_phi prev_env env phi =
   formula_of_phi prev_env env (Ctl.let_unop phi)
 
-let hesfunc_of_c_one prev_env env phi stmt =
+let hesfunc_of_c_one ~semantics prev_env env phi stmt =
   let env, pvar, state = get_funinfo prev_env env phi stmt in
+  let self_pvar, self_state = (pvar, state) in
   let env, body =
     if LinkedStatement.is_assign stmt then
       let varname, term, nxt_stmt = LinkedStatement.let_assign stmt in
@@ -127,17 +128,37 @@ let hesfunc_of_c_one prev_env env phi stmt =
       let fml2 = State.appformula_of pvar2 state2 in
       let binop = if Ctl.is_a phi then Formula.And else Formula.Or in
       (env, Formula.mk_binop binop fml1 fml2)
-    else if LinkedStatement.is_assume stmt then
+    else if LinkedStatement.is_assume stmt then (
       let assume_fml, nxt_stmt = LinkedStatement.let_assume stmt in
       let env, pvar, state = get_funinfo prev_env env phi !nxt_stmt in
       let fml = State.appformula_of pvar state in
       let binop = if Ctl.is_a phi then Formula.Imply else Formula.And in
-      (env, Formula.mk_binop binop assume_fml fml)
+      let moves = Formula.mk_binop binop assume_fml fml in
+      match LTS.TemporalSemantics.blocked_for ~mode:"cctl" semantics with
+      | LTS.TemporalSemantics.Blocked.No_run -> (env, moves)
+      | LTS.TemporalSemantics.Blocked.Stutter ->
+          (* a failing assumption repeats the state: the formula's own
+             predicate at this statement is the successor *)
+          let self = State.appformula_of self_pvar self_state in
+          let stays = Formula.mk_binop binop (Formula.mk_neg assume_fml) self in
+          ( env,
+            if Ctl.is_a phi then Formula.mk_and moves stays
+            else Formula.mk_or moves stays ))
     else if LinkedStatement.is_exit stmt then
+      (* the value of the next-state part at the end of the run: with a
+         stutter the run stays at [exit], so [F]'s and [G]'s fixpoints reduce
+         to the subformula read here ([false] and [true] beside it); with no
+         successor [A] ranges over none ([true]) and [E] finds none
+         ([false]); with every modality false at a final state, [false] *)
       let atom =
-        if Ctl.is_f phi then Atom.mk_false ()
-        else if Ctl.is_g phi then Atom.mk_true ()
-        else assert false
+        match semantics.LTS.TemporalSemantics.terminating with
+        | LTS.TemporalSemantics.Terminating.Stutter ->
+            if Ctl.is_f phi then Atom.mk_false ()
+            else if Ctl.is_g phi then Atom.mk_true ()
+            else assert false
+        | LTS.TemporalSemantics.Terminating.No_run ->
+            if Ctl.is_a phi then Atom.mk_true () else Atom.mk_false ()
+        | LTS.TemporalSemantics.Terminating.Final_state_false -> Atom.mk_false ()
       in
       (env, Formula.mk_atom atom)
     else if LinkedStatement.is_nop stmt then
@@ -164,7 +185,7 @@ let hesfunc_of_c_one prev_env env phi stmt =
   in
   (env, MuCLP.Pred.make fix pvar bounds body)
 
-let rec hes_of_c_rep_stmt prev_env (env, preds_rev) phi stmt =
+let rec hes_of_c_rep_stmt ~semantics prev_env (env, preds_rev) phi stmt =
   let env, pvar, _ = get_funinfo prev_env env phi stmt in
   let exists =
     List.exists preds_rev ~f:(fun pred ->
@@ -172,12 +193,12 @@ let rec hes_of_c_rep_stmt prev_env (env, preds_rev) phi stmt =
   in
   if exists then (env, preds_rev)
   else
-    let env, func = hesfunc_of_c_one prev_env env phi stmt in
+    let env, func = hesfunc_of_c_one ~semantics prev_env env phi stmt in
     let preds_rev = func :: preds_rev in
     LinkedStatement.get_next_statements stmt
     |> List.fold_left ~init:(env, preds_rev)
          ~f:(fun (env, preds_rev) nxt_stmt ->
-           hes_of_c_rep_stmt prev_env (env, preds_rev) phi nxt_stmt)
+           hes_of_c_rep_stmt ~semantics prev_env (env, preds_rev) phi nxt_stmt)
 
 let rec get_next_phis ?(res = []) phi =
   match Ctl.unwrap phi with
@@ -185,14 +206,16 @@ let rec get_next_phis ?(res = []) phi =
   | PHI2 (phi1, phi2) -> get_next_phis ~res:(get_next_phis ~res phi1) phi2
   | FORMULA _ -> res
 
-let rec hes_of_c_rep_phi prev_env (env, preds_rev) phi stmt =
+let rec hes_of_c_rep_phi ~semantics prev_env (env, preds_rev) phi stmt =
   let dispose_next_phis phi (env, preds_rev) =
     List.fold_left (get_next_phis phi) ~init:(env, preds_rev)
       ~f:(fun (env, preds_rev) phi' ->
-        hes_of_c_rep_phi prev_env (env, preds_rev) phi' stmt)
+        hes_of_c_rep_phi ~semantics prev_env (env, preds_rev) phi' stmt)
   in
   if Ctl.is_unop phi then
-    let env, preds_rev = hes_of_c_rep_stmt prev_env (env, preds_rev) phi stmt in
+    let env, preds_rev =
+      hes_of_c_rep_stmt ~semantics prev_env (env, preds_rev) phi stmt
+    in
     dispose_next_phis (Ctl.let_unop phi) (env, preds_rev)
   else (
     assert (Ctl.is_binop phi);
@@ -212,43 +235,94 @@ let rec hes_of_c_rep_phi prev_env (env, preds_rev) phi stmt =
    a path from a state, never the state.  Binding them existentially when
    [phi] began with [EF]/[EG] answered "some initial state", and with the
    guard written as an implication [exists x. x > 0 => P x] held by picking
-   an [x] the assumption excludes, so any such property was valid. *)
-let query_of_c prev_env env (phi, _, inits, stmt) =
+   an [x] the assumption excludes, so any such property was valid.  With
+   [initial_quantifier = Some_initial_state] the binding is existential and
+   the guard a conjunction: some initial state the assumptions allow
+   satisfies [phi]. *)
+let query_of_c ~semantics prev_env env (phi, _, inits, stmt) =
   let env, pvar, state = get_funinfo prev_env env phi stmt in
   let state = List.fold_left ~f:Init.update_state ~init:state inits in
   let fml = State.appformula_of pvar state in
-  let fml = List.fold_left ~f:Init.update_formula_A ~init:fml inits in
+  let some =
+    match semantics.LTS.TemporalSemantics.initial_quantifier with
+    | LTS.TemporalSemantics.Initial_quantifier.Every_initial_state -> false
+    | LTS.TemporalSemantics.Initial_quantifier.Some_initial_state -> true
+  in
+  let fml =
+    List.fold_left
+      ~f:(if some then Init.update_formula_E else Init.update_formula_A)
+      ~init:fml inits
+  in
   let bounds =
     Formula.tvs_of fml |> Set.to_list
     |> List.map ~f:(fun tvar -> (tvar, T_int.SInt))
   in
-  (env, Formula.mk_bind_if_bounded Formula.Forall bounds fml)
+  ( env,
+    Formula.mk_bind_if_bounded
+      (if some then Formula.Exists else Formula.Forall)
+      bounds fml )
 
-let hes_of_cctl ~print (phi, decls, inits, stmt) =
+(* whether the optimizer may replace a suffix that changes no observed
+   variable by [exit]: only when [exit] stutters, which is what makes the
+   replacement preserve the property *)
+let trailing_ok semantics =
+  LTS.TemporalSemantics.(
+    Terminating.equal semantics.terminating Terminating.Stutter)
+
+let hes_of_cctl ?(semantics = LTS.TemporalSemantics.default) ~print
+    (phi, decls, inits, stmt) =
   let stmt = LinkedStatement.of_statement stmt in
   print @@ lazy "vvvvvvvvvvvvv Linked C vvvvvvvvvvvvv";
   print @@ lazy (LinkedStatement.string_of stmt);
   print @@ lazy "";
   let _, decls, inits, stmt =
-    Optimizer.optimize ~print (Ctl.get_fv phi) decls inits stmt
+    (* a CTL property may quantify paths existentially, so an initial value
+       read once stays a parameter of the initial state; and a draw in the body
+       read once may become a choice at the read only when the property cannot
+       tell where along a path the branching happens *)
+    Optimizer.optimize ~print ~trailing:(trailing_ok semantics)
+      ~initial_reads_fresh:false ~body_reads_fresh:(Ctl.is_path_linear phi)
+      (Ctl.get_fv phi) decls inits stmt
   in
   print @@ lazy "vvvvvvvvvvvvv Optimized Linked C vvvvvvvvvvvvv";
   print @@ lazy (LinkedStatement.string_of stmt);
   print @@ lazy "";
   let prev_env = StmtGraph.get_prev_env stmt in
-  let env, preds = hes_of_c_rep_phi prev_env ([], []) phi stmt in
-  let _, query = query_of_c prev_env env (phi, decls, inits, stmt) in
+  let env, preds = hes_of_c_rep_phi ~semantics prev_env ([], []) phi stmt in
+  let _, query = query_of_c ~semantics prev_env env (phi, decls, inits, stmt) in
   let preds = List.rev preds in
   MuCLP.Problem.make preds query
 
-let hes_of_chmes ~print (hmes, decls, inits, query_stmt) =
+let hes_of_chmes ?(semantics = LTS.TemporalSemantics.default) ~print
+    (hmes, decls, inits, query_stmt) =
   let query_stmt = LinkedStatement.of_statement query_stmt in
   print @@ lazy "vvvvvvvvvvvvv Linked C vvvvvvvvvvvvv";
   print @@ lazy (LinkedStatement.string_of query_stmt);
   print @@ lazy "";
-  let hmes_fv = HMES.get_ftv hmes in
+  (* [__terminated] (CSyntax.terminated_var) is not a variable: each atom
+     over it is decided by the statement it is read at, so it is kept out of
+     the variables the optimizer and the states see, and the optimizer may not
+     replace a suffix by [exit], which would make a loop that never ends
+     terminate *)
+  let hmes_fv, uses_terminated =
+    let all = HMES.get_ftv hmes in
+    let rest =
+      Set.filter all ~f:(fun (x, _) ->
+          not (String.equal x CSyntax.terminated_var))
+    in
+    (rest, Set.length rest < Set.length all)
+  in
   let _, _, inits, query_stmt =
-    Optimizer.optimize ~print hmes_fv decls inits query_stmt
+    Optimizer.optimize ~print
+      ~trailing:(trailing_ok semantics && not uses_terminated)
+      ~initial_reads_fresh:
+        LTS.TemporalSemantics.(
+          Initial_quantifier.equal semantics.initial_quantifier
+            Initial_quantifier.Every_initial_state)
+        (* an LTL property is decided by the words of the runs from each
+           initial state, which moving a draw in the body to its single read
+           keeps up to stuttering, under either initial quantifier *)
+      ~body_reads_fresh:true hmes_fv decls inits query_stmt
   in
   print @@ lazy "vvvvvvvvvvvvv Optimized Linked C vvvvvvvvvvvvv";
   print @@ lazy (LinkedStatement.string_of query_stmt);
@@ -319,17 +393,35 @@ let hes_of_chmes ~print (hmes, decls, inits, query_stmt) =
       let state = state_of !nxt_stmt |> State.update var_name term in
       let pvar = pvar_of !nxt_stmt hmes_pvar in
       State.appformula_of pvar state
-    else if LinkedStatement.is_assume stmt then
+    else if LinkedStatement.is_assume stmt then (
       let fml, nxt_stmt = LinkedStatement.let_assume stmt in
       let pvar = pvar_of !nxt_stmt hmes_pvar in
       let state = state_of !nxt_stmt in
-      Formula.mk_and fml (State.appformula_of pvar state) ~info:Dummy
-    else if LinkedStatement.is_exit stmt then
-      (* todo? *)
-      let pvar = pvar_of stmt hmes_pvar in
-      let state = state_of stmt in
-      (* empty state *)
-      State.appformula_of pvar state
+      let moves = Formula.mk_and fml (State.appformula_of pvar state) ~info:Dummy in
+      match LTS.TemporalSemantics.blocked_for ~mode:"cltl" semantics with
+      | LTS.TemporalSemantics.Blocked.No_run -> moves
+      | LTS.TemporalSemantics.Blocked.Stutter ->
+          (* a failing assumption repeats the state, so the automaton reads
+             it again: a self-loop at this statement *)
+          Formula.mk_or moves
+            (Formula.mk_and
+               (Formula.mk_neg fml ~info:Dummy)
+               (State.appformula_of (pvar_of stmt hmes_pvar) (state_of stmt))
+               ~info:Dummy)
+            ~info:Dummy)
+    else if LinkedStatement.is_exit stmt then (
+      (* the end of the run: with a stutter its final state repeats for ever
+         (a self-loop that keeps the state, which the automaton reads again);
+         with no run, no successor *)
+      match semantics.LTS.TemporalSemantics.terminating with
+      | LTS.TemporalSemantics.Terminating.Stutter ->
+          let pvar = pvar_of stmt hmes_pvar in
+          let state = state_of stmt in
+          State.appformula_of pvar state
+      | LTS.TemporalSemantics.Terminating.No_run -> Formula.mk_false ()
+      | LTS.TemporalSemantics.Terminating.Final_state_false ->
+          (* refused for an LTL property before translation *)
+          assert false)
     else if LinkedStatement.is_if stmt then
       let cond_fml, t_stmt, f_stmt = LinkedStatement.let_if stmt in
       let t_fml =
@@ -380,7 +472,6 @@ let hes_of_chmes ~print (hmes, decls, inits, query_stmt) =
     if
       HMESAtom.(is_true hmes_atom || is_false hmes_atom || is_predapp hmes_atom)
     then HMESAtom.atom_of hmes_atom
-    else if HMESAtom.is_pvar hmes_atom then failwith "not implemented"
     else failwith "not implemented"
   in
   let rec formula_of stmt hmes_pvar hmes_fml =
@@ -405,7 +496,16 @@ let hes_of_chmes ~print (hmes, decls, inits, query_stmt) =
       formula_of_dia stmt pvar
     else if HMESFormula.is_atom hmes_fml then
       let atom = HMESFormula.let_atom hmes_fml in
-      Formula.mk_atom (atom_of atom) ~info:Dummy
+      let fml = Formula.mk_atom (atom_of atom) ~info:Dummy in
+      if uses_terminated then
+        Formula.subst
+          (Map.Poly.singleton
+             (Ident.Tvar CSyntax.terminated_var)
+             (T_int.mk_int
+                (if LinkedStatement.is_exit stmt then Z.one else Z.zero)
+                ~info:Dummy))
+          fml
+      else fml
     else failwith "not implemented"
   in
   let hes_preds =
@@ -424,13 +524,28 @@ let hes_of_chmes ~print (hmes, decls, inits, query_stmt) =
     let state = state_of query_stmt in
     let state = List.fold_left ~f:Init.update_state ~init:state inits in
     let fml = State.appformula_of pvar state in
-    let fml = List.fold_left ~f:Init.update_formula_E ~init:fml inits in
+    (* the negated problem: some run violates the property from some initial
+       state (its dual: from every initial state every run satisfies it), or,
+       with [Some_initial_state], from every initial state some run violates
+       it (its dual: some initial state all of whose runs satisfy it) *)
+    let some =
+      match semantics.LTS.TemporalSemantics.initial_quantifier with
+      | LTS.TemporalSemantics.Initial_quantifier.Every_initial_state -> false
+      | LTS.TemporalSemantics.Initial_quantifier.Some_initial_state -> true
+    in
+    let fml =
+      List.fold_left
+        ~f:(if some then Init.update_formula_A else Init.update_formula_E)
+        ~init:fml inits
+    in
     let bounds =
       Set.to_list
       @@ Set.filter (Formula.sort_env_of fml)
            ~f:(fst >> Ident.tvar_to_pvar >> Stdlib.( <> ) pvar)
     in
-    Formula.mk_bind_if_bounded Formula.Exists bounds fml ~info:Dummy
+    Formula.mk_bind_if_bounded
+      (if some then Formula.Forall else Formula.Exists)
+      bounds fml ~info:Dummy
   in
   let hes_neg =
     MuCLP.Util.typeinf ~print:(fun _ -> ())

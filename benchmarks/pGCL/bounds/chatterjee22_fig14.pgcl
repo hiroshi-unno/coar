@@ -1,0 +1,20 @@
+# Source: Chatterjee, Goharshady, Meggendorfer and Žikelić, CAV 2022, https://doi.org/10.1007/978-3-031-13185-1_4 (the
+# figures are in its full version, HAL hal-03675086, Appendix J), Fig. 14 (a three-dimensional random walk). Written
+# from the paper: its variables, loop and branches, probabilities and start. Renders
+# QFL/bounds/pldi2026/chatterjee22_fig14_lb.qhes; the bound 0.001 is the paper's certified lower bound (its Table 2, p
+# = 0.999), not the exact value (about 0.0022).
+real x;
+real y;
+real z;
+
+x := 1.0;
+y := 1.0;
+z := 1.0;
+
+while (x + y + z >= 0.0){
+	{ x := x + 1.0; }[0.8]{ x := x - 1.0; }
+	{ y := y + 1.0; }[0.8]{ y := y - 1.0; }
+	{ z := z + 1.0; }[0.8]{ z := z - 1.0; }
+}
+
+?Ex [1] >= 0.001

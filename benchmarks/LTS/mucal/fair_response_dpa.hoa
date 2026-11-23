@@ -1,0 +1,23 @@
+HOA: v1
+name: "F(GF\"y > 0\" | G!\"x > 0\")"
+States: 3
+Start: 0
+AP: 2 "y > 0" "x > 0"
+acc-name: parity min even 3
+Acceptance: 3 Inf(0) | (Fin(1) & Inf(2))
+properties: trans-labels explicit-labels state-acc colored complete
+properties: deterministic stutter-invariant
+--BODY--
+State: 0 {0}
+[0] 0
+[!0&1] 1
+[!0&!1] 2
+State: 1 {1}
+[0] 0
+[!0&1] 1
+[!0&!1] 2
+State: 2 {2}
+[0] 0
+[!0&1] 1
+[!0&!1] 2
+--END--

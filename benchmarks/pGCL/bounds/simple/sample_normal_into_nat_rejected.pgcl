@@ -1,0 +1,5 @@
+# A normal sample is a real, so it cannot be assigned to a nat variable.
+# Expected: a refusal naming the variable.
+nat x;
+x := normal(0, 1);
+?Ex [x] >= 0

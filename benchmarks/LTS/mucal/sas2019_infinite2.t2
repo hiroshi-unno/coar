@@ -1,0 +1,7 @@
+// SAS 2019 problem infinite2 (sas2019_infinite2.hes): F x =nu G x;
+// G y =mu y < 0 /\ (forall x. F x) \/ y >= 0 /\ G (y - 1).  Location A is F (the
+// accepting one), G is G.
+START: A;
+FROM: A; TO: G;
+FROM: G; assume(x < 0); x := nondet(); TO: A;
+FROM: G; assume(x >= 0); x := x - 1; TO: G;

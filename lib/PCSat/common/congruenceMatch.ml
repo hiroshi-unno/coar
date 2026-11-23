@@ -304,3 +304,117 @@ let valid phi =
           List.iter (List.rev !misses) ~f:(fun (i, sz, leaf) ->
               fprintf oc "M %d %d %s\n" i sz (Formula.str_of leaf))));
   proved
+
+(* [witness_instances ?max phi]: [(instances, disjuncts)], each instance of
+   [phi]'s premises at free variables of its existential conclusions paired
+   with the variables it was taken at, and [phi]'s disjuncts as read below,
+   for a solver to be asked [and_of instances => phi] in place of [phi].
+
+   [phi] (its free variables universal, a leading [forall] prefix dropped) is
+   read, as in [valid], as the disjunction of the top-level disjuncts of its
+   negation normal form, and each disjunct's complement, split into its
+   conjuncts, as a premise.  A premise whose positive universals, lifted to
+   the front ([lift]), are one or two variables and whose body has an
+   existential is instantiated with each assignment of those variables to
+   free variables of [phi] of the same sort that occur in a disjunct holding
+   an existential; at most [max] instances (default 32) are returned, in the
+   order the premises and candidates are met, none twice.
+   Contract: every instance holds under every assignment that falsifies every
+   disjunct of [phi] (each premise then holds, its lifted universals are
+   lifted soundly, and an instance of a universal holds where the universal
+   does), so [(and_of instances) => phi] is valid exactly when [phi] is, in
+   every model of every theory, and a countermodel of the one is a
+   countermodel of the other.  No symbol is interpreted.  The instances' free
+   variables are [phi]'s.
+   Why: a conclusion [forall y. 0 <= y < n => exists t. 0 <= t < n /\
+   f(s[t]) = y] made a clause has [y] as a clause variable, and the premise
+   it restates, [forall v. 0 <= v < n => exists t. ...], is the same formula
+   over [v]; the conclusion's range test then sits in other disjuncts, so
+   [valid] does not see the match, and the solver needs the instance [v :=
+   y], which no trigger gives since [v] occurs only under arithmetic: Z3
+   5.1.0 and cvc5 1.4.2 left such a piece undecided at 60 s. *)
+let witness_instances ?(max = 32) phi :
+    (Formula.t * Ast.Ident.tvar list) list * Formula.t list =
+  let ds = Formula.disjuncts_list_of @@ Formula.nnf_of @@ strip_forall phi in
+  let rec has_exists = function
+    | Formula.Bind (Formula.Exists, _, _, _) -> true
+    | Formula.Bind (_, _, body, _) -> has_exists body
+    | Formula.BinaryOp (_, phi1, phi2, _) -> has_exists phi1 || has_exists phi2
+    | Formula.UnaryOp (_, phi', _) -> has_exists phi'
+    | _ -> false
+  in
+  let candidates =
+    List.filter ds ~f:has_exists
+    |> List.map ~f:(fun d -> Formula.term_sort_env_of d)
+    |> Set.Poly.union_list |> Set.to_list
+  in
+  let same_sort s1 s2 =
+    try Stdlib.( = ) s1 s2
+    with exn_ when not (Common.Timer.is_async exn_) -> false
+  in
+  let of_sort sort =
+    List.filter_map candidates ~f:(fun (x, s) ->
+        if same_sort s sort then Some (x, Term.mk_var x s) else None)
+  in
+  let out = ref [] and n = ref 0 in
+  let add (inst, xs) =
+    if !n < max && not (List.exists !out ~f:(fun (i, _) -> same i inst)) then (
+      out := (inst, xs) :: !out;
+      incr n)
+  in
+  (if not (List.is_empty candidates) then
+     List.iter ds ~f:(fun d ->
+         List.iter
+           (Formula.conjuncts_list_of (deep_norm (complement d)))
+           ~f:(fun p ->
+             let vars, body = lift p in
+             if
+               (not (List.is_empty vars))
+               && List.length vars <= 2 && has_exists body
+             then
+               let rec assign acc = function
+                 | [] ->
+                     add
+                       ( Formula.subst
+                           (Map.Poly.of_alist_exn
+                              (List.map acc ~f:(fun (v, (_, t)) -> (v, t))))
+                           body,
+                         List.map acc ~f:(fun (_, (x, _)) -> x) )
+                 | (v, sort) :: rest ->
+                     List.iter (of_sort sort) ~f:(fun (x, t) ->
+                         assign ((v, (x, t)) :: acc) rest)
+               in
+               assign [] vars)));
+  (List.rev !out, ds)
+
+(* [witness_questions ?max ?near_max phi]: the validity questions that settle
+   [phi] through [witness_instances]: first, for each of the first [near_max]
+   instances (default 8) taken at variables [xs], [inst => D] for [D] the
+   disjunction of [phi]'s disjuncts that mention a variable of [xs] (the
+   conclusion and its range tests, without the other premises), then [I =>
+   phi] for [I] the conjunction of every instance; [[]] when there is no
+   instance.  Contract: each question's validity implies [phi]'s (a near
+   question implies [I => phi], since [inst] is a conjunct of [I] and [D] a
+   sub-disjunction of [phi], and [I => phi] is valid exactly when [phi] is, by
+   [witness_instances]'s contract), so a caller reads only a proof of any.
+   Why the near questions: with the 50-odd other quantified premises in
+   context, Z3 5.1.0 proved [I => phi] in 4.5 s under seed 0 and not within
+   60 s under seeds 1 and 2, while the instance and the conclusion alone are
+   the same formula up to the names of variables; and one instance per
+   question, because an instance taken at a variable that many premises
+   mention would bring those premises back. *)
+let witness_questions ?max ?(near_max = 8) phi =
+  let insts, ds = witness_instances ?max phi in
+  if List.is_empty insts then []
+  else
+    let near =
+      List.filter_map (List.take insts near_max) ~f:(fun (inst, xs) ->
+          match
+            List.filter ds ~f:(fun d ->
+                Set.exists (Formula.tvs_of d) ~f:(fun x ->
+                    List.mem xs x ~equal:Ast.Ident.tvar_equal))
+          with
+          | [] -> None
+          | near -> Some (Formula.mk_imply inst (Formula.or_of near)))
+    in
+    near @ [ Formula.mk_imply (Formula.and_of (List.map insts ~f:fst)) phi ]

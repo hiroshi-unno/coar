@@ -820,7 +820,20 @@ let rebase_placeholder v ~f =
 (* Keyed by [Z.t]: a witness is a model integer and may exceed a native int.
    Zarith keeps an integer that fits unboxed and a larger one in one canonical
    block, so equal values hash and compare equal in a polymorphic table. *)
-let witness_indices : (Z.t, unit) Hashtbl.Poly.t = Hashtbl.Poly.create ()
+module WitnessState = struct
+  type t = {
+    witness_indices : (Z.t, unit) Hashtbl.Poly.t;
+    unoffered_witnesses : (Z.t, unit) Hashtbl.Poly.t;
+    mutex : Stdlib.Mutex.t;
+  }
+
+  let create () =
+    {
+      witness_indices = Hashtbl.Poly.create ();
+      unoffered_witnesses = Hashtbl.Poly.create ();
+      mutex = Stdlib.Mutex.create ();
+    }
+end
 
 (* Whether the index a refutation named was among the cells the next round
    offered -- the live route's completeness condition, and the one thing the
@@ -839,27 +852,36 @@ let witness_indices : (Z.t, unit) Hashtbl.Poly.t = Hashtbl.Poly.create ()
    Kept here rather than on the offer because a witness outlives the round that
    produced it, exactly as the table above does, and for the same reason: this is
    a channel between two phases and the value belongs on the example. *)
-let unoffered_witnesses : (Z.t, unit) Hashtbl.Poly.t = Hashtbl.Poly.create ()
-
 (* Record that [offered] were the candidate indices available, and return the
    witnesses that were not among them and had not already been reported. *)
-let note_offer (offered : Z.t list) =
-  List.filter (Hashtbl.Poly.keys witness_indices) ~f:(fun w ->
-      (not (List.mem offered w ~equal:Z.equal))
-      && not (Hashtbl.Poly.mem unoffered_witnesses w))
-  |> List.sort ~compare:Z.compare
-  |> List.map ~f:(fun w ->
-         Hashtbl.Poly.set unoffered_witnesses ~key:w ~data:();
-         w)
+let note_offer state (offered : Z.t list) =
+  Stdlib.Mutex.protect state.WitnessState.mutex (fun () ->
+      List.filter
+        (Hashtbl.Poly.keys state.witness_indices)
+        ~f:(fun w ->
+          (not (List.mem offered w ~equal:Z.equal))
+          && not (Hashtbl.Poly.mem state.unoffered_witnesses w))
+      |> List.sort ~compare:Z.compare
+      |> List.map ~f:(fun w ->
+             Hashtbl.Poly.set state.unoffered_witnesses ~key:w ~data:();
+             w))
 
-let unoffered () =
-  List.sort ~compare:Z.compare (Hashtbl.Poly.keys unoffered_witnesses)
+let unoffered state =
+  Stdlib.Mutex.protect state.WitnessState.mutex (fun () ->
+      List.sort ~compare:Z.compare (Hashtbl.Poly.keys state.unoffered_witnesses))
 
-let record_witness (i : Z.t) = Hashtbl.Poly.set witness_indices ~key:i ~data:()
-let witnesses () = List.sort ~compare:Z.compare (Hashtbl.Poly.keys witness_indices)
-let clear_witnesses () =
-  Hashtbl.Poly.clear witness_indices;
-  Hashtbl.Poly.clear unoffered_witnesses
+let record_witness state (i : Z.t) =
+  Stdlib.Mutex.protect state.WitnessState.mutex (fun () ->
+      Hashtbl.Poly.set state.witness_indices ~key:i ~data:())
+
+let witnesses state =
+  Stdlib.Mutex.protect state.WitnessState.mutex (fun () ->
+      List.sort ~compare:Z.compare (Hashtbl.Poly.keys state.witness_indices))
+
+let clear_witnesses state =
+  Stdlib.Mutex.protect state.WitnessState.mutex (fun () ->
+      Hashtbl.Poly.clear state.witness_indices;
+      Hashtbl.Poly.clear state.unoffered_witnesses)
 
 (* The integer index terms [phi] reads the array variable [x] at, keeping
    only those whose variables are all free in [phi]: an index under a binder

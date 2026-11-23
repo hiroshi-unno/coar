@@ -1,0 +1,4 @@
+# x is drawn from beta(2, 3): E[x] = 2/5.  Expected: valid (the exact value).
+real x;
+x := beta(2, 3);
+?Ex [x] >= 0.4

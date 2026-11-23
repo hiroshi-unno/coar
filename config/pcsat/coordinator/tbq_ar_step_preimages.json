@@ -47,14 +47,17 @@
                             "read_maps": true,
                             "map_lengths": true,
                             "law_retry": true,
-                            "keep_hypotheses": true
+                            "keep_hypotheses": true,
+                            "index_universals": true,
+                            "fork_unreturning": true,
+                            "route": ["Extended_route", {"goal_first_probe": 8}],
+                            "instanced_clauses": true,
+                            "instanced_clauses_ms": 1000,
+                            "instanced_clauses_once": true,
+                            "instanced_clauses_rlimit": 4000000,
+                            "instanced_clauses_total_ms": 6000
                      }
               ],
-              "budgets": {
-                     "quick_sweep": {
-                            "plain_retry": true
-                     }
-              },
               "external": {
                      "fork_seqinst": [
                             "Killed_after_budget",
@@ -66,7 +69,15 @@
                      ]
               },
               "pins": {
-                     "relation_attempts_per_piece": true
+                     "law_relations": true,
+                     "relation_attempts_per_piece": true,
+                     "scalars": [
+                            "Point_pin",
+                            {
+                                   "fork_unreturning": true
+                            }
+                     ],
+                     "relation_functional_witnesses": true
               },
               "early_stage": {
                      "pins": [
@@ -77,6 +88,9 @@
                                    }
                             }
                      ]
+              },
+              "candidates": {
+                     "relational_pointwise": true
               }
        }
 }

@@ -87,6 +87,130 @@ let with_valid_budget ms f =
       Domain.DLS.set valid_budget_key ms;
       Exn.protect ~f ~finally:(fun () -> Domain.DLS.set valid_budget_key saved)
 
+(* A resource limit (Z3's [rlimit], a count of its own steps) for each
+   validity question the truth tables ask while it is set: the same contract
+   as [with_valid_budget] -- a question not decided within it leaves its cell
+   undecided and is not recorded -- but a bound that does not depend on the
+   machine's load or speed.  With both set, both apply.  [None], the default,
+   adds none.  Per domain. *)
+let valid_rlimit_key : int option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
+
+let valid_rlimit () = Domain.DLS.get valid_rlimit_key
+
+(* Contract: runs [f] with the resource limit set to [r], restored on every
+   exit; [None] leaves it as it is. *)
+let with_valid_rlimit r f =
+  match r with
+  | None -> f ()
+  | Some _ ->
+      let saved = Domain.DLS.get valid_rlimit_key in
+      Domain.DLS.set valid_rlimit_key r;
+      Exn.protect ~f ~finally:(fun () -> Domain.DLS.set valid_rlimit_key saved)
+
+(* A budget, in milliseconds, for a refutation of a cell that Z3 left
+   undecided within [with_valid_budget]'s budget: cvc5 with model-based
+   instantiation looks for a model of the cell's negation, and Z3 confirms it
+   with the model pinned ([Cvc5.Cvc5Validity.refute_by_checked_model]); only a
+   confirmed model decides the cell "not valid".  [None], the default, asks
+   nothing.  Per domain, as the budget is.  Why: on Thrust inputs whose
+   universal functions are store chains over a constant array indexed by an
+   uninterpreted sort, Z3 answered such cells "unknown" after 18-46 s or not
+   at all, and cvc5 found a model of each negation in under 0.3 s. *)
+let refuter_ms_key : int option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
+
+let refuter_ms () = Domain.DLS.get refuter_ms_key
+
+(* Contract: runs [f] with the refuter budget set to [ms], restored on every
+   exit; [None] leaves it as it is. *)
+let with_refuter ms f =
+  match ms with
+  | None -> f ()
+  | Some _ ->
+      let saved = Domain.DLS.get refuter_ms_key in
+      Domain.DLS.set refuter_ms_key ms;
+      Exn.protect ~f ~finally:(fun () -> Domain.DLS.set refuter_ms_key saved)
+
+(* The largest number of instances of one quantified body
+   [Ast.FiniteSortExpansion.expand] may build for a cell's validity question
+   while it is set ([with_finite_sorts]); [None], the default, asks every
+   question as it is.  Per domain.  The rewrite is an equivalence for validity
+   on its shape and returns the question unchanged off it, so a cell can be
+   decided where it was not and is never decided otherwise than the question
+   as given would be if the solver decided it. *)
+let finite_sorts_key : int option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
+
+let finite_sorts () = Domain.DLS.get finite_sorts_key
+
+(* Contract: runs [f] with the instance cap set to [n], restored on every
+   exit; [None] leaves it as it is. *)
+let with_finite_sorts n f =
+  match n with
+  | None -> f ()
+  | Some _ ->
+      let saved = Domain.DLS.get finite_sorts_key in
+      Domain.DLS.set finite_sorts_key n;
+      Exn.protect ~f ~finally:(fun () -> Domain.DLS.set finite_sorts_key saved)
+
+(* Whether [shaped] passes [~svar_free_definitions:true] to
+   [Ast.FiniteSortExpansion.expand_why]: a question whose defining context
+   holds only definitions whose sorts reach no sort variable, or
+   non-recursive definitions the question does not reach
+   ([Ast.FiniteSortExpansion.admissible_context]), is expanded instead of
+   declined.
+   Per domain, [false] by default; set with [with_finite_sorts_svar_free_definitions]. *)
+let finite_sorts_svar_free_definitions_key : bool Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> false)
+
+(* Contract: runs [f] with the switch set to [b], restored on every exit;
+   [false] leaves it as it is. *)
+let with_finite_sorts_svar_free_definitions b f =
+  if not b then f ()
+  else
+    let saved = Domain.DLS.get finite_sorts_svar_free_definitions_key in
+    Domain.DLS.set finite_sorts_svar_free_definitions_key true;
+    Exn.protect ~f ~finally:(fun () ->
+        Domain.DLS.set finite_sorts_svar_free_definitions_key saved)
+
+(* the question [is_valid] is asked: [phi] expanded by
+   [Ast.FiniteSortExpansion.expand] when [with_finite_sorts] is set and [phi]
+   has its shape, [phi] itself otherwise.  The events count both outcomes of
+   a question that binds a sort variable, for the phase report. *)
+let shaped ~fenv phi =
+  match finite_sorts () with
+  | None -> phi
+  | Some max_instances -> (
+      match
+        Ast.FiniteSortExpansion.expand_why
+          ~svar_free_definitions:
+            (Domain.DLS.get finite_sorts_svar_free_definitions_key)
+          ~fenv ~max_instances phi
+      with
+      | `Expanded phi' ->
+          Common.PhaseTime.event "tt-finite-sorts-expanded";
+          (* the expansions only [svar_free_definitions] admits: a nonempty
+             defining context, declined without the switch *)
+          if not (Map.Poly.is_empty fenv) then
+            Common.PhaseTime.event "tt-finite-sorts-expanded/defining-context";
+          phi'
+      | `Inapplicable -> phi
+      | `Declined why ->
+          Common.PhaseTime.event "tt-finite-sorts-declined";
+          Common.PhaseTime.event
+            ("tt-finite-sorts-declined/"
+            ^ List.hd_exn (String.split why ~on:':'));
+          (* [COAR_TT_FINITE_DECLINE_LOG=path] (a diagnostic, inert without
+             it): each declined question appended to [path] with its reason *)
+          (match Sys.getenv "COAR_TT_FINITE_DECLINE_LOG" with
+          | Some path when not (String.is_empty path) ->
+              Out_channel.with_file path ~append:true ~f:(fun oc ->
+                  Out_channel.output_string oc
+                    (sprintf ";; declined %s\n%s\n" why (Formula.str_of phi)))
+          | _ -> ());
+          phi)
+
 (* Whether a cell whose validity question [Z3interface.may_not_return] refuses
    is left undecided instead of asked.  Such a question binds a sequence under
    a quantifier, and Z3's own budget does not hold on it: a labeling phase was
@@ -95,7 +219,25 @@ let with_valid_budget ms f =
    undecided is what an unanswered question does, and the question is not
    recorded, as under a strict deadline.  Process-wide, set from the
    validator's configuration; off, nothing changes. *)
-let leave_unreturnable_cells_undecided = ref false
+let leave_unreturnable_cells_undecided =
+  (* global-ok: fallback for direct truth-table callers outside a validator *)
+  ref false
+
+let leave_unreturnable_cells_key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let configured_leave_unreturnable_cells () =
+  Domain.DLS.get leave_unreturnable_cells_key
+
+let with_leave_unreturnable_cells enabled f =
+  let previous = Domain.DLS.get leave_unreturnable_cells_key in
+  Domain.DLS.set leave_unreturnable_cells_key (Some enabled);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set leave_unreturnable_cells_key previous)
+
+let leave_unreturnable_cells () =
+  Option.value (configured_leave_unreturnable_cells ())
+    ~default:!leave_unreturnable_cells_undecided
 
 (* Whether a cell whose qualifier applies a defined function (a
    [define-fun-rec], a datatype's size function) is first rewritten by
@@ -292,8 +434,7 @@ let long_sequence_bound = Atomic.make 0
    counterexample models, so a cell's question meets them whenever an example
    carries one beside a sequence parameter.  The test reads only the shape:
    it neither asks the solver nor depends on time or load. *)
-let asks_for_a_long_sequence phi =
-  let k = Atomic.get long_sequence_bound in
+let asks_for_a_long_sequence ~bound:k phi =
   k > 0
   && SeqLengthForm.has_free_seq_var phi
   &&
@@ -309,12 +450,65 @@ let asks_for_a_long_sequence phi =
     Common.PhaseTime.event_here ~in_copy:true "tt-long-sequence-refused";
   !found
 
+(* The bound of [asks_for_a_deep_unfolding], [0] meaning off.  Process-wide,
+   set from PCSat's [simplifier.truth_table_deep_unfolding_bound]. *)
+let deep_unfolding_bound = Atomic.make 0 (* global-ok: a process-wide config switch, set once at solver start-up from the configuration, as [long_sequence_bound] *)
+
+(* [asks_for_a_deep_unfolding fenv phi]: the bound [k] of
+   [deep_unfolding_bound] is positive and [phi] applies a function of [fenv]
+   (a [define-fun-rec]) to ground arguments, no variable in them, among which
+   an integer literal of absolute value at least [k] occurs.
+
+   Why: Z3 (5.1.0) rewrites an application of a recursive definition whose
+   arguments are values when the formula is ASSERTED, unfolding the
+   definition along its guards before any check starts, so neither the
+   check's timeout nor a resource limit applies: with [:timeout 2000],
+   [pow2 100000] for [pow2 n = ite (n <= 0) 1 (2 * pow2 (n - 1))] took 8 s
+   and 480 MB, and [pow2 10000000] passed 3 GB in 10 s.  A counterexample
+   model puts such literals in an example ([4611686018427387905], that is
+   2^62 + 1, was seen), and a cell's question substitutes the example's
+   arguments into a qualifier applying the definition, so the question is a
+   ground application of depth 2^62: three copies of one Thrust run each grew
+   past 2 GB inside [Z3_solver_assert] until the run was killed at 8 GB.  The
+   test reads only the shape: it neither asks the solver nor depends on time
+   or load; it may select an application whose recursion does not descend on
+   the large argument, and then costs a cell Z3 would have decided.  An
+   application whose argument still has a variable is not selected: Z3
+   unfolds it during the search, step by step, under the check's budget. *)
+let asks_for_a_deep_unfolding ~bound:k fenv phi =
+  k > 0
+  &&
+  let bound = Z.of_int k in
+  let large_literal t =
+    let found = ref false in
+    Term.iter_term t ~f:(function
+      | Term.FunApp (T_int.Int n, [], _) when Z.geq (Z.abs n) bound ->
+          found := true
+      | _ -> ());
+    !found
+  in
+  let found =
+    Set.exists (Formula.fvar_apps_of phi) ~f:(function
+      | Term.FunApp (FVar (f, _, _), ts, _) ->
+          Map.Poly.mem fenv f
+          && List.for_all ts ~f:(fun t -> Set.is_empty (Term.tvs_of t))
+          && List.exists ts ~f:large_literal
+      | _ -> false)
+  in
+  (* counted as the phase event [<phase>/tt-deep-unfolding-refused], so that
+     a phase report says where and how often the refusal acted *)
+  if found then
+    Common.PhaseTime.event_here ~in_copy:true "tt-deep-unfolding-refused";
+  found
+
 (* A cell's validity question.  With [SeqLengthForm.enabled] a question over
    free sequence variables is first asked over their lengths and arrays
    ([SeqLengthForm.decide_z3]), whose answer, when it gives one, is the
    answer to the same question; otherwise, and with the switch off, it is
    asked of Z3 as it always was -- except that a question
-   [asks_for_a_long_sequence] selects is not asked at all and raises
+   [asks_for_a_long_sequence] or [asks_for_a_deep_unfolding] selects (the
+   latter before the length form, which may ask Z3 too) is not asked at all
+   and raises
    [Undecided_in_time], which [eval_pred_aux] reads as an undecided cell
    without recording any answer for the question.
    CONTRACT of that refusal: the cell becomes [None] ([res_unknown]), exactly
@@ -322,33 +516,180 @@ let asks_for_a_long_sequence phi =
    would not have been, and no verdict can change; what it costs is
    completeness, a refused question Z3 would have decided (some are, at
    once, in a fresh context) leaving its cell undecided. *)
-let z3_is_valid ~id fenv phi =
+(* Whether a cell's validity question that binds an integer existentially
+   and reads a sequence by [seq.nth] is asked with that existential's
+   instances beside it ([with_int_instances]).  Process-wide, set from PCSat's
+   [simplifier.truth_table_int_instances]; off, every question is asked as
+   it was. *)
+let int_instances = Atomic.make false (* global-ok: a process-wide configuration switch, set once from the configuration before any solve *)
+
+type policy = {
+  eval_ground_qualifiers : bool;
+  skip_induction : bool;
+  seq_length_form : bool;
+  instantiate_ints : bool;
+  long_sequence : int;
+  deep_unfolding : int;
+  row_shared_simplify : bool;
+      (* [update_with_atom] evaluates a row inside one scope of
+         [Evaluator.with_shared_simplify_scope] *)
+}
+
+(* A solver owns this immutable policy.  The atomics remain only as the
+   defaults of direct truth-table callers; production labelers pass their
+   solver's policy explicitly, so concurrent solvers cannot overwrite one
+   another's choices. *)
+let make_policy ?(row_shared_simplify = true) ~eval_ground_qualifiers
+    ~skip_induction ~seq_length_form ~instantiate_ints ~long_sequence
+    ~deep_unfolding () =
+  let positive = function Some k when k > 0 -> k | _ -> 0 in
+  {
+    eval_ground_qualifiers;
+    skip_induction;
+    seq_length_form;
+    instantiate_ints;
+    long_sequence = positive long_sequence;
+    deep_unfolding = positive deep_unfolding;
+    row_shared_simplify;
+  }
+
+let policy_key : policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_policy policy f =
+  let saved = Domain.DLS.get policy_key in
+  Domain.DLS.set policy_key (Some policy);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set policy_key saved)
+
+let default_policy () =
+  match Domain.DLS.get policy_key with
+  | Some policy -> policy
+  | None ->
+      {
+        eval_ground_qualifiers = Atomic.get eval_recursive_qualifiers_ground;
+        skip_induction = Atomic.get skip_induction_cells;
+        seq_length_form = Atomic.get SeqLengthForm.enabled;
+        instantiate_ints = Atomic.get int_instances;
+        long_sequence = Atomic.get long_sequence_bound;
+        deep_unfolding = Atomic.get deep_unfolding_bound;
+        row_shared_simplify = true;
+      }
+
+(* Whether [phi] (in negation normal form) has an existential binding an
+   integer that is reached from the root through conjunctions, disjunctions
+   and universals alone, and reads a sequence by [seq.nth] anywhere: the
+   questions [with_int_instances] rewrites.  Cheap, and it selects every
+   question the instantiation can add an instance to. *)
+let has_int_existential_over_seq phi =
+  let rec reached = function
+    | Formula.BinaryOp ((Formula.And | Formula.Or), p, q, _) ->
+        reached p || reached q
+    | Formula.Bind (Formula.Forall, _, body, _) -> reached body
+    | Formula.Bind (Formula.Exists, senv, body, _) ->
+        List.exists senv ~f:(fun (_, s) ->
+            match s with T_int.SInt -> true | _ -> false)
+        || reached body
+    | _ -> false
+  in
+  reached phi
+  && not
+     @@ Set.is_empty
+          (Formula.filtered_terms_of phi ~f:(function
+            | Term.FunApp (T_seq.SqNth _, _, _) -> true
+            | _ -> false))
+
+(* The node budget of one [with_int_instances] rewrite; a quantifier met
+   after it is spent is left without instances, which keeps the rewrite
+   exact (the quantifiers stay) and only offers fewer instances. *)
+let int_instances_max_nodes = 5000
+
+(* [with_int_instances phi]: with [int_instances] on and [phi] selected by
+   [has_int_existential_over_seq], [phi] in negation normal form with its
+   positive universals made fresh free variables and every integer
+   existential kept beside instances at the positions the body reads
+   ([PCSatCommon.SeqInstantiation.instantiate_int ~keep_all]: the units of a
+   concatenation read by [seq.nth] at the bound variable, among others);
+   otherwise [phi] unchanged.
+
+   CONTRACT, for VALIDITY only: the result is valid exactly when [phi] is.
+   Making a positive universal a fresh free variable keeps validity, and each
+   instance [body[k := t]] of [exists k. body] implies it, so
+   [exists k. body] and [(exists k. body) \/ body[k := t]] are equivalent.
+   So a cell is decided by it exactly as by [phi]; what changes is only
+   whether the solver finds the answer.  No model of the result's negation is
+   a countermodel of [phi] in [phi]'s own variables, and none is read: the
+   callers read validity alone.  Any failure of the rewrite asks [phi].
+
+   Why: a parametric example puts a free sequence [d] at the head of a
+   concatenation with units ([d ++ [0] ++ [100]]), and a qualifier
+   [forall k. 0 < k < len s -> s[k] = k] at it asks whether some [k] breaks
+   it.  The answer needs the two positions [len d] and [len d + 1]; Z3 5.1.0
+   left the question without them undecided at 60 s on three random seeds and
+   answered it in process after 48 and 101 s (one labeling phase spent 150 s
+   of its 163 s on two such cells), and decides it with the two instances
+   added in 0.02 s. *)
+let with_int_instances ~enabled phi =
+  if not enabled then phi
+  else
+    let nnf = Formula.nnf_of phi in
+    if not (has_int_existential_over_seq nnf) then phi
+    else
+      match
+        SeqInstantiation.instantiate_int ~keep_all:true
+          ~max_nodes:int_instances_max_nodes
+          (SeqInstantiation.skolemize_positive_universals nnf)
+      with
+      | phi' ->
+          Common.PhaseTime.event "tt-int-instances";
+          phi'
+      | exception exn_ when not (Common.Timer.is_async exn_) ->
+          Common.PhaseTime.event "tt-int-instances-failed";
+          phi
+
+let z3_is_valid ~policy ~id fenv phi =
+  if asks_for_a_deep_unfolding ~bound:policy.deep_unfolding fenv phi then
+    raise Undecided_in_time;
   match
-    if Atomic.get SeqLengthForm.enabled then
+    if policy.seq_length_form then
       SeqLengthForm.decide_z3 ~id fenv phi
     else None
   with
   | Some b -> b
   | None ->
-      if asks_for_a_long_sequence phi then raise Undecided_in_time
-      else Z3Smt.Z3interface.is_valid ~id fenv phi
+      if asks_for_a_long_sequence ~bound:policy.long_sequence phi then
+        raise Undecided_in_time
+      else
+        Z3Smt.Z3interface.is_valid ~id fenv
+          (with_int_instances ~enabled:policy.instantiate_ints phi)
 
-let z3_check_valid ~timeout ~id fenv phi =
+let z3_check_valid ~policy ~timeout ~id fenv phi =
+  if asks_for_a_deep_unfolding ~bound:policy.deep_unfolding fenv phi then
+    raise Undecided_in_time;
   match
-    if Atomic.get SeqLengthForm.enabled then
+    if policy.seq_length_form then
       SeqLengthForm.decide_z3 ~timeout ~id fenv phi
     else None
   with
   | Some true -> `Valid
   | Some false -> `Invalid []
   | None ->
-      if asks_for_a_long_sequence phi then raise Undecided_in_time
-      else Z3Smt.Z3interface.check_valid ~timeout ~id fenv phi
+      if asks_for_a_long_sequence ~bound:policy.long_sequence phi then
+        raise Undecided_in_time
+      else
+        match
+          Z3Smt.Z3interface.check_valid ~timeout ~id fenv
+            (with_int_instances ~enabled:policy.instantiate_ints phi)
+        with
+        (* a countermodel of the rewritten question names its fresh
+           variables, not [phi]'s; only the verdict is passed on *)
+        | `Invalid _ when policy.instantiate_ints -> `Invalid []
+        | r -> r
 
 (* [cond_of_qual], when given, must be [qdep_cond ~print qdeps qual]
    ([column_cond] supplies it), and is then used instead of recomputing it. *)
-let eval_pred_aux ?cond_of_qual ~print ~id fenv qdeps (params, qual)
+let eval_pred_aux ?cond_of_qual ?policy ~print ~id fenv qdeps (params, qual)
     (param_senv, cond, _sorts, args) =
+  let policy = Option.value policy ~default:(default_policy ()) in
   print
   @@ lazy
        (sprintf "[eval_pred_aux] evaluating %s with (%s => %s)"
@@ -372,8 +713,13 @@ let eval_pred_aux ?cond_of_qual ~print ~id fenv qdeps (params, qual)
   let sub =
     Map.Poly.of_alist_exn @@ List.zip_exn (List.map ~f:fst params) args
   in
-  let phi = Formula.subst sub qual in
-  let cond = Formula.mk_and cond @@ Formula.subst sub cond' in
+  (* the phase report splits a cell's cost into substitution, range
+     expansion and evaluation ([cell-subst], [cell-expand], [cell-eval]) *)
+  let phi, cond =
+    Common.PhaseTime.with_phase "cell-subst" (fun () ->
+        ( Formula.subst sub qual,
+          Formula.mk_and cond @@ Formula.subst sub cond' ))
+  in
   print @@ lazy (sprintf "[eval_pred_aux] cond: %s" (Formula.str_of cond));
   print @@ lazy (sprintf "[eval_pred_aux] phi: %s" (Formula.str_of phi));
   let census_class =
@@ -388,8 +734,8 @@ let eval_pred_aux ?cond_of_qual ~print ~id fenv qdeps (params, qual)
          else 1))
     else None
   in
-  let ground_on = Atomic.get eval_recursive_qualifiers_ground in
-  let skip_on = Atomic.get skip_induction_cells in
+  let ground_on = policy.eval_ground_qualifiers in
+  let skip_on = policy.skip_induction in
   (* [`Skip]: the cell needs induction (see [skip_induction_cells]) *)
   let unfolded =
     if (ground_on || skip_on) && not (Set.is_empty (Formula.fvar_apps_of phi))
@@ -424,8 +770,11 @@ let eval_pred_aux ?cond_of_qual ~print ~id fenv qdeps (params, qual)
   in
   (* integer quantifiers over a ground range expanded into their instances
      when configured ([Ast.RangePin.expand_ground], an equivalence) *)
-  let phi = Ast.RangePin.expand_ground_configured phi in
-  let cond = Ast.RangePin.expand_ground_configured cond in
+  let phi, cond =
+    Common.PhaseTime.with_phase "cell-expand" (fun () ->
+        ( Ast.RangePin.expand_ground_configured phi,
+          Ast.RangePin.expand_ground_configured cond ))
+  in
   let asked = ref false in
   (* With [COAR_TT_ASK_LOG=path] in the environment, each question a cell
      sends to the solver is written to [path] before it is asked (so a run
@@ -503,41 +852,88 @@ let eval_pred_aux ?cond_of_qual ~print ~id fenv qdeps (params, qual)
      [with_valid_budget] is applied the same way, capped by the time left
      before a strict deadline when there is one; with neither, a question is
      asked as it always was. *)
+  (* the phase report counts the cells that reach a solver and their time,
+     beside the cells of [update_with_atom] and [update_with_qualifier] *)
+  (* Under [COAR_Z3_RLIMIT_LOG] each solver check a cell question makes is
+     logged with the label [truth-table@<phase path>] (the phase that asked:
+     a labeling, a synthesis row or a rebuilt hypothesis space), with or
+     without a resource limit set, so the work of every cell question can be
+     read in Z3's own deterministic units; a diagnostic, inert without the
+     variable (no label is installed then) *)
+  let ask f phi =
+    Common.PhaseTime.with_phase "cell-ask" (fun () ->
+        if Option.is_some (Lazy.force Z3Smt.Z3interface.rlimit_log_file) then
+          Z3Smt.Z3interface.with_rlimit
+            ~label:("truth-table@" ^ Common.PhaseTime.current_path ())
+            None
+            (fun () -> ask f phi)
+        else ask f phi)
+  in
   let res =
-    match SolveDeadline.cap_ms_strict (valid_budget_ms ()) with
+    Common.PhaseTime.with_phase "cell-eval" @@ fun () ->
+    (* a resource limit alone ([with_valid_rlimit]) also takes the budgeted
+       branch, whose undecided answer leaves the cell undecided; the plain
+       branch would read Z3's "unknown" through [z3_is_valid] *)
+    match
+      match SolveDeadline.cap_ms_strict (valid_budget_ms ()) with
+      | None when Option.is_some (valid_rlimit ()) -> Some 0
+      | b -> b
+    with
     | _ when (match unfolded with `Skip -> true | _ -> false) ->
         Option.iter census_class ~f:(fun c -> RecQualCensus.add ((8 * c) + 7) 1);
         None
-    | None when !leave_unreturnable_cells_undecided -> (
+    | None when leave_unreturnable_cells () -> (
         let is_valid phi =
+          let phi = shaped ~fenv phi in
           if Z3Smt.Z3interface.may_not_return phi then raise Undecided_in_time
-          else ask (z3_is_valid ~id fenv) phi
+          else ask (z3_is_valid ~policy ~id fenv) phi
         in
         try Evaluator.check ~cond is_valid phi with Undecided_in_time -> None)
     | None -> (
         (* [z3_is_valid] raises [Undecided_in_time] on a question it refuses
            ([asks_for_a_long_sequence]); with the bound off it never does, and
            this is the call it always was *)
-        try Evaluator.check ~cond (ask (z3_is_valid ~id fenv)) phi
+        try
+          Evaluator.check ~cond
+            (fun phi -> ask (z3_is_valid ~policy ~id fenv) (shaped ~fenv phi))
+            phi
         with Undecided_in_time -> None)
     | Some _ -> (
         let is_valid phi =
+          let phi = shaped ~fenv phi in
           if
             SolveDeadline.expired_strict ()
-            || !leave_unreturnable_cells_undecided
+            || leave_unreturnable_cells ()
                && Z3Smt.Z3interface.may_not_return phi
           then raise Undecided_in_time
           else
             match
-              ask
-                (z3_check_valid
-                   ~timeout:(SolveDeadline.cap_ms_strict (valid_budget_ms ()))
-                   ~id fenv)
-                phi
+              (* only a set limit is installed: [with_rlimit None] would
+                 clear a limit an enclosing caller set *)
+              let asked () =
+                ask
+                  (z3_check_valid
+                     ~policy
+                     ~timeout:(SolveDeadline.cap_ms_strict (valid_budget_ms ()))
+                     ~id fenv)
+                  phi
+              in
+              (match valid_rlimit () with
+              | None -> asked ()
+              | Some _ as r ->
+                  Z3Smt.Z3interface.with_rlimit ~label:"truth-table" r asked)
             with
             | `Valid -> true
             | `Invalid _ -> false
-            | _ -> raise Undecided_in_time
+            | _ -> (
+                (* [with_refuter]: Z3 left the cell undecided within the
+                   budget; a refutation by a checked cvc5 model decides it
+                   not valid, anything else leaves it undecided *)
+                match refuter_ms () with
+                | Some ms when Cvc5.Cvc5Validity.refute_by_checked_model ~ms ~id fenv phi
+                  ->
+                    false
+                | _ -> raise Undecided_in_time)
         in
         try Evaluator.check ~cond is_valid phi with Undecided_in_time -> None)
   in
@@ -557,14 +953,99 @@ let eval_pred_aux ?cond_of_qual ~print ~id fenv qdeps (params, qual)
   res
 
 (* assume the ExAtom argument is papp or ppapp*)
-let eval_pred ?cond_of_qual ~id fenv qdeps (params, qual) = function
+let eval_pred ?cond_of_qual ?policy ~id fenv qdeps (params, qual) = function
   | ExAtom.PApp ((_pvar, sorts), args) ->
-      eval_pred_aux ?cond_of_qual ~id fenv qdeps (params, qual)
+      eval_pred_aux ?cond_of_qual ?policy ~id fenv qdeps (params, qual)
         (Map.Poly.empty, Formula.mk_true (), sorts, args)
   | ExAtom.PPApp ((param_senv, cond), ((_pvar, sorts), args)) ->
-      eval_pred_aux ?cond_of_qual ~id fenv qdeps (params, qual)
+      eval_pred_aux ?cond_of_qual ?policy ~id fenv qdeps (params, qual)
         (param_senv, cond, sorts, args)
   | _ -> assert false
+
+(* A CHECK, NOT A PASS: with [COAR_TT_ROW_PAIR=1], each row
+   [update_with_atom] adds under [row_shared_simplify] is evaluated twice,
+   inside a scope of [Evaluator.with_shared_simplify_scope] and without one,
+   in an order alternating with the row's index, each with a [check] memo of
+   its own (renewed whenever the enclosing memo scope changes, as the real
+   memo is per constraint generation), so that neither pass answers from the
+   other's simplifications and each keeps the reuse across rows the real memo
+   gives; the scoped pass's cells are kept.  Printed to stderr at exit and at the
+   phase-time report: rows, cells, cells whose verdicts differ (a nonzero
+   count would mean the scope changed a verdict), and the seconds of each
+   pass: the scope's saving on the same rows.  Each row is evaluated twice
+   and draws its fresh names twice, so the run is not the run without the
+   variable. *)
+module RowPair = struct
+  let on =
+    Lazy.from_val
+      (match Sys.getenv "COAR_TT_ROW_PAIR" with
+      | Some ("1" | "true" | "yes") -> true
+      | _ -> false)
+
+  let rows = ref 0 (* global-ok: a diagnostic of COAR_TT_ROW_PAIR only, process-wide by design *)
+  let cells = ref 0 (* global-ok: a diagnostic of COAR_TT_ROW_PAIR only, process-wide by design *)
+  let diff = ref 0 (* global-ok: a diagnostic of COAR_TT_ROW_PAIR only, process-wide by design *)
+  let scoped_s = ref 0. (* global-ok: a diagnostic of COAR_TT_ROW_PAIR only, process-wide by design *)
+  let plain_s = ref 0. (* global-ok: a diagnostic of COAR_TT_ROW_PAIR only, process-wide by design *)
+  let registered = ref false (* global-ok: a diagnostic of COAR_TT_ROW_PAIR only, process-wide by design *)
+
+  let report () =
+    Stdlib.Printf.eprintf
+      "[tt-row-pair] rows=%d cells=%d DIFFERENT=%d scoped_s=%.3f plain_s=%.3f\n%!"
+      !rows !cells !diff !scoped_s !plain_s
+
+  let last_outer = ref None (* global-ok: a diagnostic of COAR_TT_ROW_PAIR only, process-wide by design *)
+  let memos = ref None (* global-ok: a diagnostic of COAR_TT_ROW_PAIR only, process-wide by design *)
+
+  let run ~parity row =
+    if not !registered then (
+      registered := true;
+      Stdlib.at_exit report;
+      Common.PhaseTime.at_report report);
+    let outer = Evaluator.current_check_simplify_memo () in
+    let same =
+      match outer, !last_outer with
+      | Some a, Some b -> phys_equal a b
+      | None, None -> Option.is_some !memos
+      | _ -> false
+    in
+    if not same then (
+      last_outer := outer;
+      memos :=
+        Some (Evaluator.new_check_simplify_memo (), Evaluator.new_check_simplify_memo ()));
+    let ma, mb = Option.value_exn !memos in
+    let timed acc f =
+      let t0 = Common.Clock.now_float () in
+      let r = f () in
+      acc :=
+        !acc
+        +. Time_float.Span.to_sec
+             (Time_float.diff (Common.Clock.now_float ()) t0);
+      r
+    in
+    let scoped () =
+      timed scoped_s (fun () ->
+          Evaluator.with_check_simplify_memo_as ma (fun () ->
+              Evaluator.with_shared_simplify_scope row))
+    in
+    let plain () =
+      timed plain_s (fun () ->
+          Evaluator.with_check_simplify_memo_as mb (fun () ->
+              Evaluator.without_shared_simplify row))
+    in
+    let a, b =
+      if parity % 2 = 0 then
+        let a = scoped () in
+        (a, plain ())
+      else
+        let b = plain () in
+        (scoped (), b)
+    in
+    incr rows;
+    cells := !cells + Array.length a;
+    Array.iter2_exn a b ~f:(fun x y -> if not (Stdlib.( = ) x y) then incr diff);
+    a
+end
 
 let update_with_atom ~print ~id (table : table) fenv qdeps atom =
   (* two examples differing only by a bijection on their parameters are the same
@@ -590,16 +1071,34 @@ let update_with_atom ~print ~id (table : table) fenv qdeps atom =
     let ai = length_of_atoms table in
     table.aarr <- IncrArray.auto_set table.aarr ai atom;
     Hashtbl.Poly.add_exn table.aenv ~key:atom ~data:ai;
-    for qi = 0 to length_of_quals table - 1 do
-      table.cells <-
-        IncrBigArray2.auto_set table.cells qi ai
-          (res_encode
-          @@ eval_pred
-               ~cond_of_qual:(column_cond ~print table qdeps qi)
-               ~print ~id fenv qdeps
-               (table.params, table.qarr.(qi))
-               atom)
-    done)
+    let nq = length_of_quals table in
+    let row () =
+      Array.init nq ~f:(fun qi ->
+          res_encode
+          @@ Common.PhaseTime.with_phase "cell" (fun () ->
+                 eval_pred
+                   ~cond_of_qual:(column_cond ~print table qdeps qi)
+                   ~print ~id fenv qdeps
+                   (table.params, table.qarr.(qi))
+                   atom))
+    in
+    (* Every cell of the row asks [Evaluator.check] about [guard => q] and
+       [guard => not q], where [guard] is the atom's own guard, physically the
+       same value in every cell (conjoined with the column's condition), so
+       inside one scope of the simplifier's physical-identity memo each
+       conjunct of the guard is simplified once for the row instead of twice
+       per cell.  Exact: the scope returns the values and draws the fresh names
+       the simplifier gives without it, so every cell gets the verdict it gets
+       without the scope.  The scope is closed with the row, so the memo keeps
+       nothing alive past it. *)
+    let cells =
+      if not (default_policy ()).row_shared_simplify then row ()
+      else if not (Lazy.force RowPair.on) then
+        Evaluator.with_shared_simplify_scope row
+      else RowPair.run ~parity:ai row
+    in
+    Array.iteri cells ~f:(fun qi r ->
+        table.cells <- IncrBigArray2.auto_set table.cells qi ai r))
 
 let update_with_qualifier ~print ~id (table : table) fenv qdeps qual =
   if Hashtbl.Poly.mem table.qenv qual then ()
@@ -611,10 +1110,11 @@ let update_with_qualifier ~print ~id (table : table) fenv qdeps qual =
       table.cells <-
         IncrBigArray2.auto_set table.cells qi ai
           (res_encode
-          @@ eval_pred
-               ~cond_of_qual:(column_cond ~print table qdeps qi)
-               ~print ~id fenv qdeps (table.params, qual)
-          @@ table.aarr.(ai))
+          @@ Common.PhaseTime.with_phase "cell" (fun () ->
+                 eval_pred
+                   ~cond_of_qual:(column_cond ~print table qdeps qi)
+                   ~print ~id fenv qdeps (table.params, qual)
+                   table.aarr.(ai)))
     done
 
 type t = (Ident.pvar, table) Hashtbl.Poly.t

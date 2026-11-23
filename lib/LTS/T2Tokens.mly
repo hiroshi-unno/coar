@@ -1,0 +1,24 @@
+(* The tokens of T2's input format, one type shared by the lexer and by both
+   instances of the grammar ([T2Parser.Make], one per integer reading). *)
+
+%token START TYPE ERROR CUTPOINT FROM TO AT SHADOW BUCHI PRE LBRACE RBRACE
+%token COLON SEMICOLON COMMA
+%token SKIP ASSUME SUBST
+%token SBV_TO_REAL UBV_TO_REAL INT_TO_REAL REAL_TO_INT
+%token NONDET NONDET_CHAR NONDET_SHORT NONDET_INT NONDET_LONG NONDET_UCHAR NONDET_USHORT NONDET_UINT NONDET_ULONG
+%token CONST_ARRAY SELECT_ARRAY STORE_ARRAY SELECT_TUPLE CONSTR_TUPLE
+%token LPAREN RPAREN
+%token <string> VAR
+%token <string> INT
+%token <char> CHAR
+%token <Q.t> FLOAT
+%token STRING
+%token PLUS MINUS
+%token TIMES DIV REM SDIV UDIV SREM UREM
+%token EQ NEQ GEQ GT LEQ LT SGT UGT SLT ULT SGE UGE SLE ULE
+%token AND OR NOT
+%token BV
+%token EXTRACT SEXT ZEXT SHL LSHR ASHR BITOR BITAND
+%token EOF
+
+%%

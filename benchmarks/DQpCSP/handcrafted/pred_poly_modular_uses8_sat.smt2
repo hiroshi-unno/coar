@@ -1,4 +1,4 @@
-; The modular counterpart of benchmarks/OCaml/safety/simple/pred_poly_uses8_sat.ml
+; The modular counterpart of benchmarks/OCaml/safety/simple/pred_poly_uses8_valid.ml
 ; the *same* situation -- one predicate-polymorphic definition used
 ; eight times -- with the definition verified once instead of copied per use.
 ;

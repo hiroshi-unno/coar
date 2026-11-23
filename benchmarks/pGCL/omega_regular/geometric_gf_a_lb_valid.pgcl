@@ -1,0 +1,9 @@
+# Each round draws g from geometric(1/2) (P(g = k) = (1/2)^(k+1)) and emits a when g >= 1, which has
+# probability 1/2, and b otherwise: a recurs with probability 1.
+nat g
+g := 0
+while (true) {
+  g := geometric(0.5)
+  if (g >= 1) { event(a) } else { event(b) }
+}
+?Omega["G F a"] >= 0.9

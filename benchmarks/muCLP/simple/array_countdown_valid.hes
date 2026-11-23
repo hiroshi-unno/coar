@@ -1,0 +1,6 @@
+/* a counter kept in a[0] counts down with k; the least fixpoint holds since a[0] = k throughout
+   and k reaches 0: valid */
+forall (a: int ->> int) (n: int). a[0] = n /\ n >= 0 => Down a n
+s.t.
+Down (a: int ->> int) (k: int): bool =mu
+  k <= 0 \/ (a[0] >= k /\ Down (store a 0 (a[0] - 1)) (k - 1));

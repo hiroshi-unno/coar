@@ -1,0 +1,5 @@
+; whenever f terminates, some run of g does: the reference is
+; benchmarks/pfwnCSP/cav2021rel/coterm/CotermAngelicNondet_DA_sat.clp
+(property tsgni)
+(copies (f "CotermMax_f.t2") (g "CotermDec_g.t2"))
+(pre (= x_1 x_2))

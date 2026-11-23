@@ -1,0 +1,7 @@
+# benchmarks/QHFL/astnar-src: the example terms of ASTNAR and LowerBound (Beutner, Ong, PLDI 2021, doi:10.1145/3453483.3454111),
+# github.com/ravenbeutner/astnar at 85855636e14f701dfc78b1a7aa6ba91d1c18bc99 (GPL-3.0): the README, the licence and the two examples.md files that list the
+# evaluation's terms with the tools' expected output, upstream's bytes.  None translated.  source <TAB> destination <TAB> sha256
+85855636e14f701dfc78b1a7aa6ba91d1c18bc99:README.md	benchmarks/QHFL/astnar-src/README.md	c2d32f320c1035896a2ce0964c22a04a6ed86824c4bc6aa4e6422dc1b8a06715
+85855636e14f701dfc78b1a7aa6ba91d1c18bc99:LICENSE.txt	benchmarks/QHFL/astnar-src/LICENSE.txt	3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986
+85855636e14f701dfc78b1a7aa6ba91d1c18bc99:astnar/examples.md	benchmarks/QHFL/astnar-src/astnar/examples.md	c39c6924c8490b4ec3ca1a876a22014df7740b7425f87915e3ede15f59d63205
+85855636e14f701dfc78b1a7aa6ba91d1c18bc99:lowerbound/examples.md	benchmarks/QHFL/astnar-src/lowerbound/examples.md	eb5b46e91e8df9515e2be7060b9dedeef48d40efe23279e63616d8df2ce4dd20

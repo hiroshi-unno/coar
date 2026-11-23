@@ -1,0 +1,30 @@
+/* After Wang, Sun, Fu, Chatterjee and Goharshady, Quantitative Analysis of Assertion Violations in Probabilistic
+   Programs, PLDI 2021, https://doi.org/10.1145/3453483.3454102.
+   Ref: 20 x 16 x 16 inner steps of three checks each, and one check per round, on unreliable hardware, p = 1e-5.
+   Translated by script/gen_wang21_qhes.py from PLDI21/Benchmarks/ref_3.txt of the paper's replication package
+   (https://doi.org/10.1145/3410310; MIT licence, Copyright (c) 2021 Jinyi Wang).
+   Asked: an upper bound on the probability of a hardware failure (reaching t).
+   The paper's figure: Table 3, Ref, p = 1e-5, lower bound 0.857443 on success, read as an upper bound 1 - L on failure.
+   Exact value at the start: 1.42557e-1, by forward propagation of the exact distribution over the transition system.
+   This file asks the paper's bound, c = 1.42557e-1, below the exact value: invalid
+   (decided by the exact value, not by the paper). */
+L_init 0.0 0.0 0.0 <= 142557.0 / 1000000.0
+s.t.
+L_init (i : real) (j : real) (k : real) : real =mu
+    if i <= 19.0 then L_one i (0.0) k
+    else if i >= 20.0 then 0.0
+    else 0.0;
+L_five (i : real) (j : real) (k : real) : real =mu
+    L_two i j (k + 1.0);
+L_four (i : real) (j : real) (k : real) : real =mu
+    (1.0 / 100000.0) * 1.0 + (99999.0 / 100000.0) * L_five i j k;
+L_one (i : real) (j : real) (k : real) : real =mu
+    if j >= 16.0 then (99999.0 / 100000.0) * L_init (i + 1.0) j k + (1.0 / 100000.0) * 1.0
+    else if j <= 15.0 then L_two i j (0.0)
+    else 0.0;
+L_three (i : real) (j : real) (k : real) : real =mu
+    (99999.0 / 100000.0) * L_four i j k + (1.0 / 100000.0) * 1.0;
+L_two (i : real) (j : real) (k : real) : real =mu
+    if k >= 16.0 then L_one i (j + 1.0) k
+    else if k <= 15.0 then (1.0 / 100000.0) * 1.0 + (99999.0 / 100000.0) * L_three i j k
+    else 0.0;

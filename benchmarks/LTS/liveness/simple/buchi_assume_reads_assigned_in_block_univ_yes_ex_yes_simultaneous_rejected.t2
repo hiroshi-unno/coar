@@ -1,0 +1,14 @@
+// The block from 0 to 1 assigns x and then assumes a condition on x.  Read in sequence (the default) the assume
+// reads the new value, holds, and the run stays at the BUCHI location 1: YES (-p ltsbuchi), YES (-p ltsexbuchi).
+// Read simultaneously (frontend.t2_block_reading = Simultaneous) it is undefined whether the assume constrains the entry value or
+// the new one, so the file is refused.
+START: 0;
+BUCHI: {1};
+
+FROM: 0;
+x := 1;
+assume(x>=1);
+TO: 1;
+
+FROM: 1;
+TO: 1;

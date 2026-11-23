@@ -1,0 +1,5 @@
+// A false strict upper bound at the exact value: X has value 1/2, so X < 0.5 is invalid.  Its negation
+// X >= 0.5 is a non-strict lower bound, certified by the post-fixed point 1/2 with the ranking 2.
+X < 0.5
+s.t.
+X : real =mu 0.5 * X + 0.25;

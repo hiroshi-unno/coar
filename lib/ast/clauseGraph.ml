@@ -712,6 +712,212 @@ let different_pred_heads exi_senv papp papp' =
 let resolve_skip_other_heads =
   Stdlib.Atomic.make (Option.is_none (Sys.getenv "COAR_RESOLVE_ALL_HEADS"))
 
+(* [COAR_RESOLVENT_CENSUS] set (a diagnostic, inert without it; with the
+   phase account on): every resolvent built is counted under
+   [resolvent-census/*] -- all, distinct by printed form ([distinct-raw]),
+   distinct up to a renaming of its universals ([distinct-alpha], the names
+   replaced in order of first occurrence), the sums of its negative literals,
+   of its witness-predicate ([FN_]) atoms and of its printed length, and a
+   bucket of its negative literal count.  Only digests of the forms are kept.
+   Printing each resolvent costs time, so a run with it set is slower than
+   the run it describes. *)
+let resolvent_census =
+  Option.is_some (Sys.getenv "COAR_RESOLVENT_CENSUS") (* global-ok: read once per process *)
+
+let census_raw = Stdlib.Hashtbl.create 4096 (* global-ok: diagnostic only, under COAR_RESOLVENT_CENSUS *)
+let census_alpha = Stdlib.Hashtbl.create 4096 (* global-ok: diagnostic only, under COAR_RESOLVENT_CENSUS *)
+
+(* resolvents built so far in this process, every path (read by the refute
+   trace below the resolver; a counter, nothing decides on it) *)
+let resolvents_built = Stdlib.Atomic.make 0 (* global-ok: a diagnostic counter *)
+
+let census_note ?(source = 0) exi_senv (((uni_senv, _, c_neg, _) as cl) : Clause.t) =
+  let ev = Common.PhaseTime.event in
+  let s = Clause.str_of exi_senv cl in
+  (* one line per resolvent: the resolved clause by hash, the resolvent's
+     digest and its negative literal count *)
+  eprintf "[resolvent] src=%x res=%s neg=%d\n" source
+    (String.prefix (Stdlib.Digest.to_hex (Stdlib.Digest.string s)) 10)
+    (Set.length c_neg);
+  ev "resolvent-census/all";
+  let d = Stdlib.Digest.string s in
+  if not (Stdlib.Hashtbl.mem census_raw d) then (
+    Stdlib.Hashtbl.replace census_raw d ();
+    ev "resolvent-census/distinct-raw");
+  let ordered =
+    List.filter_map (Map.Poly.keys uni_senv) ~f:(fun x ->
+        let n = Ident.name_of_tvar x in
+        Option.map (String.substr_index s ~pattern:n) ~f:(fun i -> (i, n)))
+    |> List.sort ~compare:(fun (i, _) (j, _) -> Int.compare i j)
+    |> List.mapi ~f:(fun k (_, n) -> (n, k))
+    |> List.sort ~compare:(fun (a, _) (b, _) ->
+           Int.compare (String.length b) (String.length a))
+  in
+  let key =
+    List.fold ordered ~init:s ~f:(fun s (n, k) ->
+        String.substr_replace_all s ~pattern:n ~with_:(sprintf "\001%d\001" k))
+  in
+  let da = Stdlib.Digest.string key in
+  if not (Stdlib.Hashtbl.mem census_alpha da) then (
+    Stdlib.Hashtbl.replace census_alpha da ();
+    ev "resolvent-census/distinct-alpha");
+  let neg = Set.length c_neg in
+  Common.PhaseTime.add "resolvent-census/neg-lits-sum" (Float.of_int neg);
+  ev
+    (sprintf "resolvent-census/neg-%s"
+       (if neg < 5 then "00-04"
+        else if neg < 10 then "05-09"
+        else if neg < 20 then "10-19"
+        else if neg < 40 then "20-39"
+        else "40+"));
+  let fn =
+    List.length (String.substr_index_all s ~may_overlap:false ~pattern:"FN_")
+  in
+  if fn > 0 then (
+    ev "resolvent-census/with-fn";
+    Common.PhaseTime.add "resolvent-census/fn-atoms-sum" (Float.of_int fn));
+  Common.PhaseTime.add "resolvent-census/chars-sum"
+    (Float.of_int (String.length s))
+
+(* [COAR_RESOLVENT_MEMO] set: the literals and pure part of a resolvent
+   ([resolve_one_step_staged]) are remembered per (direction, clause,
+   resolved literal, [pure_first], the unifier restricted to the variables of
+   the clause's other literals and pure part -- the only ones the substitution
+   reads -- and the sorts of the variables that restriction mentions), and a
+   later step with the same key takes them from the memo instead of
+   substituting, converting and normalising the clause again.  The
+   resolvent's sort environment, the full unifier and the sources are those
+   of the step at hand, as without the memo.  Equal to building it: the
+   literals and the pure part are a function of the clause, the literal, the
+   unifier on the clause's variables (the substitution reads nothing else),
+   the sorts the conversion reads, [exi_senv], and the defining function
+   and datatype environments read by simplification (no fresh names enter
+   it). The memo is emptied whenever any of these environments changes.
+   Why: on an iterator client whose clauses carry twenty witness
+   atoms, 72 % of the resolvents a refutation built were built before
+   (2,216 distinct of 7,776, one run), each about 2.5 ms, and they came from
+   different unit atoms with the same unifier on the clause, which a key on
+   the unit misses (455 hits of 13,405).  One memo per domain; bounded,
+   emptied when it grows past [memo_limit] entries. *)
+let resolvent_memo_on =
+  Option.is_some (Sys.getenv "COAR_RESOLVENT_MEMO") (* global-ok: read once per process *)
+
+let memo_limit = 200_000
+
+type memo_key = {
+  mk_backward : bool;
+  mk_clause : Clause.t;
+  mk_lit : term;
+  mk_theta : (Ident.tvar * LogicOld.Term.t) list;
+  mk_sorts : (Ident.tvar * Sort.t) list;
+  mk_pure_first : bool;
+  mk_hash : int;
+}
+
+module MemoKey = struct
+  type t = memo_key
+
+  (* a term whose symbol embeds a value structural equality cannot compare
+     (a closure) raises; such a pair is told apart, which only costs a
+     rebuild *)
+  let equal a b =
+    a.mk_hash = b.mk_hash
+    && Bool.equal a.mk_backward b.mk_backward
+    && Bool.equal a.mk_pure_first b.mk_pure_first
+    &&
+    try
+      Stdlib.( = ) a.mk_lit b.mk_lit
+      && Stdlib.( = ) a.mk_theta b.mk_theta
+      && Stdlib.( = ) a.mk_sorts b.mk_sorts
+      && Clause.equal a.mk_clause b.mk_clause
+    with e when not (Common.Timer.is_async e) -> false
+
+  let hash k = k.mk_hash
+end
+
+module MemoTbl = Stdlib.Hashtbl.Make (MemoKey)
+
+let memo_dls :
+    ((sort_env_map * LogicOld.FunEnv.t * LogicOld.DTEnv.t) option ref
+    * (term Set.Poly.t * term Set.Poly.t * term) option MemoTbl.t)
+    Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> (ref None, MemoTbl.create 4096))
+
+(* Definitions read by a resolution step must remain consistent while it
+   runs. Across steps, an environment change invalidates earlier results. *)
+let memo_for exi_senv =
+  let last, tbl = Stdlib.Domain.DLS.get memo_dls in
+  let fenv = LogicOld.get_fenv () and dtenv = LogicOld.get_dtenv () in
+  (match !last with
+  | Some (e, f, d)
+    when phys_equal e exi_senv && phys_equal f fenv && phys_equal d dtenv -> ()
+  | _ ->
+      MemoTbl.reset tbl;
+      last := Some (exi_senv, fenv, dtenv));
+  if MemoTbl.length tbl > memo_limit then MemoTbl.reset tbl;
+  tbl
+
+(* A memo of the unit's side of a resolution step, opened by a caller that
+   resolves one set of units against many clauses ([resolve_one_step_all],
+   [resolve_find_map]) and dropped when that call returns.  The unit's atom
+   converted to [LogicOld] and let-renamed is a function of the unit's term,
+   its parameter sort environment, [exi_senv], and the global function,
+   datatype and dummy-term environments the conversion reads; it does not
+   depend on the clause.  Keyed by the unit's term node and the two sort
+   environments (all three by physical identity, [PhysMemo]), and emptied
+   whenever one of the global environments has been replaced or extended
+   since the last lookup.  [PhysMemo.memo] keeps a result only when computing
+   it drew no fresh name, so a hit returns the value the conversion would
+   return again and leaves every later fresh name as it would be: the step
+   asks the same questions with the same names, with or without the memo.
+   Why: a refutation resolves one unit against every clause of the problem,
+   and the unit was converted once per clause, before any literal of the
+   clause was looked at; on a muCLP input with about 220 clauses that was
+   about 220 conversions of one atom per refutation, 1.46 million in one
+   run, while only 5-10 % of the literals looked at had the unit's
+   predicate. *)
+type unit_memo = {
+  um_tbl : PhysMemo.t;
+  mutable um_env : (Stdlib.Obj.t * Stdlib.Obj.t * Stdlib.Obj.t) option;
+      (* the function, datatype and dummy-term environments the table's
+         entries were computed under, compared by physical identity only *)
+}
+
+let unit_memo () = { um_tbl = PhysMemo.create_small (); um_env = None }
+
+let unit_memo_table m =
+  let fenv = Stdlib.Obj.repr (LogicOld.get_fenv ())
+  and dtenv = Stdlib.Obj.repr (LogicOld.get_dtenv ())
+  and dums = Stdlib.Obj.repr (Stdlib.Atomic.get LogicOld.dummy_term_senv) in
+  (match m.um_env with
+  | Some (f, d, u)
+    when phys_equal f fenv && phys_equal d dtenv && phys_equal u dums ->
+      ()
+  | _ ->
+      PhysMemo.clear m.um_tbl;
+      m.um_env <- Some (fenv, dtenv, dums));
+  m.um_tbl
+
+let same_old_atom a b =
+  try Stdlib.( = ) a b
+  with e when not (Common.Timer.is_async e) ->
+    String.equal (LogicOld.Atom.str_of a) (LogicOld.Atom.str_of b)
+
+(* the unit's converted atom through the memo [m]; with
+   [COAR_EXACT_CROSSCHECK] set, a hit is also computed again and a difference
+   reported on stderr *)
+let unit_memo_atom m ~exi_senv ~param_senv papp compute =
+  let tbl = unit_memo_table m in
+  if PropLogic.Formula.crosscheck then (
+    match PhysMemo.find tbl papp exi_senv param_senv with
+    | Some atm1 ->
+        PropLogic.Formula.crosscheck_tick ();
+        if not (same_old_atom (compute ()) atm1) then
+          Stdlib.prerr_endline "exact-crosscheck: ClauseGraph unit memo DIFFERS";
+        atm1
+    | None -> PhysMemo.memo tbl papp exi_senv param_senv compute)
+  else PhysMemo.memo tbl papp exi_senv param_senv compute
+
 (* [bvs], when given, must be [Map.key_set exi_senv]; the caller that resolves
    many pairs against one [exi_senv] computes it once (rebuilding the key set
    of every predicate for every literal tried was most of the resolution's
@@ -723,15 +929,23 @@ let resolve_skip_other_heads =
    body atom of the clause is substituted, converted and normalised.  With
    [~pure_first:false] it builds heads, body, pure part in that order and
    always answers [Some]; with [~pure_first:true] it simplifies the pure part
-   first and answers [None], building no atom, when that is [true]. *)
-let resolve_one_step_staged ~print ?bvs mode ((param_senv, (papp : term)), source)
-    exi_senv (((uni_senv, c_pos, c_neg, c_phi) as cl), source1) =
+   first and answers [None], building no atom, when that is [true].
+   [unit_memo], when given, is a [unit_memo] the caller keeps for the units it
+   resolves (the same answers, see there). *)
+let resolve_one_step_staged ~print ?bvs ?unit_memo mode
+    ((param_senv, (papp : term)), source) exi_senv
+    (((uni_senv, c_pos, c_neg, c_phi) as cl), source1) =
   print @@ lazy ("input clause: " ^ Clause.str_of exi_senv cl);
   let ph = Common.PhaseTime.with_phase in
-  let atm1 =
+  let convert_unit () =
     ph "ros-unit" @@ fun () ->
     LogicOld.Atom.alpha_rename_let
     @@ ExtTerm.to_old_atm exi_senv param_senv papp
+  in
+  let atm1 =
+    match unit_memo with
+    | None -> convert_unit ()
+    | Some m -> unit_memo_atom m ~exi_senv ~param_senv papp convert_unit
   in
   let uni_senv' = Map.force_merge uni_senv param_senv in
   let lits =
@@ -742,7 +956,7 @@ let resolve_one_step_staged ~print ?bvs mode ((param_senv, (papp : term)), sourc
       let _ = print @@ lazy "backward:" in
       c_pos
   in
-  let stage papp' =
+  let stage_built papp' =
     if
       Stdlib.Atomic.get resolve_skip_other_heads
       && different_pred_heads exi_senv papp papp'
@@ -773,6 +987,7 @@ let resolve_one_step_staged ~print ?bvs mode ((param_senv, (papp : term)), sourc
          atm2 atm1)
       >>| fun theta (*ToDo*) ~pure_first ->
       ph "ros-resolvent" @@ fun () ->
+      let theta_old = theta in
       let theta = Map.Poly.map ~f:ExtTerm.of_old_term theta in
       let rewrite lits =
         Set.Poly.map lits
@@ -801,34 +1016,101 @@ let resolve_one_step_staged ~print ?bvs mode ((param_senv, (papp : term)), sourc
           ph "ros-canon" @@ fun () ->
           Clause.canon (uni_senv', c_pos', c_neg', c_phi')
         in
+        Stdlib.Atomic.incr resolvents_built;
+        if resolvent_census then census_note ~source:(V.hash (Clause cl)) exi_senv cl';
         print @@ lazy ("substituted clause: " ^ Clause.str_of exi_senv cl');
         ( (cl', Set.union source source1),
           Map.Poly.map theta ~f:(ExtTerm.to_old_trm exi_senv uni_senv'),
           cl (* the clause resolved, for derivation records *) )
       in
-      if pure_first then
-        (* the pure part alone decides whether the resolvent is dropped as
-           valid; most resolvents of a refutation are, and their atoms are
-           the expensive part *)
-        let c_phi' = phi () in
-        if BoolTerm.is_true c_phi' then None
+      let build () =
+        if pure_first then
+          (* the pure part alone decides whether the resolvent is dropped as
+             valid; most resolvents of a refutation are, and their atoms are
+             the expensive part *)
+          let c_phi' = phi () in
+          if BoolTerm.is_true c_phi' then None
+          else
+            let c_pos' = pos () in
+            let c_neg' = neg () in
+            Some (c_pos', c_neg', c_phi')
         else
           let c_pos' = pos () in
           let c_neg' = neg () in
-          Some (make c_pos' c_neg' c_phi')
-      else
-        let c_pos' = pos () in
-        let c_neg' = neg () in
-        let c_phi' = phi () in
-        Some (make c_pos' c_neg' c_phi')
+          let c_phi' = phi () in
+          Some (c_pos', c_neg', c_phi')
+      in
+      let parts =
+        if not resolvent_memo_on then build ()
+        else
+          let tbl = memo_for exi_senv in
+          (* the unifier on the variables of what the step substitutes:
+             the clause's literals other than the one resolved upon, and its
+             pure part; a variable of the resolved literal alone does not
+             reach the resolvent *)
+          let rest_fvs =
+            let lits =
+              Set.union
+                (if Stdlib.(mode = `Backward) then Set.remove c_pos papp'
+                 else c_pos)
+                (if Stdlib.(mode = `Forward) then Set.remove c_neg papp'
+                 else c_neg)
+            in
+            Set.union (Term.fvs_of c_phi)
+              (Set.concat_map lits ~f:Term.fvs_of)
+          in
+          let theta_cl =
+            List.filter (Map.Poly.to_alist theta_old) ~f:(fun (x, _) ->
+                Set.mem rest_fvs x)
+          in
+          let sorts =
+            List.concat_map theta_cl ~f:(fun (_, t) ->
+                Set.to_list (LogicOld.Term.tvs_of t))
+            |> List.dedup_and_sort ~compare:Ident.tvar_compare
+            |> List.filter_map ~f:(fun x ->
+                   Option.map
+                     (Map.Poly.find uni_senv' x)
+                     ~f:(fun s -> (x, s)))
+          in
+          let key =
+            {
+              mk_backward = Stdlib.( = ) mode `Backward;
+              mk_clause = cl;
+              mk_lit = papp';
+              mk_theta = theta_cl;
+              mk_sorts = sorts;
+              mk_pure_first = pure_first;
+              mk_hash =
+                Hashtbl.hash
+                  ( Stdlib.( = ) mode `Backward,
+                    pure_first,
+                    V.hash (Clause cl),
+                    V.hash_elem papp',
+                    V.hash_elem theta_cl );
+            }
+          in
+          match MemoTbl.find_opt tbl key with
+          | Some r ->
+              Common.PhaseTime.event "resolvent-memo-hit";
+              r
+          | None ->
+              let r = build () in
+              MemoTbl.replace tbl key r;
+              r
+      in
+      Option.map parts ~f:(fun (c_pos', c_neg', c_phi') ->
+          make c_pos' c_neg' c_phi')
   in
+  let stage = stage_built in
   (lits, stage)
 
 (* every resolvent of the clause against the unit, as a set; the same
    operations, in the same order, on the same values, as before the staging
    (so the same set, down to its tree) *)
-let resolve_one_step ~print ?bvs mode unit exi_senv clause =
-  let lits, stage = resolve_one_step_staged ~print ?bvs mode unit exi_senv clause in
+let resolve_one_step ~print ?bvs ?unit_memo mode unit exi_senv clause =
+  let lits, stage =
+    resolve_one_step_staged ~print ?bvs ?unit_memo mode unit exi_senv clause
+  in
   Set.Poly.filter_map lits ~f:(fun papp' ->
       Option.bind (stage papp') ~f:(fun finish -> finish ~pure_first:false))
 
@@ -850,14 +1132,19 @@ let resolve_one_step_all ~print positive negative exi_senv =
     if Stdlib.Atomic.get resolve_hoist_key_set then Some (Map.key_set exi_senv)
     else None
   in
+  let unit_memo = unit_memo () in
   let resolve_one_step_all ~print positive negative exi_senv c =
     let cs_b =
       Set.fold negative ~init:Set.Poly.empty ~f:(fun acc neg ->
-          Set.union (resolve_one_step ~print ?bvs `Backward neg exi_senv c) acc)
+          Set.union
+            (resolve_one_step ~print ?bvs ~unit_memo `Backward neg exi_senv c)
+            acc)
     in
     let cs_f =
       Set.fold positive ~init:Set.Poly.empty ~f:(fun acc pos ->
-          Set.union (resolve_one_step ~print ?bvs `Forward pos exi_senv c) acc)
+          Set.union
+            (resolve_one_step ~print ?bvs ~unit_memo `Forward pos exi_senv c)
+            acc)
     in
     Set.filter (Set.union cs_b cs_f) ~f:not_trivial
   in
@@ -894,10 +1181,11 @@ let resolve_find_map ?(order = Whole_set) ~print positive negative exi_senv cs ~
           Some (Map.key_set exi_senv)
         else None
       in
+      let unit_memo = unit_memo () in
       let try_units mode units c =
         Set.find_map units ~f:(fun u ->
             let lits, stage =
-              resolve_one_step_staged ~print ?bvs mode u exi_senv c
+              resolve_one_step_staged ~print ?bvs ~unit_memo mode u exi_senv c
             in
             Set.find_map lits ~f:(fun papp' ->
                 Option.bind (stage papp') ~f:(fun finish ->

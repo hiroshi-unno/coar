@@ -1,0 +1,3 @@
+(invariant (at 9 3 (before)) (function "main") (vars (i signed 32)) (= i 0))
+(invariant (at 10 3 (before)) (function "main") (vars (n unsigned 32)) (<= n 7))
+(invariant (at 12 3 (before)) (function "main") (vars (i signed 32)) (= i 100))

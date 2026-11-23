@@ -1,0 +1,19 @@
+# Source: Olmedo, Gretz, Jansen, Kaminski, Katoen and McIver, TOPLAS 2018, https://doi.org/10.1145/3156018, Section 1,
+# "Observations inside loops", the right-hand program. Written from the paper: its variables, loop and branches,
+# probabilities and start. its repeat-until is written as a while loop entered with x := 1 (pGCL has no repeat; the
+# first iteration always runs). Renders QFL/bounds/pldi2026/olmedo18_intro_cwp{1,2}_{lb,ub}.qhes: cwp1 is the
+# unnormalised wp(S, 1) with a blocked run worth 0 (value 0), cwp2 the probability that a run is blocked (value 1); a
+# cwp bound q makes a blocked run worth q, so the post 1 with bound 0 is cwp1 and the post 0 with bound 1 is cwp2.
+real x;
+
+x := 1.0;
+
+while (not (x = 0.0)){
+	{ x := 1.0 }[1/2]{ x := 0.0 }
+	observe(x = 1.0);
+}
+
+?Ex [1] >= 0 cwp
+?Ex [1] <= 0 cwp
+?Ex [0] >= 1 cwp
+?Ex [0] <= 1 cwp

@@ -31,6 +31,20 @@ open Logic
    clause is the same constraint either way.  Process-wide once set. *)
 let max_subst_growth : int option Atomic.t = Atomic.make None
 
+let max_subst_growth_policy =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_max_subst_growth value f =
+  let previous = Domain.DLS.get max_subst_growth_policy in
+  Domain.DLS.set max_subst_growth_policy (Some value);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set max_subst_growth_policy previous)
+
+let max_subst_growth_value () =
+  match Domain.DLS.get max_subst_growth_policy with
+  | Some value -> value
+  | None -> Atomic.get max_subst_growth
+
 (* [occurrences_up_to cap x t] is [min (number of free occurrences of x in t)
    (cap + 1)], in time proportional to the part of [t] it walks until it stops:
    it counts the tree, as the consumers of the substitution's result do *)
@@ -216,6 +230,24 @@ let consts_of bounds phi =
       if Map.Poly.mem bounds x then Second phi else First (x, BoolTerm.True, ty)
   | _ -> Second phi
 
+(* [nnf_of_list ts]: [List.map ts ~f:BoolTerm.nnf_of] by one
+   [BoolTerm.nnf_of_shared] table, the same values, a part the terms share put
+   in negation normal form once and kept one block.  With COAR_SHARE_CHECK set
+   (a check, not a pass) each image is also computed by [nnf_of] and one line
+   "[share-check] nnf-of same" or "... DIFF" printed per list. *)
+let nnf_of_list ts =
+  let nnf = BoolTerm.nnf_of_shared () in
+  let rs = List.map ts ~f:nnf in
+  if LogicOld.share_check then
+    Stdlib.Printf.eprintf "[share-check] nnf-of %s\n%!"
+      (if
+         List.for_all2_exn ts rs ~f:(fun t r ->
+             try Stdlib.compare (BoolTerm.nnf_of t) r = 0
+             with Invalid_argument _ -> false)
+       then "same"
+       else "DIFF");
+  rs
+
 (* [elim_consts ~nnf bounds (uni_senv, defs, phi)] fixes the variables that a
    disjunct of [phi] gives one value ([x], [not x], [x <> c], [x = true],
    [x = false]) to the constant that falsifies that disjunct, and returns the
@@ -231,7 +263,11 @@ let consts_of bounds phi =
 let elim_consts ?(shortcuts = true) ?(nnf = true) bounds (uni_senv, defs, phi) =
   let cm, phis1 =
     Common.PhaseTime.with_phase "nnf" (fun () ->
-        if nnf then List.map (BoolTerm.disjuncts_of phi) ~f:BoolTerm.nnf_of
+        (* one table for the disjuncts ([BoolTerm.nnf_of_shared], the same
+           values as [nnf_of]): a part the disjuncts share is put in negation
+           normal form once and stays one block *)
+        if nnf then
+          nnf_of_list (BoolTerm.disjuncts_of phi)
         else BoolTerm.disjuncts_of phi)
     |> List.partition_map ~f:(consts_of bounds)
   in
@@ -245,8 +281,11 @@ let elim_consts ?(shortcuts = true) ?(nnf = true) bounds (uni_senv, defs, phi) =
   with exn_ when not (Common.Timer.is_async exn_) ->
     ((uni_senv, [], BoolTerm.mk_bool true), true)
 
+(* the free variables read once per shared node ([Term.fvs_of_shared], the
+   same sets as [fvs_of]) *)
 let reduce (uni_senv, defs, body) =
-  let fvs = Set.Poly.union_list @@ List.map ~f:Term.fvs_of (body :: defs) in
+  let fvs_of = Term.fvs_of_shared () in
+  let fvs = Set.Poly.union_list @@ List.map ~f:fvs_of (body :: defs) in
   (Map.Poly.filter_keys uni_senv ~f:(Set.mem fvs), defs, body)
 
 (* [qelim_aux1 ~shortcuts] gives, without [shortcuts], what the plain rounds
@@ -393,7 +432,7 @@ let qelim_aux2 let_bounds bounds exi_senv (uni_senv, defs, phi0) =
      build too large a tree over the disjuncts and definitions it rewrites; a
      declined one is skipped, and the next disjunct's candidate is tried *)
   let within_bound defs phis_c (x, t) =
-    match Atomic.get max_subst_growth with
+    match max_subst_growth_value () with
     | None -> true
     | Some cap ->
         let size = Term.ast_size_up_to cap t in
@@ -523,7 +562,7 @@ let qelim_aux2 let_bounds bounds exi_senv (uni_senv, defs, phi0) =
     let merged = Map.force_merge let_bounds uni_senv in
     loop uni_senv defs
       (List.map
-         (List.map ~f:BoolTerm.nnf_of (BoolTerm.disjuncts_of phi0))
+         (nnf_of_list (BoolTerm.disjuncts_of phi0))
          ~f:(fun phi -> (phi, cand_of merged phi)))
   in
   (uni_senv, defs, BoolTerm.or_of phis)
@@ -580,7 +619,7 @@ let app_qelim_steps ?(shortcuts = true) let_bounds bounds exi_senv
     (uni_senv, defs, phi) =
   let fvs =
     Common.PhaseTime.with_phase "fvs" @@ fun () ->
-    Set.diff (Term.fvs_of phi)
+    Set.diff (Term.fvs_of_shared () phi)
       (Map.key_set @@ Map.force_merge_list [ exi_senv; let_bounds; bounds ])
   in
   if Set.is_empty fvs then (
@@ -920,7 +959,7 @@ let elim_free_univ_vars_old ?(simplify = true) bounds exi_senv (uni_senv, phi) =
           try
             Stdlib.compare (Map.Poly.to_alist e1) (Map.Poly.to_alist e2) = 0
             && Stdlib.compare p1 p2 = 0
-          with _ -> false)
+          with Invalid_argument _ -> false)
       | Error e1, Error e2 -> String.equal (Exn.to_string e1) (Exn.to_string e2)
       | _ -> false
     in

@@ -1,0 +1,16 @@
+Inv 10.0 0.0 0.0 <= [0.8; 0.8; 0.8; 0.8]
+s.t.
+Inv (y : real) (z : real) (i : real) : real =mu
+  if y >= 1.0 then X y (z + y) 1.0 else Post y z i;
+X (y : real) (z : real) (i : real) : real =mu
+  if i <= y then
+    0.0005 * (0.99 * X y (z - 5000.0) (i + 1.0) + 0.01 * Y y z i) +
+    0.9995 * X y z (i + 1.0)
+  else 0.5 * Inv (y - 1.0) z i + 0.1 * Inv y z i + 0.4 * Inv (y + 1.0) z i;
+Y (y : real) (z : real) (i : real) : real =mu
+  max (Y y (z - 5000.0) (i + 1.0)) (Y y z (i + 1.0));
+Post (y : real) (z : real) (i : real) : real =mu
+  [if (z <= 0.0 and -5000.0 <= z) then 1.0 else 0.0;
+   if (z <= -5000.0 and -10000.0 <= z) then 1.0 else 0.0;
+   if (z <= -5000.0 and -10000.0 <= z) or ((z <= 0.0 and -5000.0 <= z)) then 1.0 else 0.0;
+   if (z <= -5000.0 and -10000.0 <= z) then 1.0 else if (z <= 0.0 and -5000.0 <= z) then 0.5 else 0.0];

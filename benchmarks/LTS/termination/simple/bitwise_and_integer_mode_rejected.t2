@@ -1,0 +1,21 @@
+// A bitwise and in a transition.  The integer reading of a T2 file cannot express it (the bit-vector
+// reading can), so -p ltsterm and -p ltsnterm refuse the file with one error line naming the
+// operation and the bit-vector problems to use instead.
+// Expected: an "error:" line, exit status 1, under -p ltsterm and -p ltsnterm.
+// Read over bit-vectors, x has no stated width and takes the reading's default_width (32, signed, by default); the loop at
+// location 1 runs at most once: -p ltsterm with t2_integers Bit_vector YES, -p ltsnterm with t2_integers Bit_vector NO.  The non-terminating twin is
+// bv_width_unstated_and_self_nonterm.t2.
+START: 0;
+
+FROM: 0;
+x := nondet();
+TO: 1;
+
+FROM: 1;
+assume(x > 0);
+x := and(x, 0);
+TO: 1;
+
+FROM: 1;
+assume(x <= 0);
+TO: 2;

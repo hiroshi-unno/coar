@@ -2,13 +2,18 @@
 
 Word-level hardware models in BTOR2, read with `-p btor2`.
 
-`simple/` holds small hand-written models, each exercising one rule of the format's semantics
+The models are filed by the property they state, as for every program format: a BTOR2 model states
+safety properties (`bad`) or liveness properties (`justice`, with `fair` constraints).
+
+`safety/simple/` holds small hand-written models, each exercising one rule of the format's semantics
 (an initialization, a state without `next`, a constraint, a negated reference, an array, every
 operator). **The verdict in a file name is the Hardware Model Checking Competition's**: `_sat`
 means a bad state is reachable (unsafe), `_unsat` that none is (safe). That is the reverse of the
-answer of the constraint problem the model is translated into. `justice_unsupported.btor2` has a
-liveness property, which the frontend refuses. `negated_array_rejected.btor2` negates an array,
-which has no bitwise negation, and the reader refuses it as ill-formed.
+answer of the constraint problem the model is translated into. `negated_array_rejected.btor2`
+negates an array, which has no bitwise negation, and the reader refuses it as ill-formed.
+
+`liveness/simple/justice_unsupported.btor2` has a justice property, which the frontend refuses
+(reachability cannot answer a question about infinite traces) rather than dropping it.
 
 `ops_edge_symbolic_unsat.btor2` (hand-written) applies the operators at the values where
 SMT-LIB's FixedSizeBitVectors fixes a boundary -- division and remainder by zero and at every

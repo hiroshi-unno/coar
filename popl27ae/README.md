@@ -18,9 +18,9 @@ sudo docker load -i popl27ae_linux_amd64.tar
 ```
 
 ### Option 2: Building Docker Image
-`popl27ae_src.zip` already contains the TermCOMP ITS benchmarks (`benchmarks/term-comp/Integer_Transition_Systems/`, 1,222 files), which the Docker build copies into the image.
+`popl27ae_src.zip` already contains the TermCOMP ITS benchmarks (`benchmarks/upstream/term-comp/Integer_Transition_Systems/`, 1,222 files), which the Docker build copies into the image.
 The zip has no `.git` directory, so the `git submodule` command of Option 3 is neither needed nor possible there.
-(When building the image from a git clone instead, run that command first, so that `benchmarks/term-comp` is populated in the build context.)
+(When building the image from a git clone instead, run that command first, so that `benchmarks/upstream/term-comp` is populated in the build context.)
 
 Run the following commands:
 ```bash
@@ -43,7 +43,7 @@ Summarizing and plotting the results (`popl27ae/summarize_results.py`, `popl27ae
 The TermCOMP ITS benchmarks are a git submodule; in a git clone, fetch them with:
 
 ```bash
-git submodule update --init benchmarks/term-comp
+git submodule update --init benchmarks/upstream/term-comp
 ```
 
 ## Instructions for Experiments
@@ -172,7 +172,7 @@ It is also possible to run MuVal on a single benchmark.
 ./_build/default/main.exe -c ./config/solver/muval_ppm_popl27.json -p muclp benchmarks/muCLP/popl2023mod/sas2019_simple-nest.hes
 
 # TermCOMP ITS benchmarks (.smt2 files)
-./_build/default/main.exe -c ./config/solver/muval_ppm_popl27.json -p pltsterm benchmarks/term-comp/Integer_Transition_Systems/From_AProVE_2014/AProVE12-cyclic-Iterate.jar-obl-9.smt2
+./_build/default/main.exe -c ./config/solver/muval_ppm_popl27.json -p pltsterm benchmarks/upstream/term-comp/Integer_Transition_Systems/From_AProVE_2014/AProVE12-cyclic-Iterate.jar-obl-9.smt2
 ```
 
 Expected output: the first command prints a line starting with `valid`, the second prints `YES` (the numbers after the verdict vary between runs).

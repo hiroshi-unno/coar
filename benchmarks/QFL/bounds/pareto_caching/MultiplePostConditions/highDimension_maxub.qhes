@@ -1,0 +1,17 @@
+Inv 2.0 <= [0.25; 0.33334; 0.3; 0.55; 0.3]
+s.t. 
+Inv (x : real) : real =mu
+    if (x >= 5.0) then 
+        max ( (1.0)/(10.0) * Inv 0.0 + (1.0)/(10.0) * Inv 1.0 + (1.0)/(10.0) * Inv 2.0 + (1.0)/(10.0) * Inv 3.0 + (1.0)/(10.0) * Inv 4.0) 
+            ( (1.0)/(4.0) * Inv 0.0  )
+            ( (1.0)/(3.0) * Inv 1.0  )
+            ( (1.0)/(8.0) * Inv (x-5.0) + (1.0)/(10.0) * Inv (x+1.0) ) 
+    else Post x;
+Post (x : real) : real =mu
+    [
+        if (x = 0.0) then 1.0 else if (x = 1.0) then 0.0 else if (x = 2.0) then 0.0 else if (x = 3.0) then 0.0 else if (x = 4.0) then 0.0 else 0.0;
+        if (x = 0.0) then 0.0 else if (x = 1.0) then 1.0 else if (x = 2.0) then 0.0 else if (x = 3.0) then 0.0 else if (x = 4.0) then 0.0 else 0.0;
+        if (x = 0.0) then 0.0 else if (x = 1.0) then 0.0 else if (x = 2.0) then 1.0 else if (x = 3.0) then 1.0 else if (x = 4.0) then 1.0 else 0.0;
+        if (x = 0.0) then 1.0 else if (x = 1.0) then 0.0 else if (x = 2.0) then 1.0 else if (x = 3.0) then 1.0 else if (x = 4.0) then 1.0 else 0.0;
+        if (x = 0.0) then 1.0 else if (x = 1.0) then 0.0 else if (x = 2.0) then 1.0 else if (x = 3.0) then 1.0 else if (x = 4.0) then 1.0 else 0.0
+    ];

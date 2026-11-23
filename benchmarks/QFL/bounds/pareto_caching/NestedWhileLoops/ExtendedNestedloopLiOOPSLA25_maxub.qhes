@@ -1,0 +1,9 @@
+X (-100.0) 1000.0 <= [0.9; 0.7; 0.5]
+s.t.
+X (x : real) (y : real) : real =mu
+  if x < 0.0 then Inv (x + 60.0) y else 1.0;
+Inv (x : real) (y : real) : real =mu
+  if y >= 100.0 then max ( Inv x (y - 100.0) ) ( (1.0/2.0) * (Inv x (y - 90.0)) )
+  else if y = 0.0 then 0.0
+  else Post x y;
+Post (x : real) (y : real) : real =mu X x (y + 1000.0);

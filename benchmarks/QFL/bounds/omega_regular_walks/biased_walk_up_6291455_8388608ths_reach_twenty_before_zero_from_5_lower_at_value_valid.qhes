@@ -1,0 +1,26 @@
+/* Source: A. Abate, M. Giacobbe, D. Roy, "Quantitative Supermartingale Certificates", CAV 2025
+   (arXiv:2504.05065v1); artifact doi:10.5281/zenodo.15315525, MIT licence, (c) 2024 Diptarko Sur Roy
+   (see README.md in this directory).
+   Chain: Reactivity 2 (control) (App. I.8, eqs. (171)-(172); Table 2, row Reactivity2 (d = 2)).
+     as Reactivity 2 with up 1/2 + kappa inside [1, 20), kappa = 2097151/8388608 = 1/4 - 2^-23:
+   up 6291455/8388608, down 2097153/8388608
+   Specification: GF(x <= 10) -> GF(x >= 100).
+   Reduction: 0 is absorbing, where GF(x <= 10) holds and GF(x >= 100) does not; at x >= 20 the walk increases by 1
+   forever, so x <= 10 holds only finitely often and the implication holds; in 1 <= x < 20 it moves +-1 and
+   leaves almost surely, at 0 or at 20.  So the value is the probability of reaching 20 before 0: the
+   probability of [x >= 20] after while (0 < x < 20) { x := x + 1 [6291455/8388608] x := x - 1 }.
+   kappa synthesised by the authors' artifact: set4/reactivityTwoControlSynth.py, run unchanged (z3-solver 4.15.4, sympy 1.10.1,
+   2026-11-24); its model gives deltaControlParameter = -2097151/83886082097151/8388608, so kappa =  (the script's down probability is 1/2 + delta) in the model of its best bound 71133/131072.  The paper prints no value.
+   Exact value (1 - r^5) / (1 - r^20), r = 2097153/6291455 (down over up), ~ 0.9958848: the
+   characteristic roots are 1 and r, h(x) = (1 - r^x) / (1 - r^20) with h(0) = 0 and h(20) = 1.  The loop
+   terminates almost surely.
+   Certificates (derived by hand): affine-exponential, a + b r^x.
+
+   This file: start 5, value ~ 0.9958848; asked: the exact value as a lower bound, >= ~ 0.9958848.
+   Expected: valid. */
+P 5.0 >= 957781445581770327244457182531062701267478695838169097649541807830789444118598872688575740081787109375.0 / 961739232507896538239000520329785239526826681408985163942242630327659445211885389614531596697345196032.0
+s.t.
+P (x : real) : real =mu
+  if x >= 20.0 then 1.0
+  else if x <= 0.0 then 0.0
+  else (6291455.0 / 8388608.0) * P (x + 1.0) + (2097153.0 / 8388608.0) * P (x - 1.0);

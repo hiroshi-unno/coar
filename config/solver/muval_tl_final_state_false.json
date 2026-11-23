@@ -1,0 +1,8 @@
+[
+    "MuVal",
+    {
+        "temporal_semantics": {
+            "terminating": ["Final_state_false"]
+        }
+    }
+]

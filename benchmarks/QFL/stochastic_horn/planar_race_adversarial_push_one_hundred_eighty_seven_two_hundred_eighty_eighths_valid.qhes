@@ -1,0 +1,24 @@
+/* The race of planar_race_linear_density_* with an adversary: before each step an adversary adds w in
+   [0, 1/4] to y.  x advances by 1/2 + u/4 with u drawn from the linear density 2u on [0, 1]; y advances by
+   w + v with v drawn uniformly on [0, 1].  The run ends when x >= 1 and fails iff then y >= x.  Start
+   (0, 0); every run ends after exactly two steps (x after one step lies in [1/2, 3/4]).
+   Strategy: the terminal value [y >= x] is nondecreasing in y, and a step preserves that (for each w the
+   expectation of a function nondecreasing in y + w + v is nondecreasing in y and in w), so in both steps
+   the supremum over w is attained at w = 1/4, and y ends at 1/2 + S with S = v1 + v2.
+   Exact value: with U = u1 + u2, failure is S >= c for c = 1/2 + U/4 in [1/2, 1], and Pr(S >= c) =
+   1 - c^2/2 there.  E[c^2] = E[(2 + U)^2] / 16 = (4 + 4 * 4/3 + 17/9) / 16 = 101/144 (E U = 4/3,
+   E U^2 = 17/9 for the density 2u), so the value is 1 - 101/288 = 187/288 (about 0.649306).
+   The closure assumption is expected to hold (linear guards and updates).
+   Simulation (4 * 10^6 runs, seed 20261110): with w = 1/4 estimate 0.649384, 99 % interval
+   [0.648769, 0.649999], containing 187/288; the constant strategies w = 0 and w = 1/8 estimate 0.2259 and
+   0.4228. */
+/* The bound 187/288 holds with equality; the sibling
+   planar_race_adversarial_push_below_one_hundred_eighty_seven_two_hundred_eighty_eighths_invalid.qhes asks
+   63/100. */
+P 0.0 0.0 <= 187.0 / 288.0
+s.t.
+P (x : real) (y : real) : real =mu
+  if x >= 1.0 then (if y >= x then 1.0 else 0.0)
+  else (sup w. if 0.0 <= w and w <= 0.25
+               then (rnd u in [0.0, 1.0] ~ (2.0 * u). rnd v in [0.0, 1.0]. P (x + 0.5 + 0.25 * u) (y + w + v))
+               else 0.0);

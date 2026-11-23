@@ -1,0 +1,5 @@
+# As sample_geometric_mean_lower_valid.pgcl, with a lower bound above the mean 1.
+# Expected: invalid (the bound is false).
+real x;
+x := geometric(0.5);
+?Ex [x] >= 1.5

@@ -1,0 +1,9 @@
+# The symmetric random walk from x = 1, one tick per step: it terminates almost surely but its expected runtime
+# is infinite, so the finiteness query is false and must never be answered valid.
+nat x;
+x := 1;
+while (x > 0) {
+	tick(1);
+	{x := x - 1}[1/2]{x := x + 1}
+}
+?Ert [0] < \infty

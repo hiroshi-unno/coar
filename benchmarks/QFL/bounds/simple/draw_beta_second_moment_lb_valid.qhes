@@ -1,0 +1,4 @@
+/* E[z^2] = a (a + 1) / ((a + b) (a + b + 1)) = 3/8 for z ~ beta(1/2, 1/2) */
+P >= 0.375
+where
+P : real =mu draw z ~ beta(0.5, 0.5). z * z;

@@ -51,6 +51,9 @@ end
 module Make
     (RLCfg : RLConfig.ConfigType)
     (Config : Config.ConfigType)
+    (GoalReadsState : sig
+      val state : PCSatCommon.GoalReads.t
+    end)
     (APCSP : PCSP.Problem.ProblemType) : ResolverType = struct
   let config = Config.config
   let id = PCSP.Problem.id_of APCSP.problem
@@ -84,6 +87,7 @@ module Make
                        (struct
                          let config = cfg
                        end)
+                       (GoalReadsState)
                        (APCSP))
         : ResolverType)
 
@@ -105,13 +109,16 @@ module Make
     else run_phase iters e
 end
 
-let make rl_config config problem =
+let make ~goal_reads_state rl_config config problem =
   (module Make
             (struct
               let config = rl_config
             end)
             (struct
               let config = config
+            end)
+            (struct
+              let state = goal_reads_state
             end)
             (struct
               let problem = problem

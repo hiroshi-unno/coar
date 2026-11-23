@@ -1,0 +1,10 @@
+[
+    "MuVal",
+    {
+        "frontend": {
+            "llvmfront": "./config/llvmfront/bv.json"
+        },
+        "output_iteration": false,
+        "output_yes_no": true
+    }
+]

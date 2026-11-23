@@ -1,0 +1,18 @@
+/* x moves up by 1/2 when a uniform draw u falls below x + w and down by 1/2 otherwise, where an adversary
+   chooses w in [0, 1/8] before the draw (the chance of moving up depends on the state and on the adversary);
+   x >= 1 is failure, x < 0 a safe exit.  Start x = 1/4.
+   Exact value: from 1/4 the states are 1/4 and 3/4 (1/4 goes to 3/4 or -1/4; 3/4 to 5/4 or 1/4).  The value at
+   a point depends only on the values at the points its body applies P to, so with a = P(1/4), b = P(3/4):
+   a = max_w (1/4 + w) b and b = max_w (3/4 + w) + (1/4 - w) a over w in [0, 1/8].  Every iterate from 0 has
+   a, b in [0, 1], where the coefficients of w (b, and 1 - a) are non-negative, so w = 1/8 maximises both:
+   a = 3/8 b, b = 7/8 + 1/8 a, a contraction whose unique solution is a = 21/61, b = 56/61. */
+/* The bound 17/50 fails; the sibling state_dependent_up_chance_boost_twenty_one_sixty_firsts_valid.qhes asks
+   21/61. */
+P 0.25 <= 0.34
+s.t.
+P (x : real) : real =mu
+  if x >= 1.0 then 1.0
+  else if x < 0.0 then 0.0
+  else (sup w. if 0.0 <= w and w <= 0.125
+                then (rnd u in [0.0, 1.0]. if u <= x + w then P (x + 0.5) else P (x - 0.5))
+                else 0.0);

@@ -2,6 +2,8 @@
 
 The paper-time configuration and tool are in the Zenodo archive; this directory is kept current: it runs today's strongest version of the paper's own method, the refinement type system with answer refinement modification for algebraic effects, inferred by RCaml at its default settings (`config/solver/rcaml.json`) and, for the paper's Spacer column, `rcaml_wopp_spacer.json`, and follows CoAR's current defaults in everything that is not that method.
 
+The reference figures, the paper's Tables 1 and 2 and the memory measurements in `memusage_spacer.csv`, `memusage_pcsat.csv` and `memusage_cps.csv`, come from the artifact's own build (the paper-time tool in the Zenodo archive), not from today's version under CoAR's current defaults, so a run of this directory can differ from them.
+
 We explain how to reproduce the evaluation results shown in Table 1 and 2 in the following paper:
 
 Fuga Kawamata, Hiroshi Unno, Taro Sekiyama, and Tachio Terauchi. Answer Refinement Modification: Refinement Type System for Algebraic Effects and Handlers. POPL 2024.
@@ -45,9 +47,9 @@ dune exec main -- -c ./config/solver/rcaml.json -p ml ./benchmarks/OCaml/safety/
 ```
 If the installation has been done successfully, you will see the output similar to below:
 ```
-unsat,0         @assert type_of(sum) <: ($x208:int) -> {$v212: int | $v212 >_#svar13 $x208} [#1]
-sat,9           @assert type_of(sum) <: ($x219:{$v224: int | $v224 >_#svar15 1}) -> {$v223: int | $v223 >_#svar18 $x219} [#2]
-sat,3           @assert type_of(sum) <: ($x230:int) -> {$v234: int | $v234 >=_#svar21 $x230} [#3]
+invalid,0       @assert type_of(sum) <: ($x208:int) -> {$v212: int | $v212 >_#svar13 $x208} [#1]
+valid,9         @assert type_of(sum) <: ($x219:{$v224: int | $v224 >_#svar15 1}) -> {$v223: int | $v223 >_#svar18 $x219} [#2]
+valid,3         @assert type_of(sum) <: ($x230:int) -> {$v234: int | $v234 >=_#svar21 $x230} [#3]
 ```
 
 ## Run the Evaluation
@@ -74,20 +76,15 @@ outcomes (`refused` is a run the tool declined: status 1 with an `error:` line, 
 as `refused` in the tables), rather than infrastructure failures. These checks do not establish
 verdict correctness or reproduce the paper's measurements.
 
-Run the small mock-process checks without executing benchmarks:
-```bash
-python3 script/check_popl24_evaluation.py
-```
-
 * The results corresponding to the "Spacer" column in Table 1 will be output in `results_spacer.csv`.
 * The results corresponding to the "PCSat" column in Table 1 will be output in `results_pcsat.csv`.
 * The results corresponding to Table 2 will be output in `results_cps.csv`.
 
 (At the same time, log messages will appear in the standard output.) In each CSV file, the first column contains the program file names, the second one contains the verification results, and the third one contains the evaluation time (in seconds).
 
-For each line `results_spacer.csv` and `results_pcsat.csv`, if the result is "sat" or "unsat" and it matches the prefix of the file name ("`-SAT`" or "`-UNSAT`"), we put "Yes" in the "result correct?" column in Table 1, and "No" if it does not match. Also, the evaluation time is put in the "time" column in Table 1. If the result is "timeout", we put "timeout" in the "time" column in Table 1. If the result is "unknown", it indicates that some error occurs and we put "Abort" in the "result correct?" column in Table 1.
+For each line `results_spacer.csv` and `results_pcsat.csv`, if the result is "valid" (the program meets its specification) or "invalid" (the program is shown to violate it), we put "Yes" in the "result correct?" column in Table 1 when it matches the suffix of the file name ("`-SAT`" for "valid", "`-UNSAT`" for "invalid"), and "No" if it does not match. Also, the evaluation time is put in the "time" column in Table 1. If the result is "timeout", we put "timeout" in the "time" column in Table 1. If the result is "abort", some error occurred, and we put "Abort" in the "result correct?" column. If the result is "unknown", neither was shown: in particular, the program has no refinement typing but RCaml did not show that it violates its specification (the paper's RCaml printed "unsat" in that case, and its Table 1 counts such an answer on a `-UNSAT` file as correct; today's RCaml prints "invalid" only where the refutation implies a violation). Result files of earlier versions, which print "sat"/"unsat", are read as "valid"/"invalid" by `convert.sh`.
 
-In `results_cps.csv`, we have three kinds of the suffix of the file names: `_DS`, `_CPS`, and `_CPS_opt`. They correspond to the column "DS", "CPS", and "CPS (optimized)" in Table 2 respectively. (e.g., the result of the file `choose-easy_CPS.ml` is written at the "`choose-easy`" row and the "CPS" column in Table 2.) For each result, if the result is "sat", we put "Yes" in the "verified?" column in Table 2, and "No" if "unsat". Also, the evaluation time is put in the "time" column in Table 2.
+In `results_cps.csv`, we have three kinds of the suffix of the file names: `_DS`, `_CPS`, and `_CPS_opt`. They correspond to the column "DS", "CPS", and "CPS (optimized)" in Table 2 respectively. (e.g., the result of the file `choose-easy_CPS.ml` is written at the "`choose-easy`" row and the "CPS" column in Table 2.) For each result, if the result is "valid", we put "Yes" in the "verified?" column in Table 2, "No" if "invalid", and "unknown" if neither was shown (the paper's "No" is an "unsat", that is, no refinement typing, which today's RCaml prints as "unknown" unless a violation is shown). Also, the evaluation time is put in the "time" column in Table 2.
 
 We provide a script to convert the CSV files into new CSV files
 that have almost the same structure as the tables in the paper.
@@ -111,11 +108,6 @@ Malformed or missing input preserves all existing tables. Final replacements
 are atomic individually, but are not a transaction across all three files.
 Raw result CSVs are never rewritten by conversion.
 
-Check conversion with small fixtures:
-```bash
-python3 script/check_popl24_conversion.py
-```
-
 This produces three CSV files: `table_spacer.csv`, `table_pcsat.csv`, and `table_cps.csv`.
 The first two files correspond to Table 1 in the paper,
 and the third one corresponds to Table 2 in the paper.
@@ -129,7 +121,7 @@ and the third one corresponds to Table 2 in the paper.
 - The paper's numbers were obtained with Z3 4.12.x (OCaml 5.0). The "Spacer" configuration depends on the Z3 version: with Z3 5.1.0, `bfs-UNSAT.ml` and `choose-max-UNSAT.ml` are not answered and the other `choose-*` benchmarks are several times slower (for example `choose-max-SAT.ml` takes minutes rather than seconds). This is a change in Z3's Spacer between 4.12.2 and 4.13.3, not in the benchmarks or their encoding: the same Horn clauses are solved by Z3 4.12.2 and not by Z3 5.1.0.
 
 ## Additional Artifact Description
-- The benchmark program files are located at `<porject root>/benchmarks/OCaml/popl24/arm/` (for Table 1) and `<porject root>/benchmarks/OCaml/popl24/cps/` (for Table 2).
+- The benchmark program files are located at `<porject root>/benchmarks/OCaml/safety/popl24/arm/` (for Table 1) and `<porject root>/benchmarks/OCaml/safety/popl24/cps/` (for Table 2).
 - You can verify your program written in (subset of) OCaml (maybe with algebraic effects and handlers) by the following command (at the project root directory):
   ```bash
   ./_build/default/main.exe -c <config file> -p ml ./path/to/program.ml

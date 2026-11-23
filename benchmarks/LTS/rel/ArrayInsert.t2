@@ -1,0 +1,17 @@
+// The program of benchmarks/pfwnCSP/cav2021rel/ArrayInsert_sat.clp, with the
+// array operations commented out as there; the result is i at location 3.
+//   int arrayInsert(int[] A, int len, int h) {
+//     int i = 0;
+//     while (i < len && /*A[i] < h*/ i != h) i++;
+//     /*len = shift_array(A, i, 1); A[i] = h;*/
+//     len = len + 1;
+//     while (i < len) i++;
+//     return i;
+//   }
+START: 0;
+FROM: 0; i := 0; TO: 1;
+FROM: 1; assume(i < len); assume(i != h); i := i + 1; TO: 1;
+FROM: 1; assume(i >= len); len := len + 1; TO: 2;
+FROM: 1; assume(i < len); assume(i == h); len := len + 1; TO: 2;
+FROM: 2; assume(i < len); i := i + 1; TO: 2;
+FROM: 2; assume(i >= len); TO: 3;

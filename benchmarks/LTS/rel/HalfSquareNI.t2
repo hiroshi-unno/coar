@@ -1,0 +1,10 @@
+// halfSquare with each loop body's y += y read as y += i, the program of
+// benchmarks/pfwnCSP/cav2021rel/HalfSquareNI_sat.clp (y is
+// 1 + 2 + ... + low, which no longer depends on h); the result is y at
+// location 3.
+START: 0;
+FROM: 0; assume(low > h); assume(h > 0); i := 0; y := 0; v := 0; TO: 1;
+FROM: 1; assume(h > i); i := i + 1; y := y + i; TO: 1;
+FROM: 1; assume(h <= i); v := 1; TO: 2;
+FROM: 2; assume(low > i); i := i + 1; y := y + i; TO: 2;
+FROM: 2; assume(low <= i); TO: 3;

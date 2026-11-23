@@ -1,0 +1,7 @@
+[
+    "Graph",
+    {
+        "only_diff": true,
+        "resolve_against_problem_clauses": false
+    }
+]

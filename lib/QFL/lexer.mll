@@ -12,7 +12,6 @@ rule main = parse
 | "//"[^'\n']*?'\n' { Lexing.new_line lexbuf; main lexbuf }
 | "/*" { comment (Lexing.lexeme_start_p lexbuf) lexbuf; main lexbuf }
 
-| "ASAT" { Parser.ASAT }
 | "dist" { Parser.DIST }
 | "ensures" { Parser.ENSURES }
 | "if" { Parser.IF }
@@ -45,9 +44,21 @@ rule main = parse
 | "max" { Parser.MAX}
 (* [unif r. F]: the integral of [F] over [r] in [0, 1] *)
 | "unif" { Parser.UNIF }
+(* [draw z ~ geometric(p). F] and its Poisson and normal forms *)
+| "draw" { Parser.DRAW }
+(* [sup z. F]: the supremum of [F] over all reals [z];
+   [rnd z in [a, b] ~ p. F]: the expectation of [F] for [z] drawn from the
+   density [p] on [a, b] (uniform when [~ p] is absent) *)
+| "sup" { Parser.SUP }
+| "rnd" { Parser.RND }
+| "in" { Parser.IN }
+| "~" { Parser.TILDE }
 | "min" { Parser.MIN }
 (* [F (x : int) : real requires x >= 0 =mu ...]: the domain of an equation *)
 | "requires" { Parser.REQUIRES }
+(* [F (x : real) : real certificate e =nu ...]: a lower-bound certificate the
+   input supplies for the equation, checked by the almost-sure procedure *)
+| "certificate" { Parser.CERTIFICATE }
 | ">=" { Parser.PREDSYM (T_num.NGeq (Ast.Ident.mk_fresh_svar ())) }
 | ">" { Parser.PREDSYM (T_num.NGt (Ast.Ident.mk_fresh_svar ())) }
 | "<=" { Parser.PREDSYM (T_num.NLeq (Ast.Ident.mk_fresh_svar ())) }

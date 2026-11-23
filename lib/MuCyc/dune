@@ -14,18 +14,36 @@
   CoAR.PCSPSolver
   CoAR.muCLP
   minisat
-  CoAR.interpolation)
+  CoAR.interpolation
+  CoAR.cad
+  CoAR.ExternalSmt
+  CoAR.QFL
+  z3
+  CoAR.Z3Released
+  unix)
  (modules
   config
+  cadSmtLib
   sequent
   entailmentLemma
   entailmentProofTree
   problem
+  modelBased
+  query
   frameSearch
   inductiveEntailmentSearch
+  uchcRefine
+  uchcBranches
+  uchcBoundedUnfolding
+  pfwnUchc
   apronInterface
   bitFrame
   qsat
+  ssmtCad
+  boundedEval
+  stochasticHornSearch
+  stochasticHornPoints
+  stochasticHornTemplate
   solver)
  (foreign_stubs
   (language cxx)

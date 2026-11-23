@@ -1,0 +1,40 @@
+# Violation witness (valid-deref): take the if-branch with i == 2; the write a[i] = 0 is then one
+# past the end of a[2].
+- entry_type: "violation_sequence"
+  metadata:
+    format_version: "2.1"
+    uuid: "ac047a60-3c41-4d19-ae62-0ebe6d933b8e"
+    creation_time: "2026-09-29T12:00:00Z"
+    producer:
+      name: "Handcrafted"
+      version: "1.0"
+    task:
+      input_files:
+      - "valid-memsafety-false.c"
+      input_file_hashes:
+        "valid-memsafety-false.c": "972088d353a6d77d1ac4083c0a6077ce9a796e94139ad2ceb387b6921a037360"
+      specification: "G valid-deref"
+      data_model: "ILP32"
+      language: "C"
+  content:
+  - segment:
+    - waypoint:
+        type: "assumption"
+        action: "follow"
+        constraint:
+          value: "i == 2"
+          format: "c_expression"
+        location:
+          file_name: "valid-memsafety-false.c"
+          line: 6
+          column: 3
+          function: "main"
+  - segment:
+    - waypoint:
+        type: "target"
+        action: "follow"
+        location:
+          file_name: "valid-memsafety-false.c"
+          line: 7
+          column: 5
+          function: "main"

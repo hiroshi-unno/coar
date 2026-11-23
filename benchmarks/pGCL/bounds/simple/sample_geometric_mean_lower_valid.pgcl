@@ -1,0 +1,5 @@
+# x is drawn from the geometric distribution with P(x = k) = (1/2)^(k+1) on the naturals, whose
+# mean is (1-p)/p = 1.  Expected: valid (the bound is the exact mean).
+real x;
+x := geometric(0.5);
+?Ex [x] >= 1

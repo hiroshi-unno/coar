@@ -1,0 +1,12 @@
+[
+    "SPACER",
+    {
+        "preprocessor": [
+            "Filename",
+            "./config/pcsat/preprocessor/disable.json"
+        ],
+        "gg_concretize": false,
+        "verdict_only": true,
+        "horn_logic": true
+    }
+]

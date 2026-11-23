@@ -1,0 +1,14 @@
+/* A domain that every call stays in, under an upper bound.  The symmetric walk moves by -1 or +1 with
+   probability 1/2 each and stops with value 1 at x <= 0 and with value 0 at x >= 10; `requires -1.0 <= x
+   and x <= 11.0` is closed (a step from 0 < x < 10 lands in (-1, 11)) and holds at 5.  The value at 5 is
+   1/2 (gambler's ruin).  Inside the domain the affine T (x) = 1 - x / 11 is a non-negative pre-fixpoint
+   (T >= 1 on [-1, 0], T >= 0 on [10, 11], and T is affine in between) with T (5) = 6/11 <= 0.55; over all
+   reals no single affine function is one (T >= 1 at every x <= 0 and T >= 0 at every x >= 10 force a
+   constant >= 1), though a template that follows the body's branches is.  A checker that uses a closed
+   domain must keep this answer.  Expected: valid. */
+X 5.0 <= 0.55
+s.t.
+X (x : real) : real requires -1.0 <= x and x <= 11.0 =mu
+  if x <= 0.0 then 1.0
+  else if x >= 10.0 then 0.0
+  else 0.5 * X (x - 1.0) + 0.5 * X (x + 1.0);

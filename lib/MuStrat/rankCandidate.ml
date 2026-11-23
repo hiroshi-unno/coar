@@ -246,6 +246,7 @@ struct
     let depth = config.chain_pair_lex_candidate_depth in
     let direct_points = config.chain_pair_lex_candidate_direct_points in
     let base_session = config.chain_pair_lex_candidate_base_session in
+    let level_refutation = config.chain_pair_lex_candidate_level_refutation in
     (* [chain_pair_lex_candidate_arith]: whether the questions without a
        coefficient bound are linear programs over the rationals; the
        unit-coefficient construction is an integer program either way *)
@@ -377,7 +378,7 @@ struct
           if config.chain_pair_lex_candidate_single_first then
             match
               count_unbounded ();
-              RankingCheck.lex_ranking ~direct_points ~base_session ~rational
+              RankingCheck.lex_ranking ~direct_points ~base_session ~level_refutation ~rational
                 ?const_first:(other_const_rungs ()) ~first_ask_only:true ~depth ~n
                 all_rows
             with
@@ -392,7 +393,7 @@ struct
            order over few positions to a single function with large
            coefficients; then unbounded *)
         let unit_raw =
-          RankingCheck.lex_ranking ~direct_points ~base_session ~coef_bound:Z.one
+          RankingCheck.lex_ranking ~direct_points ~base_session ~level_refutation ~coef_bound:Z.one
             ?const_first:(unit_const_rungs ())
             ~depth ~n all_rows
         in
@@ -414,12 +415,12 @@ struct
           | `Single fs -> Some [ fs ]
           | `None ->
               count_unbounded ();
-              RankingCheck.lex_ranking ~direct_points ~base_session ~rational
+              RankingCheck.lex_ranking ~direct_points ~base_session ~level_refutation ~rational
                 ?const_first:(other_const_rungs ()) ~skip_first_ask:true ~depth ~n
                 all_rows
           | `Not_asked ->
               count_unbounded ();
-              RankingCheck.lex_ranking ~direct_points ~base_session ~rational
+              RankingCheck.lex_ranking ~direct_points ~base_session ~level_refutation ~rational
                 ?const_first:(other_const_rungs ()) ~depth ~n all_rows
         in
         (* [chain_pair_lex_candidate_small_first]: coefficient bounds 1, 2, 3
@@ -440,7 +441,7 @@ struct
                   | Some [ fs ] when b = 1 -> Some [ fs ]
                   | Some _ when b = 1 -> None
                   | _ ->
-                      RankingCheck.lex_ranking ~direct_points ~base_session ~rational:true
+                      RankingCheck.lex_ranking ~direct_points ~base_session ~level_refutation ~rational:true
                         ~integral:true ~coef_bound:(Z.of_int b)
                         ?const_first:(other_const_rungs ()) ~depth ~n
                         all_rows)

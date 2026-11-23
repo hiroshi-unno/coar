@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs one solver of CoAR's CHC-COMP 2025 entry over the competition tracks, one track at a
 # time, through run_bench.sh beside this script (which maps a track's `.set` file under
-# benchmarks/chc-comp25/ to its inputs and calls the repository's runner).  Written for the
+# benchmarks/upstream/chc-comp25/ to its inputs and calls the repository's runner).  Written for the
 # container compose.yaml starts: the tool is /root/coar/main.exe and the working directory
 # the repository root, which the configuration paths below are relative to.
 #

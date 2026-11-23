@@ -2,76 +2,82 @@
 	path = benchmarks/QSMT/ijcai2016
 	url = https://github.com/zkincaid/strategy-improvement.git
 [submodule "benchmarks/chc-comp18"]
-	path = benchmarks/chc-comp18
+	path = benchmarks/upstream/chc-comp18
 	url = https://github.com/chc-comp/chc-comp18-benchmarks.git
 [submodule "benchmarks/chc-comp19"]
-	path = benchmarks/chc-comp19
+	path = benchmarks/upstream/chc-comp19
 	url = https://github.com/chc-comp/chc-comp19-benchmarks.git
 [submodule "benchmarks/chc-comp20"]
-	path = benchmarks/chc-comp20
+	path = benchmarks/upstream/chc-comp20
 	url = https://github.com/chc-comp/chc-comp20-benchmarks.git
 [submodule "benchmarks/chc-comp21"]
-	path = benchmarks/chc-comp21
+	path = benchmarks/upstream/chc-comp21
 	url = https://github.com/chc-comp/chc-comp21-benchmarks.git
 [submodule "benchmarks/chc-comp22"]
-	path = benchmarks/chc-comp22
+	path = benchmarks/upstream/chc-comp22
 	url = https://github.com/chc-comp/chc-comp22-benchmarks.git
 [submodule "benchmarks/chc-comp23"]
-	path = benchmarks/chc-comp23
+	path = benchmarks/upstream/chc-comp23
 	url = https://github.com/chc-comp/chc-comp23-benchmarks.git
 [submodule "benchmarks/chc-comp24"]
-	path = benchmarks/chc-comp24
+	path = benchmarks/upstream/chc-comp24
 	url = https://github.com/chc-comp/chc-comp24-benchmarks.git
 [submodule "benchmarks/chc-comp25"]
-	path = benchmarks/chc-comp25
+	path = benchmarks/upstream/chc-comp25
 	url = https://github.com/chc-comp/chc-comp25-benchmarks.git
 [submodule "benchmarks/chc-comp26"]
-	path = benchmarks/chc-comp26
+	path = benchmarks/upstream/chc-comp26
 	url = https://github.com/chc-comp/chc-comp26-benchmarks.git
 [submodule "benchmarks/sygus-comp"]
-	path = benchmarks/sygus-comp
+	path = benchmarks/upstream/sygus-comp
 	url = https://github.com/SyGuS-Org/benchmarks.git
 [submodule "benchmarks/term-comp"]
-	path = benchmarks/term-comp
+	path = benchmarks/upstream/term-comp
 	url = https://github.com/TermCOMP/TPDB.git
 [submodule "benchmarks/term-comp-ari"]
-	path = benchmarks/term-comp-ari
+	path = benchmarks/upstream/term-comp-ari
 	url = https://github.com/TermCOMP/TPDB-ARI.git
 [submodule "benchmarks/sv-comp"]
-	path = benchmarks/sv-comp
+	path = benchmarks/upstream/sv-comp
 	url = https://gitlab.com/sosy-lab/benchmarking/sv-benchmarks.git
+[submodule "script/svcomp2026/bench-defs"]
+	path = script/svcomp/bench-defs
+	url = https://gitlab.com/sosy-lab/sv-comp/bench-defs.git
+[submodule "script/svcomp2026/sv-witness"]
+	path = script/svcomp/sv-witness
+	url = https://gitlab.com/sosy-lab/benchmarking/sv-witnesses.git
 [submodule "athena/llvm2kittel"]
-	path = athena/llvm2kittel
+	path = script/llvm2kittel_route/llvm2kittel
 	url = https://github.com/addmai/llvm2kittel.git
 	branch = svcomp2026
 [submodule "benchmarks/hwmcc_to_chc"]
-	path = benchmarks/hwmcc_to_chc
+	path = benchmarks/upstream/hwmcc_to_chc
 	url = https://bitbucket.org/KenjiSaotome/hwmcc_to_chc.git
 [submodule "benchmarks/CHC/hopv"]
 	path = benchmarks/CHC/hopv
 	url = https://github.com/hopv/benchmarks.git
 [submodule "benchmarks/SGCL/diabolo"]
-	path = benchmarks/SGCL/diabolo
+	path = benchmarks/SGCL/bounds/diabolo
 	url = https://github.com/fzaiser/diabolo.git
 [submodule "benchmarks/aeval"]
-	path = benchmarks/aeval
+	path = benchmarks/upstream/aeval
 	url = https://github.com/grigoryfedyukovich/aeval.git
 	branch = term
 [submodule "benchmarks/fse2022-termination"]
-	path = benchmarks/fse2022-termination
+	path = benchmarks/upstream/fse2022-termination
 	url = https://github.com/FSE2022benchmarks/-FSE-2022-Termination.git
 [submodule "benchmarks/infinite-state-reactive-synthesis-benchmarks"]
-	path = benchmarks/infinite-state-reactive-synthesis-benchmarks
+	path = benchmarks/upstream/infinite-state-reactive-synthesis-benchmarks
 	url = https://github.com/phheim/infinite-state-reactive-synthesis-benchmarks.git
 [submodule "benchmarks/CHC/ADTRem"]
 	path = benchmarks/CHC/ADTRem
 	url = https://github.com/chc-comp/ADTRem.git
 [submodule "benchmarks/sprout"]
-	path = benchmarks/sprout
+	path = benchmarks/upstream/sprout
 	url = https://github.com/nyu-acsys/sprout.git
 [submodule "benchmarks/evdrift"]
-	path = benchmarks/evdrift
+	path = benchmarks/upstream/evdrift
 	url = https://github.com/nyu-acsys/drift.git
 [submodule "benchmarks/LinearArbitrary-SeaHorn"]
-	path = benchmarks/LinearArbitrary-SeaHorn
+	path = benchmarks/upstream/LinearArbitrary-SeaHorn
 	url = https://github.com/GaloisInc/LinearArbitrary-SeaHorn.git

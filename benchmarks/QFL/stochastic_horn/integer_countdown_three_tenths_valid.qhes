@@ -1,0 +1,9 @@
+/* An integer counter x: from x <= 0 the run fails; otherwise a fair coin either stops it safely or decrements x.
+   From x = 2 failure needs two decrements, so its probability is exactly 1/4, and the bound 3/10 holds.  The
+   stochastic Horn route relaxes the integer state to a real one; a bound proved over the reals holds on the
+   integers.  The sibling integer_countdown_below_quarter_invalid.qhes asks 1/5. */
+P 2 <= 0.3
+s.t.
+P (x : int) : real =mu
+  if x <= 0 then 1.0
+  else (rnd u in [0.0, 1.0]. if u <= 0.5 then P (x - 1) else 0.0);

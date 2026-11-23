@@ -54,10 +54,10 @@ If you want to run the tool on an individual benchmark file, use the following c
 source .venv/bin/activate
 
 # with debug output
-./_build/default/main.exe -c ./config/solver/dbg_muval_qfl_omega_lexpmsm_polyqent_deg1.json -p qfl benchmarks/QFL/omega_regular/ex3_9.qhes
+./_build/default/main.exe -c ./config/solver/dbg_muval_qfl_omega_lexpmsm_polyqent_deg1.json -p qfl benchmarks/QFL/omega_regular/pldi2026/ex3_9_given_inv.qhes
 
 # without debug output
-./_build/default/main.exe -c ./config/solver/muval_qfl_omega_lexpmsm_polyqent_deg1.json -p qfl benchmarks/QFL/omega_regular/ex3_9.qhes
+./_build/default/main.exe -c ./config/solver/muval_qfl_omega_lexpmsm_polyqent_deg1.json -p qfl benchmarks/QFL/omega_regular/pldi2026/ex3_9_given_inv.qhes
 ```
 Here, `./config/solver/muval_qfl_polyqent_deg1.json` is a configuration file.
 
@@ -86,7 +86,7 @@ The output of `run.sh` consists of five sections for LexPMSM, LexGSSM, PMSM, GSS
 CSV row per benchmark (180 seconds each, one at a time), for example
 ```
 =============== LexPMSM ===============
-./benchmarks/QFL/omega_regular/EvenOrNegative.qhes,sat,0.881,
+./benchmarks/QFL/omega_regular/pldi2026/EvenOrNegative_given_inv.qhes,sat,0.881,
 ```
 The rows are also written to `results/pldi26ae_omega/<kind>.csv`, and each run's full output is kept in
 `results/pldi26ae_omega/logs/<kind>/<benchmark>.log`.

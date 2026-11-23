@@ -1,0 +1,7 @@
+/* Not almost-surely terminating: x never changes, so from x > 0 the run never reaches Y, while a
+   geometric sample is accumulated into y.  The query asks every state and its
+   negation holds at none (from x <= 0 the run is at Y), so it is refuted only at an instance of a
+   precondition, and it has none: unknown; valid would be wrong. */
+forall (x : real) (y : real). X x y >= 1.0 s.t.
+X (x : real) (y : real) : real =mu if x > 0.0 then draw z ~ geometric(0.5). X x (y + z) else Y;
+Y : real =nu Y;

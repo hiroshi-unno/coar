@@ -1,0 +1,15 @@
+-- pre of a compound expression reads it over the previous values of its variables: pre (a < b) and pre (a >= b)
+-- see the same pre-initial a and b, so exactly one holds and the system can pick s to match: REALIZABLE.  A fresh
+-- variable per pre expression would let both hold at the first step and answer unrealizable.
+node top(a : int; b : int; s : bool) returns ();
+var
+  g1 : bool;
+  g2 : bool;
+let
+  assert a <> b;
+  g1 = pre (a < b) => s;
+  g2 = pre (a >= b) => (not s);
+  --%PROPERTY g1;
+  --%PROPERTY g2;
+  --%REALIZABLE a, b;
+tel;

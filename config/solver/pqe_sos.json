@@ -1,0 +1,9 @@
+[
+    "PolyQEnt",
+    {
+        "backend": [
+            "Native"
+        ],
+        "native_sos": true
+    }
+]

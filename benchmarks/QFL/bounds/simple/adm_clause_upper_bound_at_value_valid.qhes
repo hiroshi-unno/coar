@@ -1,0 +1,6 @@
+// A true upper bound at the exact value: X has value 1/2, so X <= 0.5 holds (Park: the pre-fixed point
+// 1/2).  The strict negation X > 0.5 has no certificate; a refutation must never be answered here, which
+// it would be if a lower-bound set open at its infimum were accepted as a certificate of X > 0.5.
+X <= 0.5
+s.t.
+X : real =mu 0.5 * X + 0.25;

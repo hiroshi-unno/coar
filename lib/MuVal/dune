@@ -11,7 +11,11 @@
   CoAR.Z3Smt
   CoAR.PCSPSolver
   CoAR.MuCyc
+  CoAR.PolyQEnt
+  apron
+  apron.polkaMPQ
+  apronext
   CoAR.OptiMathSAT)
- (modules qflConfig config witness violation nontermination certificate solver qflReachInv qflSolver)
+ (modules qflConfig config witness violation lassoPath varRefine templateTiers nontermination certificate solver qflReachInv qflReachPoly qflAffineDiag qflExpTempl qflSolver)
  (synopsis
   "A fixpoint logic validity checker based on predicate constraint solving"))

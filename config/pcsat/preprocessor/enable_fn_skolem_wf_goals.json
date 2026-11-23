@@ -1,0 +1,19 @@
+{
+    "elimination": {
+        "resolution_threshold": 4,
+        "bool_vars": 0
+    },
+    "argument_reduction": {
+        "split_constant_params": [
+            "Constant_split",
+            {}
+        ]
+    },
+    "refute_by_unfolding": [
+        "Unfold",
+        {
+            "fn_skolem": true,
+            "wf_goals": true
+        }
+    ]
+}

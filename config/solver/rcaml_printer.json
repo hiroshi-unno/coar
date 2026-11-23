@@ -3,12 +3,15 @@
     {
         "solver": [
             "Filename",
-            "./config/solver/printer_smt2.json"
+            "./config/solver/printer_smt2_pp.json"
         ],
         "chc_optimizer": [
             "Filename",
             "./config/solver/optpcsat_nc_tb_ar.json"
         ],
+        "run_search_first": false,
+        "toplevel_failure_run": false,
+        "expectation_unfolding_refutation": false,
         "verbose": false
     }
 ]

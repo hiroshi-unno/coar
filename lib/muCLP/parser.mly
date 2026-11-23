@@ -29,6 +29,11 @@
     | Tm (_, Some x) ->
         Formula.mk_atom
           (Atom.mk_pvar_app ~info:Bare_nullary (Ident.Pvar x) [] [])
+    | Tm ((Term.FunApp (T_array.ASelect _, _, _) as t), None) ->
+        (* a read of an array of Booleans (a set, as [D ->> bool]) is a
+           formula where one is expected: [S[x]] is [S[x] = true]; type
+           inference refuses it when the elements are not Booleans *)
+        Formula.mk_atom (Atom.of_bool_term t)
     | Tm (t, None) ->
         fail (sprintf "the term %s stands where a formula is expected"
                 (Term.str_of t))
@@ -38,6 +43,22 @@
     | Fml phi ->
         fail (sprintf "the formula %s stands where a term is expected"
                 (Formula.str_of phi))
+
+  (* [<phi>] (see the lexer): the formula [phi] as a Boolean term,
+     [T_bool.of_formula phi], which is how the term printer's [<phi>] came
+     to be.  A term holds no predicate application, so a predicate (or a
+     bare identifier, which would be read as a nullary one) inside the
+     brackets is refused; a term standing alone in them is not the
+     printer's output, and is refused rather than guessed at. *)
+  let bool_term_of = function
+    | Fml phi ->
+        if Set.is_empty (Formula.pvs_of phi) then T_bool.of_formula phi
+        else
+          fail (sprintf "the formula %s inside <...> applies a predicate, \
+                         and a Boolean term cannot" (Formula.str_of phi))
+    | Tm (t, _) ->
+        fail (sprintf "the term %s stands inside <...>, which holds a \
+                       formula" (Term.str_of t))
 
   let is_bare = function
     | Atom.App (Predicate.Var (_, []), [], Bare_nullary) -> true
@@ -250,6 +271,67 @@
             { pred with args; body }),
         walk query )
 
+  (* Declared functions.  [declare-forall-fun (f: D ->> E);] before the query
+     declares [f] as a function universally quantified over the whole
+     problem: an uninterpreted function, read as an array-sorted variable
+     (an array is a total function, and array equality is extensional).
+     Contract: every predicate gains the declared variables as its first
+     parameters, in declaration order, every application of a predicate the
+     problem defines passes them on unchanged, and the query is closed by
+     [forall] over them.  This is exact: no equation changes the value of a
+     declared variable, so for each of its values the system with that value
+     passed along defines, at that value, the fixpoint of the system with it
+     fixed; the query holds for every value iff the problem holds in every
+     interpretation of the function.  A declared name that is also a
+     predicate, a parameter or a quantified variable would make an
+     occurrence mean two things, and is refused.  A problem without
+     declarations is returned as it is. *)
+  let thread_declared decls preds query =
+    if List.is_empty decls then (preds, query)
+    else
+      let names = String.Set.of_list
+          (List.map decls ~f:(fun (x, _) -> Ident.name_of_tvar x)) in
+      (match List.find_a_dup decls ~compare:(fun (x, _) (y, _) ->
+                 Ident.tvar_compare x y) with
+       | Some (x, _) ->
+           fail (sprintf "the function %s is declared twice" (Ident.name_of_tvar x))
+       | None -> ());
+      let defined =
+        String.Set.of_list
+          (List.map preds ~f:(fun (pred : Pred.t) -> Ident.name_of_pvar pred.name))
+      in
+      Set.iter names ~f:(fun x ->
+          if Set.mem defined x then
+            fail (sprintf "%s is declared as a function and defined as a \
+                           predicate" x));
+      let refuse_binder x =
+        if Set.mem names (Ident.name_of_tvar x) then
+          fail (sprintf "%s is declared as a function and bound as a \
+                         variable" (Ident.name_of_tvar x))
+      in
+      let sorts = List.map decls ~f:snd in
+      let terms = List.map decls ~f:(fun (x, s) -> Term.mk_var x s) in
+      let rec walk phi =
+        match phi with
+        | Formula.Atom (Atom.App (Predicate.Var (Ident.Pvar p, ss), args, info), info')
+          when Set.mem defined p ->
+            Formula.mk_atom ~info:info'
+              (Atom.mk_app ~info (Predicate.Var (Ident.Pvar p, sorts @ ss))
+                 (terms @ args))
+        | Formula.Atom _ -> phi
+        | Formula.UnaryOp (op, phi1, info) -> Formula.mk_unop ~info op (walk phi1)
+        | Formula.BinaryOp (op, phi1, phi2, info) ->
+            Formula.mk_binop ~info op (walk phi1) (walk phi2)
+        | Formula.Bind (b, senv, body, info) ->
+            List.iter senv ~f:(fun (x, _) -> refuse_binder x);
+            Formula.mk_bind ~info b senv (walk body)
+        | Formula.LetRec _ | Formula.LetFormula _ -> phi
+      in
+      ( List.map preds ~f:(fun (pred : Pred.t) ->
+            List.iter pred.args ~f:(fun (x, _) -> refuse_binder x);
+            { pred with args = decls @ pred.args; body = walk pred.body }),
+        Formula.mk_forall decls (walk query) )
+
   let resolve_bare preds query =
     let nullary =
       String.Set.of_list
@@ -267,7 +349,9 @@
 %}
 
 %token COLON INT BOOL REAL
+%token ARRAYARROW LBRACKET RBRACKET STORE CONST DECLFUN
 %token LPAREN RPAREN EOF
+%token LBOOLTERM RBOOLTERM LBRACKETBOOLTERM RBRACKETBOOLTERM
 %token <Ast.LogicOld.Predicate.fixpoint> EQFIX
 %token <Ast.LogicOld.Formula.binder> BINDER
 %token DOT SEMI
@@ -275,11 +359,15 @@
 %token AND OR IMPLY IFF
 %token MINUS ADD MULT
 %token <Ast.Value.modulo> DIV MOD
-%token RMINUS RADD RMULT RDIV RABS
+%token RMINUS RADD RMULT RDIV RABS TOREAL
 %token <Ast.LogicOld.pred_sym> PREDSYM
 %token <string> INTL
+%token <int option * string> BVL
+%token <Ast.LogicOld.T_bv.size> BVSORT
+%token <Ast.LogicOld.fun_sym> BVADDSUB BVMULDIV BVUNARY BVBINARY
 %token <string> REALL
 %token TRUE FALSE TT FF
+%token IF THEN ELSE
 %token WHERE
 %token <string> ID
 
@@ -299,10 +387,11 @@
 */
 
 toplevel:
-    query=Formula WHERE preds=Funs EOF {
+    decls=Decls query=Formula WHERE preds=Funs EOF {
       let preds, query = resolve_bare preds query in
       let preds, query = resolve_testers preds query in
       check_defined_once preds;
+      let preds, query = thread_declared decls preds query in
       let preds, query = rename_shadowing_binders preds query in
       Problem.make preds query
     }
@@ -314,6 +403,12 @@ query:
       let _, fml = resolve_testers [] fml in
       fml
     }
+
+/* [declare-forall-fun (f: int ->> int) (p: int ->> bool);]: functions
+   universally quantified over the whole problem (see [thread_declared]) */
+Decls:
+    { [] }
+  | DECLFUN bounds=Bounds SEMI decls=Decls { bounds @ decls }
 
 Funs:
     f=Fun SEMI preds=Funs { f :: preds }
@@ -344,6 +439,22 @@ ExprBinder:
     binder=BINDER bounds=Bounds DOT body=Formula {
       Fml (Formula.mk_bind binder bounds body)
     }
+  /* [if c then t else e]: the conditional term, as the term printer writes
+     it.  It extends as far right as a binder does, so as an operand it is
+     parenthesised, which is how the printer writes it there
+     ([(if (<x < 0>) then x + 1 else x) = y]); [then] and [else] delimit the
+     condition and the first branch, so a conditional nested in either needs
+     no parentheses.  Contract: the result is
+     [T_bool.mk_if_then_else c t e]; the condition is a Boolean term (the
+     printer's [(<phi>)], a Boolean variable, or a formula, read as
+     [T_bool.of_formula]) and the branches are terms, of one sort that type
+     inference checks.  A branch that is a formula is refused as a formula
+     where a term is expected (the printer writes a Boolean branch as
+     [<phi>], which no phrase of this format reads). */
+  | IF c=Expr THEN t=Expr ELSE e=Expr {
+      let cond = match c with Fml _ -> bool_term_of c | Tm (t, _) -> t in
+      Tm (T_bool.mk_if_then_else cond (tm_of t) (tm_of e), None)
+    }
   | e=ExprIff { e }
 
 ExprIff:
@@ -370,13 +481,15 @@ ExprAnd:
     }
   | e=ExprNeg { e }
 
+/* [not] applies to any atom, a constant included: the printer writes the
+   negation of an atom without parentheses ([not true] for a predicate whose
+   body was simplified to false), so a reader that took [not] only before a
+   parenthesis refused the printer's own output.  It binds looser than a
+   comparison ([not x = 0] is [not (x = 0)]) and tighter than [/\], as
+   before; a parenthesised formula is an atom ([T_numAtom]). */
 ExprNeg:
-    NOT e=ExprNegParen { Fml (Formula.mk_neg (fml_of e)) }
+    NOT e=ExprNeg { Fml (Formula.mk_neg (fml_of e)) }
   | e=ExprAtom { e }
-
-ExprNegParen:
-    NOT e=ExprNegParen { Fml (Formula.mk_neg (fml_of e)) }
-  | LPAREN e=Expr RPAREN { e }
 
 ExprAtom:
     t1=T_num op=PREDSYM t2=T_num {
@@ -416,6 +529,9 @@ T_numAddSub:
   | t1=T_numAddSub MINUS t2=T_numMulDivMod { Tm (T_num.mk_nsub (tm_of t1) (tm_of t2), None) }
   | t1=T_numAddSub RADD t2=T_numMulDivMod { Tm (T_real.mk_radd (tm_of t1) (tm_of t2), None) }
   | t1=T_numAddSub RMINUS t2=T_numMulDivMod { Tm (T_real.mk_rsub (tm_of t1) (tm_of t2), None) }
+  /* [t1 add32 t2], [t1 sub32 t2]: the token carries the symbol with its
+     width (see the lexer), at the level of [+] as the printer writes it */
+  | t1=T_numAddSub op=BVADDSUB t2=T_numMulDivMod { Tm (Term.mk_fsym_app op [tm_of t1; tm_of t2], None) }
 
 T_numMulDivMod:
     e=T_numNeg { e }
@@ -424,6 +540,9 @@ T_numMulDivMod:
   | t1=T_numMulDivMod RDIV t2=T_numNeg { Tm (T_real.mk_rdiv (tm_of t1) (tm_of t2), None) }
   | t1=T_numMulDivMod m=DIV t2=T_numNeg { Tm (T_num.mk_ndiv m (tm_of t1) (tm_of t2), None) }
   | t1=T_numMulDivMod m=MOD t2=T_numNeg { Tm (T_num.mk_nrem m (tm_of t1) (tm_of t2), None) }
+  /* [mul32], [sdiv32], [udiv32], [srem32], [urem32], [smod32], at the level
+     of [*] */
+  | t1=T_numMulDivMod op=BVMULDIV t2=T_numNeg { Tm (Term.mk_fsym_app op [tm_of t1; tm_of t2], None) }
 
 T_numNeg:
     e=T_numApp { e }
@@ -438,7 +557,20 @@ T_numNeg:
    used (see the header), so a predicate application standing as an operand is
    refused there as a formula where a term is expected. */
 T_numApp:
-    funname=ID args=AtomAppArgs1 {
+    STORE a=T_numAtom i=T_numAtom v=T_numAtom {
+      (* the index and element sorts are left to type inference, as a
+         variable's sort is *)
+      Tm (T_array.mk_store (Sort.mk_fresh_svar ()) (Sort.mk_fresh_svar ())
+            (tm_of a) (tm_of i) (tm_of v), None)
+    }
+  | CONST v=T_numAtom {
+      (* the constant array: its index sort is known only from where it
+         stands ([a = const 0] with [a: int ->> int]), as SMT-LIB's
+         [((as const (Array D E)) v)] states it *)
+      Tm (T_array.mk_const_array (Sort.mk_fresh_svar ()) (Sort.mk_fresh_svar ())
+            (tm_of v), None)
+    }
+  | funname=ID args=AtomAppArgs1 {
       match datatype_app funname args with
       | Some t -> Tm (t, None)
       | None ->
@@ -446,12 +578,52 @@ T_numApp:
              (Atom.mk_pvar_app (Ident.Pvar funname)
                 (List.map args ~f:Term.sort_of) args))
     }
+  /* [to_real t] (also [int_to_real t]): the integer [t] as a real, SMT-LIB's
+     [to_real].  Contract: the result is the term [IntToReal t], whose sort is
+     real and whose argument type inference constrains to be an integer, so an
+     argument of another sort is refused there.  It is the only conversion
+     between the two sorts: a comparison or an operator with an integer and a
+     real operand is still refused, so a file that does not spell it reads as
+     it did.  The argument is atomic, as for any application:
+     [to_real (x + 1)], and a negative literal parenthesised, [to_real (-1)]. */
+  | TOREAL t=T_numAtom { Tm (T_irb.mk_int_to_real (tm_of t), None) }
+  /* a bit-vector operation written before its operands, as the printer
+     writes the unary ones ([not32 x], [extract32[7:0] x], [int_to_bv32 n],
+     [bv_to_sint32 x], ...) and the bitwise and shift ones ([and32 x y],
+     [shl32 x y], [concat32,8 x y]).  The operands are atomic, as for any
+     application; the token is the symbol itself, width and signedness
+     included, so type inference checks the operands against them. */
+  | op=BVUNARY t=T_numAtom { Tm (Term.mk_fsym_app op [tm_of t], None) }
+  | op=BVBINARY a=T_numAtom b=T_numAtom {
+      Tm (Term.mk_fsym_app op [tm_of a; tm_of b], None)
+    }
   | e=T_numAtom { e }
 
 T_numAtom:
     LPAREN e=Expr RPAREN { e }
+  /* [(<phi>)]: a formula as a Boolean term, as the term printer writes it */
+  | LBOOLTERM e=Expr RBOOLTERM { Tm (bool_term_of e, None) }
+  /* [a[<phi>]]: the same in an index, where the printer adds no
+     parentheses */
+  | a=T_numAtom LBRACKETBOOLTERM i=Expr RBRACKETBOOLTERM {
+      Tm (T_array.mk_select (Sort.mk_fresh_svar ()) (Sort.mk_fresh_svar ())
+            (tm_of a) (bool_term_of i), None)
+    }
+  /* the read [a[i]]: postfix, so it binds tighter than an application, and
+     [a[i][j]] reads an array of arrays */
+  | a=T_numAtom LBRACKET i=Expr RBRACKET {
+      Tm (T_array.mk_select (Sort.mk_fresh_svar ()) (Sort.mk_fresh_svar ())
+            (tm_of a) (tm_of i), None)
+    }
   | n=INTL { Tm (T_int.mk_int (Z.of_string n), None) }
   | n=REALL { Tm (T_real.mk_real (Q.of_string n), None) }
+  /* a bit-vector literal: [0b0101] is 5 of width 4 (one bit per digit), and
+     [?0b0101] the value 5 of a bit-vector without a width, which is how the
+     printer writes them */
+  | l=BVL {
+      let size, digits = l in
+      Tm (T_bv.mk_bvnum ~size (Z.of_string_base 2 digits), None)
+    }
   | TT { Tm (T_bool.mk_true (), None) }
   | FF { Tm (T_bool.mk_false (), None) }
   | varname=ID {
@@ -461,12 +633,35 @@ T_numAtom:
       Tm (Term.mk_var (Ident.Tvar varname) @@ Sort.mk_fresh_svar (), Some varname)
     }
 
-/* Ast.LogicOld.Sort.t */
+/* Ast.LogicOld.Sort.t.  [D ->> E] is the sort of arrays from D to E,
+   SMT-LIB's [(Array D E)], and associates to the right as the term printer
+   writes it ([int ->> int ->> bool] is [(Array Int (Array Int Bool))], and an
+   array-sorted index is parenthesised).  An array is the exact encoding of a
+   total function D -> E: equality of arrays is extensional, as is equality
+   of functions. */
 Sort:
+    s=SortAtom { s }
+  | s1=SortAtom ARRAYARROW s2=Sort { T_array.SArray (s1, s2) }
+
+SortAtom:
     INT { T_int.SInt }
   | BOOL { T_bool.SBool }
   | REAL { T_real.SReal }
-  | name=ID { datatype_sort name }
+  /* [bv?], a bit-vector of no stated width; [bv32] is an identifier to the
+     lexer and is read below */
+  | size=BVSORT { T_bv.SBV size }
+  | name=ID {
+      (* [bv<n>] is the sort of bit-vectors of width n, as the printer writes
+         it, unless a declared datatype has that name, which keeps it *)
+      match String.chop_prefix name ~prefix:"bv" with
+      | Some w
+        when (not (String.is_empty w))
+             && String.for_all w ~f:Char.is_digit
+             && Option.is_none (DTEnv.look_up_dt (get_dtenv ()) name) ->
+          T_bv.SBV (Some (Int.of_string w))
+      | _ -> datatype_sort name
+    }
+  | LPAREN s=Sort RPAREN { s }
 
 /* Bounds */
 Bounds:

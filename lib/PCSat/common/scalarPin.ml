@@ -169,7 +169,22 @@ let rename_apart senv phi =
    so each block passes the per-block bound and the instances multiply along
    the chain -- a 33,000-node piece with four nested integer blocks was
    predicted at 4e8 nodes and its build ran 42 s before the run was killed. *)
-let binder_free_chain_bound = ref false
+let binder_free_chain_bound =
+  (* global-ok: fallback for direct helper callers outside a ladder policy *)
+  ref false
+
+let binder_free_chain_bound_key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_binder_free_chain_bound enabled =
+  Domain.DLS.set binder_free_chain_bound_key (Some enabled)
+
+let configured_binder_free_chain_bound () =
+  Domain.DLS.get binder_free_chain_bound_key
+
+let binder_free_chain_bound_enabled () =
+  Option.value (configured_binder_free_chain_bound ())
+    ~default:!binder_free_chain_bound
 
 let binder_free_relaxation ?(log = fun (_ : string lazy_t) -> ()) piece =
   let ph = Common.PhaseTime.with_phase in
@@ -193,14 +208,14 @@ let binder_free_relaxation ?(log = fun (_ : string lazy_t) -> ()) piece =
         in
         let body = rename_apart others body in
         let n = List.length is in
-        let start = if !binder_free_chain_bound then outer else 1 in
+        let start = if binder_free_chain_bound_enabled () then outer else 1 in
         let count =
           List.fold is ~init:start ~f:(fun acc _ ->
               if acc > max_int_instances then acc else acc * List.length ints)
         in
-        let go = if !binder_free_chain_bound then go_at count else go in
+        let go = if binder_free_chain_bound_enabled () then go_at count else go in
         if n = 0 || List.is_empty ints || count > max_int_instances then
-          (if !binder_free_chain_bound then go_at outer else go)
+          (if binder_free_chain_bound_enabled () then go_at outer else go)
             (rename_apart is body)
         else
           let rec combos = function
@@ -232,7 +247,7 @@ let binder_free_relaxation ?(log = fun (_ : string lazy_t) -> ()) piece =
         let n =
           List.count senv ~f:(fun (_, s) -> Stdlib.( = ) s T_int.SInt)
         in
-        let start = if !binder_free_chain_bound then outer else 1 in
+        let start = if binder_free_chain_bound_enabled () then outer else 1 in
         let count =
           List.fold (List.init n ~f:Fn.id) ~init:start ~f:(fun acc _ ->
               if acc > max_int_instances then acc else acc * List.length ints)
@@ -241,7 +256,7 @@ let binder_free_relaxation ?(log = fun (_ : string lazy_t) -> ()) piece =
           predicted body
         else
           let b, d =
-            if !binder_free_chain_bound then predicted_at count body
+            if binder_free_chain_bound_enabled () then predicted_at count body
             else predicted body
           in
           (Float.of_int (count / start) *. (b +. 1.), d + 1)
@@ -429,6 +444,11 @@ let opaque_vars vars = List.filter vars ~f:(fun (_, s) -> opaque_sort s)
     model of [not piece] too), so no pin can act on such a piece *)
 let cheapest_relaxation piece = drop_quantified (Formula.nnf_of (Formula.mk_neg piece))
 
+(** whether [x] is a model's name for an element of an uninterpreted sort: the
+    decoder renders such an element as a variable named [<sort>!val!<k>] (Z3's
+    own name for it), distinct names denoting distinct elements *)
+let is_element (Ast.Ident.Tvar name) = String.is_substring name ~substring:"!val!"
+
 (** the point [model] gives [vars], each a closed value, or [None].  A
     variable the model leaves unassigned takes [default_value] and, where that
     is [None], the only value of its sort when the sort has exactly one
@@ -438,30 +458,79 @@ let cheapest_relaxation piece = drop_quantified (Formula.nnf_of (Formula.mk_neg 
     of a one-value sort that nothing in the relaxation mentions -- which a
     model leaves unassigned, as when a single-constructor split turns a
     tuple's unit field into a variable of its own -- dropped every guess.
-    The event [unique-value] counts the variables so filled. *)
-let point_of ?(default_compound = false) vars (model : model) =
+    The event [unique-value] counts the variables so filled.
+
+    With [open_values] the point may be OPEN: a value whose only variables are
+    element names ([is_element]) is kept with them (event [open-value]), and a
+    variable of an opaque sort ([opaque_sort]) that the model leaves unassigned
+    is pinned to itself, i.e. left free (event [open-var]).  [proved_at] then
+    proves the pinned negation valid for EVERY value of those variables, under
+    the premise that distinct element names are distinct ([distinct_elements]),
+    which still exhibits a countermodel (see [proved_at]).  Without it such a
+    point is dropped, and so is every guess of a piece over a generic element
+    type. *)
+let point_of ?(default_compound = false) ?(open_values = false) vars
+    (model : model) =
   Option.all
   @@ List.map vars ~f:(fun (x, s) ->
       let given = model_find model (x, s) in
       match given with
       | Some (Some t) ->
-          if Set.is_empty (Term.tvs_of t) then Some ((x, s), t) else None
+          if Set.is_empty (Term.tvs_of t) then Some ((x, s), t)
+          else if open_values && Set.for_all (Term.tvs_of t) ~f:is_element then (
+            (* [open_point]: the element constants stay free *)
+            Common.PhaseTime.event_here "open-value";
+            Some ((x, s), t))
+          else None
       | Some None | None -> (
           match default_value ~compound:default_compound s with
           | Some t -> Some ((x, s), t)
-          | None ->
-              Option.map (SeqInstantiation.singleton_value s) ~f:(fun t ->
+          | None -> (
+              match SeqInstantiation.singleton_value s with
+              | Some t ->
                   Common.PhaseTime.event_here "unique-value";
-                  ((x, s), t))))
+                  Some ((x, s), t)
+              | None when open_values && opaque_sort s ->
+                  (* [open_point]: the variable stays free *)
+                  Common.PhaseTime.event_here "open-var";
+                  Some ((x, s), Term.mk_var x s)
+              | None -> None)))
+
+(** [open_point]: the element variables ([is_element]) of a point's values and
+    the variables a point leaves free (pinned to themselves), with their
+    sorts; empty for a closed point *)
+let open_vars_of point =
+  List.concat_map point ~f:(fun ((x, _), t) ->
+      Set.to_list (Term.term_sort_env_of t)
+      |> List.filter ~f:(fun (y, _) ->
+             is_element y || Ast.Ident.tvar_equal x y))
+  |> List.dedup_and_sort ~compare:Stdlib.compare
+
+(** pairwise distinctness of the element variables of [open_vars] of one
+    sort: the premise under which an open point's negation is proved *)
+let distinct_elements open_vars =
+  let elems = List.filter open_vars ~f:(fun (y, _) -> is_element y) in
+  Formula.and_of
+  @@ List.concat_mapi elems ~f:(fun i (y, s) ->
+         List.filter_mapi elems ~f:(fun j (z, s') ->
+             if j > i && String.equal (Term.str_of_sort s) (Term.str_of_sort s') then
+               Some (Formula.mk_neg (Formula.eq (Term.mk_var y s) (Term.mk_var z s')))
+             else None))
 
 let excluding point =
+  let point =
+    List.filter point ~f:(fun (_, t) -> Set.is_empty (Term.tvs_of t))
+  in
   Formula.mk_neg
   @@ Formula.and_of
   @@ List.map point ~f:(fun ((x, s), t) -> Formula.eq (Term.mk_var x s) t)
 
-(** Whether [not piece] at [point] is shown to hold in SOME model of the
-    background theory, i.e. whether [point] is shown to be a countermodel of
-    [piece].  [Q = not piece[point]] is a sentence (every free variable of
+(** [Some p] when [not piece] at a point [p] is shown to hold in SOME model of
+    the background theory, i.e. [p] is shown to be a countermodel of [piece],
+    and [None] when nothing is shown.  [p] is [point] itself, or, with
+    [choose_relations], [point] with the tables of some of its arrays taken
+    from a model (see [choose] below); every check that follows is made at
+    [p].  [Q = not piece[point]] is a sentence (every free variable of
     [piece] is pinned), split into its top-level conjuncts.
 
     Without [residual_sat]: [Q] is proved VALID, one conjunct at a time, and
@@ -491,7 +560,8 @@ let excluding point =
     With the conjuncts proved valid dropped, the solver answered [sat] on
     that input when asked by hand, where the whole negation timed out at
     20 s. *)
-let proved_at ?residual_sat ~log ~ask piece point =
+let rec proved_at ?(free_relations = false) ?(choose_relations = false)
+    ?residual_sat ~log ~ask piece point =
   let sub =
     Map.Poly.of_alist_exn @@ List.map point ~f:(fun ((x, _), t) -> (x, t))
   in
@@ -500,9 +570,38 @@ let proved_at ?residual_sat ~log ~ask piece point =
     List.partition_tf (Formula.conjuncts_list_of q)
       ~f:Formula.is_quantifier_free
   in
+  (* [free_relations]: the same conjuncts before the point is substituted,
+     position for position (substituting closed values changes neither the
+     conjunct structure nor which conjuncts are quantifier-free); [None] when
+     the two lists do not align, and then nothing is freed *)
+  let unpinned =
+    if not (free_relations || choose_relations) then None
+    else
+      let qu = Formula.nnf_of @@ Formula.mk_neg piece in
+      let qfu, quantifiedu =
+        List.partition_tf (Formula.conjuncts_list_of qu)
+          ~f:Formula.is_quantifier_free
+      in
+      if
+        List.length qfu = List.length qf
+        && List.length quantifiedu = List.length quantified
+      then Some (qfu @ quantifiedu)
+      else None
+  in
+  (* An open point ([point_of ~open_values]): [D], the distinctness of its
+     element variables, becomes a premise of each conjunct proved valid and a
+     conjunct of the residual question.  Sound: a conjunct [D => c] valid for
+     every value of the open variables holds in every model at every distinct
+     choice of them; the theory has a model with as many distinct elements of
+     each uninterpreted sort as the guess named (the guessed model is one), so
+     some model and choice satisfy [D] and with it every proved conjunct, and
+     a model of [D /\ R] (the residual) is a model of every conjunct.  For a
+     closed point [D] is [true] and nothing changes. *)
+  let d = distinct_elements (open_vars_of point) in
+  let guard c = if Formula.is_true d then c else Formula.mk_imply d c in
   let conjuncts =
     List.map (qf @ quantified)
-      ~f:SeqInstantiation.skolemize_positive_universals
+      ~f:(fun c -> SeqInstantiation.skolemize_positive_universals (guard c))
   in
   log
   @@ lazy
@@ -533,7 +632,7 @@ let proved_at ?residual_sat ~log ~ask piece point =
       (* one conjunct at a time, stopping at the first not proved: the same
          answer as asking [prove_valid] the list, which is a conjunction of its
          clauses, with the failing conjunct named in the trace *)
-      List.for_alli conjuncts ~f:prove
+      if List.for_alli conjuncts ~f:prove then Some point else None
   | Some sat ->
       (* Every conjunct is still asked to be proved valid, the
          quantifier-free ones first and the first of those not proved
@@ -543,12 +642,59 @@ let proved_at ?residual_sat ~log ~ask piece point =
          contract). *)
       let originals = qf @ quantified in
       let n_qf = List.length qf in
+      (* [free_relations]: the residual question with every array variable
+         of the point that occurs in some kept conjunct and in no proved one
+         left free instead of pinned to the guessed table.  Sound: the proved
+         conjuncts do not mention those arrays, so they stay valid whatever
+         the arrays are, and a model of the residual with the arrays free
+         picks values for them at which every kept conjunct holds, which with
+         the rest of the point is a countermodel.  Why: the guess comes from
+         a relaxation that drops the laws of opaque relations (an index map
+         that is functional, total and injective), so the table the model
+         gives such a relation violates them, while the conjuncts that make
+         the countermodel need other tables pinned to be proved *)
+      let residual_of kept_idx =
+        let kept = List.map kept_idx ~f:(List.nth_exn originals) in
+        match unpinned with
+        | None -> kept
+        | Some unp ->
+            let fvs idxs =
+              Set.Poly.union_list
+              @@ List.map idxs ~f:(fun i -> Formula.fvs_of (List.nth_exn unp i))
+            in
+            let proved_idx =
+              List.filter (List.init (List.length originals) ~f:Fn.id)
+                ~f:(fun i -> not (List.mem kept_idx i ~equal:Int.equal))
+            in
+            let in_kept = fvs kept_idx and in_proved = fvs proved_idx in
+            let freed =
+              List.filter_map point ~f:(fun ((x, s), _) ->
+                  if free_relations && Term.is_array_sort s && Set.mem in_kept x
+                     && not (Set.mem in_proved x)
+                  then Some x
+                  else None)
+            in
+            if List.is_empty freed then kept
+            else (
+              Common.PhaseTime.event_here "freed-relation";
+              log
+              @@ lazy
+                   (sprintf "[scalar pin] residual with %s left free"
+                      (String.concat ~sep:", "
+                      @@ List.map freed ~f:Ast.Ident.name_of_tvar));
+              let sub' =
+                Map.Poly.filter_keys sub ~f:(fun x ->
+                    not (List.mem freed x ~equal:Ast.Ident.tvar_equal))
+              in
+              List.map kept_idx ~f:(fun i ->
+                  Formula.subst sub' (List.nth_exn unp i)))
+      in
       let rec go i kept = function
         | [] -> (
             match List.rev kept with
-            | [] -> true
+            | [] -> Some point
             | kept -> (
-                match sat (Formula.and_of kept) with
+                match sat (Formula.and_of (d :: residual_of kept)) with
                 | Some _ ->
                     log
                     @@ lazy
@@ -556,7 +702,7 @@ let proved_at ?residual_sat ~log ~ask piece point =
                             "[scalar pin] %d unproved quantified conjuncts \
                              have a model: a countermodel"
                             (List.length kept));
-                    true
+                    Some point
                 | None ->
                     log
                     @@ lazy
@@ -564,11 +710,123 @@ let proved_at ?residual_sat ~log ~ask piece point =
                             "[scalar pin] no model of the %d unproved \
                              quantified conjuncts"
                             (List.length kept));
-                    false))
-        | (orig, c) :: rest ->
+                    if choose_relations then choose kept else None))
+        | (_, c) :: rest ->
             if prove i c then go (i + 1) kept rest
-            else if i < n_qf then false
-            else go (i + 1) (orig :: kept) rest
+            else if i < n_qf then None
+            else go (i + 1) (i :: kept) rest
+      (* [choose_relations]: when the kept conjuncts have no model at the
+         guessed tables, ask for one with EVERY array of the point that occurs
+         in a kept conjunct left free -- also those a proved conjunct mentions,
+         which [free_relations] keeps pinned -- and take the tables that model
+         gives as a new point, which is then checked from the start like any
+         other ([proved_at] without this step, so at most one new point per
+         point).  Sound: the new point is only a candidate; whatever is
+         accepted is accepted by the checks above at that point.  Why: the
+         guess comes from a relaxation that drops the laws the clause states
+         of an opaque relation, so the table it picks for a relation that a
+         proved conjunct also reads can make a kept universal false at the
+         point, although another table makes the kept conjuncts true and
+         leaves the proved ones valid.  Element names of the new model are
+         mapped back to the point's element variables they are the values of;
+         any other element is given a fresh name, so the distinctness premise
+         recomputed at the new point covers it. *)
+      and choose kept_idx =
+        match unpinned with
+        | None -> None
+        | Some unp -> (
+            let in_kept =
+              Set.Poly.union_list
+              @@ List.map kept_idx ~f:(fun i ->
+                  Formula.fvs_of (List.nth_exn unp i))
+            in
+            let chosen =
+              List.filter_map point ~f:(fun ((x, s), _) ->
+                  if Term.is_array_sort s && Set.mem in_kept x then Some (x, s)
+                  else None)
+            in
+            if List.is_empty chosen then None
+            else
+              let is_chosen x =
+                List.exists chosen ~f:(fun (y, _) -> Ast.Ident.tvar_equal x y)
+              in
+              let sub' = Map.Poly.filter_keys sub ~f:(Fn.non is_chosen) in
+              let kept =
+                List.map kept_idx ~f:(fun i ->
+                    Formula.subst sub' (List.nth_exn unp i))
+              in
+              log
+              @@ lazy
+                   (sprintf "[scalar pin] choosing tables of %s for the %d kept conjuncts"
+                      (String.concat ~sep:", "
+                      @@ List.map chosen ~f:(fun (x, _) -> Ast.Ident.name_of_tvar x))
+                      (List.length kept));
+              match sat (Formula.and_of (d :: kept)) with
+              | None ->
+                  log (lazy "[scalar pin] no tables make the kept conjuncts true");
+                  None
+              | Some model -> (
+                  (* the model's element for each element variable of the
+                     point, read back to that variable *)
+                  let back =
+                    List.filter_map (open_vars_of point) ~f:(fun (e, s) ->
+                        if not (is_element e) then None
+                        else
+                          match Ast.LogicOld.model_find model (e, s) with
+                          | Some (Some (Term.Var (v, _, _))) when is_element v ->
+                              Some (v, Term.mk_var e s)
+                          | _ -> None)
+                  in
+                  let back =
+                    List.dedup_and_sort back ~compare:(fun (a, _) (b, _) ->
+                        Ast.Ident.tvar_compare a b)
+                  in
+                  let table (x, s) =
+                    match Ast.LogicOld.model_find model (x, s) with
+                    | Some (Some t) ->
+                        let ren =
+                          Map.Poly.of_alist_exn
+                          @@ List.filter_map
+                               (Set.to_list (Term.term_sort_env_of t))
+                               ~f:(fun (v, sv) ->
+                                 if not (is_element v) then None
+                                 else
+                                   match
+                                     List.Assoc.find back v
+                                       ~equal:Ast.Ident.tvar_equal
+                                   with
+                                   | Some e -> Some (v, e)
+                                   | None ->
+                                       Some
+                                         ( v,
+                                           Term.mk_var
+                                             (Ast.Ident.Tvar
+                                                (Ast.Ident.name_of_tvar v ^ "_chosen"))
+                                             sv ))
+                        in
+                        let t = Term.subst ren t in
+                        if Set.for_all (Term.tvs_of t) ~f:is_element then
+                          Some ((x, s), t)
+                        else None
+                    | Some None | None -> None
+                  in
+                  match Option.all (List.map chosen ~f:table) with
+                  | None ->
+                      log (lazy "[scalar pin] chosen tables are not closed");
+                      None
+                  | Some tables ->
+                      Common.PhaseTime.event_here "chosen-relations";
+                      let point' =
+                        List.map point ~f:(fun ((x, s), t) ->
+                            match
+                              List.find tables ~f:(fun ((y, _), _) ->
+                                  Ast.Ident.tvar_equal x y)
+                            with
+                            | Some (_, t') -> ((x, s), t')
+                            | None -> ((x, s), t))
+                      in
+                      proved_at ~free_relations ~choose_relations:false
+                        ~residual_sat:sat ~log ~ask piece point'))
       in
       go 0 [] (List.zip_exn originals conjuncts)
 
@@ -586,8 +844,11 @@ let proved_at ?residual_sat ~log ~ask piece point =
     one above, step for step.  With [residual_sat], a point is also
     accepted when the quantified conjuncts of its pinned negation that are
     not proved valid have a model ([proved_at]); [residual_sat] is a
-    satisfiability question of which only a model is read.  With
-    [skip_opaque], a piece with a free variable at an opaque sort
+    satisfiability question of which only a model is read; with
+    [choose_relations] as well, a point whose kept conjuncts have no model is
+    retried once with tables of its arrays taken from a model of those
+    conjuncts, and the point returned is the one proved.  With
+    [skip_opaque] (and without [open_values]), a piece with a free variable at an opaque sort
     ([opaque_sort]) is skipped before any question, and with [infeasible] (a
     satisfiability question that must hold only on [unsat]) a piece whose
     [cheapest_relaxation] it shows to have no model is skipped before its
@@ -599,8 +860,15 @@ let proved_at ?residual_sat ~log ~ask piece point =
     left out for [expired] or for the [max_points] count (a guess that
     [guess] itself declines is not seen here; the caller's budget tells
     those apart); it is set to [false] when [enabled] is false or a point
-    is returned, and the search is the same with and without it. *)
+    is returned, and the search is the same with and without it.  With
+    [closed_pieces], a piece with no free variable is tried at the empty
+    point (no guess is asked; it counts as one point): its negation is a
+    sentence, and proving it valid shows the piece false in every model, the
+    argument above with nothing substituted; without it such a piece is
+    skipped. *)
 let refute ?(log = fun (_ : string lazy_t) -> ()) ?(default_compound = false)
+    ?(open_values = false) ?(open_relations = false) ?(choose_relations = false)
+    ?(closed_pieces = false)
     ?(binder_free_relaxation = false) ?(skip_opaque = false) ?infeasible ?expired
     ?residual_sat ?search_complete ~enabled ~already_valid
     ~(guess : Formula.t -> model option) ~ask clauses =
@@ -613,11 +881,26 @@ let refute ?(log = fun (_ : string lazy_t) -> ()) ?(default_compound = false)
     let try_piece piece =
       Common.PhaseTime.event_here ~in_copy:false "piece";
       match free_vars piece with
+      | Some [] when closed_pieces ->
+          if !tried >= max_points || expired_now () then None
+          else (
+            incr tried;
+            log (lazy "[scalar pin] closed piece: its negation asked at the empty point");
+            Common.PhaseTime.event_here ~in_copy:false "closed-piece";
+            let r =
+              proved_at ~free_relations:open_relations ~choose_relations
+                ?residual_sat ~log ~ask piece []
+            in
+            if Option.is_some r then
+              Common.PhaseTime.event_here ~in_copy:false "closed-piece-refuted";
+            r)
       | None | Some [] ->
           log (lazy "[scalar pin] piece skipped: no free variable or one at two sorts");
           Common.PhaseTime.event_here ~in_copy:false "skip-novars";
           None
-      | Some vars when skip_opaque && not (List.is_empty (opaque_vars vars)) ->
+      | Some vars
+        when skip_opaque && (not open_values)
+             && not (List.is_empty (opaque_vars vars)) ->
           (* [opaque_sort]: no guess of this piece can give a closed point *)
           log
           @@ lazy
@@ -649,7 +932,7 @@ let refute ?(log = fun (_ : string lazy_t) -> ()) ?(default_compound = false)
                   match guess (Formula.and_of (relaxed :: excluded)) with
                   | None -> None
                   | Some model -> (
-                      match point_of ~default_compound vars model with
+                      match point_of ~default_compound ~open_values vars model with
                       | None ->
                           log
                           @@ lazy
@@ -670,8 +953,13 @@ let refute ?(log = fun (_ : string lazy_t) -> ()) ?(default_compound = false)
                       | Some point ->
                           incr tried;
                           Common.PhaseTime.event_here ~in_copy:false "point";
-                          if proved_at ?residual_sat ~log ~ask piece point then Some point
-                          else go (excluding point :: excluded) (k - 1))
+                          match
+                            proved_at ~free_relations:open_relations
+                              ~choose_relations ?residual_sat ~log ~ask piece
+                              point
+                          with
+                          | Some point -> Some point
+                          | None -> go (excluding point :: excluded) (k - 1))
               in
               go [] guesses_per_relaxation)
     in
@@ -694,4 +982,14 @@ let refute ?(log = fun (_ : string lazy_t) -> ()) ?(default_compound = false)
        means the count never stopped a guess *)
     set_complete
       (Option.is_none found && !tried < max_points && not (expired_now ()));
-    Option.map found ~f:(List.map ~f:(fun (b, t) -> (b, Some t)))
+    (* an open point's open values are reported unassigned: the countermodel
+       holds at every distinct choice of them *)
+    Option.map found
+      ~f:(List.map ~f:(fun (b, t) ->
+              (* with [open_relations] an array may have been left free in
+                 the residual question, so arrays are reported unassigned *)
+              ( b,
+                if Set.is_empty (Term.tvs_of t)
+                   && not (open_relations && Term.is_array_sort (snd b))
+                then Some t
+                else None )))

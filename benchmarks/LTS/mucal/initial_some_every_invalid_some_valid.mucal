@@ -1,0 +1,6 @@
+; AG(x <= 0) on blocked_state.t2 with no init: it holds from every initial
+; state with x <= 0 (blocked at once) and from none with x > 0.
+; Every initial state (the default): invalid.  initial_quantifier =
+; Some_initial_state: valid (config/solver/muval_tl_some_initial_state.json).
+(lts "blocked_state.t2")
+(ctl "[AG](x <= 0)")

@@ -1,0 +1,6 @@
+# Programs script/gen_rcaml_dq_corpus.py dumps with `function_field_refinement = Per_definition`, one path per line (under every
+# encoding it is asked for).  Each one stores a closure in a constructor of a datatype local to its checked-once
+# handler and takes it out again there; under the printer configurations' default (the field off) the closure's result
+# is unconstrained once it is taken out, and the instance is unsat although the program is safe.
+benchmarks/OCaml/safety/pred_poly/ghost_free_deferred_2_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_deferred_2_invalid.ml

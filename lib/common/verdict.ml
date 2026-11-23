@@ -1,7 +1,7 @@
 (** The answer a solver gives about one problem.
 
     Four constructors shared by every fixpoint-logic backend: muCLP validity
-    checking, MuCyc, MuStrat and the quantitative-fixpoint (QFL) path.
+    checking, MuCyc, MuStrat, Mu2CHC and the quantitative-fixpoint (QFL) path.
     They live here rather than in [MuCLP.Problem], where every line that
     mentioned one would read as though a muCLP solver were running -- a QFL
     bound query is answered by a pCSP solver (PolyQEnt on that path), and

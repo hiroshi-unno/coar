@@ -434,14 +434,9 @@ let canon_eq_signs atm =
    falsified the condition.  The second is the exposure of the choice above:
    where it stays at zero the default point is costing nothing on that input,
    and there is nothing for a satisfying point to buy. *)
-let instantiations = ref 0
-
-let vacuous_instantiations = ref 0
-let instantiation_counts () = (!instantiations, !vacuous_instantiations)
-
-let clear_instantiation_counts () =
-  instantiations := 0;
-  vacuous_instantiations := 0
+let instantiation_census = Atomic.make (0, 0) (* global-ok: process-wide diagnostic census *)
+let instantiation_counts () = Atomic.get instantiation_census
+let clear_instantiation_counts () = Atomic.set instantiation_census (0, 0)
 
 let dummy_point param_senv =
   Map.Poly.mapi param_senv ~f:(fun ~key ~data -> T_dt.mk_dummy_for key data)
@@ -457,8 +452,16 @@ let point_for ?sat_point param_senv phi =
         | None -> dummy_point param_senv)
 
 let count_instance phi =
-  incr instantiations;
-  if Formula.is_false phi then incr vacuous_instantiations
+  let vacuous = if Formula.is_false phi then 1 else 0 in
+  let rec update () =
+    let ((total, rejected) as before) = Atomic.get instantiation_census in
+    if
+      not
+        (Atomic.compare_and_set instantiation_census before
+           (total + 1, rejected + vacuous))
+    then update ()
+  in
+  update ()
 
 let instantiate_gen ?sat_point = function
   | FCon (param_senv, phi) ->
@@ -532,6 +535,16 @@ let subst sub = function
           (pred, List.map terms ~f:(Term.subst sub)) )
 
 let subst sub atm = canon (subst sub atm)
+
+(* [map_guard f atm] is [atm] with its guard [g] -- the formula of an [FCon],
+   the condition of a [PPApp] -- replaced by [f g]; parameters and arguments
+   unchanged.  The atom keeps its meaning exactly when [f g] is equivalent to
+   [g] in every model over the parameters (a parameter [f] removes from the
+   guard stays declared, which changes nothing). *)
+let map_guard f = function
+  | FCon (params, phi) -> canon (FCon (params, f phi))
+  | PApp _ as atm -> atm
+  | PPApp ((params, cond), papp) -> canon (PPApp ((params, f cond), papp))
 
 let iterate_senv (senv, his) atom =
   let ref_senv = ref [] in
@@ -644,9 +657,12 @@ let total_atm_vars totpvs atm =
 let equal atm1 atm2 =
   match (atm1, atm2) with
   | FCon (_, phi1), FCon (_, phi2) -> Stdlib.(phi1 = phi2)
-  | PApp (_, ts1), PApp (_, ts2) -> Stdlib.(ts1 = ts2)
-  | PPApp ((_, phi1), (_, ts1)), PPApp ((_, phi2), (_, ts2)) ->
-      Stdlib.(phi1 = phi2) && Stdlib.(ts1 = ts2)
+  | PApp (target1, ts1), PApp (target2, ts2) ->
+      Stdlib.(target1 = target2) && Stdlib.(ts1 = ts2)
+  | PPApp ((_, phi1), (target1, ts1)), PPApp ((_, phi2), (target2, ts2)) ->
+      Stdlib.(phi1 = phi2)
+      && Stdlib.(target1 = target2)
+      && Stdlib.(ts1 = ts2)
   | _, _ -> false
 
 (* Do two argument lists of one predicate fail to meet for a reason visible without a solver?

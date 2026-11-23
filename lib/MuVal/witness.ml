@@ -33,13 +33,19 @@
    - [invariants] is the map from each received predicate with an
      [Invariant] entry to its formula: the shape a caller that only wants
      invariants reads.
-   - [violation], on an invalid verdict decided by the primal's refutation, is
+   - [violation], on an invalid verdict decided by the primal's refutation
+     (or, as the configuration asks, by the ground decision or the dual), is
      a path of the received problem that has been REPLAYED on it by ground
      evaluation (see [Violation]); nothing unreplayed is ever put here.
      On a termination problem it is a LASSO ([cycle_from]): a stem and one
      loop round whose end re-reaches the round's first configuration, also
      replayed; failing that, a problem whose program side has one cut point
      gets the [Cycle_head] entry instead.
+
+   - [error_reached], when the configuration asks for it, names the
+     error-event predicate (nullary, [Error_event_<label>__<n>], body
+     [false]) an invalid verdict reached, with the evidence it was read from
+     ([error_evidence]); only [Replayed] and [Ground_leaf] are checked.
 
    - what a consumer may DROP from a violation path.  Weakening a value
      (writing a waypoint's constraint as [1]) keeps every execution the path
@@ -189,15 +195,43 @@ type entry =
       entry : binding list;  (** [head]'s parameters at the end of the stem *)
     }
 
+(* Where the name of a reached error event was read from.  [Replayed]: the
+   error step of [violation], a path replayed on the received problem, so the
+   event is reached by that execution.  [Ground_leaf]: a childless node of
+   the ground decision's refutation tree (a node whose body is false by its
+   own atoms), exact under that decision's guarantee: the tree's every node
+   is false in the problem's solution and reached from the query.
+   [Refutation_leaf]: a ground atom of the event's predicate is mentioned by
+   the primal's refutation, which was derived on the optimized and reduced
+   problem; nothing has checked that the event is reached. *)
+type error_evidence = Replayed | Ground_leaf | Refutation_leaf
+
+let str_of_error_evidence = function
+  | Replayed -> "replayed"
+  | Ground_leaf -> "ground-leaf"
+  | Refutation_leaf -> "refutation-leaf"
+
+type error_reached = { event : Ident.pvar; evidence : error_evidence }
+
 type t = {
   side : side;
   invariants : (Ident.pvar, Formula.t) Map.Poly.t;
   entries : entry list;
   violation : violation option;
+  error_reached : error_reached option;
+      (** on an invalid verdict, with the configuration asking for it and an
+          error-event predicate in the received problem: the event reached and
+          where that was read from; [None] otherwise *)
 }
 
 let empty side =
-  { side; invariants = Map.Poly.empty; entries = []; violation = None }
+  {
+    side;
+    invariants = Map.Poly.empty;
+    entries = [];
+    violation = None;
+    error_reached = None;
+  }
 
 let skipped_whole side reason detail =
   { (empty side) with entries = [ Skipped { subject = None; reason; detail } ] }
@@ -500,4 +534,15 @@ let line_of_entry = function
 let lines (w : t) =
   [ "(certificate-format 1)"; sprintf "(side %s)" (str_of_side w.side) ]
   @ (match w.violation with None -> [] | Some v -> violation_lines v)
+  @ (match w.error_reached with
+    | None -> []
+    | Some { event; evidence } -> (
+        try
+          [
+            sprintf "(error-reached %s (evidence %s))"
+              (str_of_name (Ident.name_of_pvar event))
+              (str_of_error_evidence evidence);
+          ]
+        with Unprintable what ->
+          [ skipped_line "*" "unprintable" ("the error reached: " ^ what) ]))
   @ List.map w.entries ~f:line_of_entry

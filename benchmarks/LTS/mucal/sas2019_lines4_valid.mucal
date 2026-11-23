@@ -1,0 +1,7 @@
+; SAS 2019, lines4: forall a b c d. a <= b \/ F a b c d, F =mu G \/ F a b (c + a) (d + b),
+; G =nu c > d /\ G a b (c + a) (d + b).
+(lts "sas2019_lines4.t2")
+(mucal
+  (nu Q (or (<= a b) F))
+  (mu F (or G (dia F)))
+  (nu G (and (> c d) (dia G))))

@@ -178,12 +178,30 @@ let solution_validates ~timeout_ms chc sol =
    that discards a win only on [Some] loses no win whose certificate is
    correct, and keeps every win it kept before when the certificate cannot be
    checked.  Each formula is asked at most once, within [timeout_ms]; the
-   search stops at the first counter-model. *)
+   search stops at the first counter-model.
+
+   Cost.  Each formula is asked in a context of its own
+   ([check_sat_with_preds]), and the default collection rule forces a full
+   major collection before every new context.  A certificate is checked
+   formula by formula, so a run that checks many wins over a large heap
+   spent most of its time collecting: on a termination input, 654 of the
+   run's 655 forced collections, about 120 s of a 200 s run, around questions
+   Z3 answered in under a second in all.  So here the collection is forced
+   before every [solution_check_full_major_every]-th new context only, and at
+   most that many minus one dropped contexts (about 16 MB of Z3's memory each
+   for questions this small) wait for the collector.  Every question is still
+   asked as the first question of a fresh context, so the questions and Z3's
+   answers are the same; only when dropped contexts are released changes. *)
+let solution_check_full_major_every = 8
+
 let solution_refuted ~timeout_ms chc sol =
   if Map.Poly.is_empty sol then None
   else
     let exi_senv = PCSP.Problem.senv_of chc in
     let unknowns = unknowns_of chc in
+    Z3Smt.Z3interface.with_new_context_full_major_every
+      solution_check_full_major_every
+    @@ fun () ->
     Set.find_map (PCSP.Problem.formulas_of chc) ~f:(fun (uni_senv, phi) ->
         match
           let phi' = Logic.select_constant_cases @@ Logic.Term.subst sol phi in

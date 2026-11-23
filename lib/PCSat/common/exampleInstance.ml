@@ -36,21 +36,23 @@ open Ast.LogicOld
     covers. *)
 
 (* How often a point was asked for, how often one was found, and how often the
-   question was refused on the formula's shape.  These are what say whether the
+   question was refused on the formula's shape.  Validator domains share these
+   process totals, so every update is atomic.  These are what say whether the
    choice is worth making on a given input: with nothing asked, every parametric
    example has a condition the default point already satisfies. *)
-let asked = ref 0
-let found = ref 0
-let refused = ref 0
-let counts () = (!asked, !found, !refused)
+let asked = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
+let found = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
+let refused = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
+let counts () = (Atomic.get asked, Atomic.get found, Atomic.get refused)
 
 let clear_counts () =
-  asked := 0;
-  found := 0;
-  refused := 0
+  Atomic.set asked 0;
+  Atomic.set found 0;
+  Atomic.set refused 0
 
 let str_of_counts () =
-  sprintf "asked %d, found %d, refused by shape %d" !asked !found !refused
+  let asked, found, refused = counts () in
+  sprintf "asked %d, found %d, refused by shape %d" asked found refused
 
 (** [chooser ~id fenv param_senv cond] is a point for [param_senv] at which
     [cond] holds, or [None] when there is none, the solver could not tell, or
@@ -60,10 +62,10 @@ let str_of_counts () =
 let chooser ~id ?(timeout = Some 1000) fenv param_senv cond =
   if Map.Poly.is_empty param_senv then None
   else if Z3Smt.Z3interface.may_not_return cond then (
-    incr refused;
+    Atomic.incr refused;
     None)
   else (
-    incr asked;
+    Atomic.incr asked;
     match Z3Smt.Z3interface.check_sat ~id ~timeout fenv [ cond ] with
     | `Sat model ->
         (* each parameter read by name and sort: an entry a pooled context
@@ -74,6 +76,6 @@ let chooser ~id ?(timeout = Some 1000) fenv param_senv cond =
               | Some v -> snd (LogicOld.remove_dontcare_elem ((key, data), v))
               | None -> T_dt.mk_dummy_for key data)
         in
-        incr found;
+        Atomic.incr found;
         Some sub
     | _ -> None)

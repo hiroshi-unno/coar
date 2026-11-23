@@ -1,0 +1,17 @@
+# Source: Wang, Fu, Goharshady, Chatterjee, Qin and Shi, PLDI 2019, https://doi.org/10.1145/3314221.3314581, Fig. 3
+# (Bitcoin mining), alpha = 1, beta = 5000, p = 0.0005, p' = 0.99, x = 100. Written from the paper: its variables,
+# loop and branches, probabilities and start. As wang19_fig3_neg_demonic.pgcl over an integer counter. Renders
+# QFL/bounds/pldi2026/wang19_fig3_neg_demonic_int_lb.qhes.
+int x;
+
+x := 100;
+
+while (1 <= x){
+	{
+		{ tick(5000.0); x := x - 1 }[0.99]{
+			{ tick(5000.0); x := x - 1 }[]{ x := x - 1 }
+		}
+	}[0.0005]{ x := x - 1 }
+}
+
+?Ert [0] >= 247.5

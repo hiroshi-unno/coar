@@ -1,0 +1,14 @@
+# Source: Chatterjee, Goharshady, Meggendorfer and Žikelić, CAV 2022, https://doi.org/10.1007/978-3-031-13185-1_4 (the
+# figures are in its full version, HAL hal-03675086, Appendix J), Fig. 8 (an almost-surely terminating loop). Written
+# from the paper: its variables, loop and branches, probabilities and start. Renders
+# QFL/bounds/pldi2026/chatterjee22_fig8_{lb,ub}.qhes; value 1.
+real x;
+
+x := 0.0;
+
+while (x <= 10.0) {
+	{ x := x + 1.0; }[0.25]{ skip }
+}
+
+?Ex [1] >= 1
+?Ex [1] <= 1

@@ -41,22 +41,32 @@
      and the encoding changes neither those unknowns' solutions nor the
      clauses the example came from, so a kept example stays sound.
 
-   Process-global state, by necessity: the validator is built by the
-   coordinator from the problem alone and cannot be handed the registry.  It
-   is read only while [on] is set; a solve nested inside another (the
-   preprocessor's own solves of instances) has clauses that are not armed and
-   so reports nothing. *)
+   The registry is scoped dynamically to one solve and one domain.  The
+   validator is built below the coordinator boundary and therefore reads the
+   current domain's registry; nested solves install a fresh registry and
+   restore the enclosing one on return. *)
 
 open Core
 open Common.Ext
 open Ast
 
-let on = Atomic.make false
-
 (* the clauses the current solve may encode, and those the validator found
    undecided among them *)
-let encodable : ClauseSet.t Atomic.t = Atomic.make Set.Poly.empty
-let pending : ClauseSet.t Atomic.t = Atomic.make Set.Poly.empty
+type t = {
+  encodable : ClauseSet.t Atomic.t;
+  pending : ClauseSet.t Atomic.t;
+}
+
+let create () =
+  { encodable = Atomic.make Set.Poly.empty; pending = Atomic.make Set.Poly.empty }
+
+let state_key : t option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_state state f =
+  let saved = Domain.DLS.get state_key in
+  Domain.DLS.set state_key (Some state);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set state_key saved)
 
 (* how many restarts [solve] has made in this process: an instrument for
    tests; nothing reads it to decide *)
@@ -66,35 +76,42 @@ let restarts = Atomic.make 0
    diagnostic; nothing reads it) *)
 let trace = Option.is_some (Sys.getenv "COAR_RECFUN_DYNAMIC_TRACE")
 
-let rec add_pending cl =
-  let old = Atomic.get pending in
-  if not (Atomic.compare_and_set pending old (Set.add old cl)) then
-    add_pending cl
+let rec add_pending state cl =
+  let old = Atomic.get state.pending in
+  if not (Atomic.compare_and_set state.pending old (Set.add old cl)) then
+    add_pending state cl
 
 (* [cl]: a clause the validator asked about and the solver neither confirmed
    nor refuted on the candidate *)
 let note_undecided (cl : Clause.t) =
-  if Atomic.get on && Set.mem (Atomic.get encodable) cl then add_pending cl
+  match Domain.DLS.get state_key with
+  | Some state when Set.mem (Atomic.get state.encodable) cl ->
+      add_pending state cl
+  | Some _ | None -> ()
 
-let has_pending () = Atomic.get on && not (Set.is_empty (Atomic.get pending))
+let has_pending () =
+  match Domain.DLS.get state_key with
+  | Some state -> not (Set.is_empty (Atomic.get state.pending))
+  | None -> false
 
 let solve ?guarded_counter ~(solve : PCSP.Problem.t -> State.output Or_error.t)
     ~(candidates : ClauseSet.t) (p : PCSP.Problem.t) =
+  let state = create () in
   let rec loop p remaining =
     let armed =
       PCSP.RecFunGraph.encodable_clauses ?guarded_counter
         (PCSP.Problem.params_of p) remaining
     in
-    Atomic.set encodable armed;
-    Atomic.set pending Set.Poly.empty;
+    Atomic.set state.encodable armed;
+    Atomic.set state.pending Set.Poly.empty;
     let disarm () =
-      let chosen = Atomic.get pending in
-      Atomic.set encodable Set.Poly.empty;
-      Atomic.set pending Set.Poly.empty;
+      let chosen = Atomic.get state.pending in
+      Atomic.set state.encodable Set.Poly.empty;
+      Atomic.set state.pending Set.Poly.empty;
       chosen
     in
     let r =
-      match solve p with
+      match with_state state (fun () -> solve p) with
       | r -> r
       | exception e ->
           ignore (disarm () : ClauseSet.t);

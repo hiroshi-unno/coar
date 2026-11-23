@@ -1,0 +1,7 @@
+// A program whose every start state is final: no transition leaves the start, so
+// the result y is the input y (the paper's P1 of CAV 2021's completeness
+// counterexample: states y in Z, all final, T1 the identity).  The transition
+// from location 1, which no transition enters, is never taken; it only makes y a
+// variable of the program.
+START: 0;
+FROM: 1; y := y; TO: 1;

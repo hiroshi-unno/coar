@@ -1,0 +1,8 @@
+[
+    "MuVal",
+    {
+        "frontend": {
+            "t2_block_reading": ["Simultaneous"]
+        }
+    }
+]

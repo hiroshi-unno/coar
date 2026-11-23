@@ -1,0 +1,5 @@
+// g of benchmarks/pfwnCSP/cav2021rel/coterm/*.clp:
+//   g(int x) { while (x > 0) { x = x - 1; } }
+START: 0;
+FROM: 0; assume(x > 0); x := x - 1; TO: 0;
+FROM: 0; assume(x <= 0); TO: 1;

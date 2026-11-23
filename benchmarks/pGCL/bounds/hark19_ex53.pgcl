@@ -1,0 +1,16 @@
+# Source: Hark, Kaminski, Giesl and Katoen, POPL 2020, https://doi.org/10.1145/3371105 (example numbers of its arXiv
+# version 1904.01117v3), Example 53 (probabilistic doubling). Written from the paper: its variables, loop and
+# branches, probabilities and start. Renders QFL/bounds/pldi2026/hark19_ex53_lb_approx.qhes, which eliminates the flag
+# a: its X(b) = 0.5 * b + 0.5 * X(2 * b) is this loop's equation at a = 1. The bound 10000 stands for the exact value,
+# infinity.
+real a;
+real b;
+
+a := 1.0;
+b := 1.0;
+
+while (a = 1.0){
+	{ a := 0.0; }[1/2]{ b := 2.0 * b; }
+}
+
+?Ex [b] >= 10000

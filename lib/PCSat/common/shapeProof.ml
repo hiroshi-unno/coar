@@ -43,14 +43,21 @@ open Ast.LogicOld
    takes up to its budget -- on [univariant_sat] the stage takes 28 s against
    the refuting copy's 10 s kill, so run there it could only use up the time
    the refutation needs.  A stage that only proves reads [refutation_only] and
-   is skipped while it is set.  A plain reference: set it only in a forked
-   copy, or around work no other domain runs meanwhile. *)
+   is skipped while it is set.  The active value is inherited domain-local
+   state; the reference is a fallback for direct component callers. *)
 let refutation_only = ref false
+let refutation_only_key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let refutation_only_here () =
+  Option.value (Domain.DLS.get refutation_only_key) ~default:!refutation_only
 
 let with_refutation_only f =
-  let saved = !refutation_only in
-  refutation_only := true;
-  Common.Timer.protect ~finally:(fun () -> refutation_only := saved) f
+  let saved = Domain.DLS.get refutation_only_key in
+  Domain.DLS.set refutation_only_key (Some true);
+  Common.Timer.protect
+    ~finally:(fun () -> Domain.DLS.set refutation_only_key saved)
+    f
 
 let shape_form phi =
   Ast.Evaluator.abstract_seq_reads_and_functions

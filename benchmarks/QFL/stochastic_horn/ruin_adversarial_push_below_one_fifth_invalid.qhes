@@ -1,0 +1,18 @@
+/* A fair coin decides each step: on heads an adversary pushes x up by some w in [0, 1/4], on tails x falls by
+   1/4; x >= 1 is failure and x < 0 a safe exit.  A gambler's ruin whose up-step the adversary sizes.
+   Exact value: V(x) = (floor(4x) + 1)/5 on [0, 1), 0 below, 1 above.  It is a fixed point: for x in [0, 1),
+   1/2 V(x + 1/4) + 1/2 V(x - 1/4) = V(x) (at the ends the 1 and the 0 take the place of 5/5 and 0/5), and V is
+   nondecreasing, so the supremum over w in [0, 1/4] of V(x + w) is V(x + 1/4).  Hence the least fixed point is
+   at most V; and the strategy w = 1/4 makes from 0 the fair walk on 0, 1/4, 1/2, 3/4 with exits at -1/4 and 1,
+   which fails with probability 1/5 (ruin from 1 step above the lower exit, 5 steps apart), so the least
+   fixed point at 0 is exactly 1/5.  Runs revisit states: the bound needs an inductive argument, not a finite
+   unfolding (each finite unfolding gives strictly less than 1/5 at 0). */
+/* The bound 19/100 fails; the sibling ruin_adversarial_push_one_fifth_valid.qhes asks 1/5. */
+P 0.0 <= 0.19
+s.t.
+P (x : real) : real =mu
+  if x >= 1.0 then 1.0
+  else if x < 0.0 then 0.0
+  else (rnd u in [0.0, 1.0].
+          if u <= 0.5 then (sup w. if 0.0 <= w and w <= 0.25 then P (x + w) else 0.0)
+          else P (x - 0.25));

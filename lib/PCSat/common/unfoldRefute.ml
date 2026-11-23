@@ -729,6 +729,178 @@ let resolvents unfoldings unknowns (clauses : ClauseOld.t list) =
           |> Option.map ~f:(fun negs -> Formula.or_of (phi :: negs))
       | _ -> None)
 
+(* Two sound readings of a pfwnCSP's kinded unknowns that let the unfolding
+   refute through them; each is an option of the pass, off by default.
+
+   SKOLEMISED FUNCTIONAL ATOMS ([skolemize_fn_bodies]).  In every solution a
+   functional unknown [F] of arity [n + 1] is the graph of a total function
+   [g : n -> 1]: total (some [w] has [F(a, w)]) and single-valued (only one).
+   So a clause with a body atom [F(a, v)], [v] a variable that is no input of
+   any functional atom of the clause, holds at [v = g(a)], where the atom is
+   true; replacing [v] by the term [f_F(a)] everywhere in the clause and
+   dropping the atom gives a clause that holds in every solution once the
+   fresh function symbol [f_F] (one per functional unknown, shared by its
+   occurrences, which single-valuedness allows) is read as that solution's
+   [g].  The unfoldings built from such clauses are those of the solution
+   for that reading of [f_F], so a goal resolvent mentioning [f_F] refutes
+   the problem only when it is invalid for EVERY reading of [f_F]: the
+   question asked of it is whether [forall X. psi] (X its variables, the
+   symbols left free) is unsatisfiable ([ask_uniform]); "unsat" says that
+   for every interpretation of the symbols and every model some [X]
+   falsifies [psi].  A resolvent that no longer mentions a symbol after the
+   one-point simplifications is asked as before.  Totality is what turns a
+   witness's unknown value into a term; without it a refutation through
+   [F(a, v) => P(.. v ..)] is a ground example per value of [v], and a
+   learner that only knows single-valuedness labels each one false in turn.
+
+   IRREFLEXIVITY GOALS ([wf_irreflexivity_goals]).  A well-founded relation
+   [R] over pairs of [n]-tuples has no infinite descending chain, so no pair
+   [(s, s)].  A clause [phi \/ R(t1, t2) \/ \/ not B] therefore implies the
+   goal [phi \/ t1 != t2 \/ \/ not B] in every solution: when the body holds
+   and [phi] fails, [R(t1, t2)] holds, so [t1 = t2] would put a reflexive pair
+   in [R].  The derived goals are added beside the clauses; they only
+   strengthen what the pass may refute with, and every one of them follows
+   from the problem.  Longer cycles are not derived. *)
+
+let skolem_prefix = "fn_skolem#"
+
+let skolem_symbol_of_pvar p = Ident.Tvar (skolem_prefix ^ Ident.name_of_pvar p)
+
+(** whether [phi] applies a symbol [skolemize_fn_bodies] introduced *)
+let mentions_skolem (phi : Formula.t) =
+  Set.exists (Formula.fvar_apps_of phi) ~f:(fun app ->
+      let name, _, _, _, _ = Term.let_fvar_app app in
+      String.is_prefix (Ident.name_of_tvar name) ~prefix:skolem_prefix)
+
+(** [clauses] with each body atom [F(a, v)] of a functional unknown ([is_fn])
+    whose result [v] is a variable occurring in no input of a functional atom
+    of the same clause replaced by the substitution [v := f_F(a)] (above);
+    the second component says whether any clause changed.  Contract: every
+    returned clause holds in every solution of [clauses] once each [f_F] is
+    read as the function whose graph [F] is; a clause with no such atom is
+    returned as it was. *)
+let skolemize_fn_bodies ~is_fn (clauses : ClauseOld.t list) =
+  let changed = ref false in
+  let clauses =
+    List.map clauses ~f:(fun ((senv, ps, ns, phi) as c) ->
+        let fns =
+          List.filter_map (Set.to_list ns) ~f:(fun a ->
+              match pvar_args a with
+              | Some (q, sorts, ts) when is_fn q -> Some (a, q, sorts, ts)
+              | _ -> None)
+        in
+        let inputs =
+          Set.Poly.union_list
+            (List.concat_map fns ~f:(fun (_, _, _, ts) ->
+                 List.map (List.drop_last_exn ts) ~f:Term.tvs_of))
+        in
+        let subs =
+          List.filter_map fns ~f:(fun (a, q, sorts, ts) ->
+              match (List.last ts, List.last sorts) with
+              | Some (Term.Var (v, _, _)), Some sret when not (Set.mem inputs v)
+                ->
+                  let args = List.drop_last_exn ts in
+                  let sargs = List.drop_last_exn sorts in
+                  Some
+                    ( a,
+                      v,
+                      Term.mk_fvar_app (skolem_symbol_of_pvar q) sargs sret args
+                    )
+              | _ -> None)
+        in
+        (* one atom per result variable: a second atom with the same result
+           keeps its place as an ordinary body atom *)
+        let subs =
+          List.fold subs ~init:[] ~f:(fun acc ((_, v, _) as s) ->
+              if List.exists acc ~f:(fun (_, v', _) -> Ident.tvar_equal v v')
+              then acc
+              else s :: acc)
+          |> List.rev
+        in
+        if List.is_empty subs then c
+        else (
+          changed := true;
+          let dropped = List.map subs ~f:fst3 in
+          let sub =
+            Map.Poly.of_alist_exn (List.map subs ~f:(fun (_, v, t) -> (v, t)))
+          in
+          let ns =
+            Set.filter ns ~f:(fun a ->
+                not (List.mem dropped a ~equal:Stdlib.( == )))
+          in
+          ( Map.Poly.filter_keys senv ~f:(fun x -> not (Map.Poly.mem sub x)),
+            Set.Poly.map ps ~f:(Atom.subst sub),
+            Set.Poly.map ns ~f:(Atom.subst sub),
+            Formula.subst sub phi )))
+  in
+  (clauses, !changed)
+
+(** the goals [phi \/ t1 != t2 \/ \/ not B] derived from the clauses
+    [phi \/ R(t1, t2) \/ \/ not B] whose only head atom applies a
+    well-founded unknown [R] ([is_wf]) of even arity (above) *)
+let wf_irreflexivity_goals ~is_wf (clauses : ClauseOld.t list) =
+  List.filter_map clauses ~f:(fun (senv, ps, ns, phi) ->
+      match Set.to_list ps with
+      | [ a ] -> (
+          match pvar_args a with
+          | Some (r, _, ts) when is_wf r && List.length ts % 2 = 0 ->
+              let t1, t2 = List.split_n ts (List.length ts / 2) in
+              let eqs = List.map2_exn t1 t2 ~f:Formula.eq in
+              Some
+                ( senv,
+                  Set.Poly.empty,
+                  ns,
+                  Formula.or_of [ phi; Formula.mk_neg (Formula.and_of eqs) ] )
+          | _ -> None)
+      | _ -> None)
+
+(** whether [forall X. psi] is unsatisfiable, [X] the term variables of
+    [psi] (the function symbols it applies left free), asked in a forked copy
+    killed after [ms] and under Z3's resource limit [rlimit] when one is
+    given: [`Invalid []] when it is, which refutes the problem as [ask]'s
+    [`Invalid] does (above), and [`Unknown] otherwise (sat, unknown, an
+    exhausted limit, a timeout or a lost copy alike).  Only unsatisfiability
+    is read because only it is reachable in general: it is shown by finitely
+    many instances of [X] (compactness), while showing satisfiability means
+    building the functions, which Z3's instantiation cannot do for, say, a
+    sequence-valued symbol applied at [x - 1], [x - 2], ... and does not stop
+    trying; the limit bounds that side by work rather than by time *)
+let ask_uniform ?(print = fun _ -> ()) ?rlimit ~ms ~id (psi : Formula.t) =
+  let background =
+    Set.Poly.map (Formula.fvar_apps_of psi) ~f:(fun app ->
+        let name, args, ret, _, _ = Term.let_fvar_app app in
+        (name, Sort.mk_fun (args @ [ ret ])))
+  in
+  let xs =
+    Set.to_list (Set.diff (Formula.term_sort_env_of psi) background)
+  in
+  let q = Formula.forall xs psi in
+  let started = Common.Clock.now_s () in
+  let res =
+    ForkedQuery.run ~ms (fun () ->
+        match
+          Z3Smt.Z3interface.with_rlimit ~label:"unfold-uniform" rlimit
+            (fun () ->
+              Z3Smt.Z3interface.check_sat ~timeout:None ~fresh_solver:true ~id
+                (get_fenv ()) [ q ])
+        with
+        | `Unsat -> true
+        | _ -> false
+        | exception exn_ when not (Common.Timer.is_async exn_) -> false)
+  in
+  print
+  @@ lazy
+       (sprintf "[unfold-refute] uniform question over %d variable(s): %s in %.2f s"
+          (List.length xs)
+          (match res with
+          | Some true -> "unsat (refuted for every reading)"
+          | Some false -> "not refuted"
+          | None -> "no answer within the budget")
+          (Common.Clock.now_s () -. started));
+  match res with
+  | Some true -> `Invalid []
+  | _ -> `Unknown "not refuted for every reading of the skolem symbols"
+
 (** the first [(i, formula, model)] for which [ask] answers [`Invalid model]
     about the [i]-th resolvent, asking nothing once [expired ()] and nothing
     about a resolvent of more than [max_size] nodes *)

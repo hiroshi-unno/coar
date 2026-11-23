@@ -26,12 +26,12 @@
 # benchmarks have to be compiled by a clang of that vintage; neither builds with
 # a current toolchain, which is why this stays on the era's base image and only
 # the two binaries are carried forward.  Ubuntu 18.04 left standard support in
-# 2023, so its archive now answers from old-releases.ubuntu.com.
+# 2023, but its packages are still served from archive.ubuntu.com, the image's
+# default; old-releases.ubuntu.com does not carry 18.04 (404 on every pocket).
 # ---------------------------------------------------------------------------
 FROM ubuntu:18.04 AS llvm2kittel
 
-RUN sed -i 's|http://archive.ubuntu.com/ubuntu/|http://old-releases.ubuntu.com/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|http://old-releases.ubuntu.com/ubuntu/|g' /etc/apt/sources.list \
- && apt-get update \
+RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y tzdata \
  && apt-get install -y build-essential gcc-4.8 g++-4.8 python cmake wget git
 
@@ -93,15 +93,15 @@ RUN sudo chown -R opam:opam /home/opam/coar && \
 	&& dune build main.exe
 
 # The benchmarks: the artifact reads only TPDB's C_Integer category, and this
-# repository tracks it as the submodule `benchmarks/term-comp`, whose content
+# repository tracks it as the submodule `benchmarks/upstream/term-comp`, whose content
 # `COPY` cannot bring in (the root context filter drops `.git`, so a submodule
 # checkout cannot be completed inside the image).  Fetch that one category
 # instead -- it is byte-identical to the revision the 2020 competition used.
-RUN if [ ! -e benchmarks/term-comp/C_Integer ]; then \
+RUN if [ ! -e benchmarks/upstream/term-comp/C_Integer ]; then \
 	git clone --depth 1 --filter=blob:none --sparse https://github.com/TermCOMP/TPDB.git /tmp/tpdb \
 	&& git -C /tmp/tpdb sparse-checkout set C_Integer \
-	&& mkdir -p benchmarks/term-comp \
-	&& cp -r /tmp/tpdb/C_Integer benchmarks/term-comp/ \
+	&& mkdir -p benchmarks/upstream/term-comp \
+	&& cp -r /tmp/tpdb/C_Integer benchmarks/upstream/term-comp/ \
 	&& rm -rf /tmp/tpdb; \
 	fi
 

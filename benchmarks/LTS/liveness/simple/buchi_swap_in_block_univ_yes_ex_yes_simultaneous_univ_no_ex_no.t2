@@ -1,0 +1,29 @@
+// The block from 1 to 2 writes x := y; y := x; after x := 0; y := 1.  Read in sequence (T2's reading, the
+// default) it sets x = 1 and then y = x = 1, so the run stays at the BUCHI location 2 for ever: YES (-p ltsbuchi),
+// YES (-p ltsexbuchi).  Read simultaneously (frontend.t2_block_reading = Simultaneous, the reading of LTL-VerP's files) it swaps,
+// y = 0, and the run leaves 2 for 3 and stays there: NO (-p ltsbuchi), NO (-p ltsexbuchi).  The system is
+// deterministic, so the universal and existential questions agree.
+START: 0;
+BUCHI: {2};
+PRE: {x>=-64 && x<=63 && y>=-64 && y<=63};
+
+FROM: 0;
+x := 0;
+y := 1;
+TO: 1;
+
+FROM: 1;
+x := y;
+y := x;
+TO: 2;
+
+FROM: 2;
+assume(y>=1);
+TO: 2;
+
+FROM: 2;
+assume(-1 * y>=0);
+TO: 3;
+
+FROM: 3;
+TO: 3;

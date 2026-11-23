@@ -1,0 +1,4 @@
+; The reach-avoid property of countdown_reach_avoid_valid.mucal from [-1, 64]: i = -1 violates G(i >= 0).
+(lts "countdown_loop.t2")
+(init (and (>= i (- 1)) (<= i 64)))
+(ltl "F(at(2)) && G(i >= 0)")

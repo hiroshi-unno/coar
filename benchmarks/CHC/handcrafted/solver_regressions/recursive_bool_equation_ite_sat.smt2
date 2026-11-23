@@ -1,0 +1,6 @@
+(set-logic HORN)
+(declare-fun P (Int) Bool)
+(declare-fun g (Int) Bool)
+(assert (forall ((n Int)) (= (g n) (ite (<= n 0) (P n) (g (- n 1))))))
+(assert (forall ((x Int)) (=> (>= x 0) (g x))))
+(check-sat)

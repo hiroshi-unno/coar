@@ -1,0 +1,6 @@
+# g ~ geometric(1/2), failures before the first success: Pr(g = k) = 2^-(k+1).
+# By hand: Pr(g >= 2) = (1/2)^2 = 1/4.
+# Query Pr(g >= 2) >= 0.3: above the value 1/4. Expected: invalid.
+int g;
+g := geometric(0.5);
+?Ex [[g >= 2]] >= 0.3

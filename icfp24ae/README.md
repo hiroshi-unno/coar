@@ -6,6 +6,7 @@
 - Artifact URL: The artifact is available at [https://doi.org/10.5281/zenodo.11499237](https://doi.org/10.5281/zenodo.11499237)
 - Paper: Satoshi Kura and Hiroshi Unno. Automated Verification of Higher-Order Probabilistic Programs via a Dependent Refinement Type System. ICFP 2024.
 - The paper-time configuration and tool are in the Zenodo archive ([https://doi.org/10.5281/zenodo.11499237](https://doi.org/10.5281/zenodo.11499237)); this directory is kept current: it runs today's strongest version of the paper's own method, the dependent refinement type system for quantitative properties, run through MuValQHFL on RCaml's default settings (`config/solver/rcaml.json`), and follows CoAR's current defaults in everything that is not that method.
+- The reference figures, the paper's Table 2 and the text log under "Instructions for Artifact Evaluation", come from the artifact's own build (the paper-time tool in the Zenodo archive), not from today's version under CoAR's current defaults, so a run of this directory can differ from them.
 
 ## Instructions for Artifact Evaluation
 
@@ -60,7 +61,7 @@ cd ~/coar
 ./icfp24ae/run.sh
 ```
 
-This script runs our tool against benchmarks in `benchmarks/OCaml/quantitative/icfp24/`.
+This script runs our tool against benchmarks in `benchmarks/QHFL/icfp24/`.
 Every benchmark is in an expectation mode (see "Input File Format" below) and is run as a quantitative HFL problem,
 `-c ./config/solver/muval_qhfl.json -p qhfl`, which types it with RCaml's default settings
 (`rcaml.json`; the paper's run used `rcaml_pcsat_tb_ar.json`, deleted on 2026-11-03) and reports a verified assertion as `valid` (`sat` in the reference result below, recorded
@@ -74,9 +75,7 @@ runs, `script/bench_runs.txt` (the 14 files, the configuration, the 300-second l
 shortens the limit. A run that reaches the limit is a `timeout` row whose time is the limit; one that crashes is
 retried once and then recorded as `abort` (a refusal as `refused`), and the script still exits 0, so a zero
 status does not mean that every benchmark was verified: inspect the verdicts. The script exits nonzero when the
-runner itself fails, and `result.csv` is then left as it was. The runner's contracts are checked with mock
-processes, not solvers, by `python3 script/check_cav26ae_runner.py`, and this package's run by
-`python3 script/check_icfp24ae_runner.py`.
+runner itself fails, and `result.csv` is then left as it was.
 
 
 
@@ -164,16 +163,16 @@ Note that runtime may vary depending on the environment.
 
 ## Other Tools Mentioned in Our Paper
 For those who are interested in comparing our artifact with other tools mentioned in our paper, we provide links to those tools here.
-We have provided benchmark files in `benchmarks/OCaml/quantitative/icfp24/` that are rewritten for those tools since the input formats for other tools are different from ours.
+We have provided benchmark files in `benchmarks/QHFL/icfp24/` that are rewritten for those tools since the input formats for other tools are different from ours.
 Note that not all benchmarks can be provided for those tools because our tool and others target slightly different problems.
 
 ### [Beutner & Ong, 2021]
 Their tool, ASTNAR is available at [https://github.com/ravenbeutner/astnar/tree/main](https://github.com/ravenbeutner/astnar).
-We have provided benchmark files in `benchmarks/OCaml/quantitative/icfp24/ASTNAR`.
+We have provided benchmark files in `benchmarks/QHFL/icfp24/comparators/ASTNAR`.
 
 ### [Avanzini et al., 2023]
 The tool, ev-imp is available at [https://zenodo.org/records/7825902](https://zenodo.org/records/7825902).
-We have provided benchmark files in `benchmarks/OCaml/quantitative/icfp24/ev-imp`.
+We have provided benchmark files in `benchmarks/QHFL/icfp24/comparators/ev-imp`.
 
 
 ## Detailed Documentation for Reusability
@@ -189,7 +188,7 @@ The type of proposition is `prop` and its interpretation should be specified in 
 - `[@@@mode "hfl_prop_as_expectation"]` means that `prop` is interpreted as a type of non-negative extended real numbers $[0, \infty]$. This mode is used for expected cost analysis, cost moment analysis, and weakest pre-expectation.
 - `[@@@mode "hfl_prop_as_conditional_expectation"]` means that `prop` is interpreted as a type of pairs of a non-negative extended real number $[0, \infty]$ and a real number in $[0, 1]$. This mode is used for conditional weakest pre-expectation.
 
-You can find more examples in `benchmarks/OCaml/quantitative/icfp24/*.ml`.
+You can find more examples in `benchmarks/QHFL/icfp24/*.ml`.
 
 
 ### Running the Type Checker
@@ -199,8 +198,8 @@ To type check an input file `input.ml` in an expectation mode, run the following
 dune exec main -- -c ./config/solver/muval_qhfl.json -p qhfl input.ml
 ```
 It prints `valid` for an assertion the type system proves and `unknown` otherwise. The same file can be type
-checked by RCaml directly, which prints `sat` where the former prints `valid`, and is the command for a file
-without an expectation mode:
+checked by RCaml directly, which prints the same `valid` (earlier versions printed `sat`), and is the command for
+a file without an expectation mode:
 ```bash
 dune exec main -- -c ./config/solver/rcaml.json -p ml input.ml
 ```

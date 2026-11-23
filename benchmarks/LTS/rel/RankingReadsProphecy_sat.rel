@@ -1,0 +1,9 @@
+; termination-sensitive GNI whose existential copy counts up to the universal
+; copy's result (Proposition 1 of the relational encoding's theory): copy 1
+; returns any y (y := *), copy 2 (x := 0; while (*) x++) must stop with x = y
+; when y >= 0.  The property holds; the well-foundedness relation of copy 2's
+; steps must read the prophecy of y (the ranking is y - x), which the generated
+; problem gives it.
+(property tsgni)
+(copies (P1 "NondetBesideInput.t2") (P2 "CountUp.t2"))
+(post (=> (>= y_1 0) (= x_2 y_1)))

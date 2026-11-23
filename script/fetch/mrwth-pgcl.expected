@@ -1,0 +1,162 @@
+# Expected answers for the bound queries script/gen_mrwth_pgcl.py writes (benchmarks/pGCL/bounds/mrwth), one row per file.
+# Columns: file  expect  source.  expect is valid (a source proves the bound), not-valid (a source refutes it: CoAR's
+# bound checker gives no `invalid` on integer programs, so `unknown` is right and `valid` would be wrong), or ? (no
+# source states the answer).  Sources:
+#   caesar-docs  Caesar's website/docs/caesar/benchmarks.md at f76110a3b1, a run table where the file's HeyVL encoding
+#                (generated from the same ARGS line) is IND, proved by k-induction;
+#   caesar-name  the file name's `refute-` prefix, Caesar's convention for an expected refutation (checked by hand on
+#                refute-geo3: wp of c at f = 1 is c + 1, above the bound c + 0.999999999999).
+#   cegispro2-fig4d  cegispro2's TACAS23_EXIST/scatter_exist_cegis_sound_unsound.csv at a7d3578fc1, the data of Fig. 4d
+#                of the paper (arXiv:2205.06152v2, "cegispro2: sub-invariants vs. sound lower bounds", TO 5 min): a
+#                `cegissound` time under 500 means cegispro2 proved the lower bound soundly (a sub-invariant that is
+#                also conditionally difference bounded, with UPAST: the paper's Thm. 4), on the runner's question,
+#                which is the query this script writes; 500 is the timeout, and those rows are ?.  The `cegisunsound`
+#                column and Table 4 report sub-invariants only, which the paper says need not lower-bound wp, so
+#                they are not a source.  (The column's meaning is read from its header and the figure's caption.)
+#   by-hand  the answer computed by hand from the program, the wp or ert in closed form (crowds: its prop's guard
+#            needs lastSeen = 20 outside the declared lastSeen [0,4], so the bound holds vacuously).
+#            Since 2026-11-12 also 33 probability upper bounds (30 of cegispro2 TACAS23, Caesar unif_gen{2,3,4}):
+#            the largest probability over the queried states, computed from the program in closed form (zero_conf,
+#            chain, brp, grids, unif_gen) or by banded elimination in floating point (bounded_rw_multi_step: 0.1502).
+# The other files state no result in a source read, so their rows are ?.
+caesar/2drwalk.pgcl	?	-
+caesar/C4B_t303.pgcl	?	-
+caesar/ast-rule.pgcl	?	-
+caesar/ast-rule2.pgcl	?	-
+caesar/bayesian_network.pgcl	?	-
+caesar/brp1.pgcl	valid	caesar-docs
+caesar/brp2.pgcl	?	-
+caesar/brp3.pgcl	?	-
+caesar/condand.pgcl	?	-
+caesar/esc_spline_ast.pgcl	?	-
+caesar/fcall.pgcl	?	-
+caesar/geo1.pgcl	valid	caesar-docs
+caesar/hyper.pgcl	?	-
+caesar/linear01.pgcl	valid	caesar-docs
+caesar/nested-rabin.pgcl	?	-
+caesar/prdwalk.pgcl	?	-
+caesar/prspeed.pgcl	?	-
+caesar/rabin1.pgcl	valid	caesar-docs
+caesar/rabin1_wlp.pgcl	?	-
+caesar/rabin2.pgcl	valid	caesar-docs
+caesar/rabin2_wlp.pgcl	?	-
+caesar/rabin3_wlp.pgcl	?	-
+caesar/rdspeed.pgcl	?	-
+caesar/rdwalk.pgcl	?	-
+caesar/refute-brp5_bmc.pgcl	not-valid	caesar-name
+caesar/refute-geo2_bmc.pgcl	not-valid	caesar-name
+caesar/refute-geo3.pgcl	not-valid	caesar-name
+caesar/refute-geo3_bmc.pgcl	not-valid	caesar-name
+caesar/refute-rabin3_bmc.pgcl	not-valid	caesar-name
+caesar/refute-rabin4_bmc.pgcl	not-valid	caesar-name
+caesar/refute-rabin5_bmc.pgcl	not-valid	caesar-name
+caesar/refute-unif_gen1_bmc.pgcl	not-valid	caesar-name
+caesar/sprdwalk.pgcl	?	-
+caesar/test_omega.pgcl	valid	by-hand
+caesar/test_ost.pgcl	valid	by-hand
+caesar/test_past.pgcl	valid	by-hand
+caesar/unif_gen1.pgcl	valid	caesar-docs
+caesar/unif_gen1_wlp.pgcl	?	-
+caesar/unif_gen2.pgcl	valid	by-hand
+caesar/unif_gen2_wlp.pgcl	?	-
+caesar/unif_gen3.pgcl	valid	by-hand
+caesar/unif_gen3_wlp.pgcl	?	-
+caesar/unif_gen4.pgcl	valid	by-hand
+caesar/unif_gen4_wlp.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__C4B_t09.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__C4B_t13.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__C4B_t19.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__C4B_t61.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__bayesian_network.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__ber.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__condand.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__coupon.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__cowboy_duel.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__fcall.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__filling_vol.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__geo.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__linear01.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__no_loop.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__prdwalk.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__prseq.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__prspeed.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__race.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__rdseql.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__rdspeed.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__rejection_sampling.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__rfind_lv.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__rfind_mc.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__sprdwalk.imp_0.pgcl	?	-
+cegispro2/TACAS23_ABSYNTH__trapped_miner.imp_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__BiasDir1_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__BiasDir1_1_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__BiasDir2_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__BiasDir2_1_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__BiasDir3_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__BiasDir3_1_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Bin01_0_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__Bin02_0_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__Bin03_0_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__Bin11_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Bin11_1_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Bin12_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Bin12_1_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Bin13_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Bin13_1_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Bin21_0_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__Detm1_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Detm1_1_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Duel1_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Duel2_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Fair1_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Fair1_1_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Gambler01_0_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__Geo01_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Geo01_1_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__Geo01_2_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Geo11_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Geo21_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__GeoAr01_0_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__GeoAr01_1_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__LinExp1_0_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__LinExp1_1_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__Mart1_0_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__Mart1_1_0.pgcl	?	-
+cegispro2/TACAS23_EXIST__PrinSys1_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__RevBin1_0_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__RevBin1_1_0.pgcl	valid	cegispro2-fig4d
+cegispro2/TACAS23_EXIST__Sum01_0_0.pgcl	?	-
+cegispro2/TACAS23__bounded_rw_multi_step_0.pgcl	valid	by-hand
+cegispro2/TACAS23__bounded_rw_multi_step_1.pgcl	valid	by-hand
+cegispro2/TACAS23__bounded_rw_multi_step_2.pgcl	valid	by-hand
+cegispro2/TACAS23__brp_0.pgcl	valid	by-hand
+cegispro2/TACAS23__brp_1.pgcl	valid	by-hand
+cegispro2/TACAS23__brp_2.pgcl	valid	by-hand
+cegispro2/TACAS23__brp_family_0.pgcl	valid	by-hand
+cegispro2/TACAS23__brp_family_1.pgcl	valid	by-hand
+cegispro2/TACAS23__brp_family_2.pgcl	valid	by-hand
+cegispro2/TACAS23__brp_finite_family_0.pgcl	valid	by-hand
+cegispro2/TACAS23__brp_finite_family_1.pgcl	valid	by-hand
+cegispro2/TACAS23__brp_finite_family_2.pgcl	valid	by-hand
+cegispro2/TACAS23__chain_0.pgcl	valid	by-hand
+cegispro2/TACAS23__chain_1.pgcl	valid	by-hand
+cegispro2/TACAS23__chain_2.pgcl	valid	by-hand
+cegispro2/TACAS23__chain_select_stepsize_0.pgcl	valid	by-hand
+cegispro2/TACAS23__chain_select_stepsize_1.pgcl	valid	by-hand
+cegispro2/TACAS23__chain_select_stepsize_2.pgcl	valid	by-hand
+cegispro2/TACAS23__equal_prob_grid_family_0.pgcl	valid	by-hand
+cegispro2/TACAS23__geo_0.pgcl	?	-
+cegispro2/TACAS23__geo_1.pgcl	?	-
+cegispro2/TACAS23__grid_big_0.pgcl	valid	by-hand
+cegispro2/TACAS23__grid_big_1.pgcl	valid	by-hand
+cegispro2/TACAS23__grid_small_0.pgcl	valid	by-hand
+cegispro2/TACAS23__grid_small_1.pgcl	valid	by-hand
+cegispro2/TACAS23__grid_small_2.pgcl	valid	by-hand
+cegispro2/TACAS23__k_geo_0.pgcl	?	-
+cegispro2/TACAS23__qcomp__crowds_0.pgcl	valid	by-hand
+cegispro2/TACAS23__zero_conf_0.pgcl	valid	by-hand
+cegispro2/TACAS23__zero_conf_1.pgcl	valid	by-hand
+cegispro2/TACAS23__zero_conf_2.pgcl	valid	by-hand
+cegispro2/TACAS23__zero_conf_family_0.pgcl	valid	by-hand
+cegispro2/TACAS23__zero_conf_family_1.pgcl	valid	by-hand
+cegispro2/TACAS23__zero_conf_family_2.pgcl	valid	by-hand

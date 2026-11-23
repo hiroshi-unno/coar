@@ -735,6 +735,12 @@ let check_assembled_s = ref 0.
 let check_whole_s = ref 0.
 let check_equal = Atomic.make 0
 let check_different = Atomic.make 0
+let diagnostic_times_lock = Stdlib.Mutex.create ()
+
+let add_check_times ~assembled ~whole =
+  Stdlib.Mutex.protect diagnostic_times_lock (fun () ->
+      check_assembled_s := !check_assembled_s +. assembled;
+      check_whole_s := !check_whole_s +. whole)
 
 (* step times of [constraint_of], accumulated only while [profile_on] (the
    constraint generation's COAR_CGEN_PROFILE); a measurement instrument *)
@@ -751,22 +757,32 @@ let profile_names =
 let profile_times = Array.create ~len:(Array.length profile_names) 0.
 
 let profile_reset () =
-  Array.fill profile_times ~pos:0 ~len:(Array.length profile_times) 0.
+  Stdlib.Mutex.protect diagnostic_times_lock (fun () ->
+      Array.fill profile_times ~pos:0 ~len:(Array.length profile_times) 0.)
+
+let add_profile_time i seconds =
+  Stdlib.Mutex.protect diagnostic_times_lock (fun () ->
+      profile_times.(i) <- profile_times.(i) +. seconds)
+
+let diagnostic_times () =
+  Stdlib.Mutex.protect diagnostic_times_lock (fun () ->
+      (Array.copy profile_times, !check_assembled_s, !check_whole_s))
 
 (* the step times, then the shares reused and computed by [constraint_of]
    (cumulative over the run) *)
 let profile_report () =
+  let times, assembled_s, whole_s = diagnostic_times () in
   String.concat ~sep:" "
   @@ Array.to_list
-       (Array.mapi profile_names ~f:(fun i n ->
-            sprintf "%s %.3f" n profile_times.(i)))
+       (Array.mapi profile_names ~f:(fun i n -> sprintf "%s %.3f" n times.(i)))
   @ [
       sprintf
         "share-hits %d share-misses %d check-equal %d check-DIFFERENT %d \
          check-assembled-s %.3f check-whole-s %.3f"
         (Atomic.get share_hits) (Atomic.get share_misses)
         (Atomic.get check_equal) (Atomic.get check_different)
-        !check_assembled_s !check_whole_s;
+        assembled_s whole_s;
+      Logic.Term.census_report ();
     ]
 
 let ptime i f =
@@ -774,9 +790,9 @@ let ptime i f =
   else
     let t0 = Common.Clock.now_float () in
     Exn.protect ~f ~finally:(fun () ->
-        profile_times.(i) <-
-          profile_times.(i)
-          +. Time_float.Span.to_sec (Time_float.diff (Common.Clock.now_float ()) t0))
+        add_profile_time i
+          (Time_float.Span.to_sec
+             (Time_float.diff (Common.Clock.now_float ()) t0)))
 
 (* An atom's share of the clause constraints [constraint_of] builds, kept with
    the caller's memo entry for that atom constraint so that clauses mentioning
@@ -979,13 +995,13 @@ let constraint_of ?(subst = fun env t -> Logic.Term.subst env t) ?atom_slot
            Time_float.Span.to_sec
              (Time_float.diff (Common.Clock.now_float ()) t)
          in
-         check_assembled_s := !check_assembled_s +. since t0;
+         let assembled_s = since t0 in
          let t1 = Common.Clock.now_float () in
          let res =
            try Ok (whole ())
            with exn_ when not (Common.Timer.is_async exn_) -> Error exn_
          in
-         check_whole_s := !check_whole_s +. since t1;
+         add_check_times ~assembled:assembled_s ~whole:(since t1);
          match res with
          | Ok phi' when Stdlib.compare phi phi' = 0 -> Atomic.incr check_equal
          | _ -> Atomic.incr check_different);

@@ -129,3 +129,21 @@ let reask ~(max_den : int) ~(ask : Formula.t -> model option) (phi : Formula.t)
       | None ->
           Common.PhaseTime.event_here "kept";
           model
+
+(* [nearest_bounded ~max_den q]: the rational nearest to [q] among [floor q],
+   [ceil q] and the continued-fraction convergents of [q] whose denominators
+   are at most [max_den] ([q] itself when its own denominator is); ties go to
+   the smaller denominator.  The convergents alternate around [q] and close in
+   on it, so this is the last convergent within the bound unless an integer
+   neighbour is nearer.  Never [None]: [floor q] always qualifies. *)
+let nearest_bounded ~(max_den : int) (q : Q.t) : Q.t =
+  let max_den = Z.of_int (Int.max 1 max_den) in
+  if Z.leq (Q.den q) max_den then q
+  else
+    simpler_candidates q
+    |> List.filter ~f:(fun c -> Z.leq (Q.den c) max_den)
+    |> List.min_elt ~compare:(fun a b ->
+        match Q.compare (Q.abs (Q.sub a q)) (Q.abs (Q.sub b q)) with
+        | 0 -> Z.compare (Q.den a) (Q.den b)
+        | c -> c)
+    |> Option.value ~default:(Q.of_bigint (Z.fdiv (Q.num q) (Q.den q)))

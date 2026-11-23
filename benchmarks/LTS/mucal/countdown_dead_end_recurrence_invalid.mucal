@@ -1,0 +1,4 @@
+; A location without transitions steps to itself, so the terminating run stays at 2 with i <= 0 for ever and
+; G F(i >= 1) fails; were the run ended there instead, the property would hold vacuously.
+(lts "countdown_dead_end.t2")
+(ltl "G(F(i >= 1))")

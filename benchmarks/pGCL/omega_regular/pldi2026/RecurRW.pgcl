@@ -1,0 +1,12 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, RecurRW (arXiv
+# 2405.17304v1, App. B.4). Written from the paper: x_{t+1} = x + 0.1 + 2(2w - 1), w ~ Bernoulli(0.5), property GF(x >
+# 100); x0 = 50. Each step emits hi (x > 100) or lo.
+real x
+real w
+x := 50.0
+while (true) {
+  if (x > 100.0) { event(hi) } else { event(lo) }
+  { w := 1.0 } [1/2] { w := 0.0 }
+  x := x + 0.1 + 2.0 * (2.0 * w - 1.0)
+}
+?Omega["G F hi"] >= 1

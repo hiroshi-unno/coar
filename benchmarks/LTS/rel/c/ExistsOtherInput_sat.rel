@@ -1,0 +1,13 @@
+; the C form of ../ExistsOtherInput_sat.rel (copies written in C, translated by clang and llvm2lts)
+; two existential copies whose choices need each other's inputs (Proposition 2
+; of the relational encoding's theory): copies 2 and 3 run y := * beside an input
+; a, and post asks copy 2 to return copy 3's input and copy 3 copy 2's.  The
+; property holds (each picks the other's input); a choice function that reads
+; only the prophecies and its own copy's state cannot express either choice,
+; which is why the frozen start states of the existential copies are arguments
+; of the choice functions when there are two or more.  Copy 1 (universal,
+; insensitive, terminating) is not read by post, so no prophecy is generated.
+(copies (P1 "NondetBesideInput.c" forall insensitive)
+        (P2 "NondetBesideInput.c" exists insensitive)
+        (P3 "NondetBesideInput.c" exists insensitive))
+(post (and (= y_2 a_3) (= y_3 a_2)))

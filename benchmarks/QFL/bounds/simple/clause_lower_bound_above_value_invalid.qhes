@@ -1,0 +1,6 @@
+// A false lower bound for the clause route of the QFL solver: X has value 1/2, so X >= 0.6 is invalid;
+// the route must not answer valid (the clause route has no refutation; the template route refutes it by
+// proving the negation X < 0.6).
+X >= 0.6
+s.t.
+X : real =mu 0.5 * X + 0.25;

@@ -1,0 +1,29 @@
+# Source: Wang, Fu, Goharshady, Chatterjee, Qin and Shi, PLDI 2019, https://doi.org/10.1145/3314221.3314581, Fig. 3
+# (Bitcoin mining), written from the paper with alpha = 1, beta = 5000, p = 0.0005, p' = 0.99, x = 100. It has no
+# query and renders no .qhes; the PLDI 2026 paper splits its signed cost into wang19_fig3_pos.pgcl and
+# wang19_fig3_neg_*.pgcl.
+real alpha;
+real beta;
+real p;
+real q;
+real x;
+
+alpha := 1.0;
+beta := 5000.0;
+p := 0.0005;
+q := 0.99;
+x := 100.0;
+
+while (x >= alpha) {
+	x := x - alpha;
+ 	tick(alpha);
+	{
+		{
+			tick(0 - beta)
+		}[q]{
+			{
+				tick(0 - beta)
+			}[]{ skip }
+		}
+	}[p]{}
+}

@@ -55,17 +55,20 @@ type early_stage =
    proves.  What changes is the time to an answer and which questions are
    asked: a problem the skipped stage would have decided early now runs the
    stages after it to their budgets.
-   Process-wide; set for the length of one probe's solve by [with_read]. *)
+   Scoped to the probe's solver domain for the length of one solve by
+   [with_read]. *)
 type read = Both | Proof_only | Refutation_only
 
 let read = ref Both
+let read_key = Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+let read_here () = Option.value (Domain.DLS.get read_key) ~default:!read
 
 (* [with_read r f]: [f ()] with [read] set to [r], restored on return and on
    raise *)
 let with_read r f =
-  let saved = !read in
-  read := r;
-  Exn.protect ~f ~finally:(fun () -> read := saved)
+  let saved = Domain.DLS.get read_key in
+  Domain.DLS.set read_key (Some r);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set read_key saved)
 
 (* Whether the ladder stops after its early stages: the pieces-first and
    quick sweeps, the early pins and the early exact forms (the early sequence
@@ -78,17 +81,37 @@ let with_read r f =
    Contract: every answer given with it set is one the ladder gives without
    it, since it only ends the ladder earlier; a refutation that only a later
    stage would find is lost.  That is a choice of which questions a refuting
-   caller asks, not an equivalence.  Process-wide, like [read]. *)
+   caller asks, not an equivalence.  Scoped to the active solver domain, like
+   [read]. *)
 let early_only = ref false
+let early_only_key = Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+let early_only_here () =
+  Option.value (Domain.DLS.get early_only_key) ~default:!early_only
+
+(* Whether the ladder runs as the unknown-free-first question of the
+   recursive-function graph step, a killed copy asked before any graph unknown
+   is made: the polarity round of the sequence pin
+   ([zero_unknown.pins.seq_lengths_polarity]) is asked among the early pins
+   there and nowhere else.  Set only inside that copy,
+   which exits with its answer, by [with_refute_first]. *)
+let refute_first = ref false (* global-ok: direct-caller fallback; solver operations use inherited domain-local state *)
+let refute_first_key = Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+let refute_first_here () =
+  Option.value (Domain.DLS.get refute_first_key) ~default:!refute_first
+
+let with_refute_first f =
+  let saved = Domain.DLS.get refute_first_key in
+  Domain.DLS.set refute_first_key (Some true);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set refute_first_key saved)
 
 (* [with_early_only f]: [f ()] with [early_only] set and [read] set to
    [Refutation_only], both restored on return and on raise *)
 let with_early_only f =
-  let saved = !early_only in
-  early_only := true;
+  let saved = Domain.DLS.get early_only_key in
+  Domain.DLS.set early_only_key (Some true);
   Exn.protect
     ~f:(fun () -> with_read Refutation_only f)
-    ~finally:(fun () -> early_only := saved)
+    ~finally:(fun () -> Domain.DLS.set early_only_key saved)
 
 (* whether an early stage is run under [r]: the pin stages only when a
    refutation is read *)
@@ -318,20 +341,77 @@ let cpu_budget ~now ~cpu ~max_scale (per_query, whole) =
    each bounded by [ask]'s own budget.
    Contract: [ask] is called on pieces in order, never on a piece of a clause
    not started before the deadline; [mark_valid i] is called exactly when every
-   piece of clause [i] was asked and answered [`Valid]; the result is
+   piece of clause [i] was asked and answered [`Valid] (or, under
+   [?with_premises] below, answered [`Valid] in its retried form); the result is
    [Some (`Invalid m)] for the first piece answered [`Invalid m], after which
    nothing is asked, and [None] otherwise.  With the deadline never passed the
    switch changes nothing; past it, the switch only adds questions, each one
-   [ask] would put to the same piece, so an answer it reads is one of [ask]'s. *)
-let quick_sweep ~finish_started_clause ~past_deadline ~pieces_of ~ask
-    ~mark_valid ~on_piece ~on_refuted clauses =
+   [ask] would put to the same piece, so an answer it reads is one of [ask]'s.
+   [retry_undecided p] (default: never) is called on a piece [p] that [ask]
+   left undecided while every earlier piece of its clause was answered
+   [`Valid] or proved by it, and only then -- so a clause gets at most one
+   retry that does not prove its piece, since after that the clause can no
+   longer be recorded; [true] means it proved [p], which then counts as
+   [`Valid].  The caller's obligation: [true] only on a
+   proof of [p]'s validity. *)
+(* [?with_premises] (off: [None]), after [retry_undecided] (a piece it proved
+   counts as [`Valid] and so joins [proved]): when every piece of a clause was asked
+   and each was answered [`Valid] except some left undecided, each undecided
+   piece [p] is asked once more, by [ask], as [with_premises proved p], where
+   [proved] is every piece of the clause answered [`Valid] so far (a piece
+   proved by this retry joins it for the next).  Assumes of [with_premises]:
+   [with_premises qs p] is the implication from the conjunction of [qs] to
+   [p] (or a formula equivalent to it in every model, with no free variable
+   [p] and [qs] lack).  Then the retry is exact: each [q] in [proved] was
+   answered [`Valid], so it holds in every model, and the implication holds in
+   exactly the models [p] holds in; an [`Invalid m] of the implication
+   satisfies [not p] and so refutes the piece, hence the clause.  The clause
+   is recorded when every undecided piece is proved so; a refutation stops
+   the sweep as before.  Each retry costs at most [ask]'s own budget; only a
+   clause that the retries can still record (every piece asked, none refuted,
+   at least one proved) is retried, only before the sweep's deadline, and the
+   retries stop at the first one left undecided.  Why: in a
+   residual clause of seven pieces, one piece left undecided by Z3 5.1.0
+   past 10 s under five seeds was unsatisfiable in 0.04 s under all five
+   with a sibling piece as a premise; asked in the pooled context alone, it
+   was decided within the sweep's 500 ms only for some histories of that
+   context, so whether the clause was recorded depended on what the process
+   had asked and allocated before. *)
+let quick_sweep ?(retry_undecided = fun _ -> false) ?with_premises
+    ~finish_started_clause ~past_deadline ~pieces_of ~ask ~mark_valid ~on_piece
+    ~on_refuted clauses =
   List.find_mapi clauses ~f:(fun i c ->
       if past_deadline () then None
       else
-        let rec go all_valid = function
+        (* [proved]: the pieces answered [`Valid], newest first; [left]: the
+           undecided ones, newest first *)
+        let rec retry proved = function
           | [] ->
-              if all_valid then mark_valid i;
+              mark_valid i;
               None
+          | p :: rest -> (
+              match with_premises with
+              | None -> None
+              | Some mk -> (
+                  on_piece i p;
+                  match ask (mk (List.rev proved) p) with
+                  | `Invalid model ->
+                      on_refuted i;
+                      Some (`Invalid model)
+                  | `Valid -> retry (p :: proved) rest
+                  | _ -> None))
+        in
+        let rec go all_valid proved left = function
+          | [] ->
+              if all_valid then (
+                mark_valid i;
+                None)
+              else if
+                Option.is_some with_premises
+                && (not (List.is_empty proved))
+                && not (past_deadline ())
+              then retry proved (List.rev left)
+              else None
           | p :: rest -> (
               if past_deadline () && not (finish_started_clause && all_valid)
               then None
@@ -341,10 +421,13 @@ let quick_sweep ~finish_started_clause ~past_deadline ~pieces_of ~ask
                 | `Invalid model ->
                     on_refuted i;
                     Some (`Invalid model)
-                | `Valid -> go all_valid rest
-                | _ -> go false rest))
+                | `Valid -> go all_valid (p :: proved) left rest
+                | _ ->
+                    if all_valid && retry_undecided p then
+                      go true (p :: proved) left rest
+                    else go false proved (p :: left) rest))
         in
-        go true (pieces_of c))
+        go true [] [] (pieces_of c))
 
 (* The problem the early relation pin reads after the one the ladder decides,
    when the preprocessing left one: set by the preprocessor for the length of

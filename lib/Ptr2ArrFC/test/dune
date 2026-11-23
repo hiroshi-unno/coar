@@ -1,0 +1,13 @@
+; Built against Frama-C where it is installed. Without it the plugin libraries
+; are hidden (optional), and a bare `dune build` must not fail here; an
+; executable naming them would (see ../bin/dune), so the source is a [select]
+; and the stub state.none.ml reports the test as skipped.
+
+(executable
+ (name state)
+ (libraries
+  (select
+   state.ml
+   from
+   (frama-c.kernel frama-c-ptr2arr.core frama-c-ptr2arr.cli -> state.framac.ml)
+   (-> state.none.ml))))

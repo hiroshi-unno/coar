@@ -46,9 +46,13 @@ open Ast.LogicOld
 (* Counts printed to stderr at exit when COAR_WF_REGION_COUNT is set: the
    counterexamples asked about, the regions built, and each reason a region
    was not built.  They are what proves a run read the field. *)
-let tried = ref 0
-let built = ref 0
+let tried = Atomic.make 0 (* global-ok: process-wide aggregate measurement updated by validator domains *)
+let built = Atomic.make 0 (* global-ok: process-wide aggregate measurement updated by validator domains *)
 let refusals : (string, int) Hashtbl.t = Hashtbl.create (module String)
+let refusals_lock = Stdlib.Mutex.create ()
+
+let refusal_counts () =
+  Stdlib.Mutex.protect refusals_lock (fun () -> Hashtbl.to_alist refusals)
 
 let trace =
   match Sys.getenv "COAR_WF_REGION_COUNT" with
@@ -59,14 +63,16 @@ let () =
   if trace then
     Stdlib.at_exit (fun () ->
         Stdlib.prerr_endline
-        @@ sprintf "wf-region: tried %d, built %d%s" !tried !built
+        @@ sprintf "wf-region: tried %d, built %d%s" (Atomic.get tried)
+             (Atomic.get built)
              (String.concat
                 (List.map
-                   (List.sort (Hashtbl.to_alist refusals) ~compare:Stdlib.compare)
+                   (List.sort (refusal_counts ()) ~compare:Stdlib.compare)
                    ~f:(fun (r, n) -> sprintf ", %s %d" r n))))
 
 let refuse reason =
-  Hashtbl.update refusals reason ~f:(function None -> 1 | Some n -> n + 1);
+  Stdlib.Mutex.protect refusals_lock (fun () ->
+      Hashtbl.update refusals reason ~f:(function None -> 1 | Some n -> n + 1));
   Error reason
 
 (* The point examples a region was built for, by their printed form.  A
@@ -81,34 +87,35 @@ let refuse reason =
    would be kept and move the ranking's constant one step per round (measured
    on the same loop).  So the reader skips a point recorded here.
 
-   The table is process-wide, so a point recorded in one solve is skipped in a
-   later one of the same process; that costs a later solve's reader a point,
-   never soundness, since what a reader proposes is validated as any
-   candidate is.  Guarded by a mutex because validation can run in parallel
-   domains. *)
-let generalised_points : (string, unit) Hashtbl.t = Hashtbl.create (module String)
-let generalised_lock = Stdlib.Mutex.create ()
+   The table belongs to one coordinator solve.  Validation can run in parallel
+   domains, so its reads and writes are guarded by the state's mutex. *)
+type t = {
+  generalised_points : (string, unit) Hashtbl.t;
+  lock : Stdlib.Mutex.t;
+}
 
-let note_generalised_point (point : ExClause.t) =
-  Stdlib.Mutex.protect generalised_lock (fun () ->
-      Hashtbl.set generalised_points ~key:(ExClause.str_of point) ~data:())
+let create () =
+  {
+    generalised_points = Hashtbl.create (module String);
+    lock = Stdlib.Mutex.create ();
+  }
+
+let note_generalised_point t (point : ExClause.t) =
+  Stdlib.Mutex.protect t.lock (fun () ->
+      Hashtbl.set t.generalised_points ~key:(ExClause.str_of point) ~data:())
 
 (* [without_generalised_points examples]: [examples] less the ones a region
    was built for -- the point examples of the same model, which may still have
    a parameter where the model left a variable unassigned *)
-let without_generalised_points (examples : ExClause.t Set.Poly.t) =
-  let empty =
-    Stdlib.Mutex.protect generalised_lock (fun () ->
-        Hashtbl.is_empty generalised_points)
+let without_generalised_points t (examples : ExClause.t Set.Poly.t) =
+  let generalised =
+    Stdlib.Mutex.protect t.lock (fun () ->
+        Set.Poly.of_list (Hashtbl.keys t.generalised_points))
   in
-  if empty then examples
+  if Set.is_empty generalised then examples
   else
     Set.filter examples ~f:(fun ex ->
-        let skip =
-          Stdlib.Mutex.protect generalised_lock (fun () ->
-              Hashtbl.mem generalised_points (ExClause.str_of ex))
-        in
-        not skip)
+        not (Set.mem generalised (ExClause.str_of ex)))
 
 (* [completed_model model senv]: the model's value of each variable of [senv],
    found by name and sort; a variable the model left unassigned takes 0 when
@@ -211,7 +218,7 @@ let example ?(id = None) ?(timeout_ms = 1000) ?(mutate = Fn.id) ?(verify = true)
     | Some (ps, ns, pure) ->
         if not (Set.exists ps ~f:(on_wf wfpvs)) then refuse "no wf head"
         else (
-          incr tried;
+          Atomic.incr tried;
           let neg = Evaluator.simplify @@ Formula.mk_neg refuted in
           match completed_model model (Formula.term_sort_env_of neg) with
           | None -> refuse "a variable the model does not fix"
@@ -246,7 +253,7 @@ let example ?(id = None) ?(timeout_ms = 1000) ?(mutate = Fn.id) ?(verify = true)
                           with
                           | None -> refuse "a vacuous example"
                           | Some ex ->
-                              incr built;
+                              Atomic.incr built;
                               let ex =
                                 ExClause.normalize_params
                                   (Map.key_set exi_senv) ex

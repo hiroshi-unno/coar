@@ -1,0 +1,31 @@
+/* A countdown with one restart:  x := s; k := 0; while (x > 0 && k = 0) { x := x - 1 [1/2] k := 1 };
+   k := 0; and the same loop once more, with the success indicator [x = 0] at the end, from an integer start s >= 1
+   (s tasks, each attempt succeeds with probability 1/2, a failure stops the run, one restart from the remaining
+   tasks is allowed).
+   Exact value (1 + s/2) (1/2)^s = (s + 2) / 2^(s+1): at most one failure before s successes.  As equations, the
+   second loop has the value Q(x) = (1/2)^x, and the first P(x) = 1/2 P(x - 1) + 1/2 Q(x) with P(0) = 1; the forcing
+   term has the base of the homogeneous solution (a repeated characteristic root), so P(x) = (1 + x/2) (1/2)^x.
+   The loops terminate almost surely.
+   Templates, with obligations over every integer x >= 1 (the value at x = 0 is exact): one exponential per loop,
+   c s^x and d r^x, needs s >= r (otherwise the first loop's obligation fails for large x) and then reduces to its
+   cases x = 2 and x = 1; it proves no upper bound below 1/3 from s = 3 (reached by c = 9/8, s = 2/3, Q's template
+   (1/2)^x) and none below 4/27 from s = 5.  The best lower bound of that shape is (3/2) (1/2)^s (3/16 from 3, 3/64
+   from 5).  The template (alpha + beta x) t^x, sharing its base with the second loop's d t^x, proves the value
+   exactly: after division by t^x every obligation is polynomial in x, t and the coefficients, and the only exact
+   term (the value 1 at x = 0) enters at the single point x = 1.  Restricted to the finitely many states reachable
+   from s, a table of values would do; the separation is over all integer states.
+
+   This file: start s = 5, value 7/64.
+   Asked: >= 1/16, between the best single-exponential lower bound 3/64 and the value.
+   Proved by: a polynomial-times-exponential post-fixed point (AST); one exponential per loop reaches 3/64 only.
+   Expected: valid. */
+P 5.0 >= 1.0 / 16.0
+s.t.
+P (x : real) : real =mu
+  if x > 0.0 then (1.0 / 2.0) * P (x - 1.0) + (1.0 / 2.0) * Q x
+  else if x = 0.0 then 1.0
+  else 0.0;
+Q (x : real) : real =mu
+  if x > 0.0 then (1.0 / 2.0) * Q (x - 1.0) + (1.0 / 2.0) * 0.0
+  else if x = 0.0 then 1.0
+  else 0.0;

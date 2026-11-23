@@ -1,0 +1,13 @@
+/* the shape of rec2(j) = if j <= 0 then 0 else rec2(rec1(j + 1)) - 1 with
+   rec1(i) = if i <= 0 then 0 else rec1(rec1(rec1(i - 2) - 1)) + 1, which
+   returns 1 for every i > 0, so rec2(1) calls rec2(1) forever; entries are
+   least fixpoints, return summaries greatest ones (T_f x r is false exactly
+   when f can return r from x): invalid, a lasso whose round reads a return
+   summary of rec1 */
+true => W_main_0
+s.t.
+W_main_0: bool =mu forall (x:int). x <= 2147483646 /\ x > 0 => W_rec2_0 x /\ (forall (r:int). T_rec2_0 x r \/ true);
+W_rec2_0 (j:int): bool =mu (j <= 0 => true) /\ (not (j <= 0) => W_rec1_0 (j + 1) /\ (forall (r:int). T_rec1_0 (j + 1) r \/ (W_rec2_0 r /\ (forall (s:int). T_rec2_0 r s \/ true))));
+W_rec1_0 (i:int): bool =mu (i <= 0 => true) /\ (not (i <= 0) => W_rec1_0 (i - 2) /\ (forall (a:int). T_rec1_0 (i - 2) a \/ (W_rec1_0 (a - 1) /\ (forall (b:int). T_rec1_0 (a - 1) b \/ (W_rec1_0 b /\ (forall (c:int). T_rec1_0 b c \/ true))))));
+T_rec1_0 (i:int) (r:int): bool =nu (i <= 0 => not (r = 0)) /\ (not (i <= 0) => (forall (a:int). T_rec1_0 (i - 2) a \/ (forall (b:int). T_rec1_0 (a - 1) b \/ (forall (c:int). T_rec1_0 b c \/ not (r = c + 1)))));
+T_rec2_0 (j:int) (r:int): bool =nu (j <= 0 => not (r = 0)) /\ (not (j <= 0) => (forall (a:int). T_rec1_0 (j + 1) a \/ (forall (b:int). T_rec2_0 a b \/ not (r = b - 1))));

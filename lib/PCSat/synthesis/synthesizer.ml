@@ -61,6 +61,15 @@ end
 module Make
     (RLCfg : RLConfig.ConfigType)
     (Cfg : Config.ConfigType)
+    (WfRegionState : sig
+      val state : WfRegion.t
+    end)
+    (CellWitnessState : sig
+      val state : CellQual.WitnessState.t
+    end)
+    (GoalReadsState : sig
+      val state : GoalReads.t
+    end)
     (APCSP : PCSP.Problem.ProblemType) : SynthesizerType = struct
   let config = Cfg.config
   let id = PCSP.Problem.id_of APCSP.problem
@@ -83,6 +92,9 @@ module Make
                        (struct
                          let config = cfg
                        end)
+                       (WfRegionState)
+                       (CellWitnessState)
+                       (GoalReadsState)
                        (APCSP) : SynthesizerType)
          | Classification cfg ->
              (module CBSynthesizer.Make
@@ -270,18 +282,30 @@ module Make
                   @@ List.map srcs ~f:(fun c ->
                       (ClauseGraph.mk_example c, true)) ))
             @@ Set.Poly.union_list [ pos; neg; und ])
+    | State.Unsat ->
+        (* the synthesis phase refuted the examples whatever the templates *)
+        Ok State.Unsat
     | _ -> assert false
 
   let run_phase = if config.refine_candidates then refine_cands else run_phase
 end
 
-let make rl_config config problem =
+let make ~wf_region_state ~cell_witness_state ~goal_reads_state rl_config config problem =
   (module Make
             (struct
               let config = rl_config
             end)
             (struct
               let config = config
+            end)
+            (struct
+              let state = wf_region_state
+            end)
+            (struct
+              let state = cell_witness_state
+            end)
+            (struct
+              let state = goal_reads_state
             end)
             (struct
               let problem = problem

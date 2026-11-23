@@ -1,0 +1,5 @@
+true => W_main_0
+s.t.
+W_main_1 (x1:int): bool =mu (x1 > 0 => (not (x1 = 5) => W_main_4 (x1 - 1)) /\ (not (not (x1 = 5)) => W_main_4 x1)) /\ (not (x1 > 0) => true);
+W_main_0: bool =mu forall (n1:int). n1 >= -2147483648 /\ n1 <= 2147483647 => W_main_1 n1;
+W_main_4 (x5:int): bool =mu W_main_1 x5;

@@ -1,1 +1,1 @@
-["Athena", { "integers": ["Bit_vector"] }]
+["Athena", { "integers": ["Bit_vector"], "signed_overflow": ["Wraps"] }]

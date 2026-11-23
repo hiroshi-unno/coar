@@ -1,0 +1,7 @@
+; the C form of ../TS_GNI_hTT_sat.rel (copies written in C, translated by clang and llvm2lts)
+; termination-sensitive GNI with high_1 true and high_2 true: the reference is
+; benchmarks/pfwnCSP/cav2021rel/TS_GNI_hTT_sat.clp
+(property tsgni)
+(copies (P1 "TS_GNI.c") (P2 "TS_GNI.c"))
+(pre (and (= low_1 low_2) (not (= high_1 0)) (not (= high_2 0))))
+(post (= x_1 x_2))

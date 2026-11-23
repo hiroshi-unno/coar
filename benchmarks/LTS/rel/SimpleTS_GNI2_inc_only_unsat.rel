@@ -1,0 +1,8 @@
+; termination-sensitive GNI of "x = high; while (*) { x++; }; return x;" with
+; no relation between the inputs, as benchmarks/pfwnCSP/cav2021rel/SimpleTS_GNI2_inc_only_unsat.clp
+; states it.  The property fails: with high_1 = 0 and high_2 = 1, copy 1 may
+; return 0 and every run of copy 2 returns at least 1.  (The file the CAV 2021
+; paper ran as SimpleTS_GNI2 encoded it unsoundly; see SimpleTS_GNI1_inc_only_unsat.rel.)
+(property tsgni)
+(copies (P1 "SimpleTS_GNI2_inc_only.t2") (P2 "SimpleTS_GNI2_inc_only.t2"))
+(post (= x_1 x_2))

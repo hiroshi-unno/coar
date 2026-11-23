@@ -1,0 +1,4 @@
+# an exponential sample is a real: assigning it to a nat variable is refused.
+nat x;
+x := exponential(1);
+?Ex [x] <= 1

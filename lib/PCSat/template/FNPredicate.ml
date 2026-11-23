@@ -64,6 +64,19 @@ module Config = struct
         (** a lower bound on the sum of the absolute values of the coefficients *)
     per_coefficient : int option; [@default None]
         (** a bound on the absolute value of each coefficient *)
+    box_beside_sum : bool; [@default false]
+        (** with no [per_coefficient] bound, also bound each coefficient by
+            the current bound on the sum, which the sum implies (the same
+            models), from 64 coefficients on: Z3 answered the sum alone
+            slowly or not at all over a few hundred coefficients *)
+    split_signs : bool; [@default false]
+        (** with a bound on the sum and no [lower] one, state the sum over
+            each coefficient's positive and negative parts (two parameters
+            of their own per coefficient) instead of over if-then-else
+            absolute values, which allows exactly the same coefficients, from
+            64 coefficients on: Z3 answered synthesis questions holding the
+            absolute values and examples over a few hundred coefficients
+            erratically *)
     unbounded_above : int option; [@default None]
         (** once the coefficient bound has reached this value, raising it drops it
             altogether ([None]: it is raised by one each time) *)
@@ -111,6 +124,12 @@ module Config = struct
     fix_shape : bool; [@default true]
     fix_depth_ext : bool; [@default false]
     fix_upper_bound : bool; [@default false]
+    fp_result : bool; [@default false]
+        (** an unknown whose result sort is a floating-point format gets a
+            template ([Templ.gen_fun ~fp_result]: a choice among the arguments
+            of that sort, the problem's constants of that sort and one
+            parameter the synthesizer solves for, under learned conditions);
+            [false] refuses it, which answers [unknown] *)
     seq_result : seq_result; [@default Off]
         (** the template for an unknown whose result sort is a sequence (see
             [seq_result]) *)
@@ -124,6 +143,21 @@ module Config = struct
             elimination that removes the binder (an equation [r = t] by the
             one-point rule) gives a qualifier over the arguments, which this
             drops. *)
+    result_qelim_timeout_ms : int option; [@default None]
+        (** [Some ms]: each quantifier elimination over the result that
+            turns the initial qualifiers into qualifiers over the arguments
+            ([adjust_quals_terms]) is cancelled after [ms] milliseconds (or
+            the armed budget, if that is shorter); a cancelled elimination
+            returns its input, which keeps the binder, so the qualifier is
+            dropped as an elimination that leaves the binder is.  Sound: a
+            dropped qualifier only narrows the hypothesis space, and every
+            candidate is still validated.  Why: Z3's [qe] tactic runs in
+            native code where no alarm reaches it, and on an LLVM-derived
+            muCLP problem (an inlined list-manipulating driver) one such
+            elimination did not return in 140-187 s while the other 23 of
+            its kind took well under a second together, so the synthesis of
+            the dual never left its initial qualifiers.  [None] (default):
+            only the armed budget bounds it. *)
     fn_linear_part_own_args_only : bool; [@default false]
         (** the affine part of an integer, real or bit-vector result's
             template has coefficients on the unknown's own numeric arguments
@@ -276,12 +310,12 @@ let state_of param labels : state =
    datatype or tuple result is not covered either ([gen_dt_fun] does not take
    [real_const]).  Single-valuedness and totality are [gen_fun]'s and do not
    depend on the constant's sort. *)
-let gen_fn_predicate ?linear_own_args_only ?record_leaf_depth ~print
+let gen_fn_predicate ?linear_own_args_only ?record_leaf_depth ?fp_result ~print
     ~ignore_bool ?seq_result tf_params tf_sub_params params :
     Templ.templ_func_pred =
   let args, (xret, sret) = List.rest_last params in
   let templ =
-    Templ.gen_fun ?linear_own_args_only ?record_leaf_depth
+    Templ.gen_fun ?linear_own_args_only ?record_leaf_depth ?fp_result
       ~real_const:(Term.is_real_sort sret) ~print ~ignore_bool ?seq_result
       tf_params tf_sub_params args (Some xret, sret)
   in
@@ -322,13 +356,13 @@ module MakeGen (Cfg : Config.ConfigType) (Arg : ArgType) (W : WitnessType) :
         ubed = Option.map config.bounds.expr.const.initial ~f:Z.of_int;
         es =
           (match config.bounds.expr.const.seeds with
-          | None -> Set.Poly.singleton Z.zero
+          | None -> Vocabulary.default_seeds
           | Some ds -> Set.Poly.of_list @@ List.map ds ~f:Z.of_int);
         ubcc = Option.map config.bounds.cond.coeff.initial ~f:Z.of_int;
         ubcd = Option.map config.bounds.cond.const.initial ~f:Z.of_int;
         cs =
           (match config.bounds.cond.const.seeds with
-          | None -> Set.Poly.singleton Z.zero
+          | None -> Vocabulary.default_seeds
           | Some ds -> Set.Poly.of_list @@ List.map ds ~f:Z.of_int);
       }
 
@@ -346,7 +380,7 @@ module MakeGen (Cfg : Config.ConfigType) (Arg : ArgType) (W : WitnessType) :
         (if config.fix_upper_bound then
            Option.map ~f:Z.of_int config.bounds.expr.const.initial
          else Some Z.zero);
-      es = Set.Poly.singleton Z.zero;
+      es = Vocabulary.default_seeds;
       ubcc =
         (if config.fix_upper_bound then
            Option.map ~f:Z.of_int config.bounds.cond.coeff.initial
@@ -355,7 +389,7 @@ module MakeGen (Cfg : Config.ConfigType) (Arg : ArgType) (W : WitnessType) :
         (if config.fix_upper_bound then
            Option.map ~f:Z.of_int config.bounds.cond.const.initial
          else Some Z.zero);
-      cs = Set.Poly.singleton Z.zero;
+      cs = Vocabulary.default_seeds;
     }
 
   let name_of () = Arg.name
@@ -402,23 +436,26 @@ module MakeGen (Cfg : Config.ConfigType) (Arg : ArgType) (W : WitnessType) :
     && SolSpace.in_space Arg.name SolSpace.NC !param.nc Arg.sol_space
     && SolSpace.in_space Arg.name SolSpace.Depth !param.depth Arg.sol_space
 
-  let adjust_quals_terms (quals, terms) =
+  let adjust_quals_terms qt =
     let params = params_of () in
-    let quals', terms' =
-      Qual.extract_terms_from_quals
-        ~skip_non_numeric:config.skip_non_numeric_result_qelim
-        ~exact_affine_coeff:config.exact_affine_coefficient
-        ~qelim:(Z3Smt.Z3interface.qelim ~id ~fenv:Arg.fenv)
-        params quals
-    in
     (* a functional predicate's result is not an input of its own term, so no
        term may mention it; a total one's witness terms are cut down to the
        arguments each may read by the template itself *)
-    ( quals',
-      Set.union terms'
-        (Templ.terms_over_set terms
-           (if Option.is_none W.total then List.drop_last_exn params
-            else params)) )
+    Vocabulary.Adjust.affine_extraction
+      ~skip_non_numeric:config.skip_non_numeric_result_qelim
+      ~exact_affine_coeff:config.exact_affine_coefficient
+      ~qelim:(fun phi ->
+          let timeout =
+            Option.map config.result_qelim_timeout_ms ~f:(fun ms ->
+                match Z3Smt.Z3interface.armed_budget_ms () with
+                | Some budget -> min ms budget
+                | None -> ms)
+          in
+          Z3Smt.Z3interface.qelim ~timeout ~id ~fenv:Arg.fenv phi)
+      ~params
+      ~term_params:
+        (if Option.is_none W.total then List.drop_last_exn params else params)
+      qt
 
   (* [call_site_tuples params] maps each function [f] a reconstruction pass
      added for an unknown [rho] (named [recon_<rho>_...]) to the argument
@@ -485,12 +522,45 @@ module MakeGen (Cfg : Config.ConfigType) (Arg : ArgType) (W : WitnessType) :
       | All_tuples -> None
       | Clause_call_sites -> Some (call_site_tuples (params_of ()))
     in
-    HypSpace.qualifiers_of ?func_app_tuples ~fenv:Arg.fenv !param.depth hspace
+    Vocabulary.complete ?func_app_tuples ~fenv:Arg.fenv !param.depth hspace
+
+  (* [false] exactly for a functional (not total) predicate whose template
+     has one case and whose result is a datatype, a sequence or a
+     universally quantified sort.  The qualifiers of [Templ.gen_fun]'s
+     template are its guards' holes, one per case but the last, so one case
+     has none; the result sorts that read qualifiers or constants anyway are
+     excluded: a Boolean result is chosen among the qualifiers themselves
+     ([gen_bool_fun]), an array result builds its element by the same rule,
+     and an integer, real or bit-vector result offers the constants as
+     candidate results and gets terms from the qualifiers that solve for it
+     ([adjust_quals_terms], by affine extraction).  For the sorts kept,
+     [adjust_quals_terms] derives no term, since that extraction answers
+     only at those numeric sorts, and the datatype, sequence and
+     quantified-sort templates read only terms.  A total predicate's
+     relation ([MakeTot] with a relation) is a DNF over qualifiers. *)
+  let reads_generated_qualifiers () =
+    Option.is_some W.total
+    || !param.nd > 1
+    ||
+    match List.last Arg.sorts with
+    | Some (T_dt.SDT _ | T_seq.SSeq _ | Sort.SVar _) -> false
+    | _ -> true
 
   let kind_cert_template () = None
 
   let gen_template ~ucore:_ (hspace : HypSpace.hspace) =
     let template =
+      (* the refusal names the unknown, so a run's report says which one *)
+      (fun f ->
+        try f ()
+        with PCSP.Problem.NoTemplate reason ->
+          raise
+            (PCSP.Problem.NoTemplate
+               (sprintf "%s (unknown %s : %s)" reason
+                  (Ident.name_of_tvar Arg.name)
+                  (String.concat_map_list ~sep:", " Arg.sorts
+                     ~f:Term.str_of_sort))))
+      @@ fun () ->
       Function.refuse_without_template @@ fun () ->
       let seq_result =
         match config.seq_result with
@@ -511,13 +581,15 @@ module MakeGen (Cfg : Config.ConfigType) (Arg : ArgType) (W : WitnessType) :
         | None ->
             gen_fn_predicate
               ~linear_own_args_only:config.fn_linear_part_own_args_only
-              ?record_leaf_depth:config.record_result_leaf_depth ~print
-              ~ignore_bool ?seq_result tfp tfsp params
+              ?record_leaf_depth:config.record_result_leaf_depth
+              ~fp_result:config.fp_result ~print ~ignore_bool ?seq_result tfp
+              tfsp params
         | Some (universal, relation) ->
             Templ.gen_tot_fun_predicate
               ~linear_own_args_only:config.fn_linear_part_own_args_only
-              ?record_leaf_depth:config.record_result_leaf_depth ~print
-              ~ignore_bool ~universal ~relation ?seq_result tfp tfsp params)
+              ?record_leaf_depth:config.record_result_leaf_depth
+              ~fp_result:config.fp_result ~print ~ignore_bool ~universal
+              ~relation ?seq_result tfp tfsp params)
         ~print:Debug.print ~ignore_bool:(not config.branch_on_bool_args)
         {
           consts = Set.to_list hspace.consts;
@@ -538,6 +610,10 @@ module MakeGen (Cfg : Config.ConfigType) (Arg : ArgType) (W : WitnessType) :
           lbcc = Option.map config.bounds.cond.coeff.lower ~f:Z.of_int;
           beec = Option.map config.bounds.expr.coeff.per_coefficient ~f:Z.of_int;
           becc = Option.map config.bounds.cond.coeff.per_coefficient ~f:Z.of_int;
+          bxec = config.bounds.expr.coeff.box_beside_sum;
+          bxcc = config.bounds.cond.coeff.box_beside_sum;
+          spec = config.bounds.expr.coeff.split_signs;
+          spcc = config.bounds.cond.coeff.split_signs;
         }
         hspace.params
     in

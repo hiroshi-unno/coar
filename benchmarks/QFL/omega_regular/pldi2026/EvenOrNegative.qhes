@@ -1,0 +1,18 @@
+/* Abate, Giacobbe and Roy, "Stochastic Omega-Regular Verification and Control with Supermartingales",
+   CAV 2024 (doi:10.1007/978-3-031-65633-0_18), benchmark evenOrNegative (its Fig. 1; arXiv 2405.17304v1,
+   Appendix B.1; the authors' artifact, doi:10.5281/zenodo.11354812, linear_farkas_4_motivating.py):
+     x' = x + (2w - 1) if x = 0,  x + 1 if x > 0,  x - 2 if x < 0,   w ~ Bernoulli(0.5),  x in Z,  x0 = 0,
+   property GF(x even) or FG(x < 0), the Streett pair (A, B) = ({x >= 0}, {x even}) on the states
+   themselves: if x >= 0 infinitely often then x even infinitely often.  As a parity condition: x even
+   priority 2, x odd and x >= 0 priority 3, x odd and x < 0 priority 4.
+   The source verifies this benchmark with an externally provided invariant (its four locations: x = 0,
+   x > 0 odd, x > 0 even, x < 0); this file does not encode it and states the dynamics on every integer. */
+X 0 >= 1.0 s.t.
+X2 (x : int) : real =nu
+  if x = 0 then (1.0 / 2.0) * X (-1) + (1.0 / 2.0) * X 1 else if x > 0 then X (x + 1) else X (x - 2);
+X3 (x : int) : real =mu
+  if x = 0 then (1.0 / 2.0) * X (-1) + (1.0 / 2.0) * X 1 else if x > 0 then X (x + 1) else X (x - 2);
+X4 (x : int) : real =nu
+  if x = 0 then (1.0 / 2.0) * X (-1) + (1.0 / 2.0) * X 1 else if x > 0 then X (x + 1) else X (x - 2);
+X (x : int) : real =nu
+  if x mod 2 = 0 then X2 x else if x >= 0 then X3 x else X4 x;

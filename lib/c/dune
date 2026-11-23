@@ -9,7 +9,7 @@
 (library
  (name c)
  (public_name CoAR.c)
- (libraries core CoAR.ast CoAR.muCLP)
+ (libraries core CoAR.ast CoAR.LTS CoAR.muCLP CoAR.omegaAutomata)
  (modules
   parser
   cSyntax
@@ -24,5 +24,6 @@
   hesOf
   linked
   variables
-  optimizer)
+  optimizer
+  ltsLtl)
  (synopsis "loader for ctl written in C language"))

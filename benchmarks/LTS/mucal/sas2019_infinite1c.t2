@@ -1,0 +1,6 @@
+// SAS 2019 problem infinite1c-invalid (sas2019_infinite1c-invalid.hes, m to m + l):
+//   let f n m = if n < m then A; f (n + 1) m else forall l >= 0. f n (m + l)
+START: F;
+FROM: F; assume(n < m); TO: A;
+FROM: A; n := n + 1; TO: F;
+FROM: F; assume(n >= m); l := nondet(); assume(l >= 0); m := m + l; TO: F;

@@ -1,0 +1,10 @@
+/* An explicit integer-to-real conversion.  A real x starts at least one above
+   the integer m and only grows, so x stays at least m forever: valid.  Each
+   comparison between x and m goes through to_real, since a real is never
+   compared with an integer directly; the printer writes the same function as
+   int_to_real, which reads back too.  Read without the conversion the file is
+   ill-sorted, and read as any function that does not take m to the real m the
+   bound is not the one the start establishes. */
+forall (m: int) (x: real). x >=. to_real (m + 1) => Inv x m
+s.t.
+Inv (x: real) (m: int): bool =nu x >=. int_to_real m /\ Inv (x +. real(1)) m;

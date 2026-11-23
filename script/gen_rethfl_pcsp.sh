@@ -28,8 +28,9 @@
 # written before the call.
 #   The same programs written in OCaml (INPUTS_DIR/ml/*.ml) take the repository's ML route (its scripts/infer
 # runs ml2hfl on the program and ReTHFL on the result): ml2hfl -non-termination, then ReTHFL as above, giving
-# OUT/<input>-ml.smt2 and OUT/<input>-ml-no-inlining.smt2.  unfoldr_nonterm.ml is left out: ml2hfl at the pinned
-# commit stops on it with an exception.
+# OUT/<input>-ml.smt2 and OUT/<input>-ml-no-inlining.smt2.  ml2hfl at the pinned commit stops ("Failure root") on
+# unfoldr_nonterm.ml, whose Boolean comes out of a tuple, so --build applies script/fetch/ml2hfl-remove-pair-attr.patch
+# (its header says what it changes and why) and the program is translated as it is, like the other nine.
 #
 # REPRODUCIBILITY.  ReTHFL names the file /tmp-or-OUT/fptprove-<Random.int 2^28>.smt2 after Random.self_init,
 # so this script renames it; the contents are deterministic for a given ReTHFL commit (two runs agreed byte for
@@ -47,7 +48,7 @@ RETHFL_COMMIT=cca07d6cef8224f585157252f6b958f5ba3a8341
 INPUTS_COMMIT=6aca90544fc1db11fa39642074dec8e3c1fed948
 INPUTS_DIR=benchmark/inputs/higher_nonterminating
 INPUTS="alternate fib_CPS_nonterm fixpoint_nonterm foldr_nonterm indirectHO_e indirect_e inf_closure loopHO passing_cond unfoldr_nonterm"
-ML_INPUTS="alternate fib_CPS_nonterm fixpoint_nonterm foldr_nonterm indirectHO_e indirect_e inf_closure loopHO passing_cond"
+ML_INPUTS=$INPUTS
 ML2HFL_URL=https://github.com/Hogeyama/ml2hfl.git
 # HEAD of Hogeyama/ml2hfl on 2026-11-01 (2020-05-31, "Update main.yml").
 ML2HFL_COMMIT=541cc1ee633885d529b70e59880bd90c71d17b80
@@ -77,6 +78,7 @@ if [ "${1:-}" = --build ]; then
   # ml2hfl: OCaml 4.08.1 (the version its CI builds with) and the library versions of its time (core v0.13,
   # December 2019); its README's build is copying the parser wrapper of the compiler version, then dune.
   git clone -q "$ML2HFL_URL" "$DIR/ml2hfl" && git -C "$DIR/ml2hfl" checkout -q "$ML2HFL_COMMIT" || exit 1
+  git -C "$DIR/ml2hfl" apply "$ROOT/script/fetch/ml2hfl-remove-pair-attr.patch" || exit 1
   opam switch create ml2hfl --packages=ocaml-base-compiler.4.08.1 \
     --repos="default,archive=git+https://github.com/ocaml/opam-repository-archive.git#$OPAM_ARCHIVE_COMMIT" || exit 1
   eval "$(opam env --switch=ml2hfl)"
@@ -87,6 +89,20 @@ if [ "${1:-}" = --build ]; then
 fi
 
 OUT=${1:-$ROOT/benchmarks/pCSP/rethfl-aplas2020}
+# Without RETHFL and ML2HFL, and with neither on PATH, the pinned tools are built once into a cache of their own
+# (RETHFL_BUILD_DIR, default ~/.cache/coar/rethfl-<commit>; about 30 minutes and 3 GB: three opam switches' worth)
+# and reused afterwards, so that script/fetch_benchmarks.sh rethfl-aplas2020 runs unattended.
+if [ -z "${RETHFL:-}" ] && [ -z "${ML2HFL:-}" ] && ! command -v rethfl >/dev/null; then
+  B=${RETHFL_BUILD_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/coar/rethfl-${RETHFL_COMMIT:0:10}-${ML2HFL_COMMIT:0:10}}
+  if [ ! -x "$B/rethfl/_build/default/bin/main.exe" ] || [ ! -x "$B/ml2hfl/_build/default/ml2hfl.exe" ]; then
+    [ -e "$B" ] && { echo "a partial build is in $B: remove it and run again" >&2; exit 1; }
+    echo "building the pinned ReTHFL and ml2hfl into $B (once)"
+    "$ROOT/script/gen_rethfl_pcsp.sh" --build "$B" || { echo "the build of ReTHFL and ml2hfl failed (log above); $B is left for inspection" >&2; exit 1; }
+  fi
+  RETHFL=$B/rethfl/_build/default/bin/main.exe
+  ML2HFL=$B/ml2hfl/_build/default/ml2hfl.exe
+  export OPAMROOT=$B/opam
+fi
 RETHFL=${RETHFL:-rethfl}
 ML2HFL=${ML2HFL:-ml2hfl}
 command -v "$RETHFL" >/dev/null || { echo "no ReTHFL binary: set RETHFL (see $0 --build)" >&2; exit 1; }

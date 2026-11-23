@@ -264,6 +264,24 @@ module Config = struct
   }
   [@@deriving yojson]
 
+  (** Whether each halfspace is also offered approached from the other
+      side: a space that holds [-t >= 0] and not [t >= 0] cannot put a
+      boundary on the other piece of a partition, because the negation of
+      [t <= 0] is the strict [t > 0] and excludes it.  A liveness property of
+      a rotation in the plane over the reals needs it: its ranking is a
+      constant on each quadrant, and the quadrant boundaries [v >= 0] and
+      [v <= 0] are reached only by reflection.  It adds vocabulary only, so
+      it cannot bear on soundness. *)
+  type reflections =
+    | Off
+    | Real_only
+        (** reflect the real halfspaces only; a problem with no real-sorted
+            halfspace among its qualifiers is unchanged *)
+    | All
+        (** reflect the integer halfspaces too (on 120 integer CHC inputs it
+            lost no answer and gained none, at 0.97 of the time) *)
+  [@@deriving yojson]
+
   (** Whether each qualifier is also offered with pairs of the predicate's
       parameters of one sort swapped. *)
   type arg_transpositions =
@@ -287,6 +305,24 @@ module Config = struct
       }
         (** also add, for each qualifier, the forms obtained by swapping a
             pair of the predicate's parameters that have the same sort *)
+    | Paired_transpositions
+        (** swap only the pairs of ARRAY-sorted parameter positions that some
+            clause ties together: an application of the unknown whose two
+            arguments there are the same variable or writes on the same variable
+            ([T m (store m p v)]), or variables that the clause's pure part
+            equates or separates, directly or through such writes
+            ([e = store m p v], [e <> m]). Those are the positions of one memory
+            before and after a step -- at a function's entry and at its exit --
+            and an atom the clauses state about one of the two is the atom a
+            summary needs about the other. Each pair is swapped once
+            ([Qual.add_pair_swaps]). Two different memories of one sort are
+            left alone: a program with several memory regions has many, and
+            swapping every pair of them made string programs two to five times
+            slower. Scalar positions are never paired: tied the same way, a
+            program over many integers got a swap for most of its pairs, and
+            two inputs of a nonlinear family that the plain space answers in
+            two seconds and in ten were answered in one run of four and in
+            none. *)
   [@@deriving yojson]
 
   (** Whether an atom about an array argument's contents is offered as a
@@ -382,13 +418,94 @@ module Config = struct
             every unknown ([add_mod2_quals] of the templates) was measured to
             answer the inputs that need it and to slow the rest down by a third;
             this adds it only where a clause asks for it. *)
-    reflections : bool; [@default false]
-        (** also offer each halfspace approached from the other side: a space
-            that holds [-t >= 0] and not [t >= 0] cannot put a boundary on the
-            other piece of a partition, because the negation of [t <= 0] is the
-            strict [t > 0] and excludes it.  Off by default: no input is known
-            that needs it (on 120 CHC inputs it lost no answer and gained
-            none, at 0.97 of the time) *)
+    offset_modulus : int; [@default 0]
+        (** when [m >= 2], add [x erem c = r], for every [0 <= r < c] ([r = 0]
+            alone when [c = 2]), for an integer argument position of an unknown
+            that some clause steps by a multiple of [c] with [2 <= c <= m]: a
+            premise application and a conclusion application of the unknown
+            whose arguments there differ by a linear sum whose coefficients and
+            constant have gcd [c] ([I i => I (i + 3)], and [I i => I (i + 2 * n)]
+            for any [n], which is how a step by an unknown even amount reads). It is
+            [offset_parity] for strides other than two, and it reads the stride
+            through a machine-word wrap of either argument
+            ([I i => I ((i + 4) erem 2^32)], [Qual.strip_word_wrap]), which is
+            how a frontend writes an unsigned counter's step. A loop that counts
+            by [c] and is left on an equality, or whose property is about a
+            residue, needs the residue of the counter, which no linear atom
+            states. One clause's stride gives at most [c] atoms for one argument
+            position, so the vocabulary is bounded by (stepping positions) x
+            [m]. It adds vocabulary only. [0]: none *)
+    stride_zero_residue : bool; [@default false]
+        (** with [offset_modulus], read also a stride above [m] when it is a
+            power of two, and offer for it the one atom [x erem c = 0]. A
+            variable that only ever grows by multiples of [2^20] from zero has
+            the residue zero, and the [c] atoms of the bounded case are not
+            affordable there. One atom for one stride at one position. It
+            adds vocabulary only. *)
+    conserved_sums : bool; [@default false]
+        (** for two integer argument positions of an unknown that one clause
+            steps by opposite constants ([I c x => I (c + 1) (x - 1)], read
+            through a machine-word wrap of either argument, and in each branch
+            of a conditional value the conclusion argument is), offer
+            [x_i + x_j <= 2^31 - 1] and [x_i + x_j <= 2^63 - 1]. A counter that
+            goes up while another variable goes down stays in range because
+            their sum does, and no clause states the sum: the range check
+            mentions the counter alone. Two atoms for one such pair. It adds
+            vocabulary only. *)
+    conserved_differences : bool; [@default false]
+        (** with [conserved_sums], pair also two positions one clause steps by
+            the same constant, and offer [x_i - x_j <= 2^31 - 1],
+            [x_i - x_j >= -2^31] and the same two for [2^63]: two variables that
+            move together keep their difference, and the one a guard bounds
+            keeps the other in range. Four atoms for one such pair. *)
+    counter_sums : bool; [@default false]
+        (** with [conserved_sums], pair a position that a clause steps by a
+            constant also with each integer position the same clause changes
+            by an amount that is not a constant: the other variable may fall
+            by a variable amount ([x = x - y] under [y > 0]). Positions the
+            clause leaves alone are not paired: pairing a counter with every
+            integer position lost answers on programs whose unknowns carry
+            many unchanged integers. *)
+    proportional_steps : int; [@default 0]
+        (** with [conserved_sums] and a bound [m >= 1], pair two integer
+            positions whose changes in one clause, written as linear sums
+            [d_i] and [d_j], are proportional: [a * d_i = b * d_j] for coprime
+            [a > 0] and [b] of magnitude at most [m]. Then [a * x_i - b * x_j]
+            is kept by the clause, and the atoms offered are that term
+            [<= 2^31 - 1], [>= -2^31], the same two for [2^63], and [<= 0] and
+            [>= 0]. This covers strides of different sizes ([i += 2] beside
+            [j += 1]) and changes that are not constants ([x += n] beside
+            [y -= n]); two constant strides of equal magnitude are left to
+            [conserved_sums] and [conserved_differences]. Six atoms for one
+            such pair. [0] turns it off. It adds vocabulary only. *)
+    store_readbacks : bool; [@default false]
+        (** for a conclusion application whose argument at an array position is
+            a write, [P ... (store a i v) ...], offer [x[i] = v] for that
+            position's parameter [x], when [i] and [v] mention only variables
+            that are themselves arguments of the application (read as the
+            parameters at their positions), or none. A clause that passes a
+            written array on states what the cell holds only as a term; the atom
+            that the cell holds it -- the length a block was allocated with, the
+            tag it was given -- is the one every later point's invariant has to
+            carry, and extraction reads atoms, not terms. One atom per write in
+            a conclusion argument. It adds vocabulary only. *)
+    stride_related : bool; [@default false]
+        (** with [offset_modulus], offer a stepping position's residue atoms
+            also at the integer positions related to it: in one clause, a
+            position that holds a variable a stepping position holds, or a
+            variable that an atom of the clause's pure part mentions together
+            with one, and so on to a fixed point over the clauses. A counter
+            that steps by two and is compared with a bound makes the bound's
+            parity decide how the loop is left ([i += 2] until [i >= w], then
+            [i = w]), and the predicate the loop hands its values to needs the
+            parity it was left with; neither position steps. Against
+            [add_mod2_quals] of the templates, which offers a parity atom at
+            every integer position of every unknown, a problem in which
+            nothing steps by two or more gets no atom at all. *)
+    reflections : reflections; [@default Real_only]
+        (** see [reflections]; [Real_only] leaves a space with no real
+            halfspace unchanged, so the default changes only real-valued
+            problems *)
     arg_equalities : bool; [@default false]
         (** also offer, for each pair of the predicate's parameters that have
             the same non-array sort, the qualifier saying the two are equal --
@@ -397,6 +514,18 @@ module Config = struct
             sort *)
     arg_transpositions : arg_transpositions; [@default Off]
         (** see [arg_transpositions] *)
+    three_term_equations : int; [@default 0]
+        (** offer at most this many equations [x = y - z] between three
+            distinct integer terms the predicate's parameters reach (integer
+            fields through single-constructor datatypes, sequence lengths
+            included; [Qual.three_term_equations]): a counter kept equal to the
+            distance between two positions, which no clause states and which a
+            counting loop's invariant needs.  Without it the affine template
+            must build the equation from coefficients, and a run whose
+            counterexamples first lead it to constant bounds grows disjuncts
+            instead until its synthesis queries no longer return.  It adds
+            vocabulary only, so it cannot bear on the soundness of a verdict.
+            [0]: none *)
     sat_point_instances : bool; [@default false]
         (** ground a parametric example at a point its own CONDITION admits,
             rather than at the dummy point, before the numeric domains read it.
@@ -413,6 +542,27 @@ module Config = struct
     instantiate_quantified : bool; [@default true]
         (** offer an atom that sits under a quantifier inside a clause as a
             qualifier, instantiated at the unknown's own arguments *)
+    bounded_universals : int; [@default 0]
+        (** offer each unknown with an integer-indexed array parameter [a] at
+            most this many WHOLE quantified qualifiers
+            [forall j. lo <= j < hi => f(a[j], j)] ([BoundedUniversals]): [f]
+            a cell fact read off a write [store a i v] (an atom about [v] and
+            [i] alone, [v] read as [a[j]] and [i] as [j]) or a read
+            [select a i] (an atom about [a] and [i] alone) of the problem,
+            [lo] zero or an integer parameter of the unknown, [hi] an integer
+            parameter or a constant an index is compared with.  Why: the
+            invariant of a loop that writes [a[i]] with [p(a[i], i)] and counts
+            [i] up is [forall j. lo <= j < i => p(a[j], j)], and every other
+            source of qualifiers here yields atoms -- extraction splits a
+            quantified formula into atoms and drops those under the binder --
+            so on such a program no quantified candidate is ever proposed and
+            every validation question stays quantifier-free.  These are added
+            after quantifier elimination and are never split, so
+            [filter_out_quantified] does not remove them.  They widen the
+            hypothesis space only and every candidate is checked, so they
+            cannot bear on the soundness of a verdict; a candidate that uses
+            one asks quantified validation questions, which want a budget
+            ([quantified_timeout_ms] of the validator).  [0]: none *)
     ground_open_terms : bool; [@default true]
         (** offer a GROUND atom as a qualifier to every unknown applied in the
             clause, when the background theory does not fix its value. The
@@ -438,6 +588,21 @@ module Config = struct
             Off, only one level is looked at, which is what drops every atom
             over the integer leaves of a value that a Rust-derived problem
             wraps in a reference and a tuple.  On by default *)
+    linear_arg_subst : bool; [@default false]
+        (** when a clause binds an integer argument [u] of an unknown by an
+            equation [u = t] with [t] affine and exactly one variable [y] of
+            [t] no argument of any unknown here, occurring with coefficient 1
+            or -1, also recover [y] as the root of that equation, as the
+            parts of a single-constructor argument are recovered
+            ([selector_subst_of_clause]).  An atom about [y] -- the sign of
+            the result of a functional unknown that preprocessing replaced by
+            its definition, which an argument of another unknown now carries
+            inside a sum -- then becomes an atom about the arguments
+            ([0 <= y] with [u = a - y - b] gives [0 <= a - b - u]); without it
+            such an atom is dropped as unrelated to every unknown.  The root
+            is exact (a unit coefficient over the integers), and a qualifier
+            only widens the hypothesis space, so this cannot bear on a
+            verdict *)
     lift : lift; [@default Common.Util.config_default lift_of_yojson "{}"]
         (** the qualifiers about cell columns (see [lift]) *)
     seq_store_equalities : bool; [@default false]
@@ -911,6 +1076,102 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                   ~data:(Logic.ExtTerm.str_of phi')
             | None -> ())
       in
+      (* a size census of each normalised clause, read by nothing: with
+         [COAR_NPA_SIZE] set, the clause's disjuncts, how many of them are
+         alpha-variants of an earlier one (what the alpha deduplication after
+         the loop drops), its words in the heap as built (shared as it is),
+         its node count as a tree, and its count of structurally distinct
+         nodes (what a hash-consed copy would hold) *)
+      let census_size n (_, _, _, phi') old_disjuncts =
+        if Option.is_some (Sys.getenv "COAR_NPA_SIZE") then
+          let words = Obj.reachable_words (Obj.repr phi') in
+          let tree = Logic.Term.ast_size_up_to 1_000_000_000 phi' in
+          let distinct =
+            try
+              let ids = Common.Ext.Hashtbl.PolyDeep.create () in
+              let next = ref 0 in
+              let id key =
+                Hashtbl.find_or_add ids key ~default:(fun () ->
+                    incr next;
+                    !next)
+              in
+              let rec go = function
+                | Logic.Var (x, _) -> id (`V x)
+                | Logic.Con (s, _) -> id (`C s)
+                | Logic.App (t1, t2, _) ->
+                    let i1 = go t1 in
+                    let i2 = go t2 in
+                    id (`A (i1, i2))
+                | Logic.Bin (b, x, s, t, _) ->
+                    let i = go t in
+                    id (`B (b, x, s, i))
+                | Logic.Let (x, s, t1, t2, _) ->
+                    let i1 = go t1 in
+                    let i2 = go t2 in
+                    id (`L (x, s, i1, i2))
+                | Logic.TyApp (t, s, _) ->
+                    let i = go t in
+                    id (`TA (i, s))
+                | Logic.TyLam (x, t, _) ->
+                    let i = go t in
+                    id (`TL (x, i))
+              in
+              ignore (go phi' : int);
+              !next
+            with Invalid_argument _ -> -1
+          in
+          let keys =
+            List.map old_disjuncts ~f:Problem.alpha_canonical_key
+          in
+          let distinct_keys =
+            Set.length (Set.Poly.of_list keys)
+          in
+          eprintf
+            "[npa-size] clause %d disjuncts=%d alpha_distinct=%d words=%d \
+             tree_nodes=%d distinct_nodes=%d heap=%d MB\n%!"
+            n (List.length old_disjuncts) distinct_keys words tree distinct
+            ((Gc.quick_stat ()).heap_words * 8 / 1_000_000)
+      in
+      let size_old_disjuncts = ref [] in
+      (* the normalisation distributes, so a premise that reached it as one
+         disjunct can leave it as several alpha-variants of one another; they
+         would each be walked for every qualifier of every atom
+         ([dedup_alpha_equivalent_disjuncts]).  Each clause is deduplicated
+         as soon as it is built, outside its memo scopes: the deduplication is
+         a function of the clause alone, so the problem is the one a pass over
+         the whole built problem gives, and the clauses as built, with their
+         alpha-variants, are dropped one at a time instead of living beside
+         the rebuilt problem.  Why: on a Rust-derived input of 409 clauses the
+         built problem held 3.6 GB and a pass after the loop rebuilt 359 of
+         its 362 clauses beside it, which met a 6 GB cap.  [dedup_draws]
+         counts the fresh names the deduplication draws, which is what could
+         make the per-clause order differ from the pass after the loop.
+         Before that, the clause's structurally equal subterms are made one
+         value ([Logic.Term.share_equal_subterms]; the same value, so the
+         same clause): each atom's copy of the pure part is a new tree
+         however much of it equals the base or another copy, and on that
+         input the built clauses held 35.7 million tree nodes of which 7.9
+         million were distinct.  Sharing them also makes the deduplication's
+         conversions, which remember nodes by address, convert each distinct
+         node once *)
+      let dedup_draws = ref 0 in
+      let dedup_clause (uni_senv, ps, ns, phi) =
+        let phi =
+          Common.PhaseTime.with_phase "share-subterms" @@ fun () ->
+          Logic.Term.share_equal_subterms phi
+        in
+        if not config.dedup_alpha_equivalent_disjuncts then
+          (uni_senv, ps, ns, phi)
+        else
+          Common.PhaseTime.with_phase "normalize-dedup" @@ fun () ->
+          let stamp = Ident.fresh_stamp () in
+          let uni_senv, phi =
+            Problem.dedup_alpha_equivalent_disjuncts_of_formula
+              ~print:(Debug.print ~id) exi_senv (uni_senv, phi)
+          in
+          dedup_draws := !dedup_draws + (Ident.fresh_stamp () - stamp);
+          (uni_senv, ps, ns, phi)
+      in
       let scopes f =
         Logic.ExtTerm.with_shared_term_conversion @@ fun () ->
         Evaluator.with_shared_simplify @@ fun () ->
@@ -948,7 +1209,7 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
         Common.PhaseTime.with_phase "normalize-of-clauses" @@ fun () ->
         shared @@ fun () ->
         Problem.of_clauses ~params:(Problem.params_of APCSP.problem)
-        @@ Set.Poly.map cls ~f:(fun (uni_senv, ps, ns, phi) ->
+        @@ Set.Poly.map cls ~f:(dedup_clause <<< fun (uni_senv, ps, ns, phi) ->
             count := !count + 1;
             Debug.print
             @@ lazy
@@ -1091,27 +1352,26 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                   (if true then "simplified"
                    else sprintf "simplified: %s" (Formula.str_of phi));
               if print_log then print_endline "end";
+              if Option.is_some (Sys.getenv "COAR_NPA_SIZE") then
+                size_old_disjuncts :=
+                  Set.to_list (LogicOld.Formula.disjuncts_of phi);
               Clause.reduce_sort_map
                 (uni_senv, ps, ns, Logic.ExtTerm.of_old_formula phi)
             in
             census_heavy !count (Common.Clock.now_s () -. census_t0)
               (ps, ns, lazy (Logic.ExtTerm.of_old_formula phi)) res;
+            census_size !count res !size_old_disjuncts;
+            size_old_disjuncts := [];
             res)
       in
       (*Debug.print @@ lazy (Problem.str_of pcsp);*)
-      (* the normalization above distributes, so a premise that reached it as one
-         disjunct can leave it as several alpha-variants of one another; they
-         would each be walked for every qualifier of every atom *)
+      (* the clauses are already deduplicated, one at a time ([dedup_clause]) *)
       stamp "normalize-built";
       if Option.is_some (Sys.getenv "COAR_NPA_CENSUS") then
         eprintf "[npa-census] built live=%d MB\n%!"
           ((Gc.stat ()).live_words * 8 / 1_000_000);
-      let pcsp =
-        if config.dedup_alpha_equivalent_disjuncts then
-          Common.PhaseTime.with_phase "normalize-dedup" @@ fun () ->
-          Problem.dedup_alpha_equivalent_disjuncts ~print:(Debug.print ~id) pcsp
-        else pcsp
-      in
+      if Option.is_some (Sys.getenv "COAR_NPA_SIZE") then
+        eprintf "[npa-size] dedup fresh-name draws=%d\n%!" !dedup_draws;
       if Option.is_some (Sys.getenv "COAR_NPA_CENSUS") then
         eprintf "[npa-census] deduped live=%d MB\n%!"
           ((Gc.stat ()).live_words * 8 / 1_000_000);
@@ -1287,6 +1547,46 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
      about it says less than it appears to.  By default only the direct
      variable arguments of the constructor are recovered; [families.nested_selector_subst]
      also follows arguments built by further single-constructor constructors. *)
+  (* [linear_arg_root sub bvars t1 t2]: [families.linear_arg_subst].  For a
+     premise equation [t1 = t2] with one side an integer argument variable
+     [u] and the other an affine term [t] in which exactly one variable [y]
+     outside [bvars] occurs, with coefficient 1 or -1, [sub] is extended by
+     [y := root], the solution of [u - t = 0] for [y] (so [root] mentions only
+     [u] and the other variables of [t]); a [y] already in [sub] is kept as
+     it was.  Every other equation leaves [sub] unchanged. *)
+  let linear_arg_root sub bvars t1 t2 =
+    if not config.families.linear_arg_subst then sub
+    else
+      let pick = function
+        | (Term.Var (u, T_int.SInt, _) as tu), t
+          when Set.mem bvars u && AffineTerm.is_affine t ->
+            Some (tu, t)
+        | _ -> None
+      in
+      match Option.first_some (pick (t1, t2)) (pick (t2, t1)) with
+      | None -> sub
+      | Some (tu, t) -> (
+          let outside =
+            Set.filter (Term.tvs_of t) ~f:(fun y -> not (Set.mem bvars y))
+          in
+          match Set.to_list outside with
+          | [ y ] when not (Map.Poly.mem sub y) -> (
+              match AffineTerm.exact_coeff_of y T_int.SInt t with
+              | Some (Value.Int c) when Z.(Compare.(abs c = one)) -> (
+                  match
+                    Set.to_list
+                    @@ AffineTerm.extract_term ~exact_coeff:true
+                         (y, T_int.SInt) Evaluator.simplify_term
+                         (T_int.mk_sub tu t)
+                  with
+                  | [ root ] ->
+                      (* counted on the phase report: the census of where this acts *)
+                      Common.PhaseTime.event "linear-arg-root";
+                      Map.Poly.set sub ~key:y ~data:root
+                  | _ -> sub)
+              | _ -> sub)
+          | _ -> sub)
+
   let selector_subst_of_clause atomics bvars =
     List.fold atomics ~init:Map.Poly.empty ~f:(fun sub atomic ->
         match atomic with
@@ -1353,7 +1653,7 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                         | _ -> sub)
                   in
                   descend sub (Term.mk_var u usort) dt cname args
-            | _ -> sub)
+            | _ -> linear_arg_root sub bvars t1 t2)
         | _ -> sub)
 
   (* A census of the extraction, read by nothing: with [COAR_EXTRACT_CENSUS]
@@ -1523,6 +1823,348 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                     (Formula.str_of phi) (List.length within_premise)
                     (List.length step));
             Set.union acc (Set.Poly.of_list (within_premise @ step)))
+    in
+    (* the (unknown, argument position, stride) triples
+       [families.offset_modulus] asks for *)
+    let modulus_positions =
+      let max_modulus = config.families.offset_modulus in
+      if max_modulus < 2 then Set.Poly.empty
+      else
+        let stride t1 t2 =
+          if not (Term.is_int_sort (Term.sort_of t1)) then None
+          else
+            match
+              Normalizer.linear_int_monomials_of (Value.Int Z.one)
+                (T_int.mk_sub (Qual.strip_word_wrap t1)
+                   (Qual.strip_word_wrap t2))
+            with
+            | monos -> (
+                (* the difference is [k + c1 * m1 + ... + cn * mn] over
+                   monomials [mi]: both arguments have the same residue modulo
+                   the gcd of [k] and the [ci], whatever the [mi] are *)
+                let g =
+                  Map.Poly.fold monos ~init:(Some Z.zero)
+                    ~f:(fun ~key:_ ~data acc ->
+                      match (acc, data) with
+                      | Some g, Value.Int c -> Some (Z.gcd g c)
+                      | _ -> None)
+                in
+                match g with
+                | Some g
+                  when Z.geq g (Z.of_int 2) && Z.leq g (Z.of_int max_modulus)
+                  ->
+                    Some (Z.to_int g)
+                | Some g
+                  when config.families.stride_zero_residue
+                       && Z.gt g (Z.of_int max_modulus)
+                       && Z.fits_int g
+                       && Z.equal (Z.logand g (Z.pred g)) Z.zero ->
+                    Some (Z.to_int g)
+                | _ -> None)
+            | exception exn_ when not (Common.Timer.is_async exn_) -> None
+        in
+        let apps_of atoms =
+          List.filter_map atoms ~f:(function
+            | Atom.App (Predicate.Var (pv, _), args, _) -> Some (pv, args)
+            | _ -> None)
+        in
+        (* read from the problem as given: the normalised copy replaces every
+           argument of an unknown by a fresh variable, which hides the stride *)
+        let clauses =
+          Set.to_list (Problem.formulas_of APCSP.problem)
+          |> List.map ~f:(fun (senv, phi) ->
+              let phi =
+                Logic.ExtTerm.to_old_fml
+                  (Problem.senv_of APCSP.problem)
+                  senv phi
+              in
+              let atomics, pos_papps, neg_papps =
+                Formula.psym_pvar_apps_of ~simplifier:Evaluator.simplify phi
+              in
+              (atomics, apps_of pos_papps, apps_of neg_papps))
+        in
+        let stepping =
+          List.fold clauses ~init:Set.Poly.empty
+            ~f:(fun acc (_, heads, bodies) ->
+              List.fold heads ~init:acc ~f:(fun acc (p1, a1) ->
+                  List.fold bodies ~init:acc ~f:(fun acc (p2, a2) ->
+                      if
+                        (not (Ident.pvar_equal p1 p2))
+                        || List.length a1 <> List.length a2
+                      then acc
+                      else
+                        List.foldi (List.zip_exn a1 a2) ~init:acc
+                          ~f:(fun i acc (t1, t2) ->
+                            match stride t1 t2 with
+                            | Some c -> Set.add acc (p1, i, c)
+                            | None -> acc))))
+        in
+        if not config.families.stride_related then stepping
+        else
+          (* the least set of positions that holds the stepping ones and is
+             closed under: in one clause, a variable held at a position of
+             the set, the variables an atom of the pure part mentions
+             together with it, and the integer positions those variables are
+             held at.  Positions and strides are finitely many, so it ends. *)
+          let int_arg t = Term.is_int_sort (Term.sort_of t) in
+          let round acc =
+            List.fold clauses ~init:acc ~f:(fun acc (atomics, heads, bodies) ->
+                let apps = heads @ bodies in
+                let seeds =
+                  List.concat_map apps ~f:(fun (p, args) ->
+                      List.concat_mapi args ~f:(fun i t ->
+                          if not (int_arg t) then []
+                          else
+                            Set.to_list acc
+                            |> List.filter_map ~f:(fun (q, j, c) ->
+                                if Ident.pvar_equal p q && i = j then Some c
+                                else None)
+                            |> List.concat_map ~f:(fun c ->
+                                List.map
+                                  (Set.to_list (Term.tvs_of t))
+                                  ~f:(fun x -> (x, c)))))
+                  |> Set.Poly.of_list
+                in
+                if Set.is_empty seeds then acc
+                else
+                  let groups = List.map atomics ~f:(fun a -> Atom.tvs_of a) in
+                  let rec close vs =
+                    let vs' =
+                      List.fold groups ~init:vs ~f:(fun vs g ->
+                          Set.fold vs ~init:vs ~f:(fun vs (x, c) ->
+                              if Set.mem g x then
+                                Set.union vs
+                                  (Set.Poly.map g ~f:(fun y -> (y, c)))
+                              else vs))
+                    in
+                    if Set.length vs' = Set.length vs then vs else close vs'
+                  in
+                  let vs = close seeds in
+                  List.fold apps ~init:acc ~f:(fun acc (p, args) ->
+                      List.foldi args ~init:acc ~f:(fun i acc t ->
+                          if not (int_arg t) then acc
+                          else
+                            let xs = Term.tvs_of t in
+                            Set.fold vs ~init:acc ~f:(fun acc (x, c) ->
+                                if Set.mem xs x then Set.add acc (p, i, c)
+                                else acc))))
+          in
+          let rec fix acc =
+            let acc' = round acc in
+            if Set.length acc' = Set.length acc then acc else fix acc'
+          in
+          fix stepping
+    in
+    (* the (unknown, position, position) triples [families.conserved_sums]
+       asks for *)
+    let sum_positions =
+      if not config.families.conserved_sums then Set.Poly.empty
+      else
+        let offset t1 t2 =
+          if not (Term.is_int_sort (Term.sort_of t1)) then None
+          else
+            match
+              Normalizer.linear_int_monomials_of (Value.Int Z.one)
+                (T_int.mk_sub (Qual.strip_word_wrap t1)
+                   (Qual.strip_word_wrap t2))
+            with
+            | monos
+              when Map.Poly.for_alli monos ~f:(fun ~key ~data:_ ->
+                       Option.is_none key) -> (
+                match Map.Poly.find monos None with
+                | Some (Value.Int c) when not (Z.equal c Z.zero) -> Some c
+                | _ -> None)
+            | _ -> None
+            | exception exn_ when not (Common.Timer.is_async exn_) -> None
+        in
+        (* [t1] and [t2] differ by an amount that is not a constant (zero
+           included) *)
+        let moves t1 t2 =
+          Term.is_int_sort (Term.sort_of t1)
+          &&
+          match
+            Normalizer.linear_int_monomials_of (Value.Int Z.one)
+              (T_int.mk_sub (Qual.strip_word_wrap t1) (Qual.strip_word_wrap t2))
+          with
+          | monos ->
+              Map.Poly.existsi monos ~f:(fun ~key ~data:_ -> Option.is_some key)
+          | exception exn_ when not (Common.Timer.is_async exn_) -> false
+        in
+        let apps_of atoms =
+          List.filter_map atoms ~f:(function
+            | Atom.App (Predicate.Var (pv, _), args, _) -> Some (pv, args)
+            | _ -> None)
+        in
+        Set.to_list (Problem.formulas_of APCSP.problem)
+        |> List.concat_map ~f:(fun (senv, phi) ->
+            let phi =
+              Logic.ExtTerm.to_old_fml (Problem.senv_of APCSP.problem) senv phi
+            in
+            let pos_papps, neg_papps =
+              Formula.pvar_apps_of ~simplifier:Evaluator.simplify phi
+            in
+            List.concat_map (apps_of pos_papps) ~f:(fun (p1, a1) ->
+                List.concat_map (apps_of neg_papps) ~f:(fun (p2, a2) ->
+                    if
+                      (not (Ident.pvar_equal p1 p2))
+                      || List.length a1 <> List.length a2
+                    then []
+                    else
+                      (* the constant strides of each position, one for each
+                         branch of a conditional value the conclusion
+                         argument is *)
+                      let rec leaves depth t =
+                        match Qual.strip_word_wrap t with
+                        | Term.FunApp (T_bool.IfThenElse, [ _; a; b ], _)
+                          when depth < 4 ->
+                            leaves (depth + 1) a @ leaves (depth + 1) b
+                        | t -> [ t ]
+                      in
+                      let steps =
+                        List.concat_mapi (List.zip_exn a1 a2)
+                          ~f:(fun i (t1, t2) ->
+                            List.filter_map (leaves 0 t1) ~f:(fun t1 ->
+                                Option.map (offset t1 t2) ~f:(fun c -> (i, c))))
+                      in
+                      (* the integer positions this clause changes by an
+                         amount that is not a constant *)
+                      let moved =
+                        List.filter_mapi (List.zip_exn a1 a2)
+                          ~f:(fun j (t1, t2) ->
+                            if
+                              Term.is_int_sort (Term.sort_of t2)
+                              && List.exists (leaves 0 t1) ~f:(fun t1 ->
+                                  moves t1 t2)
+                            then Some j
+                            else None)
+                      in
+                      (* [families.proportional_steps]: each integer
+                         position's change as a linear sum, an association
+                         list from the monomial (none for the constant) to its
+                         non-zero integer coefficient, sorted *)
+                      let bound = config.families.proportional_steps in
+                      let deltas =
+                        if bound < 1 then []
+                        else
+                          List.concat_mapi (List.zip_exn a1 a2)
+                            ~f:(fun i (t1, t2) ->
+                              if not (Term.is_int_sort (Term.sort_of t2)) then
+                                []
+                              else
+                                List.filter_map (leaves 0 t1) ~f:(fun t1 ->
+                                    match
+                                      Normalizer.linear_int_monomials_of
+                                        (Value.Int Z.one)
+                                        (T_int.mk_sub (Qual.strip_word_wrap t1)
+                                           (Qual.strip_word_wrap t2))
+                                    with
+                                    | monos -> (
+                                        let cs =
+                                          List.map (Map.Poly.to_alist monos)
+                                            ~f:(function
+                                            | k, Value.Int c -> Some (k, c)
+                                            | _ -> None)
+                                        in
+                                        match Option.all cs with
+                                        | Some cs -> (
+                                            match
+                                              List.filter cs ~f:(fun (_, c) ->
+                                                  not (Z.equal c Z.zero))
+                                            with
+                                            | [] -> None
+                                            | cs -> Some (i, cs))
+                                        | None -> None)
+                                    | exception exn_
+                                      when not (Common.Timer.is_async exn_) ->
+                                        None))
+                      in
+                      let proportional =
+                        List.concat_map deltas ~f:(fun (i, di) ->
+                            List.filter_map deltas ~f:(fun (j, dj) ->
+                                if i >= j || List.length di <> List.length dj
+                                then None
+                                else
+                                  let ci = snd (List.hd_exn di)
+                                  and cj = snd (List.hd_exn dj) in
+                                  let g = Z.gcd ci cj in
+                                  (* a * d_i = b * d_j, a > 0 *)
+                                  let a = Z.div cj g and b = Z.div ci g in
+                                  let a, b =
+                                    if Z.sign a < 0 then (Z.neg a, Z.neg b)
+                                    else (a, b)
+                                  in
+                                  let constant =
+                                    List.for_all di ~f:(fun (k, _) ->
+                                        Option.is_none k)
+                                  in
+                                  if
+                                    Z.gt a (Z.of_int bound)
+                                    || Z.gt (Z.abs b) (Z.of_int bound)
+                                    || constant && Z.equal a Z.one
+                                       && Z.equal (Z.abs b) Z.one
+                                    || not
+                                         (List.for_all2_exn di dj
+                                            ~f:(fun (k1, c1) (k2, c2) ->
+                                              Stdlib.( = ) k1 k2
+                                              && Z.equal (Z.mul a c1)
+                                                   (Z.mul b c2)))
+                                  then None
+                                  else Some (p1, i, j, Z.to_int a, Z.to_int b, true)))
+                      in
+                      proportional
+                      @ List.concat_map steps ~f:(fun (i, ci) ->
+                          List.filter_map steps ~f:(fun (j, cj) ->
+                              if i < j && Z.equal (Z.add ci cj) Z.zero then
+                                Some (p1, i, j, 1, -1, false)
+                              else if
+                                config.families.conserved_differences && i < j
+                                && Z.equal ci cj
+                              then Some (p1, i, j, 1, 1, false)
+                              else None)
+                          @
+                          if config.families.counter_sums then
+                            List.filter_map moved ~f:(fun j ->
+                                if i = j then None
+                                else Some (p1, min i j, max i j, 1, -1, false))
+                          else []))))
+        |> Set.Poly.of_list
+    in
+    (* [families.store_readbacks]: for each unknown and array position, the
+       cells its conclusion arguments write, each as (index, value, the
+       application's variable arguments with their positions) *)
+    let store_cells =
+      if not config.families.store_readbacks then []
+      else
+        Set.to_list (Problem.formulas_of APCSP.problem)
+        |> List.concat_map ~f:(fun (senv, phi) ->
+            let phi =
+              Logic.ExtTerm.to_old_fml (Problem.senv_of APCSP.problem) senv phi
+            in
+            let pos_papps, _ =
+              Formula.pvar_apps_of ~simplifier:Evaluator.simplify phi
+            in
+            List.concat_map pos_papps ~f:(function
+              | Atom.App (Predicate.Var (p, _), args, _) ->
+                  let held =
+                    List.filter_mapi args ~f:(fun j -> function
+                      | Term.Var (y, _, _) -> Some (y, j)
+                      | _ -> None)
+                  in
+                  let scope = Set.Poly.of_list (List.map held ~f:fst) in
+                  let rec writes = function
+                    | Term.FunApp (T_array.AStore _, [ a; i; v ], _) ->
+                        (i, v) :: writes a
+                    | _ -> []
+                  in
+                  List.concat_mapi args ~f:(fun k t ->
+                      List.filter_map (writes t) ~f:(fun (i, v) ->
+                          if
+                            Set.is_subset
+                              (Set.union (Term.tvs_of i) (Term.tvs_of v))
+                              ~of_:scope
+                          then Some (p, k, i, v, held)
+                          else None))
+              | _ -> []))
     in
     let count = ref 0 in
     Set.fold cls ~init:Set.Poly.empty ~f:(fun acc phi ->
@@ -2047,11 +2689,12 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                         Ident.Tvar ("#q" ^ string_of_int !cnt))
                     @@ Formula.exists (Set.to_list fvs)
                     @@ Evaluator.simplify (*Formula.mk_and cond @@*)
-                    @@ Formula.mk_atom
                     @@
+                    (* an atom with no negated symbol (an IEEE comparison or
+                       classification, false at NaN) is negated by [not] *)
                     match Atom.negate atomic with
-                    | None -> failwith "[extract]"
-                    | Some neg_atom -> neg_atom)
+                    | None -> Formula.mk_neg (Formula.mk_atom atomic)
+                    | Some neg_atom -> Formula.mk_atom neg_atom)
               in
               let uni_atm =
                 once (fun () ->
@@ -2236,6 +2879,87 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                              (T_int.from_int 2))
                           (T_int.zero ()) )
                   else None);
+              Set.Poly.of_list
+              @@ List.concat_mapi params ~f:(fun i (x, s) ->
+                  if not (Term.is_int_sort s) then []
+                  else
+                    Set.to_list modulus_positions
+                    |> List.filter_map ~f:(fun (p, j, c) ->
+                        if Ident.pvar_equal p pvar && i = j then Some c
+                        else None)
+                    |> List.dedup_and_sort ~compare:Int.compare
+                    |> List.concat_map ~f:(fun c ->
+                        List.init
+                          (* a stride above the bound is offered by
+                             [stride_zero_residue], with residue zero alone *)
+                          (if c = 2 || c > config.families.offset_modulus then 1
+                           else c)
+                          ~f:(fun r ->
+                            ( Set.Poly.empty,
+                              Formula.eq
+                                (T_int.mk_rem Value.Euclidean (Term.mk_var x s)
+                                   (T_int.from_int c))
+                                (T_int.from_int r) ))));
+              Set.Poly.of_list
+              @@ List.concat_map (Set.to_list sum_positions)
+                   ~f:(fun (p, i, j, a, b, zero) ->
+                     if not (Ident.pvar_equal p pvar) then []
+                     else
+                       match (List.nth params i, List.nth params j) with
+                       | Some (x, sx), Some (y, sy) ->
+                           let scale c t =
+                             if c = 1 then t
+                             else T_int.mk_mul (T_int.from_int c) t
+                           in
+                           (* a * x - b * y *)
+                           let t =
+                             let x = scale a (Term.mk_var x sx)
+                             and y = scale (abs b) (Term.mk_var y sy) in
+                             if b < 0 then T_int.mk_add x y
+                             else T_int.mk_sub x y
+                           in
+                           let plain_sum = a = 1 && b = -1 && not zero in
+                           List.concat_map [ 31; 63 ] ~f:(fun k ->
+                               let w = Z.shift_left Z.one k in
+                               ( Set.Poly.empty,
+                                 Formula.leq t (T_int.mk_int (Z.pred w)) )
+                               ::
+                               (if plain_sum then []
+                                else
+                                  [
+                                    ( Set.Poly.empty,
+                                      Formula.geq t (T_int.mk_int (Z.neg w)) );
+                                  ]))
+                           @
+                           if zero then
+                             [
+                               (Set.Poly.empty, Formula.leq t (T_int.zero ()));
+                               (Set.Poly.empty, Formula.geq t (T_int.zero ()));
+                             ]
+                           else []
+                       | _ -> []);
+              Set.Poly.of_list
+              @@ List.filter_map store_cells ~f:(fun (p, k, i, v, held) ->
+                  if not (Ident.pvar_equal p pvar) then None
+                  else
+                    match List.nth params k with
+                    | Some (x, (T_array.SArray _ as s)) -> (
+                        let sub =
+                          List.filter_map held ~f:(fun (y, j) ->
+                              Option.map (List.nth params j) ~f:(fun (z, sz) ->
+                                  (y, Term.mk_var z sz)))
+                        in
+                        match Map.Poly.of_alist sub with
+                        | `Ok sub ->
+                            let i = Term.subst sub i and v = Term.subst sub v in
+                            Some
+                              ( Set.Poly.empty,
+                                Formula.eq
+                                  (T_array.mk_select (Term.sort_of i)
+                                     (Term.sort_of v) (Term.mk_var x s) i)
+                                  v )
+                        | `Duplicate_key _ -> None)
+                    | _ -> None);
             ] ))
     |> ExtractCensus.quals "before-qelim"
     |> (fun groups ->
@@ -2449,6 +3173,60 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                          | Some is -> Set.add is i)
                    | _ -> acc)
              | _ -> acc)))
+
+  (* [Paired_transpositions]: for each unknown, the pairs of parameter
+     positions some clause ties together *)
+  let paired_positions =
+    lazy
+      (let exi_senv = Problem.senv_of APCSP.problem in
+       let rec root = function
+         | Term.Var (x, _, _) -> Some x
+         | Term.FunApp (T_array.AStore _, [ a; _; _ ], _) -> root a
+         | _ -> None
+       in
+       Set.fold (Problem.clauses_of APCSP.problem) ~init:Map.Poly.empty
+         ~f:(fun acc c ->
+           let _, ps, ns, phi = Clause.to_old_clause exi_senv c in
+           let atomics, _, _ = Formula.psym_pvar_apps_of phi in
+           let linked =
+             List.filter_map atomics ~f:(function
+               | Atom.App
+                   (Predicate.Psym (T_bool.Eq | T_bool.Neq), [ t1; t2 ], _)
+                 when T_array.is_sarray (Term.sort_of t1) -> (
+                   match (root t1, root t2) with
+                   | Some x, Some y when not (Ident.tvar_equal x y) ->
+                       Some (x, y)
+                   | _ -> None)
+               | _ -> None)
+           in
+           let tied x y =
+             Ident.tvar_equal x y
+             || List.exists linked ~f:(fun (a, b) ->
+                 (Ident.tvar_equal a x && Ident.tvar_equal b y)
+                 || (Ident.tvar_equal a y && Ident.tvar_equal b x))
+           in
+           List.fold
+             (Set.to_list (Set.union ps ns))
+             ~init:acc
+             ~f:(fun acc -> function
+               | Atom.App (Predicate.Var (p, _), ts, _) ->
+                   let rs =
+                     List.mapi ts ~f:(fun i t ->
+                         ( i,
+                           (if T_array.is_sarray (Term.sort_of t) then root t
+                            else None),
+                           Datatype.structural_sort_key (Term.sort_of t) ))
+                   in
+                   List.fold rs ~init:acc ~f:(fun acc (i, ri, ki) ->
+                       List.fold rs ~init:acc ~f:(fun acc (j, rj, kj) ->
+                           match (ri, rj) with
+                           | Some x, Some y
+                             when i < j && Sexp.equal ki kj && tied x y ->
+                               Map.Poly.update acc p ~f:(function
+                                 | None -> Set.Poly.singleton (i, j)
+                                 | Some s -> Set.add s (i, j))
+                           | _ -> acc))
+               | _ -> acc)))
 
   let keep_word_forms pvar params extracted permuted =
     match Map.Poly.find (Lazy.force word_positions) pvar with
@@ -2775,6 +3553,41 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
 
   let extracted_qualifiers = membership_instances extracted_qualifiers
 
+  (* [families.bounded_universals]: the cell facts and bound constants of the
+     problem's clauses, read once ([BoundedUniversals.facts_of]) *)
+  let bounded_universal_facts =
+    lazy
+      (Common.PhaseTime.with_phase "bounded-universals" @@ fun () ->
+       let facts, bounds =
+         BoundedUniversals.facts_of
+           (Set.to_list (PCSP.Problem.old_formulas_of APCSP.problem))
+       in
+       Debug.print
+       @@ lazy
+            (sprintf "[bounded-universals] %d cell fact(s): %s; bounds: %s"
+               (List.length facts)
+               (String.concat_map_list ~sep:"; " facts ~f:(snd >> Formula.str_of))
+               (String.concat_map_list ~sep:", " bounds ~f:Z.to_string));
+       (facts, bounds))
+
+  (* the qualifiers of [families.bounded_universals] for one unknown, each
+     counted as the phase-report event [qualifier/bounded-universal] *)
+  let bounded_universal_quals pvar params =
+    if config.families.bounded_universals <= 0 then Set.Poly.empty
+    else
+      let quals =
+        BoundedUniversals.qualifiers ~limit:config.families.bounded_universals
+          (Lazy.force bounded_universal_facts)
+          params
+      in
+      List.iter quals ~f:(fun q ->
+          Common.PhaseTime.event "qualifier/bounded-universal";
+          Debug.print
+          @@ lazy
+               (sprintf "[bounded-universals] %s: %s"
+                  (Ident.name_of_pvar pvar) (Formula.str_of q)));
+      Set.Poly.of_list @@ List.map quals ~f:(fun q -> (params, q))
+
   let generate pvar params labeled_atoms examples n =
     match List.nth domains n with
     | None -> failwith "generate"
@@ -2848,6 +3661,13 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                    if keep_words then
                      keep_word_forms pvar params extracted permuted
                    else permuted
+             | Paired_transpositions ->
+                 let pairs =
+                   match Map.Poly.find (Lazy.force paired_positions) pvar with
+                   | Some s -> Set.to_list s
+                   | None -> []
+                 in
+                 Qual.add_pair_swaps ~pairs
              | Off -> Fn.id)
           (* An extracted qualifier carries whatever constant the clause it came
              from compared against, so a slice whose contract says its first
@@ -2881,6 +3701,16 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
             Qual.arg_equalities params
             |> if config.add_neg then Qual.add_neg else Fn.id
         in
+        let three_term =
+          let qs =
+            Qual.three_term_equations
+              ~limit:config.families.three_term_equations params
+          in
+          if not (Set.is_empty qs) then
+            Common.PhaseTime.event "qualifier/three-term-offered";
+          qs
+        in
+        let equalities = Set.union equalities three_term in
         let interm = Set.union equalities @@ Set.union extracted generated in
 
         let interm =
@@ -2947,11 +3777,39 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
         (* reflected AFTER normalization, because before it a halfspace may
            still be written as [0 <= -t] rather than [-t >= 0] and the
            reflection would not see it *)
-        |> (if config.families.reflections then Qual.add_reflections else Fn.id)
+        |> (match config.families.reflections with
+            | Off ->
+                (* act census: report a space [Real_only] would have
+                   enlarged; nothing computed here is used *)
+                fun quals ->
+                  if Common.ActCensus.on () then begin
+                    (* reached: a space was generated, so a run that reports
+                       this and not the next was decided as not acting *)
+                    Common.ActCensus.note "reflections(reached)";
+                    if
+                      Set.length (Qual.add_reflections ~real_only:true quals)
+                      > Set.length quals
+                    then Common.ActCensus.note "reflections(real_only)"
+                  end;
+                  quals
+            | Real_only ->
+                fun quals ->
+                  let quals' = Qual.add_reflections ~real_only:true quals in
+                  (* act census: report that the switch enlarged a space *)
+                  if Common.ActCensus.on () then begin
+                    Common.ActCensus.note "reflections(reached)";
+                    if Set.length quals' > Set.length quals then
+                      Common.ActCensus.note "reflections(real_only)"
+                  end;
+                  quals'
+            | All -> Qual.add_reflections ~real_only:false)
         |> Set.union
              (if config.filter_out_non_div_mod then
                 Set.filter clause_disjs ~f:Qual.div_mod_filter
               else clause_disjs)
+        (* whole and unnormalised: each is a quantified formula the families
+           above would split or rewrite *)
+        |> Set.union (bounded_universal_quals pvar params)
         |> elim_neg
   (*|> (fun quals -> if config.reduce then Q.reduce_qualifiers quals neg_ex pos_ex else quals)*)
 

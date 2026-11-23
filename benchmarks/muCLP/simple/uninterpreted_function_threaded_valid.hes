@@ -1,0 +1,6 @@
+/* an uninterpreted function f: int -> int, universally quantified over the whole problem and
+   passed to every predicate as a parameter (an array is a total function, and its equality is
+   extensional); for every f with f(x) = x + 1, y = f(x) is reached: valid */
+forall (f: int ->> int) (x: int). f[x] = x + 1 => Reach f x (f[x])
+s.t.
+Reach (f: int ->> int) (x: int) (y: int): bool =mu y = x + 1 \/ Reach f x (y - 1);

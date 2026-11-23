@@ -1,0 +1,5 @@
+; SAS 2019, infinite2: for all n, every run from A visits A infinitely often.
+(lts "sas2019_infinite2.t2")
+(mucal
+  (nu X (box Y))
+  (mu Y (or (and (at A) X) (box Y))))

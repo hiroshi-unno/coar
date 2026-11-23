@@ -1,0 +1,4 @@
+# x is drawn from the exponential distribution of rate 1/2: E[x] = 2.  Expected: valid (the exact value).
+real x;
+x := exponential(0.5);
+?Ex [x] <= 2

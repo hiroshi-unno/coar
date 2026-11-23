@@ -75,18 +75,27 @@ let equal_read a b =
 
 let equal_record a b = Bool.equal a.exact b.exact && List.equal equal_read a.reads b.reads
 
-let table : (string, record list) Map.Poly.t Atomic.t = Atomic.make Map.Poly.empty
+type t = {
+  table : (string, record list) Map.Poly.t Atomic.t;
+  head_witness_table : (string, Z.t list) Map.Poly.t Atomic.t;
+}
 
-let rec add_record key r =
-  let old = Atomic.get table in
+let create () =
+  {
+    table = Atomic.make Map.Poly.empty;
+    head_witness_table = Atomic.make Map.Poly.empty;
+  }
+
+let rec add_record state key r =
+  let old = Atomic.get state.table in
   let rs = Option.value (Map.Poly.find old key) ~default:[] in
   if List.mem rs r ~equal:equal_record then ()
   else
     let updated = Map.Poly.set old ~key ~data:(rs @ [ r ]) in
-    if not (Atomic.compare_and_set table old updated) then add_record key r
+    if not (Atomic.compare_and_set state.table old updated) then add_record state key r
 
-let clear () = Atomic.set table Map.Poly.empty
-let size () = Map.Poly.length (Atomic.get table)
+let clear state = Atomic.set state.table Map.Poly.empty
+let size state = Map.Poly.length (Atomic.get state.table)
 let selector_names path = List.map path.CellQual.selectors ~f:snd
 
 (* The key of an example atom: its predicate and its arguments after the
@@ -101,10 +110,11 @@ let key_of_atom (atom : ExAtom.t) : string option =
            (String.concat ~sep:", " (List.map args ~f:Term.str_of)))
   | _ -> None
 
-let records_of_key key = Option.value (Map.Poly.find (Atomic.get table) key) ~default:[]
+let records_of_key state key =
+  Option.value (Map.Poly.find (Atomic.get state.table) key) ~default:[]
 
-let records_of_atom atom =
-  match key_of_atom atom with None -> [] | Some key -> records_of_key key
+let records_of_atom state atom =
+  match key_of_atom atom with None -> [] | Some key -> records_of_key state key
 
 (* Whether a path is one this module records reads of: an array (not a
    sequence) with one integer index level.  Any other path keeps its default
@@ -195,7 +205,7 @@ let instance_reads ~target (phi : Formula.t) (sub : TermSubst.t) : read list =
        | _ -> None)
   |> Option.value ~default:[]
 
-let record_instance ?target ~allow_step (phi : Formula.t) (sub : TermSubst.t) : int =
+let record_instance state ?target ~allow_step (phi : Formula.t) (sub : TermSubst.t) : int =
   let pos, neg = Formula.atoms_of phi in
   let pvar_apps atoms =
     Set.to_list atoms
@@ -220,7 +230,7 @@ let record_instance ?target ~allow_step (phi : Formula.t) (sub : TermSubst.t) : 
                 match reads_of_app ~sorts ~args ~sub phi with
                 | [] -> false
                 | reads ->
-                    add_record key { exact; reads };
+                    add_record state key { exact; reads };
                     true)))
 
 (* Records for a negative example [N(t)] derived by resolving a clause's head
@@ -248,17 +258,17 @@ let record_instance ?target ~allow_step (phi : Formula.t) (sub : TermSubst.t) : 
    bound is expanded at one sampled tuple, which on a reachable-looking cell
    excludes every solution.  Returns how many records were added or already
    present; 0 when no source atom has a record. *)
-let inherit_records ~target ~(from : ExAtom.t list) ~(own : read list) : int =
+let inherit_records state ~target ~(from : ExAtom.t list) ~(own : read list) : int =
   List.sum
     (module Int)
     from
     ~f:(fun atom ->
-      List.count (records_of_atom atom) ~f:(fun r ->
+      List.count (records_of_atom state atom) ~f:(fun r ->
           let reads =
             List.fold (r.reads @ own) ~init:[] ~f:(fun acc rd ->
                 if List.mem acc rd ~equal:equal_read then acc else acc @ [ rd ])
           in
-          add_record target { exact = r.exact; reads };
+          add_record state target { exact = r.exact; reads };
           true))
 
 (* The cell tuples a goal example's body atom is expanded at, given its
@@ -356,11 +366,8 @@ let cells_at_reads ~(paths : CellQual.array_path list)
    a positive example's head, so a body atom never receives a head's witness.
    Process-global and growing, guarded by compare-and-set like the table above;
    an index already recorded for a key is not added twice. *)
-let head_witness_table : (string, Z.t list) Map.Poly.t Atomic.t =
-  Atomic.make Map.Poly.empty
-
-let rec add_head_witnesses key (ws : Z.t list) =
-  let old = Atomic.get head_witness_table in
+let rec add_head_witnesses state key (ws : Z.t list) =
+  let old = Atomic.get state.head_witness_table in
   let known = Option.value (Map.Poly.find old key) ~default:[] in
   let fresh =
     List.dedup_and_sort ~compare:Z.compare
@@ -369,25 +376,27 @@ let rec add_head_witnesses key (ws : Z.t list) =
   if List.is_empty fresh then ()
   else
     let updated = Map.Poly.set old ~key ~data:(known @ fresh) in
-    if not (Atomic.compare_and_set head_witness_table old updated) then
-      add_head_witnesses key ws
+    if not (Atomic.compare_and_set state.head_witness_table old updated) then
+      add_head_witnesses state key ws
 
 (* Record [ws] for every positive atom of [atoms] that has a key; returns how
    many atoms were keyed. *)
-let record_head_witnesses (atoms : ExAtom.t list) (ws : Z.t list) : int =
+let record_head_witnesses state (atoms : ExAtom.t list) (ws : Z.t list) : int =
   if List.is_empty ws then 0
   else
     List.count atoms ~f:(fun atom ->
         match key_of_atom atom with
         | None -> false
         | Some key ->
-            add_head_witnesses key ws;
+            add_head_witnesses state key ws;
             true)
 
-let head_witnesses_of_atom atom =
+let head_witnesses_of_atom state atom =
   match key_of_atom atom with
   | None -> []
   | Some key ->
-      Option.value (Map.Poly.find (Atomic.get head_witness_table) key) ~default:[]
+      Option.value
+        (Map.Poly.find (Atomic.get state.head_witness_table) key)
+        ~default:[]
 
-let clear_head_witnesses () = Atomic.set head_witness_table Map.Poly.empty
+let clear_head_witnesses state = Atomic.set state.head_witness_table Map.Poly.empty

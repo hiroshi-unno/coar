@@ -4,7 +4,8 @@
    (with its generalisation too when [generalize] is set) beside the partial
    candidates the template proposes for single clauses; the template may
    instead report the hypothesis space exhausted ([OutSpace]) or give the
-   round up ([Yield]), which returns no candidate. *)
+   round up ([Yield]), which returns no candidate, or refute the examples
+   whatever the templates ([Refuted]), which answers [unsat]. *)
 open Core
 open Common
 open Ast
@@ -31,6 +32,15 @@ end
 module Make
     (RLCfg : RLConfig.ConfigType)
     (Cfg : Config.ConfigType)
+    (WfRegionState : sig
+      val state : WfRegion.t
+    end)
+    (CellWitnessState : sig
+      val state : CellQual.WitnessState.t
+    end)
+    (GoalReadsState : sig
+      val state : GoalReads.t
+    end)
     (APCSP : PCSP.Problem.ProblemType) =
 struct
   let config = Cfg.config
@@ -47,6 +57,9 @@ struct
       (struct
         let config = config.solution_template
       end)
+      (WfRegionState)
+      (CellWitnessState)
+      (GoalReadsState)
       (APCSP)
 
   let init () = MSolutionTemplate.init_incr ()
@@ -72,4 +85,5 @@ struct
         Ok (State.Continue (vs, cands))
     | SolutionTemplate.OutSpace ps -> Ok (State.OutSpace ps)
     | SolutionTemplate.Yield -> Ok (State.Continue (vs, []))
+    | SolutionTemplate.Refuted -> Ok State.Unsat
 end

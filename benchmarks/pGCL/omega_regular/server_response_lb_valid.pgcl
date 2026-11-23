@@ -1,0 +1,27 @@
+# A server that is faulty (f = 1) when an initial draw x ~ U[0, 1] is at most 0.25.  Idle (s = 0), each step
+# requests with probability 0.3 (fresh draw y ~ U[0, 1]); busy (s = 1), a sound server grants with probability 0.6
+# per step and a faulty one waits forever.
+# By hand: sound (probability 0.75): every request is granted with probability 1 (geometric waiting), so
+# G (req -> F grant) holds almost surely.  Faulty (probability 0.25): a request comes with probability 1 (geometric
+# idling) and is never granted.  So Pr(G (req -> F grant)) = 0.75.
+# Query Pr(G (req -> F grant)) >= 0.75: the exact value. Expected: valid.
+int f
+int s
+real x
+real y
+x := unif_c(0, 1)
+if (x <= 0.25) { f := 1 } else { f := 0 }
+s := 0
+while (true) {
+  y := unif_c(0, 1)
+  if (s = 0) {
+    if (y <= 0.3) { event(req); s := 1 } else { event(idle) }
+  } else {
+    if (f = 0) {
+      if (y <= 0.6) { event(grant); s := 0 } else { event(wait) }
+    } else {
+      event(wait)
+    }
+  }
+}
+?Omega["G (req -> F grant)"] >= 0.75

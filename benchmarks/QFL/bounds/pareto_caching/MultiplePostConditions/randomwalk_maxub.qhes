@@ -1,0 +1,13 @@
+Inv 1.0 0.0 <= [0.32; 0.39; 0.35; 0.425]
+s.t. 
+Inv (x : real) (t : real) : real =mu
+    if x > 0.0 then 
+        max ( (1.0)/(3.0) * Inv (x - 1.0) (t + 1.0) + (2.0)/(3.0) * Inv (x + 1.0) (t + 1.0) ) (Inv x (t + 1.0))
+    else Post t;
+Post (t : real) : real =mu
+    [
+        if (t <= 2.0) then 1.0 else 0.5;
+        if (t <= 2.0) then 0.9 else 0.6;
+        if (t <= 5.0) then 0.5 else 1.0;
+        if (t <= 5.0) then 0.6 else 0.9
+    ];

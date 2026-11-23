@@ -1,5 +1,5 @@
 {
-  open T2Parser
+  open T2Tokens
 
   exception SyntaxError of string
 
@@ -132,6 +132,9 @@ rule token = parse
 | '/' { DIV }
 | '%' { REM }
 | "==" { EQ }
+(* a single [=] is equality too, as in T2's own lexer (src/absflex.fsl); the
+   longest match keeps [:=], [==], [!=], [<=] and [>=] apart from it *)
+| '=' { EQ }
 | "!=" { NEQ }
 | '>' { GT }
 | '<' { LT }

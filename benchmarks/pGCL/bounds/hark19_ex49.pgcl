@@ -1,0 +1,18 @@
+# Source: Hark, Kaminski, Giesl and Katoen, POPL 2020, https://doi.org/10.1145/3371105 (example numbers of its arXiv
+# version 1904.01117v3), Example 49 (the negative binomial loop). Written from the .qhes, not from the paper's text:
+# the paper's guard is x > 0 with x, k natural and the post-expectation k; the .qhes, over the reals, tests k >= 0
+# first (worth 0 otherwise) and x >= 1; k never decreases, so testing it at the loop head and paying [0 <= k] * k is
+# the .qhes's equation at every state. The start (1, 0) is the PLDI 2026 paper's. Renders
+# QFL/bounds/pldi2026/hark19_ex49_{lb,ub}.qhes; value 1.
+real x;
+real k;
+
+x := 1.0;
+k := 0.0;
+
+while (0.0 <= k & 1.0 <= x){
+	{ x := x - 1.0; }[1/2]{ k := k + 1.0; }
+}
+
+?Ex [[0.0 <= k] * k] >= 1
+?Ex [[0.0 <= k] * k] <= 1

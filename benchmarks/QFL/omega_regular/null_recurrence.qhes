@@ -1,8 +1,11 @@
-ASAT s.t.
+/* A null-recurrent variant of Example 3.8 of Kura and Unno, "A Hierarchy of Supermartingales for
+   omega-Regular Verification", PLDI 2026 (doi:10.1145/3808257): from l0 enter l1 with x = 1, double x
+   with probability 1/2 or count it down at priority 3 back to l0.  Not in the paper; no published
+   source.  No invariant. */
+X0 0.0 >= 1.0 s.t.
 X0 (x : real) : real =nu
-  if x >= 0.0 then X1 1.0 else Y;
+  X1 1.0;
 X2 (x : real) : real =mu
-  if x >= 0.0 then if x >= 1.0 then X2 (x - 1.0) else X0 x else Y;
+  if x >= 1.0 then X2 (x - 1.0) else X0 x;
 X1 (x : real) : real =nu
-  if x >= 0.0 then (1.0 / 2.0) * X1 (2.0 * x) + (1.0 / 2.0) * X2 x else Y;
-Y : real =nu Y;
+  (1.0 / 2.0) * X1 (2.0 * x) + (1.0 / 2.0) * X2 x;

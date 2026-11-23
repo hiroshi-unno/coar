@@ -31,6 +31,9 @@ open PCSatCommon
 
 module Make
     (Config : SMTResolver.Config.ConfigType)
+    (GoalReadsState : sig
+      val state : GoalReads.t
+    end)
     (APCSP : PCSP.Problem.ProblemType) : sig
   val run_phase : int -> State.u -> State.u Or_error.t
 end = struct
@@ -217,7 +220,9 @@ end = struct
                   | phi -> GoalReads.instance_reads ~target phi via
                   | exception exn_ when not (Common.Timer.is_async exn_) -> []
                 in
-                match GoalReads.inherit_records ~target ~from ~own with
+                match
+                  GoalReads.inherit_records GoalReadsState.state ~target ~from ~own
+                with
                 | n ->
                     if n > 0 then
                       Debug.print
@@ -388,9 +393,35 @@ end = struct
           record "raised";
           raise e
 
+  (* [diversify_stored_values]: the names of the variables the problem's
+     clauses store into an array *)
+  let stored_value_names =
+    lazy (PCSatCommon.StoredValueDiversity.stored_names_of_problem APCSP.problem)
+
   (* [check_sat] at a resolution site, accounted, and re-asked when
      [COAR_RESOL_REASK] says so (see above) *)
-  let resolution_sat ~site ~timeout fenv phis =
+  let rec resolution_sat ~site ~timeout fenv phis =
+    match resolution_sat_once ~site ~timeout fenv phis with
+    | `Sat model
+      when config.diversify_stored_values
+           && (not (List.is_empty model))
+           && not (List.exists phis ~f:Z3Smt.Z3interface.may_not_return) ->
+        (* [diversify_stored_values]: the model returned is a model of
+           [phis] either way ([StoredValueDiversity.reask]'s contract) *)
+        `Sat
+          (PCSatCommon.StoredValueDiversity.reask
+             ~extra:(Lazy.force stored_value_names)
+             ~ask:(fun psi ->
+               match
+                 resolution_sat_once ~site:(site ^ "/stored-values") ~timeout
+                   fenv [ psi ]
+               with
+               | `Sat m -> Some m
+               | _ -> None)
+             (Formula.and_of phis) model)
+    | r -> r
+
+  and resolution_sat_once ~site ~timeout fenv phis =
     let ask ~fresh_solver () =
       Z3Smt.Z3interface.check_sat ~id ~timeout ~fresh_solver fenv phis
     in
@@ -426,7 +457,7 @@ end = struct
      equisatisfiable question whose models are the original's once the fresh
      variables it adds are dropped, which is done here, so a caller reads the
      answer as an answer about [phis]. *)
-  let resolution_check_sat ?(refuse = true) ~site fenv phis =
+  let resolution_check_sat_unmemoised ?(refuse = true) ~site fenv phis =
     if refuse && resolution_query_refused ~site phis then `Unknown "refused"
     else
       match config.store_chain_eqs with
@@ -458,6 +489,125 @@ end = struct
                      not (Set.mem fresh x)))
           | r -> r)
 
+  (* [config.remember_undecided_queries]: the questions of this solve that came
+     back undecided, keyed by the rule's site and the question with its bound
+     variables renamed in traversal order (alpha-variants get one key; free
+     variables are kept, so questions about different terms never share a
+     key).  A hit is answered [`Unknown "remembered"], which every caller reads
+     as "no step", the step the first ask took. *)
+  let undecided_queries : (string * Formula.t, unit) Hashtbl.t =
+    Hashtbl.PolyDeep.create () (* global-ok: per functor instance, i.e. per problem *)
+
+  let undecided_key ~site phis =
+    let phi = Formula.and_of phis in
+    let n = ref 0 in
+    let taken = Formula.names_spelled_in phi in
+    let rec next () =
+      incr n;
+      let x = Ident.Tvar (sprintf "#rmemo%d" !n) in
+      if Set.mem taken x then next () else x
+    in
+    (site, Formula.aconv_tvar_norm next phi)
+
+  (* [config.acquire_weakened_model]: the satisfiability question [phis],
+     when it has a quantifier, asked as [WeakenedQuery.decide] asks it after
+     exact rewrites.  Contract: [Some (`Sat m)] only when [m] is a model of
+     the conjuncts left quantifier-free and every conjunct still quantified
+     holds under [m] for every value of what [m] leaves open (shown valid by
+     a forked copy), so that [m] so extended is a model of [phis];
+     [Some `Unsat] only when the quantifier-free conjuncts, implied by
+     [phis], are unsatisfiable; [None] otherwise, and then nothing has been
+     learnt about [phis].  The rewrites ([WeakenedQuery.shape_rewrite]) are
+     each an equivalence in every model, so the rewritten question has the
+     same models over the question's free variables.  Why: a state equation
+     stated under [forall q. v != Some q \/ exists s t. len s = 1 /\ len t =
+     2 /\ ...] is out of the solver's reach as written (a model search over
+     sequence quantifiers), and is plain arithmetic once rewritten; the
+     closed universals beside it (an iterator adapter's invariant) are then
+     validity questions about the model's values, which the solver refutes or
+     proves by instantiation.  Only a conjunct that binds a universal
+     ([WeakenedQuery.has_universal]) is set aside. *)
+  let weakened_trace = Option.is_some (Sys.getenv "COAR_WEAKENED_TRACE")
+
+  let weakened_check_sat ~site fenv phis =
+    let q = Formula.and_of phis in
+    if Formula.is_quantifier_free q then None
+    else
+      account_query ~site:(site ^ "/weakened")
+        ~outcome:(function Some (r, _) -> sat_outcome r | None -> "none")
+      @@ fun () ->
+      match
+        Common.PhaseTime.with_phase "weakened-rewrite" (fun () ->
+            WeakenedQuery.shape_rewrite q)
+      with
+      | exception exn when not (Common.Timer.is_async exn) -> None
+      | q' -> (
+          Debug.print
+          @@ lazy
+               (sprintf "[resolution] %s: weakened question: %s" site
+                  (Formula.str_of q'));
+          (* [COAR_WEAKENED_TRACE] set (instrument only): the rewritten
+             question and the outcome on stderr *)
+          if weakened_trace then
+            eprintf "[acquire-weakened] %s question: %s\n%!" site
+              (Formula.str_of q');
+          let drop c = WeakenedQuery.has_universal (Formula.nnf_of c) in
+          match
+            WeakenedQuery.decide ~drop ~one_budget:true ~id
+              ~timeout:config.resolution_query_timeout fenv q'
+          with
+          | Some (`Sat model), _ ->
+              if weakened_trace then
+                eprintf "[acquire-weakened] %s outcome: sat\n%!" site;
+              let rest =
+                Formula.and_of
+                  (List.filter (Formula.conjuncts_list_of q') ~f:(Fn.non drop))
+              in
+              Some (`Sat model, Some rest)
+          | Some `Unsat, _ ->
+              if weakened_trace then
+                eprintf "[acquire-weakened] %s outcome: unsat\n%!" site;
+              Some (`Unsat, None)
+          | None, why ->
+              if weakened_trace then
+                eprintf "[acquire-weakened] %s outcome: %s\n%!" site why;
+              Debug.print
+              @@ lazy (sprintf "[resolution] %s: weakened question: %s" site why);
+              None)
+
+  (* the answer to [phis], and with it, when the answer is a model found by
+     [weakened_check_sat] ([weaken] and [config.acquire_weakened_model]), the
+     quantifier-free-of-universals part [rest] it is a model of: a caller
+     that builds a condition from the model reads [rest] in place of [phis],
+     since the set-aside conjuncts hold under the model's values *)
+  let resolution_check_sat_rest ?(refuse = true) ?(weaken = false) ~site fenv
+      phis =
+    let ask () =
+      match
+        if weaken && config.acquire_weakened_model then
+          weakened_check_sat ~site fenv phis
+        else None
+      with
+      | Some r -> r
+      | None -> (resolution_check_sat_unmemoised ~refuse ~site fenv phis, None)
+    in
+    if not config.remember_undecided_queries then ask ()
+    else
+      let key = undecided_key ~site phis in
+      if Hashtbl.mem undecided_queries key then (
+        Common.PhaseTime.event
+          (sprintf "resolution-q/%s/remembered-undecided" site);
+        (`Unknown "remembered", None))
+      else
+        match ask () with
+        | ((`Sat _ | `Unsat), _) as r -> r
+        | r ->
+            Hashtbl.set undecided_queries ~key ~data:();
+            r
+
+  let resolution_check_sat ?refuse ~site fenv phis =
+    fst (resolution_check_sat_rest ?refuse ~site fenv phis)
+
   (* side condition of the example [contradicts] is about to derive; [true]
      unless the model fixed interpretation-dependent terms *)
   let residual = ref (Formula.mk_true ())
@@ -469,9 +619,70 @@ end = struct
      23,641 times over 5,025 atoms on seven resolution-heavy files -- was
      half of [contradicts]' time and all of it waste, the sets being the same
      for every resolvent of one atom *)
-  let decided_atoms exs =
+  let decided_atoms_of exs =
     Set.Poly.filter_map exs ~f:(fun (e, _src) ->
         insert_source (cite e, e) @@ ExClause.old_atom_of_uclause e)
+
+  (* [decided_atoms exs] is [decided_atoms_of exs], remembered for the last two
+     example sets asked in this domain (the decided positive and negative
+     sets), each compared by physical identity, under the same function,
+     datatype and dummy-term environments (also by identity).  A result is
+     kept only when building it drew no fresh name, so a hit is the set the
+     rebuild would return, down to its tree, and every later fresh name is
+     unchanged.  Why: the atoms to prove or refute in one resolution round are
+     handled one after another, and most of them derive nothing, so each
+     rebuilt both sets from the same, unchanged decided sets; on a muCLP input
+     that rebuilding was 15-30 s of a 120 s run (3 runs).  With
+     [COAR_EXACT_CROSSCHECK] set a hit is rebuilt and compared. *)
+  let decided_memo :
+      (Stdlib.Obj.t * (Stdlib.Obj.t * Stdlib.Obj.t * Stdlib.Obj.t) * Stdlib.Obj.t)
+      list
+      Stdlib.Domain.DLS.key =
+    (* global-ok: per functor instance and per domain; two entries *)
+    Stdlib.Domain.DLS.new_key (fun () -> [])
+
+  let decided_atoms exs =
+    let env =
+      ( Stdlib.Obj.repr (get_fenv ()),
+        Stdlib.Obj.repr (get_dtenv ()),
+        Stdlib.Obj.repr (Stdlib.Atomic.get LogicOld.dummy_term_senv) )
+    in
+    let same_env (f, d, u) (f', d', u') =
+      phys_equal f f' && phys_equal d d' && phys_equal u u'
+    in
+    let key = Stdlib.Obj.repr exs in
+    let entries = Stdlib.Domain.DLS.get decided_memo in
+    match
+      List.find entries ~f:(fun (k, e, _) -> phys_equal k key && same_env e env)
+    with
+    | Some (_, _, v) ->
+        let v = Stdlib.Obj.obj v in
+        (if Ast.PropLogic.Formula.crosscheck then (
+           Ast.PropLogic.Formula.crosscheck_tick ();
+           let again = decided_atoms_of exs in
+           (* [Stdlib.compare], not [( = )]: the elements hold [Set.Poly]
+              values, whose comparator closure [( = )] raises on, while the
+              total comparison passes a physically equal closure; it also
+              tells two trees of different shape apart, which is what must
+              not differ here *)
+           let same =
+             try Stdlib.compare (Set.to_list again) (Set.to_list v) = 0
+             with e when not (Common.Timer.is_async e) -> false
+           in
+           if not same then
+             Stdlib.prerr_endline
+               "exact-crosscheck: GraphResolver decided_atoms memo DIFFERS"));
+        v
+    | None ->
+        let stamp = Ident.fresh_stamp () in
+        let v = decided_atoms_of exs in
+        (if Ident.fresh_stamp () = stamp then
+           let others =
+             List.filter entries ~f:(fun (k, _, _) -> not (phys_equal k key))
+           in
+           Stdlib.Domain.DLS.set decided_memo
+             ((key, env, Stdlib.Obj.repr v) :: List.take others 1));
+        v
 
   (* Does the model agree with what the resolution step already committed?
 
@@ -522,6 +733,10 @@ end = struct
         | Some t_theta, Some t_sub -> compatible (Term.subst sub t_theta) t_sub
         | _ -> true)
 
+  (* the firing event of [contradicts_by_predicate]: [cbp-unit-skipped],
+     once per process, the first time a unit is skipped (an instrument) *)
+  let cbp_fired = Atomic.make false (* global-ok: a once-per-process trace flag *)
+
   let contradicts ~positive ~negative ~graph fenv exi_senv
       (((uni_senv, c_pos, c_neg, c_phi), source), params, theta) =
     ignore graph;
@@ -535,12 +750,36 @@ end = struct
       let eqs, srcs, premises =
         let f atms atm =
           let xs, srcs, exs =
-            List.unzip3 @@ Set.to_list
-            @@ Set.Poly.filter_map atms ~f:(fun (atm', (src, e)) ->
-                let _param_senv (*ToDo*), atm' = Atom.refresh_tvar atm' in
-                Option.map ~f:(fun x -> (x, src, e))
-                @@ AtomMatching.matching_condition_of
-                     (Logic.ExtTerm.to_old_atm exi_senv uni_senv atm, atm'))
+            if config.contradicts_by_predicate then
+              (* the same answers: a unit whose predicate (or arity) differs
+                 has no matching condition, so it is skipped before it is
+                 renamed, and the clause's atom is converted once *)
+              let atm_old = Logic.ExtTerm.to_old_atm exi_senv uni_senv atm in
+              let may_match atm' =
+                match (atm_old, atm') with
+                | Atom.True _, Atom.True _ | False _, False _ -> true
+                | App (p, ts, _), App (p', ts', _) ->
+                    Stdlib.( = ) p p' && List.length ts = List.length ts'
+                | _ -> false
+              in
+              List.unzip3 @@ Set.to_list
+              @@ Set.Poly.filter_map atms ~f:(fun (atm', (src, e)) ->
+                  (* [atm'] is a unit's (sort environment, atom) pair *)
+                  if not (may_match (snd atm')) then (
+                    if not (Atomic.exchange cbp_fired true) then
+                      Common.PhaseTime.event "cbp-unit-skipped";
+                    None)
+                  else
+                    let _param_senv, atm' = Atom.refresh_tvar atm' in
+                    Option.map ~f:(fun x -> (x, src, e))
+                    @@ AtomMatching.matching_condition_of (atm_old, atm'))
+            else
+              List.unzip3 @@ Set.to_list
+              @@ Set.Poly.filter_map atms ~f:(fun (atm', (src, e)) ->
+                  let _param_senv (*ToDo*), atm' = Atom.refresh_tvar atm' in
+                  Option.map ~f:(fun x -> (x, src, e))
+                  @@ AtomMatching.matching_condition_of
+                       (Logic.ExtTerm.to_old_atm exi_senv uni_senv atm, atm'))
           in
           if List.is_empty xs then raise E
           else (Formula.or_of xs, Set.Poly.union_list srcs, exs)
@@ -1098,6 +1337,11 @@ end = struct
                 (Set.count (ExClause.exatoms_of cl) ~f:ExAtom.is_ppapp));
           Debug.print @@ lazy ("  add positive example " ^ ExClause.str_of cl);
           !record cl ~via:(Some origin) ~premises via;
+          (* counted: a derived example the set already holds (the same
+             example, whatever its source) adds nothing *)
+          if Set.exists dpos ~f:(fun (c, _) -> ExClause.equal c cl) then
+            Common.PhaseTime.event "derived-pos-already-held"
+          else Common.PhaseTime.event "derived-pos-new";
           Set.add dpos (cl, source')
     | None -> dpos
 
@@ -1163,8 +1407,8 @@ end = struct
                      match Clause.to_old_formula exi_senv origin with
                      | phi_origin ->
                          let n =
-                           GoalReads.record_instance ~target ~allow_step:true
-                             phi_origin via
+                           GoalReads.record_instance GoalReadsState.state ~target
+                             ~allow_step:true phi_origin via
                          in
                          if n > 0 then
                            Debug.print
@@ -1173,6 +1417,11 @@ end = struct
                      | exception exn_ when not (Common.Timer.is_async exn_) -> ()))
              | _ -> ());
           !record cl ~via:(Some origin) ~premises via;
+          (* counted: a derived example the set already holds (the same
+             example, whatever its source) adds nothing *)
+          if Set.exists dneg ~f:(fun (c, _) -> ExClause.equal c cl) then
+            Common.PhaseTime.event "derived-neg-already-held"
+          else Common.PhaseTime.event "derived-neg-new";
           Set.add dneg (cl, source')
     | None -> dneg
 
@@ -1211,10 +1460,42 @@ end = struct
       in
       match
         (* budgeted, not refused by shape: see [resolution_check_sat] *)
-        resolution_check_sat ~refuse:false ~site:"acquire_papp" fenv
-          [ phi; enforce_new ]
+        resolution_check_sat_rest ~refuse:false ~weaken:true
+          ~site:"acquire_papp" fenv [ phi; enforce_new ]
       with
-      | `Sat model ->
+      | `Sat model, Some rest ->
+          (* [config.acquire_weakened_model] answered: [model] is a model of
+             [rest], and every conjunct of the question set aside from [rest]
+             holds under [model]'s values for every value of what [model]
+             leaves open, so the question holds wherever [rest] does at those
+             values.  The example is therefore taken at the model's values
+             only -- no parameter is generalised, unified or varied, since the
+             set-aside conjuncts were shown at these values and no others --
+             and its condition is [rest] under them. *)
+          let sub =
+            LogicOld.model_subst ~freshvar:parametric model
+              ~target:
+                (Set.union
+                   (Formula.term_sort_env_of
+                   @@ Formula.and_of [ phi; enforce_new ])
+                   (Atom.term_sort_env_of atm))
+          in
+          let cond =
+            (* the one-point rule and the singleton-range rule on the
+               condition (equivalences in every model): an element binder
+               of a rewritten sequence binder is fixed by an equation once
+               the model's values are in, and the condition is then a
+               ground formula the simplifier decides *)
+            Evaluator.simplify
+              (Evaluator.elim_onepoint_singleton_and_split_binders
+                 (Evaluator.simplify (Formula.subst sub rest)))
+          in
+          if weakened_trace then
+            eprintf "[acquire-weakened] example %s under %s\n%!"
+              (Atom.str_of (Atom.subst sub atm))
+              (Formula.str_of cond);
+          Some (sub, srcs, cond)
+      | `Sat model, None ->
           let sub =
             (* THE SUBSTITUTION MAY ONLY SPEAK ABOUT WHAT THE QUERY ASKED.
                A pooled Z3 solver's model describes every symbol its context
@@ -1310,7 +1591,7 @@ end = struct
             sub'
           in
           Some (sub, srcs, Evaluator.simplify (Formula.subst sub phi))
-      | _ -> None
+      | _, _ -> None
 
   (* A resolvent with several applications of ONE predicate on one side is
      dropped by the fold below, which only turns a UNIT clause into an example.
@@ -2427,6 +2708,7 @@ end = struct
     lazy
       (FactGoal.wgroups_of_problem
          ~foreign_heads:config.witness_groups_foreign_heads
+         ~widen:config.witness_groups_widened
          ~fnpvs:(PCSP.Problem.fnpvs_of APCSP.problem)
          (PCSP.Problem.senv_of APCSP.problem)
          (PCSP.Problem.clauses_of APCSP.problem))
@@ -2487,7 +2769,8 @@ end = struct
           else (
             incr asked;
             let answer =
-              FactGoal.decide_witness ~neg:negparts ~id ~timeout:factgoal_timeout
+              FactGoal.decide_witness ~neg:negparts
+                ~widen:config.witness_groups_widened ~id ~timeout:factgoal_timeout
                 vs.VersionSpace.fenv g pos atm
             in
             Hashtbl.set factgoal_cache ~key ~data:true;
@@ -2521,6 +2804,105 @@ end = struct
                   :: !derived
             | _ -> ())
         in
+        (* [witness_groups_forward]: beside the atoms the loop holds, a head
+           atom no example holds, proposed by a model of
+           [FactGoal.witness_find_query] and decided by [ask], that is, by the
+           same validity question as above.  The proposal is not a licence:
+           whatever atom the model gives (an open term's value included), the
+           example is derived only when the validity question at that atom is
+           valid.  One proposal per group and round, under the same cap and
+           budget; a proposal the formula's shape could stall on
+           ([Z3interface.may_not_return]) is not asked.  Asked before the
+           held atoms, whose questions alone can spend the per-round cap. *)
+        if config.witness_groups_forward then
+          List.iter groups ~f:(fun (i, (g : FactGoal.wgroup)) ->
+              match g.ghead with
+              | None -> ()
+              | Some (hpv, _) -> (
+                  let key = sprintf "wgf#%d#%d#%d" i npos nneg in
+                  if
+                    Hashtbl.mem factgoal_cache key
+                    || !asked >= factgoal_queries_per_round
+                  then ()
+                  else (
+                    Hashtbl.set factgoal_cache ~key ~data:true;
+                    let known =
+                      List.filter pos ~f:(fun (pv, _, _, _) ->
+                          Ident.pvar_equal pv hpv)
+                    in
+                    match
+                      FactGoal.witness_find_query ~neg:negparts
+                        ~widen:config.witness_groups_widened ~known g pos
+                    with
+                    | None -> ()
+                    | Some (phi, _)
+                      when Z3Smt.Z3interface.may_not_return phi ->
+                        Debug.print
+                        @@ lazy
+                             (sprintf "[witness-forward] %s: refused"
+                                (FactGoal.str_of_wgroup g));
+                        Common.PhaseTime.event "witness-forward/refused"
+                    | Some (phi, (hpv, hargs)) -> (
+                        incr asked;
+                        Debug.print
+                        @@ lazy
+                             (sprintf "[witness-forward] %s members:\n%s"
+                                (FactGoal.str_of_wgroup g)
+                                (String.concat_map_list ~sep:"\n" g.gmembers
+                                   ~f:(fun m ->
+                                     "  " ^ Clause.str_of exi_senv m.FactGoal.mclause)));
+                        (* [COAR_WITNESS_FORWARD_DUMP=prefix] (a diagnostic):
+                           each proposal question written as SMT-LIB2 *)
+                        let ask_sat () =
+                          resolution_sat ~site:"witness-forward"
+                            ~timeout:factgoal_timeout vs.VersionSpace.fenv
+                            [ phi ]
+                        in
+                        match
+                          match Sys.getenv "COAR_WITNESS_FORWARD_DUMP" with
+                          | Some prefix ->
+                              Z3Smt.Z3interface.with_query_dump
+                                (sprintf "%s_g%d_p%d" prefix i npos)
+                                ask_sat
+                          | None -> ask_sat ()
+                        with
+                        | `Sat model -> (
+                            Debug.print
+                            @@ lazy
+                                 (sprintf "[witness-forward] %s: a model"
+                                    (FactGoal.str_of_wgroup g));
+                            let target =
+                              Set.Poly.union_list
+                                (List.map hargs ~f:(fun t -> Term.term_sort_env_of t))
+                            in
+                            let sub =
+                              LogicOld.model_subst ~freshvar:true ~target model
+                            in
+                            let args = List.map hargs ~f:(Term.subst sub) in
+                            let atm =
+                              Atom.mk_pvar_app hpv
+                                (List.map args ~f:(fun t -> Term.sort_of t))
+                                args
+                            in
+                            Common.PhaseTime.event "witness-forward/proposed";
+                            match
+                              ExAtom.of_old_atom exi_senv (Formula.mk_true ())
+                                atm
+                            with
+                            | exatm -> ask i g (Some (ExAtom.normalize exatm))
+                            | exception exn_
+                              when not (Common.Timer.is_async exn_) ->
+                                ())
+                        | r ->
+                            Debug.print
+                            @@ lazy
+                                 (sprintf "[witness-forward] %s: %s"
+                                    (FactGoal.str_of_wgroup g)
+                                    (match r with
+                                    | `Unsat -> "unsat"
+                                    | `Timeout -> "timeout"
+                                    | _ -> "unknown"));
+                            Common.PhaseTime.event "witness-forward/none"))));
         List.iter groups ~f:(fun (i, (g : FactGoal.wgroup)) ->
             match g.ghead with
             | None -> ask i g None
@@ -2556,9 +2938,53 @@ end = struct
     Common.PhaseTime.with_phase "prove" (fun () ->
         prove ~dpos ~dneg ~graph fenv exi_senv cs x)
 
-  let refute ~dpos ~dneg ~graph fenv exi_senv cs x =
-    Common.PhaseTime.with_phase "refute" (fun () ->
-        refute ~dpos ~dneg ~graph fenv exi_senv cs x)
+  (* A census for the incremental refutation (counted under the phase
+     account; nothing reads it): per atom asked, the sizes of the decided
+     sets and of the clause set when its last refutation failed.  A call that
+     finds them all unchanged would answer as that one did (the step reads
+     those sets, the clauses and the atom), so it counts as
+     [refute-repeat-unchanged]; one where they grew counts as
+     [refute-repeat-grown].  Sizes stand in for the sets, which only grow
+     while a solve runs; it is a census, not a test. *)
+  let refute_census = Hashtbl.Poly.create () (* global-ok: per functor instance, i.e. per problem *)
+
+  let refute ~dpos ~dneg ~graph fenv exi_senv cs (((param_senv, atm), _) as x) =
+    let key =
+      lazy
+        (LogicOld.Atom.str_of atm ^ " | "
+        ^ String.concat_map_list ~sep:","
+            (Map.Poly.to_alist param_senv) ~f:(fun (v, s) ->
+              Ident.name_of_tvar v ^ ":" ^ LogicOld.Term.str_of_sort s))
+    in
+    let sizes = (Set.length dpos, Set.length dneg, Set.length cs) in
+    if !Common.PhaseTime.on then (
+      match Hashtbl.find refute_census (Lazy.force key) with
+      | Some before ->
+          Common.PhaseTime.event
+            (if Stdlib.( = ) before sizes then "refute-repeat-unchanged"
+             else "refute-repeat-grown")
+      | None -> Common.PhaseTime.event "refute-first");
+    let built0 = Stdlib.Atomic.get ClauseGraph.resolvents_built in
+    let t0 = Common.Clock.now_s () in
+    let r =
+      Common.PhaseTime.with_phase "refute" (fun () ->
+          refute ~dpos ~dneg ~graph fenv exi_senv cs x)
+    in
+    (* [COAR_REFUTE_TRACE] set (a diagnostic): one line per refutation step,
+       with the atom refuted, the sizes it was asked under, whether it
+       derived an example, the resolvents it built and its seconds *)
+    if Option.is_some (Sys.getenv "COAR_REFUTE_TRACE") then
+      eprintf "[refute-trace] atom=%s sizes=%d,%d,%d derived=%b built=%d secs=%.3f\n%!"
+        (String.prefix (Lazy.force key) 300)
+        (Set.length dpos) (Set.length dneg) (Set.length cs)
+        (not (phys_equal r dneg))
+        (Stdlib.Atomic.get ClauseGraph.resolvents_built - built0)
+        (Common.Clock.now_s () -. t0);
+    if !Common.PhaseTime.on then
+      if phys_equal r dneg then
+        Hashtbl.set refute_census ~key:(Lazy.force key) ~data:sizes
+      else Hashtbl.remove refute_census (Lazy.force key);
+    r
 
   let acquire fenv exi_senv ~dpos ~dneg ~und ~graph cs =
     Common.PhaseTime.with_phase "acquire" (fun () ->
@@ -2937,9 +3363,58 @@ end = struct
                    forward_chain_enumerating clauses vs);
              ]
     in
-    Ok
-      (State.of_examples vs
-      @@ Set.Poly.union_list [ dpos; dneg; und; eager; fact_goal ])
+    let first = Set.Poly.union_list [ dpos; dneg; und; eager; fact_goal ] in
+    (* [positive_saturation_rounds]: the rules above that start from the
+       decided positives rather than from a held atom (forward chaining, rule
+       W with its forward use) are applied again to the examples derived so
+       far, each pass adding what it derives to the version space before the
+       next reads it, until a pass derives nothing new or the bound is spent.
+       Every example added is one those rules derive soundly from examples
+       already held, so the result holds whatever the bound; the passes only
+       move derivations that would otherwise each take a CEGIS round into
+       this one. *)
+    let extra =
+      if config.positive_saturation_rounds <= 0 then Set.Poly.empty
+      else
+        Common.PhaseTime.with_phase "saturate" @@ fun () ->
+        let seen = ref (Set.Poly.map first ~f:fst) in
+        let rec go k acc batch =
+          if k <= 0 || Set.is_empty batch then acc
+          else (
+            VersionSpace.add_examples vs batch;
+            let dpos1, dneg1, und1 = VersionSpace.pos_neg_und_examples_of vs in
+            let derived =
+              Set.Poly.union_list
+                [
+                  (match config.eager_positive_examples with
+                  | No_forward_chaining -> Set.Poly.empty
+                  | One_query _ ->
+                      Set.Poly.map ~f:(fun (ex, d) -> (ex, Set.Poly.of_list d))
+                      @@ forward_chain_one_query clauses vs
+                  | Enumerating _ ->
+                      Set.Poly.map ~f:(fun (ex, d) -> (ex, Set.Poly.of_list d))
+                      @@ forward_chain_enumerating clauses vs);
+                  decide_by_witness_groups vs dpos1 dneg1 und1;
+                ]
+            in
+            let fresh =
+              Set.filter derived ~f:(fun (ex, _) -> not (Set.mem !seen ex))
+            in
+            Common.PhaseTime.event "saturate-pass";
+            if not (Set.is_empty fresh) then
+              Common.PhaseTime.event "saturate-pass-derived";
+            Debug.print
+            @@ lazy
+                 (sprintf "[saturate] pass %d: %s"
+                    (config.positive_saturation_rounds - k + 1)
+                    (String.concat_map_list ~sep:"; " (Set.to_list fresh)
+                       ~f:(fun (ex, _) -> ExClause.str_of ex)));
+            seen := Set.union !seen (Set.Poly.map fresh ~f:fst);
+            go (k - 1) (Set.union acc fresh) fresh)
+        in
+        go config.positive_saturation_rounds Set.Poly.empty first
+    in
+    Ok (State.of_examples vs @@ Set.union first extra)
 
   let run_phase _iters = resolve
 end

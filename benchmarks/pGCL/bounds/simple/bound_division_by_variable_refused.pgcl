@@ -1,0 +1,10 @@
+# A bound that divides by a term that is not a constant, (c + 1) / (c + 1).  The
+# PolyQEnt backend reads a division only between two numerals and has no
+# rewriting for this one, so the run is refused with one line saying so.
+# Expected: refused (the bound itself holds: it is x + 1).
+nat x;
+nat c;
+while (c > 0) {
+	{ c := 0; }[0.5]{ x := x + 1; }
+}
+?Ex [x] <= x + (c + 1) / (c + 1)

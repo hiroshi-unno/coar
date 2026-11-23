@@ -1,0 +1,6 @@
+[
+    "MuVal",
+    {
+        "qfl": { "adm_clauses": ["Adm_only"], "adm_refute_by_negation": true }
+    }
+]

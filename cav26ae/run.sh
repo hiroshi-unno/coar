@@ -2,8 +2,8 @@
 # Runs this package's experiments for one logic and writes <LOGIC>_<arm>.csv beside this
 # script, the files gen_figs_<LOGIC>.sh plots.
 #
-#   run.sh LIA|LRA [ARM...]     ARM: mucyc_qsat_deepest_own_projected_repeatedly (progress ensured),
-#                               mucyc_qsat_deepest_own (Bjorner-Janota return), z3_smt (default: all three)
+#   run.sh LIA|LRA [ARM...]     ARM: mucyc_qsat_deepest_own_projected_repeatedly_reset (progress ensured),
+#                               mucyc_qsat_deepest_own_reset (Bjorner-Janota return), z3_smt (default: all three)
 #
 # Each arm is the run <LOGIC>_<arm>_300 of corpus cav26ae in script/bench_runs.txt (the
 # configuration, the 300 s limit, one input at a time, the input globs), run by
@@ -15,13 +15,13 @@ set -u
 case ${1-} in
 LIA | LRA) logic=$1 ;;
 *)
-	echo "usage: $0 LIA|LRA [mucyc_qsat_deepest_own_projected_repeatedly|mucyc_qsat_deepest_own|z3_smt ...]" >&2
+	echo "usage: $0 LIA|LRA [mucyc_qsat_deepest_own_projected_repeatedly_reset|mucyc_qsat_deepest_own_reset|z3_smt ...]" >&2
 	exit 2
 	;;
 esac
 shift
 arms=("$@")
-[ ${#arms[@]} -gt 0 ] || arms=(mucyc_qsat_deepest_own_projected_repeatedly mucyc_qsat_deepest_own z3_smt)
+[ ${#arms[@]} -gt 0 ] || arms=(mucyc_qsat_deepest_own_projected_repeatedly_reset mucyc_qsat_deepest_own_reset z3_smt)
 artifact_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 2
 cd -- "$artifact_dir/.." || exit 2
 status=0

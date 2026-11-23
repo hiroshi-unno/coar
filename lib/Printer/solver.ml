@@ -51,12 +51,12 @@ module Make (Config : Config.ConfigType) : SolverType = struct
   let config = Config.config
 
   let () =
-    if config.simplify_inline_lets_once then
-      Atomic.set Ast.Evaluator.simplify_inline_lets_once true
+    Atomic.set Ast.Evaluator.simplify_inline_lets_once
+      config.simplify_inline_lets_once
 
-  let () =
-    if config.simplify_skip_settled_bv_eval then
-      Atomic.set Ast.Evaluator.simplify_skip_settled_bv_eval true
+  let with_bv_eval_policy f =
+    Ast.Evaluator.with_skip_settled_bv_eval
+      config.simplify_skip_settled_bv_eval f
 
   let preprocessor =
     let open Or_error in
@@ -98,8 +98,28 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         print_homc @@ HOMCSat.homc_of_hosat hosat
     | String -> print_endline @@ HOSAT.Problem.str_of hosat
 
+  (* [pcsp_format Uchc_as_muclp]: the muCLP problem of the assertions the reader kept
+     as written (the command line asks it to keep them for this format);
+     printed with a first line saying which verdict is which *)
+  let print_uchc_as_muclp () =
+    match PCSP.Parser.get_last_plain_assertions () with
+    | None ->
+        Common.Refusal.refuse
+          "pcsp_format Uchc_as_muclp needs an SMT-LIB input read without reader \
+           switches"
+    | Some (_, phis, (envs : SMT.Problem.envs)) ->
+        let muclp = MuCLP.OfUchc.of_assertions phis envs.exi_senv in
+        printf
+          "/* muCLP form of a universally quantified Horn system: valid iff \
+           the system is satisfiable */\n\
+           %s\n"
+          (MuCLP.Problem.str_of @@ with_concrete_fixpoints muclp)
+
   let print_pcsp pcsp =
     let open Or_error in
+    match config.pcsp_format with
+    | Uchc_as_muclp -> return (print_uchc_as_muclp ())
+    | Clauses ->
     preprocessor >>= fun (module Preprocessor) ->
     let defining_context =
       Poly.(config.smt_format = SMT2)
@@ -115,8 +135,21 @@ module Make (Config : Config.ConfigType) : SolverType = struct
            the input with its definitions is not. *)
         pcsp
       else
+        (* the SMT-LIB2 form of a problem without dependency-quantified
+           unknowns refuses a clause with two or more head atoms; with the
+           preprocessor disabled the clauses are exactly the clausal form of
+           the problem the check reads, so a problem that would be refused is
+           refused before that form, which can be exponential, is built *)
+        let before_cnf =
+          if
+            Poly.(config.smt_format = SMT2)
+            && PCSP.Params.is_empty_dq_universals
+                 (PCSP.Problem.params_of pcsp).PCSP.Params.dq_universals
+          then Some Smtlib2.refuse_disjunctive_heads_early
+          else None
+        in
         snd
-        @@ Preprocessor.preprocess
+        @@ Preprocessor.preprocess ?before_cnf
              ~purpose:Preprocessing.Preprocessor.Purpose.decide pcsp
     in
     return @@ print_endline
@@ -127,8 +160,33 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       | String -> PCSP.Problem.str_of)
     @@ pcsp
 
+  (* [MuCLP] prints the query itself; [ECHC] and [UCHC] the clause system of
+     [MuCLP.ToChc], headed by a comment saying which verdict of the system
+     is which of the query; the two pfwCSP modes need MuVal and are printed
+     by the dispatcher ([CoAR.Solver]), which never hands them here *)
   let print_muclp muclp =
-    print_endline @@ MuCLP.Problem.str_of @@ with_concrete_fixpoints muclp
+    match config.muclp_format with
+    | MuCLP ->
+        print_endline @@ MuCLP.Problem.str_of @@ with_concrete_fixpoints muclp
+    | (ECHC | UCHC) as f -> (
+        let target, name =
+          match f with
+          | ECHC -> (MuCLP.ToChc.ECHC, "ECHC")
+          | _ -> (MuCLP.ToChc.UCHC, "UCHC")
+        in
+        match MuCLP.ToChc.of_muclp target muclp with
+        | sys ->
+            printf "; %s form of a muCLP query: satisfiable iff the query is %s\n%s"
+              name
+              (if sys.sat_iff_valid then "valid" else "invalid")
+              (Smtlib2.of_clause_system ~id:None sys)
+        | exception MuCLP.ToChc.Refused reason ->
+            Common.Refusal.refuse "no %s form of this muCLP query: %s" name
+              reason)
+    | PfwCSP_primal | PfwCSP_dual ->
+        failwith
+          "Printer.print_muclp: the pfwCSP modes are printed by the \
+           dispatcher, which reduces the query with MuVal first"
 
   (* [smt_format SMT2], the default, writes an SMT-LIB2 script; [String] the
      internal notation, which no SMT-LIB2 reader takes *)
@@ -149,6 +207,21 @@ module Make (Config : Config.ConfigType) : SolverType = struct
            reduction has no implementation; use lts_format MuCLP"
     | MuCLP ->
         print_muclp @@ MuCLP.Util.of_lts ~print:(fun _ -> ()) lts
+    | QFL noise -> (
+        match lts with
+        | lts, LTS.Problem.Buchi ->
+            let qfl = QFL.LtsProb.of_lts ~noise lts in
+            printf
+              "/* a Buechi transition system as a probabilistic QFL problem, \
+               %s noise */\n\
+               %s"
+              (QFL.LtsProb.str_of_noise noise)
+              (QFL.Qhes.str_of qfl);
+            Out_channel.flush stdout
+        | _ ->
+            Common.Refusal.refuse
+              "lts_format QFL reads a transition system with a Buechi \
+               condition only: use -p ltsbuchi")
 
   (* The tree automaton of the start type, as a [%BEGINA] section: the trivial
      tree automaton syntax the [.hors] and EHMTT readers accept, so the output
@@ -205,6 +278,51 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         print_string (QFL.Qhes.str_of qfl));
     Out_channel.flush stdout;
     Ok ()
+
+  let print_homc_raw = print_homc
+  let print_sat_raw = print_sat
+  let print_dqsat_raw = print_dqsat
+  let print_hosat_raw = print_hosat
+  let print_pcsp_raw = print_pcsp
+  let print_muclp_raw = print_muclp
+  let print_smt_raw = print_smt
+  let print_lts_raw = print_lts
+  let print_xmltype_raw = print_xmltype
+  let print_hfl_raw = print_hfl
+  let print_qfl_raw = print_qfl
+
+  let print_homc problem =
+    with_bv_eval_policy (fun () -> print_homc_raw problem)
+
+  let print_sat problem =
+    with_bv_eval_policy (fun () -> print_sat_raw problem)
+
+  let print_dqsat problem =
+    with_bv_eval_policy (fun () -> print_dqsat_raw problem)
+
+  let print_hosat problem =
+    with_bv_eval_policy (fun () -> print_hosat_raw problem)
+
+  let print_pcsp problem =
+    with_bv_eval_policy (fun () -> print_pcsp_raw problem)
+
+  let print_muclp problem =
+    with_bv_eval_policy (fun () -> print_muclp_raw problem)
+
+  let print_smt problem =
+    with_bv_eval_policy (fun () -> print_smt_raw problem)
+
+  let print_lts problem =
+    with_bv_eval_policy (fun () -> print_lts_raw problem)
+
+  let print_xmltype problem =
+    with_bv_eval_policy (fun () -> print_xmltype_raw problem)
+
+  let print_hfl filename =
+    with_bv_eval_policy (fun () -> print_hfl_raw filename)
+
+  let print_qfl ?header problems =
+    with_bv_eval_policy (fun () -> print_qfl_raw ?header problems)
 end
 
 let make (config : Config.t) =

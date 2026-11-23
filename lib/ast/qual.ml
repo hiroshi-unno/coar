@@ -80,6 +80,90 @@ let arg_equalities params =
               Some (params, Formula.eq (Term.mk_var vi si) (Term.mk_var vj sj))
             else None))
 
+(* [three_term_equations ~limit params]: the equations [x = y - z] between
+   three distinct integer terms the parameters reach -- an integer parameter,
+   an integer field reached through single-constructor datatypes to depth 2,
+   or the length of a sequence so reached -- one of [x = y - z] and
+   [z = y - x] for each choice (both state [y = x + z]), at most [limit] of
+   them, the smallest before normalisation first (ties by printed form),
+   normalised and without repetition by printed normal form.
+
+   Why: a counting loop's invariant keeps a counter equal to the distance
+   between two positions -- [c = cur.start - entry.start] for a loop over a
+   range -- and no extraction offers it, since no clause states it: the
+   entry clause equates the two positions with the counter at zero, and the
+   step adds one to each.  The affine template can build it from
+   coefficients, but only as one candidate among many shapes that fit the
+   examples seen so far; on such a loop a run that settles on constant
+   bounds instead goes on adding disjuncts until every synthesis query is
+   too large, and whether it does is decided by which counterexamples the
+   solver happens to return.  Offered as an atom, the equation is in the
+   vocabulary from the first round.
+
+   Contract: [limit <= 0] gives the empty set; otherwise at most [limit]
+   qualifiers, each [(params, phi)] with [phi] an integer equation whose free
+   variables are among [params]; fewer than three distinct reached integer
+   terms give the empty set.  A function of [params]' names and sorts only.
+   It enlarges the hypothesis space only, so it cannot make a verdict
+   wrong. *)
+let three_term_equations ~limit params =
+  if limit <= 0 then Set.Poly.empty
+  else
+    let rec walk depth acc t s =
+      let acc = (t, s) :: acc in
+      match s with
+      | T_dt.SDT dt when depth > 0 -> (
+          match Datatype.conses_of dt with
+          | [ cons ] ->
+              List.fold (Datatype.sels_of_cons cons) ~init:acc
+                ~f:(fun acc sel ->
+                  walk (depth - 1) acc
+                    (T_dt.mk_sel dt (Datatype.name_of_sel sel) t)
+                    (Datatype.sort_of_sel dt sel))
+          | _ -> acc)
+      | _ -> acc
+    in
+    let reached =
+      List.concat_map params ~f:(fun (x, s) ->
+          List.rev @@ walk 2 [] (Term.mk_var x s) s)
+    in
+    let ints =
+      List.filter_map reached ~f:(fun (t, s) ->
+          if Term.is_int_sort s then Some t
+          else
+            match s with T_seq.SSeq se -> Some (T_seq.mk_len se t) | _ -> None)
+      |> (let seen = Hash_set.create (module String) in
+          List.filter ~f:(fun t ->
+              let k = Term.str_of t in
+              (not (Hash_set.mem seen k)) && (Hash_set.add seen k; true)))
+      |> List.mapi ~f:(fun i t -> (i, t))
+    in
+    let raw =
+      List.concat_map ints ~f:(fun (ix, x) ->
+          List.concat_map ints ~f:(fun (iy, y) ->
+              List.filter_map ints ~f:(fun (iz, z) ->
+                  if ix < iz && iy <> ix && iy <> iz then
+                    Some (Formula.eq x (T_int.mk_sub y z))
+                  else None)))
+      |> List.map ~f:(fun phi -> (Formula.ast_size phi, Formula.str_of phi, phi))
+      |> List.sort ~compare:(fun (n1, s1, _) (n2, s2, _) ->
+          match Int.compare n1 n2 with 0 -> String.compare s1 s2 | c -> c)
+    in
+    let seen = Hash_set.create (module String) in
+    let rec take n acc = function
+      | [] -> acc
+      | _ when n <= 0 -> acc
+      | (_, _, phi) :: rest ->
+          let phi = Normalizer.normalize @@ Evaluator.simplify phi in
+          let key = Formula.str_of phi in
+          if Formula.is_true phi || Formula.is_false phi || Hash_set.mem seen key
+          then take n acc rest
+          else (
+            Hash_set.add seen key;
+            take (n - 1) (Set.add acc (params, phi)) rest)
+    in
+    take limit Set.Poly.empty raw
+
 (* Two parameters of one predicate that have the same sort are two places where
    the same fact can be stated, and an extraction records only the place the
    clause it came from happened to mention.  A loop invariant over a mutable
@@ -115,6 +199,44 @@ let add_arg_transpositions_reference quals =
                          [ (vi, Term.mk_var vj sj); (vj, Term.mk_var vi si) ])
                       phi )
               else None)))
+
+(* [add_pair_swaps ~pairs quals] is [quals] and, for each qualifier, its
+   copies with the parameters at a pair [(i, j)] of [pairs] (parameter
+   positions) swapped: one copy per pair of which the qualifier mentions a
+   parameter, and one with every pair of a disjoint selection of [pairs]
+   swapped at once (the pairs taken in order, skipping one that shares a
+   position with an earlier one), when that differs from the single swaps.
+   The simultaneous copy is the one a fact about TWO pieces of state needs:
+   with each variable in a memory of its own, [w = x] after a call is
+   [e1[p] = e2[p]], and the same fact before the call, [m1[p] = m2[p]], takes
+   both swaps; one swap alone relates a memory before the call to another
+   after it.  No closure beyond that.  The caller chooses the pairs; a
+   position out of range is ignored. *)
+let add_pair_swaps ~pairs quals =
+  if List.is_empty pairs then quals
+  else
+    let disjoint =
+      List.fold pairs ~init:[] ~f:(fun acc (i, j) ->
+          if List.exists acc ~f:(fun (a, b) -> i = a || i = b || j = a || j = b)
+          then acc
+          else acc @ [ (i, j) ])
+    in
+    Set.union quals
+    @@ Set.concat_map quals ~f:(fun (params, phi) ->
+        let fvs = Formula.tvs_of phi in
+        let binding (i, j) =
+          match (List.nth params i, List.nth params j) with
+          | Some (vi, si), Some (vj, sj) when Set.mem fvs vi || Set.mem fvs vj
+            ->
+              Some [ (vi, Term.mk_var vj sj); (vj, Term.mk_var vi si) ]
+          | _ -> None
+        in
+        let swap bs = (params, Formula.subst (Map.Poly.of_alist_exn bs) phi) in
+        let singles = List.filter_map pairs ~f:binding in
+        let all = List.concat (List.filter_map disjoint ~f:binding) in
+        Set.Poly.of_list
+        @@ List.map singles ~f:swap
+        @ if List.length all > 2 then [ swap all ] else [])
 
 (* [same_sorted_pairs params]: the pairs [(vi, si, vj, sj)], [i < j], of
    parameters whose sorts have the same structural key, in the order the reference above
@@ -403,20 +525,68 @@ let add_arg_permutations ?(limit = 256) quals =
    parameter no qualifier mentions gains none.  It cannot make an answer wrong
    -- a qualifier is a candidate building block and every candidate solution
    built from one is validated -- so the cost is search space only. *)
-let reflect (params, phi) =
+(* [real_only]: reflect the real halfspaces ([RGeq]) and leave the integer
+   ones as they are.  The argument above is about the reals: over the integers
+   the negation of [t <= 0] is [t >= 1], a non-strict halfspace whose boundary
+   is one step away, so the integer side is not cut off from the boundary in
+   the same way, and reflecting integer halfspaces was measured to gain no
+   answer on integer constraint problems while enlarging every space. *)
+let reflect ?(real_only = false) (params, phi) =
   ( params,
     Normalizer.normalize
     @@ Formula.map_atom phi ~f:(fun atom ->
            Formula.mk_atom
            @@
            match atom with
-           | Atom.App (Predicate.Psym (T_int.Geq as psym), [ t1; t2 ], _) ->
+           | Atom.App (Predicate.Psym (T_int.Geq as psym), [ t1; t2 ], _)
+             when not real_only ->
                Atom.mk_psym_app psym [ T_int.mk_neg t1; T_int.mk_neg t2 ]
            | Atom.App (Predicate.Psym (T_real.RGeq as psym), [ t1; t2 ], _) ->
                Atom.mk_psym_app psym [ T_real.mk_rneg t1; T_real.mk_rneg t2 ]
            | _ -> atom) )
 
-let add_reflections quals = Set.union quals @@ Set.Poly.map quals ~f:reflect
+(* Guarantees: the result contains [quals]; every added qualifier is the
+   reflection of one in [quals], over the same parameters.  With [real_only]
+   a qualifier without a real halfspace adds nothing (its reflection is
+   itself, up to normalization). *)
+let add_reflections ?(real_only = false) quals =
+  Set.union quals @@ Set.Poly.map quals ~f:(reflect ~real_only)
+
+(* The machine-word moduli a C frontend wraps unsigned arithmetic by. *)
+let is_word_modulus c =
+  List.exists [ 8; 16; 32; 64 ] ~f:(fun k -> Z.equal c (Z.shift_left Z.one k))
+
+(* [strip_word_wrap t] is [t] with a wrap at its root removed: [u erem 2^k]
+   and [u rem 2^k] become [u], and a signedness conversion
+   [if c then u + 2^k else u] (either branch order, either sign of the
+   constant) becomes [u], for [k] one of 8, 16, 32, 64.  Any other term is
+   returned as it is.  The result is equal to [t] exactly on the values where
+   the wrap does nothing, so this is a rewriting of vocabulary and never of a
+   constraint. *)
+let strip_word_wrap t =
+  let word_offset t1 t2 =
+    (* [t1 - t2] as a constant, when it is plus or minus a word modulus *)
+    match
+      Normalizer.linear_int_monomials_of (Value.Int Z.one) (T_int.mk_sub t1 t2)
+    with
+    | monos
+      when Map.Poly.for_alli monos ~f:(fun ~key ~data:_ -> Option.is_none key)
+      -> (
+        match Map.Poly.find monos None with
+        | Some (Value.Int c) -> is_word_modulus (Z.abs c)
+        | _ -> false)
+    | _ -> false
+    | exception exn_ when not (Common.Timer.is_async exn_) -> false
+  in
+  match t with
+  | Term.FunApp (T_int.Rem _, [ u; Term.FunApp (T_int.Int c, [], _) ], _)
+    when is_word_modulus c ->
+      u
+  | Term.FunApp (T_bool.IfThenElse, [ _; t1; t2 ], _)
+    when Term.is_int_sort (Term.sort_of t1) && word_offset t1 t2 ->
+      (* keep the branch that is not shifted: the smaller term *)
+      if Term.ast_size t1 <= Term.ast_size t2 then t1 else t2
+  | _ -> t
 
 let add_homogeneous quals =
   Set.union quals
@@ -779,10 +949,39 @@ let extract_terms_from_quals ?(skip_non_numeric = false)
               Common.PhaseTime.event ("qual-qelim-" ^ cls ^ "-memo");
               census "kept";
               Second qual
+          | None
+            when Term.is_int_sort sret
+                 && (not (ArithShape.asks_result_qelim ()))
+                 && ArithShape.nonlinear_in vret phi' ->
+              (* the result occurs in a nonlinear integer term, so no
+                 quantifier-free equivalent exists in general and the
+                 solver's elimination is a search that need not end (see
+                 [ArithShape]); the qualifier is dropped, as one whose
+                 elimination leaves the binder in place is *)
+              census "nonlinear";
+              ArithShape.Census.declined ~site:"qual-qelim" phi';
+              remember (Memo_dropped "nonlinear");
+              First Set.Poly.empty
           | None -> (
+          let nonlinear =
+            Term.is_int_sort sret && ArithShape.nonlinear_in vret phi'
+          in
           match
             Common.PhaseTime.with_phase ("qual-qelim-" ^ cls) (fun () ->
-                qelim @@ Formula.exists [ List.last_exn params ] phi')
+                let ask () =
+                  qelim @@ Formula.exists [ List.last_exn params ] phi'
+                in
+                let outcome q =
+                  if Formula.is_bind q then "bind"
+                  else if Formula.is_ground q then "ground"
+                  else "kept"
+                in
+                if nonlinear then
+                  ArithShape.Census.asked ~site:"qual-qelim" phi' ask ~outcome
+                else if Term.is_int_sort sret then
+                  ArithShape.Census.answered ~site:"qual-qelim-linear" phi'
+                    (ask ()) ~outcome
+                else ask ())
           with
           | qual ->
               let remember_kept () =

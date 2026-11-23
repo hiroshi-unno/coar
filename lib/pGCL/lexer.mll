@@ -28,11 +28,16 @@ rule main = parse
 | "else" { Parser.ELSE }
 | "tick" { Parser.TICK }
 | "observe" { Parser.OBSERVE }
+| "event" { Parser.EVENT }
 | "loop" { Parser.LOOP }
 
 (* keywords for query *)
 | "?Ex" { Parser.EXPECTATION }
+| "?Omega" { Parser.OMEGA }
+(* a string literal: the LTL formula of an [?Omega] query *)
+| '"' ([^ '"' '\n']* as s) '"' { Parser.STRING s }
 | "?Ert" { Parser.ERT }
+| "?Moment" { Parser.MOMENT }
 | "?Pr" { Parser.PRQUERY }
 | "!Print" { Parser.PRINT }
 | "!Plot" { Parser.PLOT }
@@ -44,6 +49,7 @@ rule main = parse
 | "unif_c" { Parser.CUNIFORM }
 | "geometric" { Parser.GEOMETRIC }
 | "poisson" { Parser.POISSON }
+| "normal" { Parser.NORMAL }
 | "logdist" { Parser.LOGDIST }
 | "binomial" { Parser.BINOMIAL }
 | "bernoulli" { Parser.BERNOULLI }

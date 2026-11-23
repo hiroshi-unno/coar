@@ -1,0 +1,6 @@
+; SAS 2019, intro: some run violates "A or C occurs infinitely often", i.e. its events
+; are eventually only B: EFG (not A and not C).
+(lts "sas2019_intro.t2")
+(mucal
+  (mu Y (or (dia Y) Z))
+  (nu Z (and (not (at A)) (not (at A0)) (not (at L)) (dia Z))))

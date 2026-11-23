@@ -1,0 +1,55 @@
+// The introduction example of Maderbacher, Windisch and Bloem, "Synthesis from Infinite-State Generalized
+// Reactivity(1) Specifications", ISoLA 2024, LNCS 15222, pp. 281-301, https://doi.org/10.1007/978-3-031-75387-9_17
+// (Section 1, equations (1)-(4); "Intro example" in its Table 1, variables R, 2 assumptions, 2 guarantees,
+// realizable).  The paper ships no file for it (the artifact DOI it prints, 10.5281/zenodo.13132527, is not
+// registered); this file is our encoding of that text in issy's format, written by hand.
+//
+// The text:  state x in R (system), input d in R (environment); the system takes one of
+//   a1 = (0 <= x <= 6, x := x + 1 + d),  a2 = (0 <= x <= 6, x := x - 1 + d),  a3 = (0 <= x <= 6, x := x + d),
+// and violates the specification when no guard holds; the environment's relation is -1 <= d' <= 1; initial
+// states 1 <= x <= 5; winning condition (GF d < 0 & GF d > 0) -> (GF x < 1 & GF x > 5).
+//
+// Choices the text leaves open, and how they are made here:
+//   * Turn order: the environment picks d, then the system picks an action seeing it (the strategy of the
+//     paper's Listing 1 tests x + d before it updates), as issy's games read inputs before the system moves.
+//   * The guards are read as a safety invariant on the state before the move (the text: "guards can be used to
+//     express a safety invariant"), so a move that leaves [0, 6] loses at the next step: location err.
+//   * An input outside [-1, 1] is a move the environment does not have; it ends the play in the safe sink done,
+//     and an initial state outside [1, 5] likewise, as issy quantifies the initial state universally.
+//   * The game skeleton (linit, run, done, err, keep) is the one the same authors wrote for the parameterised
+//     version of this example in POPL 2026 (popl26-bloem-intro-example-real.issy in
+//     github.com/phheim/infinite-state-reactive-synthesis-benchmarks), with min = 0 and max = 6 fixed and this
+//     paper's strict goals x < 1 and x > 5 (the POPL 2026 version asks x <= min + 1 and x >= max - 1).
+// Expected: realizable (the paper's Table 1, column R.; its Listing 1 is a winning strategy).
+
+input real d
+
+state real x
+
+formula {
+    assume G F [d > 0]
+    assume G F [d < 0]
+    assert G F [x < 1]
+    assert G F [x > 5]
+ }
+
+def validInitialState = [x >= 1] && [x <= 5]
+def safeState = [x >= 0] && [x <= 6]
+def validEnvInput = [d >= -1] && [d <= 1]
+def move = [x' = x + 1 + d] || [x' = x - 1 + d] || [x' = x + d]
+
+game Safety from linit {
+    loc linit 1
+    loc run 1
+    loc done 1
+    loc err 0
+
+    from linit to done with !validInitialState
+    from linit to run with validInitialState && keep(x)
+    from run to done with !validEnvInput
+    from run to err with !safeState
+    from run to run with safeState && move
+
+    from done to done with true
+    from err to err with keep(x)
+ }

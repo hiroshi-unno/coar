@@ -1,0 +1,4 @@
+/* E[z^2] = m^2 + v = 3 for z ~ normal_var(1, 2): variance 2, standard deviation sqrt(2) */
+P <= 3.0
+where
+P : real =mu draw z ~ normal_var(1.0, 2.0). z * z;

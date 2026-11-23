@@ -1,0 +1,7 @@
+-- No assumption: the environment picks x <= 0 and breaks x > 0 at once: UNREALIZABLE.
+node top(x : int; y : int) returns (ok : bool);
+let
+  ok = x > y and y > x - 5 and x > 0;
+  --%PROPERTY ok;
+  --%REALIZABLE x;
+tel;

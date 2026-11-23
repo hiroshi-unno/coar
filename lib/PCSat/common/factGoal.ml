@@ -353,6 +353,10 @@ type wmember = {
   mforeign : (Ident.pvar * Term.t list) option;
       (** a foreign member's head [pi(t)], read through [L_pi]; [None] for a
           member whose head is the group's *)
+  mlocals : sort_env_list;
+      (** the member's variables that occur neither in its head (the group's
+          or its foreign one) nor in any of its functional atoms; read only
+          by the widened rule (see [wgroups_of_problem ~widen]) *)
 }
 
 type wgroup = {
@@ -420,7 +424,8 @@ let results_chosen_in_order fns ys =
    group with the same functional atoms (see the head of this section);
    foreign members never create a group.  Groups are returned sorted by
    [str_of_wgroup], members in the order the clause set lists them. *)
-let wgroups_of_problem ?(foreign_heads = false) ~fnpvs exi_senv clauses =
+let wgroups_of_problem ?(foreign_heads = false) ?(widen = false) ~fnpvs
+    exi_senv clauses =
   let app = function
     | Atom.App (Predicate.Var (pv, _), args, _) -> Some (pv, args)
     | _ -> None
@@ -480,6 +485,15 @@ let wgroups_of_problem ?(foreign_heads = false) ~fnpvs exi_senv clauses =
                       mbody = Formula.mk_neg phi;
                       mothers = others;
                       mforeign = None;
+                      mlocals =
+                        (let fixed =
+                           Set.Poly.union_list
+                             (List.concat_map
+                                (Option.to_list head @ fns)
+                                ~f:(fun (_, args) -> List.map args ~f:Term.tvs_of))
+                         in
+                         List.filter binders ~f:(fun (x, _) ->
+                             not (Set.mem fixed x)));
                     }
                   in
                   Some (fkey, head, ys, m, proper)
@@ -496,6 +510,23 @@ let wgroups_of_problem ?(foreign_heads = false) ~fnpvs exi_senv clauses =
           | Some (h, ys', ms) -> (h, ys', m :: ms)));
   Hashtbl.Poly.to_alist tbl
   |> List.map ~f:(fun ((hkey, fkey), (ghead, gys, ms)) ->
+      (* [~widen]: a proper candidate with the group's head whose functional
+         atoms are a strict subset of the group's, written alike, is a member
+         too.  Its clause implies the clause with the group's other
+         functional atoms added to its body, which is a member's shape. *)
+      let ms =
+        if not widen then ms
+        else
+          ms
+          @ List.filter_map cands ~f:(fun (fkey', head, _, m, proper) ->
+              if
+                proper
+                && Stdlib.( = ) (Option.map head ~f:str_of_app) hkey
+                && List.length fkey' < List.length fkey
+                && List.for_all fkey' ~f:(List.mem fkey ~equal:String.equal)
+              then Some m
+              else None)
+      in
       let foreign =
         if not foreign_heads then []
         else
@@ -558,10 +589,34 @@ let under ?(tag = "u") pos pv args =
                     :: List.map pairs ~f:(fun (a, t) ->
                         Formula.eq a (Term.subst sub t))))))
 
+(* [~widen] (the widened rule): a member's local variables ([mlocals]: in
+   neither its head nor its functional atoms) are quantified inside the
+   member's disjunct, [forall y. \/_m exists z_m. (Phi_m /\ U(B_m))], instead
+   of with the group's variables outside [forall y].  Sound: at the group's
+   variables [x] and the results [y] the solution's functions give, the
+   disjunct of [m] that holds supplies [z_m], and [m]'s clause instance at
+   [(x, y, z_m)] has every functional atom true (they mention only [x] and
+   [y]) and gives the head at [x] (or contradicts [L] for a foreign one).
+   Without it a variable the clause computes from a result -- an element read
+   from the witness's sequence -- is fixed before [y] is, and the question is
+   invalid however the examples stand. *)
+let local_exists ~widen ren m phi =
+  if (not widen) || List.is_empty m.mlocals then phi
+  else Formula.exists (List.map m.mlocals ~f:ren) phi
+
+(* with [~widen], a variable stays outside [forall y] only where some member
+   has it in its head or a functional atom *)
+let outer_binder ~widen (g : wgroup) (x, _) =
+  (not widen)
+  || List.exists g.gmembers ~f:(fun m ->
+      List.exists m.mbinders ~f:(fun (x', _) -> Ident.tvar_equal x x')
+      && not
+           (List.exists m.mlocals ~f:(fun (x', _) -> Ident.tvar_equal x x')))
+
 (* the question rule W asks about [atm] (a head atom of the group's predicate)
    or, for a group without a head, about nothing; [None] when the atom does not
    fit the group, a member's sorts disagree, or a name could collide *)
-let witness_query ?(neg = []) (g : wgroup) pos atm =
+let witness_query ?(neg = []) ?(widen = false) (g : wgroup) pos atm =
   let binders =
     List.concat_map g.gmembers ~f:(fun m -> m.mbinders)
     |> List.dedup_and_sort ~compare:Stdlib.compare
@@ -578,12 +633,13 @@ let witness_query ?(neg = []) (g : wgroup) pos atm =
           (x, Term.mk_var x' s))
     in
     let is_y (x, _) = List.exists g.gys ~f:(fun (y, _) -> Ident.tvar_equal x y) in
-    let xs = List.map (List.filter binders ~f:(Fn.non is_y)) ~f:ren in
+    let xs = List.map (List.filter binders ~f:(fun b -> (not (is_y b)) && outer_binder ~widen g b)) ~f:ren in
     let ys = List.map g.gys ~f:ren in
     let inner =
       Formula.or_of
       @@ List.map g.gmembers ~f:(fun m ->
-          Formula.and_of
+          local_exists ~widen ren m
+          @@ Formula.and_of
             (Formula.subst sub m.mbody
             :: (match m.mforeign with
                | None -> []
@@ -616,9 +672,64 @@ let witness_query ?(neg = []) (g : wgroup) pos atm =
         | _ -> None)
     | _ -> None
 
-let decide_witness ?(neg = []) ~id ~timeout fenv g pos atm =
+(* A point at which rule W may hold for a group with a head, for the
+   group's forward use: the formula [(forall y. \/_m (Phi_m /\ U(B_m))) /\
+   not U_head(h(x))] over the group's renamed non-result variables [x] (the
+   second conjunct: the head at [x] is none of [known], the decided positives
+   of the head's predicate), with the renamed head arguments [h(x)].  A model
+   of it only PROPOSES a head atom; what licenses the atom is [decide_witness]
+   at that atom, which asks the validity question of [witness_query].  So the
+   formula needs no licence of its own: an unsound model (a model of an open
+   term, a model Z3 returns for an incomplete theory) proposes an atom whose
+   validity question then fails, and derives nothing.  [None] for a group
+   without a head, or where [witness_query] would answer [None] for the
+   binders. *)
+let witness_find_query ?(neg = []) ?(widen = false) ~known (g : wgroup) pos =
+  match g.ghead with
+  | None -> None
+  | Some (hpv, hargs) ->
+      let binders =
+        List.concat_map g.gmembers ~f:(fun m -> m.mbinders)
+        |> List.dedup_and_sort ~compare:Stdlib.compare
+      in
+      if
+        List.contains_dup binders ~compare:(fun (x, _) (y, _) ->
+            Ident.tvar_compare x y)
+      then None
+      else
+        let ren (x, s) = (Ident.Tvar (wprefix ^ Ident.name_of_tvar x), s) in
+        let sub =
+          Map.Poly.of_alist_exn
+          @@ List.map binders ~f:(fun ((x, _) as b) ->
+              let x', s = ren b in
+              (x, Term.mk_var x' s))
+        in
+        let ys = List.map g.gys ~f:ren in
+        let inner =
+          Formula.or_of
+          @@ List.map g.gmembers ~f:(fun m ->
+              local_exists ~widen ren m
+              @@ Formula.and_of
+                (Formula.subst sub m.mbody
+                :: (match m.mforeign with
+                   | None -> []
+                   | Some (pv, args) ->
+                       [ under ~tag:"l" neg pv (List.map args ~f:(Term.subst sub)) ])
+                @ List.map m.mothers ~f:(fun (pv, args) ->
+                    under pos pv (List.map args ~f:(Term.subst sub)))))
+        in
+        let hargs' = List.map hargs ~f:(Term.subst sub) in
+        Some
+          ( Formula.and_of
+              [
+                Formula.forall ys inner;
+                Formula.mk_neg (under ~tag:"n" known hpv hargs');
+              ],
+            (hpv, hargs') )
+
+let decide_witness ?(neg = []) ?(widen = false) ~id ~timeout fenv g pos atm =
   try
-    match witness_query ~neg g pos atm with
+    match witness_query ~neg ~widen g pos atm with
     | None -> Undecided
     | Some phi -> (
         if Z3Smt.Z3interface.may_not_return phi then Undecided

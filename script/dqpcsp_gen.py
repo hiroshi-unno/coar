@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+# Generator for dependency-quantified contract-synthesis instances, deriving each file's expected
+# verdict from the three judgement rules rather than from a hand proof per file.
+#
+# It emits two families and refuses everything else, because refusing is the point: a rule applied
+# without its hypotheses is how a withdrawn example got into this corpus once already.
+#
+#   agreement    k deciders, no wires, one seed, dependency sets over m universal predicates, the
+#                specification asking that all outputs be equal and valid.  Validity is a
+#                DISJUNCTION over the tested predicates and the premise is one adjacency clause per
+#                predicate: that pairing is what makes the admissible interpretations a product
+#                (each clause mentions one predicate) while still guaranteeing that one of i, i+1 is
+#                valid (from any single predicate's adjacency).  Both rules need one of those.
+#                  unsat  when the tested predicates are disjoint from the intersection of every
+#                         decider's dependency set -- no decider can evaluate the test, the common
+#                         output is a constant, and one point is removed from each tested predicate;
+#                  sat    when at least one tested predicate Q is shared by every decider;
+#                         each chooses ite(Q(i), i, i+1), including partial-overlap cases.
+#
+#   relay        a chain of k components, component j seeing predicate j alone, each passing r
+#                values of the sort to the next, the last output required valid under every
+#                predicate, the premise a hidden witness valid under all of them.  unsat at the
+#                dependency-quantified level and satisfiable under every linearisation.
+#
+# Why the refutation SIZE is printed for the two-component relay and not for longer ones.  Its
+# refutation needs two incomparable interpretations of the first component's predicate sharing one
+# wire value, so a solution escapes exactly while the non-empty subsets of the sort can be covered
+# by as many chains as the wire has combinations.  The least such number of chains is the largest
+# antichain (Dilworth) and in a subset lattice that is the middle binomial coefficient (Sperner), so
+# the rule fires at the least n with C(n, n/2) > n**r -- 4 at one wire value, 8 at two, 14 at three.
+# A tool that fixes the sort at finite sizes must reach that n, which is why it is in the header.
+# For longer chains the same argument has more stages and the size has not been derived; the file
+# says so rather than guessing.
+#
+# Run from the repository root:
+#   python3 script/dqpcsp_gen.py --out DIR [--agreement k=3 ...] [--relay k=2 ...]
+#   python3 script/dqpcsp_gen.py --out DIR --default      # the planned parametric families
+import argparse, itertools, os, sys
+from math import factorial
+
+
+def comb(n, k):
+    # math.comb is Python 3.8+; the fetch hosts run 3.7.
+    return factorial(n) // (factorial(k) * factorial(n - k))
+
+def threshold(r, limit=64):
+    """least n with C(n, n//2) > n**r, or None within the limit"""
+    for n in range(1, limit):
+        if comb(n, n // 2) > n ** r:
+            return n
+    return None
+
+def adjacency(q):
+    return "(forall ((h Int)) (or (%s h) (%s (+ h 1))))" % (q, q)
+
+def agreement(k, deps, tested, linearised=False):
+    """deps: list of k sets of predicate indices.  tested: set of predicate indices the
+    specification tests.  Returns (name, text) or (None, reason).
+
+    linearised: give every decider the union of the dependency sets, which is the Q-level
+    reading of the same scenario -- everyone sees everything.  That is criterion T2's
+    control: the DQ shape and its linearisation differ only in who may read what, so a
+    file whose DQ side is unsat and whose linearisation is sat is one whose verdict comes
+    from the dependency sets and from nothing else."""
+    if linearised:
+        union = set().union(*deps) | set(tested)
+        deps = [set(union) for _ in deps]
+    inter = set.intersection(*deps) if deps else set()
+    if k < 2 or len(deps) != k or not tested or any(q < 1 for q in tested | set().union(*deps)):
+        return None, "need at least two deciders, matching dependencies and positive tested indices"
+    if tested & inter:
+        rule, verdict = "A2", "sat"
+    else:
+        rule, verdict = "C", "unsat"
+    m = max(max(d) for d in deps if d) if any(deps) else 0
+    m = max(m, max(tested) if tested else 0)
+    qs = ["Q%d" % j for j in range(1, m + 1)]
+    ok = lambda c: ("(or %s)" % " ".join("(Q%d %s)" % (j, c) for j in sorted(tested))
+                    if len(tested) > 1 else "(Q%d %s)" % (sorted(tested)[0], c))
+    cs = ["c%d" % j for j in range(1, k + 1)]
+    L = []
+    L.append("; %s  expected: %s   (rule %s, generated)" % (
+        "agreement, %d deciders%s" % (k, ", linearised" if linearised else ""), verdict, rule))
+    L.append(";")
+    L.append("; Generated by script/dqpcsp_gen.py.  The verdict is derived from the rule named")
+    L.append("; above, and the hypotheses that rule needs are listed here so that a reader can")
+    L.append("; check them against the text below rather than take the name on trust.")
+    L.append(";")
+    for j, d in enumerate(deps, 1):
+        L.append(";   decider %d sees %s" % (j, "{" + ", ".join("Q%d" % q for q in sorted(d)) + "}"))
+    L.append(";   the specification tests %s" % ("{" + ", ".join("Q%d" % q for q in sorted(tested)) + "}"))
+    L.append(";   every decider sees %s" % ("{" + ", ".join("Q%d" % q for q in sorted(inter)) + "}" if inter else "nothing in common"))
+    L.append(";")
+    L.append("; No component has a wire to another, so each one's output at a seed is a function of")
+    L.append("; its own predicates alone.  Each decider has an existence clause and the agreement")
+    L.append("; clause is universal in the outputs, so the outputs are one singleton.  The premise")
+    L.append("; states one adjacency clause per tested predicate and mentions no two together, so")
+    L.append("; the admissible interpretations are a product -- which is what lets 'cannot read a")
+    L.append("; predicate' mean 'does not depend on it', and is the hypothesis a coupling premise")
+    L.append("; destroys.  Validity is a disjunction over the tested predicates, so any one of")
+    L.append("; their adjacency clauses already guarantees that i or i+1 is valid, and removing one")
+    L.append("; point from every tested predicate leaves every adjacency clause standing.")
+    L.append(";")
+    if rule == "C":
+        L.append("; Why unsat: the common output is a function of each decider's own predicates and")
+        L.append("; equal across them, so on a product it depends only on what they all see; that")
+        L.append("; set contains no tested predicate, so the output is a constant c(i); remove c(i)")
+        L.append("; from every tested predicate and validity fails while the premise still holds.")
+    else:
+        shared = min(tested & inter)
+        L.append("; Why sat: every decider sees tested Q%d; adjacency supplies the witness" % shared)
+        L.append(";     Dev_j i c  :=  c = (ite (Q%d i) i (+ i 1))" % shared)
+        L.append("; which is one expression computed by all of them -- they agree without")
+        L.append("; communicating -- and the adjacency makes the chosen point valid.  Note this is a")
+        L.append("; FUNCTIONAL solution: read as a relation, 'any valid value', two deciders may pick")
+        L.append("; different ones and the agreement clause fails.")
+    L.append("(set-logic DQHORN)")
+    for q in qs:
+        L.append("(declare-forall-fun %s (Int) Bool)" % q)
+    L.append("(define-fun Phi () Bool (and %s))" % " ".join(adjacency("Q%d" % j) for j in sorted(tested)))
+    L.append("(define-fun S (%s) Bool (and %s %s))" % (
+        " ".join("(%s Int)" % c for c in cs),
+        " ".join("(= c1 %s)" % c for c in cs[1:]) if k > 1 else "true",
+        ok("c1")))
+    for j, d in enumerate(deps, 1):
+        L.append("(declare-dep-exists-fun Dev%d (%s) (Int Int) Bool)" % (
+            j, " ".join("Q%d" % q for q in sorted(d))))
+    for j in range(1, k + 1):
+        L.append("(assert (forall ((i Int)) (=> Phi (exists ((c Int)) (Dev%d i c)))))" % j)
+    L.append("(assert (forall ((i Int) %s) (=> (and Phi %s) (S %s))))" % (
+        " ".join("(%s Int)" % c for c in cs),
+        " ".join("(Dev%d i %s)" % (j, cs[j - 1]) for j in range(1, k + 1)),
+        " ".join(cs)))
+    tag = "lin" if linearised else ("disjoint" if rule == "C" else
+          ("shared" if tested <= inter else "partial"))
+    return "agreement_k%d_%s_%s" % (k, tag, verdict), "\n".join(L) + "\n"
+
+def relay(k, r, sort="T"):
+    """chain of k components over a universally quantified sort, r wire values per hop"""
+    n = threshold(r) if k == 2 else None
+    L = []
+    L.append("; relay, %d components, %d wire value(s)  expected: unsat   (rule B, generated)" % (k, r))
+    L.append(";")
+    L.append("; Generated by script/dqpcsp_gen.py.  Component j may read predicate Q%s only and" % "j")
+    L.append("; passes %d value(s) of the quantified sort to the next; the last output must be" % r)
+    L.append("; valid under every predicate, and the premise supplies a point valid under all of")
+    L.append("; them that nobody receives.")
+    L.append(";")
+    L.append("; Why unsat: the first component's witness set is a function of its own predicate")
+    L.append("; alone, so two INCOMPARABLE interpretations of that predicate sharing one wire value")
+    L.append("; give a point in each that the other lacks; making only those two points valid under")
+    L.append("; the next predicate forces the downstream output into one of them under one")
+    L.append("; interpretation and into the other under the other, while that component read the")
+    L.append("; same predicate in both cases and must return the same set.  Empty and non-empty.")
+    L.append("; Incomparability is also what keeps the premise satisfiable on both sides.")
+    if n is not None:
+        L.append(";")
+        L.append("; Refutation size: a solution escapes exactly while the non-empty subsets of the")
+        L.append("; sort can be covered by as many chains as the wire has combinations, which by")
+        L.append("; Dilworth's and Sperner's theorems is while C(n, n/2) <= n**%d.  The least n that" % r)
+        L.append("; fails is **%d**, so a tool that fixes the sort at finite sizes must reach %d" % (n, n))
+        L.append("; and a search stopping earlier will not refute this file however long it runs.")
+    else:
+        L.append(";")
+        L.append("; Refutation size: not derived.  The argument above has one stage per hop and the")
+        L.append("; counting has been carried through only for two components; this file states the")
+        L.append("; verdict, not a size, rather than guess one.")
+    L.append("(set-logic DQHORN)")
+    L.append("(declare-forall-sort %s)" % sort)
+    for j in range(1, k + 1):
+        L.append("(declare-forall-fun Q%d (%s) Bool)" % (j, sort))
+    allq = lambda c: "(and %s)" % " ".join("(Q%d %s)" % (j, c) for j in range(1, k + 1))
+    L.append("(define-fun A ((w %s)) Bool %s)" % (sort, allq("w")))
+    L.append("(define-fun S ((z %s)) Bool %s)" % (sort, allq("z")))
+    # stage j takes the previous hop's values and produces its own; the last produces the one
+    # value the specification tests
+    W = {0: []}
+    for j in range(1, k + 1):
+        W[j] = ["z"] if j == k else ["y%d_%d" % (j, t) for t in range(1, r + 1)]
+    for j in range(1, k + 1):
+        L.append("(declare-dep-exists-fun P%d (Q%d) (%s) Bool)" % (
+            j, j, " ".join([sort] * (1 + len(W[j - 1]) + len(W[j])))))
+    app = lambda j: "(P%d x %s)" % (j, " ".join(W[j - 1] + W[j]))
+    decl = lambda vs: " ".join("(%s %s)" % (v, sort) for v in vs)
+    for j in range(1, k + 1):
+        have = [v for l in range(1, j) for v in W[l]]
+        prem = ["(A w)"] + [app(l) for l in range(1, j)]
+        L.append("(assert (forall ((x %s) (w %s)%s) (=> (and %s) (exists (%s) %s))))" % (
+            sort, sort, (" " + decl(have)) if have else "",
+            " ".join(prem),
+            decl(W[j]), app(j)))
+    have = [v for l in range(1, k + 1) for v in W[l]]
+    L.append("(assert (forall ((x %s) (w %s) %s) (=> (and (A w) %s) (S z))))" % (
+        sort, sort, decl(have), " ".join(app(l) for l in range(1, k + 1))))
+    return "relay_k%d_r%d_unsat" % (k, r), "\n".join(L) + "\n"
+
+def validate(text):
+    """every symbol applied is declared, and the parentheses balance"""
+    body = "\n".join(l for l in text.splitlines() if not l.startswith(";"))
+    if body.count("(") != body.count(")"):
+        return "unbalanced parentheses"
+    declared = set()
+    for line in body.splitlines():
+        for head in ("declare-forall-fun", "declare-dep-exists-fun", "declare-forall-sort",
+                     "define-fun"):
+            if line.startswith("(" + head + " "):
+                declared.add(line.split()[1].lstrip("("))
+    import re as _re
+    used = set(_re.findall(r"\((Q\d+|Dev\d+|P\d+|Phi|A|S)[\s)]", body))
+    undeclared = sorted(used - declared)
+    if undeclared:
+        return "applies undeclared symbol(s) " + ", ".join(undeclared)
+    return None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--default", action="store_true")
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    written, refused = [], []
+    jobs = []
+    if a.default:
+        for k in (2, 3, 4, 5, 6):
+            # predicates 1..k are private to one decider each, k+1 is shared by all, k+2 is
+            # shared by none -- which is enough to reach both rules and the partial-overlap case
+            qs = list(range(1, k + 1))
+            jobs.append(("agreement", k, [{q} for q in qs], {k + 1}, False))       # rule C
+            jobs.append(("agreement", k, [{q, k + 1} for q in qs], {k + 1}, False))  # rule A2
+            jobs.append(("agreement", k, [{q, k + 1} for q in qs], {k + 1, k + 2}, False))  # partial overlap: shared Q suffices
+            # the linearisation of the rule C shape: the same scenario with every decider
+            # reading everything, which criterion T2 says must be sat.  It is the control
+            # that makes the unsat above a statement about the dependency sets rather than
+            # about the specification being unmeetable.
+            jobs.append(("agreement", k, [{q} for q in qs], {k + 1}, True))
+        for k in (2, 3, 4):
+            for r in (1, 2, 3):
+                jobs.append(("relay", k, r, None))
+    for job in jobs:
+        if job[0] == "agreement":
+            _, k, deps, tested, lin = job
+            name, text = agreement(k, [set(d) for d in deps], set(tested), linearised=lin)
+            if name is None:
+                refused.append(("agreement k=%d tested=%s" % (k, sorted(tested)), text))
+                continue
+        else:
+            _, k, r, _ = job
+            name, text = relay(k, r)
+        bad = validate(text)
+        if bad:
+            # A corpus with no oracle cannot afford a generator that emits a file nothing reads:
+            # an input the tool declines to parse prints nothing, which is indistinguishable in a
+            # census from a solver that had nothing to say.  So the check is here, before the write.
+            refused.append((name, "the generator produced a malformed file: " + bad))
+            continue
+        path = os.path.join(a.out, name + ".smt2")
+        open(path, "w").write(text)
+        written.append(path)
+    for p in written:
+        print("wrote   %s" % p)
+    for what, why in refused:
+        print("REFUSED %s: %s" % (what, why))
+    print("%d written, %d refused" % (len(written), len(refused)))
+
+if __name__ == "__main__":
+    main()

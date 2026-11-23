@@ -67,8 +67,12 @@ let ended pid =
   | exception Unix.Unix_error (Unix.EINTR, _, _) -> false
   | exception Unix.Unix_error (Unix.ECHILD, _, _) -> true
 
-(* SIGTERM to the session [spawn_session] started, then its leader reaped *)
+(* End the disposable session [spawn_session] started, then reap its leader.
+   Callers use this only after choosing another route's result, so there is no
+   output or cleanup left to preserve and waiting for a TERM handler would
+   delay an already decided answer. *)
 let stop pid =
-  (try Unix.kill (-pid) Sys.sigterm
-   with Unix.Unix_error _ -> ( try Unix.kill pid Sys.sigterm with _ -> ()));
+  (try Unix.kill (-pid) Sys.sigkill
+   with Unix.Unix_error _ -> (
+     try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ()));
   try ignore (wait pid) with Unix.Unix_error _ -> ()

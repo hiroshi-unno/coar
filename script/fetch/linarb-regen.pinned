@@ -1,20 +1,53 @@
 # SeaHorn outputs of script/gen_linear_arbitrary_chc.sh, pinned: upstream_path<TAB>sha256 of the output
-# from the run of 2026-11-03T03:47:31Z on ec2-3-23-114-170 (repeated byte for byte at 04:07), seahorn/seahorn-llvm14@sha256:aace262a5ee8c8bc6288e6fdf772792e1362e8d5fde3172906647e75f92bf5fb, SEA_FLAGS=--ignore-define-verifier-fns=true
+# from the run of 2026-11-03T03:47:31Z on an EC2 host (repeated byte for byte at 04:07), seahorn/seahorn-llvm14@sha256:aace262a5ee8c8bc6288e6fdf772792e1362e8d5fde3172906647e75f92bf5fb, SEA_FLAGS=--ignore-define-verifier-fns=true
+# 2026-11-11T04:06:17Z, same host and image: + the four outputs of the upstream header beside "seahorn.h" includers and -m64 for p1-ok2.c (the other 358 byte-identical)
+# 2026-11-11T09:45:07Z, another EC2 host, same image, commit b9d4f340cc (repeated byte for byte at 10:05): the 41 play/neha-examples programs of the COMPASS table read through linarb-regen-compass.pl -- 13 outputs changed (03-10, 12, 29, 33, 36, 42; 39.c's trivial system unchanged), 27 new; the other 349 byte-identical
+# 2026-11-11T13:05:39Z, same host and image, commit b093ad32df (repeated byte for byte at 13:26:46Z): the UFO form as an error at main's return locations (03-10 changed), -O0 for test/demo/g2.c and test/demo/38.c; the other 379 byte-identical
 play/jiaqi/ex1.c	71a819b195ec22ecd0a9939306d3e802f6da3924ae60458c1a51e57a0f65f65c
-play/neha-examples/03.c	6a9aeef0dbf3e9623d550451136b4aeafd319a7b550c2f4a4206b2b423da1838
-play/neha-examples/04.c	3f9a75f14b61a7b44090da40980901fbda5ffe21c309087981aa26830fb3afab
-play/neha-examples/05.c	e31ff56efbe5848f429942f942e4d1db9fdf4ddbab8f6d1e3e6801697b25a85c
-play/neha-examples/06.c	db6c20841dadf7aae0a9a751f3aff19325cf61fd0804b392fcd64d22ce230f85
-play/neha-examples/07.c	061cea89da99ba2836fbe4fd0458ac36ee90a3e2083f64b7f55a3194e4471300
-play/neha-examples/08.c	02a4832aa4e0575f62ab0409a2c3cef2e7339118164e586d361e47b8867e0187
+play/neha-examples/01.c	881a20aec168de20acfe315440267ef4cfc1e37d8145db2c8152b000e837842b
+play/neha-examples/03.c	278a03125bc2f11f5ab7511d627d46bdd40f54cfba5157a0b69d2b23e3f2b4f4
+play/neha-examples/04.c	d8e53f969299b3039878d2260af9283ea69161ffbda7786a27c433aa3e18ece5
+play/neha-examples/05.c	0c12b5b5b9e2de17df8ac77cb365103a5b6507fd6d40120398baa867e74abdd8
+play/neha-examples/06.c	0a28a0a2e74fcde8ccf982eab86f308d32f36c80b79c89356c3a02b985c6a217
+play/neha-examples/07.c	0afa6e5ef96bbc1f818907a45ef1429d0e40beb3f8d0555591aeb84b55eec422
+play/neha-examples/08.c	e4f175e60b484e8a8e113953bf68d52178595d99f805af3912bdd25689336d5a
 play/neha-examples/09.c	69d26973451ff78c4bcd4710302b3ca0d161ea314b3e27da7045fc7065dfd04e
-play/neha-examples/10.c	ee82bd8668f5438b086e18d5ece1a3886ce554b68b6b2c2353306bd7655b6e8c
-play/neha-examples/12.c	875418cd1eb068bdd5fa6cd99836f5ae5582a81bc5017d5c33af0e0652057a25
-play/neha-examples/29.c	eee60ce25b45fab07f1db49293d3bf4a2ac1923f2a06c9d07fecb1566abb76e7
-play/neha-examples/33.c	ba6edc7596e1996805081334c279a53a1346e8b9c8121cb5c032e74a77e18b72
-play/neha-examples/36.c	654f311bc118f1e981b6bef773965b4fe1fd680501c63ae7ac8d99fbe5e97d47
+play/neha-examples/10.c	bf6c9d82b95649bc7147de4ba868cc24a6d7975d117ed967d246c80925721173
+play/neha-examples/11.c	e95cc9bb4d7162c1335b6278f61a17e043a9a435d5d71287f874c6a154c81626
+play/neha-examples/12.c	e04687273831079637689a9fc0ea4dc40e9cbb31a802acb47d6cb26711edb8b6
+play/neha-examples/13.c	0d35c900238dade0b282882027cd5132b27ac42c6d7baab88735b10a93c5cd50
+play/neha-examples/14.c	69f3b3b73107d5c4ac17ee815ec0199b733319e4e3c458314185c69a234d535e
+play/neha-examples/15.c	e9ed5a6037a286c42b3f98b6d0017636a112f7b25ebd52771d6f3c7210a099d2
+play/neha-examples/16.c	794d66bd156451da6586b8251471f39772c65e236f5cdf4359162fdc63bfa9e1
+play/neha-examples/17.c	563e43ff3c24eb973092e6dacfe0385c034e559f3e20a27c3f373fcb24b85024
+play/neha-examples/18.c	7139969b8b9f3938199fa25ed881366fcc7cc9111c4b39182d5dc820b3ae6021
+play/neha-examples/19.c	3d56fb1fb249aee10df78f3136005fcfad7bac02d58d5b0f9156c8107662c278
+play/neha-examples/20.c	c813f44d2be0b9221f1ad5f1a3e1e44029343ed13c7852b064031a492f29bb01
+play/neha-examples/21.c	2e4de3393b03765f7f58ce234dfe5f54e7bb409ad7476b9098fcf8da6b0124bc
+play/neha-examples/22.c	24d30c59be07c645528b126207c7cabd8fbbf593ca79fb5a665d083b8f4655c4
+play/neha-examples/23.c	803f2fbcfc6331526802799119164b218f9c510a8f36dd25088a3b915e3661cf
+play/neha-examples/24.c	64e0db05660878bc006363646a19c758f522d4b3b454809db03563fccd11b9fa
+play/neha-examples/25.c	211f7e256842374f1ab4c40a722a7e23f8075cc2fc5e082b2125e0afbfe0a2d7
+play/neha-examples/26.c	f32ae66a898509f4ba6418d77a9487aa12537fcaeb76f66e9f99c889c23306d2
+play/neha-examples/27.c	741d61a628d7c7c20a0dd0160a4b7d3c60bb9db368b55529bec08cff1926b771
+play/neha-examples/28.c	87ad1fcfbc5897994dca8a347b7f443ad189c19a3ffc683cee97801febd5cc4f
+play/neha-examples/29.c	b13b68ab9db99990e6179dbf3536a41298ebfa200c7c31e7de531ff9e526bd39
+play/neha-examples/30.c	137df9baa6669d6687862fbcd2c7896c8ba51db0aa878852ed1c09255b13f05d
+play/neha-examples/31.c	70f0852334b812b0ed0ad9116e4c8c9ca92e11b5fb42e51385148ef0e4f920ec
+play/neha-examples/32.c	f4b16be77014fb5838a3e1c3751884e8e26acf75cabe27ffa96e7752fd30bb1e
+play/neha-examples/33.c	acb0fa886374a4cc855312ddf9a0442d8b52a4f8299343aeaea8a325b35b20cb
+play/neha-examples/35.c	282c69f2cfe89d0b301c2ca5e32c7be3993a2727b22faec2d480f5cf94c0462a
+play/neha-examples/36.c	b1272f68a3ebb3be136856972c931a744524168eab8732edb77ed74e745a8ddd
+play/neha-examples/37.c	b7317f0e9cee7f1e59677120a2fe68371d3c668e495ee0d0dddc7badb34fd7b3
+play/neha-examples/38.c	c5f4b8b4c79f1643a8df9cbacd7dc87886273e78ca3aa552dc3071d8c4b29145
 play/neha-examples/39.c	f612f8c2c8bcb787598f5b15552bc0159fba861b5395c90160c6063c5b9d4d32
-play/neha-examples/42.c	6eea272d19d9ffa827d4f20822c77575d19dc313734219fe1efd983f07573421
+play/neha-examples/40.c	e0d1c0f5c059f2ac83481000ecc3b53091b8ab053e5cbd0716a18f35a2001402
+play/neha-examples/41.c	9c8032670132af74d080cb989091bb16a52e0212ef5ec84f053a78a643be72b4
+play/neha-examples/42.c	1eb70bce53740dcda0ca0ef685a523535bb57a357062fd9be51ea550c3c476b3
+play/neha-examples/43.c	c689356d2cc0126064bfe6381e993eff7af84b1efe6b48ca0021504e073af5a1
+play/neha-examples/44.c	f4d74299e0f404c00af572af201847b0af08a212d7a679630e3d272d0393a273
+play/neha-examples/45.c	399e4843936f6f64711f5d339cbef93505ab382121549caf28e1c9ccfdb2751c
+play/neha-examples/46.c	0e950628df1f43fbdb2761952a3bf1b0451b2829953ebcde60765906a249992a
 play/quant/ex1.c	dbbab7e2de6f30a83d4ac42bb4a380ba521b8a1d6210564f04ba6893f911cfa6
 test/c/VeriMAP/MAP-disj_VeriMAP_true.c	fc75cc21a27bf70e524432ca438c15eb17f26787ea8c86e6bbcc5a0c49c9a463
 test/c/VeriMAP/MAP-forward_VeriMAP_true.c	fec47c74f31d27cd3224838f0ea795795b99f80b22990893fda66e2cb8030ae9
@@ -212,6 +245,7 @@ test/dagger/hsort.c	bbc5167bcb536c975ccd8d8aa0ee57cea8b1be7085ef3bbf50465c1003a8
 test/dagger/hsort2.c	09d00b6050e2d3c78d9cf0c7987df82f268274290a9a40014f702fe870896511
 test/dagger/lifnat.c	56b15c55690480f5db2e8e8f14c5b098eafdf29587e9deba3725166bdb7b3c94
 test/dagger/lifo.c	c8c7d3bfb2b3853bb6898400781485e9398c51b4f8b6f4c01784a994421c22fa
+test/dagger/p1-ok2.c	77cd1a7480b95f7db33b8642a8e02568724a5b32e64dbc496d6a557cfd8123de
 test/dagger/p2-ok.c	2e3f97afdbad97beb06019e8c61d857aba9c9f265dcb2cc70f2eb824ad7da4cf
 test/dagger/p3-ok.c	96353ca87eb09031ac0b761ad51904d76d8964c8fbb127fe806385fba1c84f18
 test/dagger/seesaw.c	003528f11efe03ba641e084a229c557202b8267459d5c4561fa467944afb62c9
@@ -254,7 +288,7 @@ test/demo/33.c	0d19a20f27377742bccf4211508d696240aa59dd4beb15f2950fb679bc50079f
 test/demo/35.c	53451cdc139380af4dba1c4cd3defdc1e86a44634542d32034e4c88043bff1ea
 test/demo/36.c	dc4073852eeeb161bb980f7af2ba884e05942d2d683afb99e2cfaae132704908
 test/demo/37.c	c45e30c5fe76bd4b322f366751d4bc1f379ab2681f3248c1951d12081e308844
-test/demo/38.c	8b0225fb711a9f1cbe2c4e306ee93cd8e26b11322ec72e9c1a9e1c248ab8d95d
+test/demo/38.c	882a581671aa666884677425df639069f821bfbcac1954b48614c0bb34806c5d
 test/demo/39.c	00c19ffecc88d0b86deae40a9cfe34fbc5d150927c6d0901dae260ecec4d492f
 test/demo/40.c	b0398504a6046d74b83159a52d91bd97071fd05624a484fa14c5b079c63018a5
 test/demo/41.c	160af9a65b9e9facd2650a60f1d88650f97127c4c44f3a7b44dff8c93174d95e
@@ -289,7 +323,7 @@ test/demo/forward-backward.c	2fdb74362120034d1b9e9140723d66ebb6c829a70c343f28c66
 test/demo/forward-backward2.c	fd83a6fae21a56637582924d6c1d02289f87a7bee2f63efc805b82312c3763c8
 test/demo/fourloops.c	a29b27ddd5282420f9435f1f3ad9b5246a188e92430519f57f774c437e30e141
 test/demo/g1.c	7a19187df763f89806007be8c77ee09450242d28d6e5f93db665a62273705baf
-test/demo/g2.c	ad8bb3c8356acf620e5538d5c12ddbd159ca469eb097bcb512b4e64d0ef8e5ac
+test/demo/g2.c	c8b1f8a6292a10b61efc029a6599c1317283a9f295969f53bbf83acc8b953bbc
 test/demo/menlopark.c	1614f3b14e64c352603a28affca8a4f853b7c68e2cdc51a6fedd1d67f5a2e1ed
 test/demo/multiple_inv.c	9a6519899bbdf4526cc7b748bf8bce8cd9ada0816bff1d23d07d977ce02f327f
 test/demo/nondetwhile.c	71a9a74370f588c460d97275939e45653f97085e41d66ebf567a5806c4a5d588

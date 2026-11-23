@@ -53,10 +53,14 @@ type binder = { var : tvar; scoped : bool }
 
 type const =
   | Bool of bool
+  | Int of Z.t
+      (** an integer constant; only the order-1 back end ([CpsBuchi]) reads
+          it, the HORS schemes refuse it *)
   | Unit
   | Prim of string
-      (** a Boolean primitive by its translation name: [Not], [And], [Or],
-          [Imply], [Iff], [Xor] *)
+      (** a primitive by its translation name: the Boolean [Not], [And],
+          [Or], [Imply], [Iff], [Xor], and the integer [IAdd], [ISub],
+          [IMul], [INeg], [IEq], [INeq], [ILt], [ILe], [IGt], [IGe] *)
 
 type op_kind = ATM | ATP
 type clause_kind = Clause_ATM | Clause_TR | Clause_FWD
@@ -74,6 +78,9 @@ and var_info = {
       (** a recursive variable used under a handler: today's generator inserts a
           coercion there *)
   at : Sort.c option;  (** the sort of the [return] that uses it *)
+  own : Sort.t option;
+      (** the variable's own sort, before the analysis subsumes it into the
+          sort of its position ([at]'s value sort) *)
 }
 
 and comp = { desc : comp_desc; ty : Sort.c }
@@ -121,7 +128,7 @@ type program = {
 }
 
 let mk_comp ty desc = { desc; ty }
-let var ?(handled_rec = false) ?at x = Var (x, { handled_rec; at })
+let var ?(handled_rec = false) ?at ?own x = Var (x, { handled_rec; at; own })
 
 (** {2 Variables} *)
 
@@ -243,6 +250,7 @@ let equal_alpha_comp m1 m2 =
 let rec str_of_value = function
   | Var (x, i) -> Ident.name_of_tvar x ^ if i.handled_rec then "!" else ""
   | Const (Bool b) -> Bool.to_string b
+  | Const (Int n) -> Z.to_string n
   | Const Unit -> "()"
   | Const (Prim p) -> p
   | Fun (b, m) ->
@@ -289,6 +297,7 @@ and str_of_comp m =
    re-installs the handler it was captured under (deep handlers). *)
 type rvalue =
   | RBool of bool
+  | RInt of Z.t
   | RUnit
   | RTuple of rvalue list
   | RClos of (rvalue -> result)
@@ -309,6 +318,7 @@ exception Stuck of string
 
 let rec str_of_rvalue = function
   | RBool b -> if b then "tt" else "ff"
+  | RInt n -> Z.to_string n
   | RUnit -> "unit"
   | RTuple vs -> "(" ^ String.concat_map_list ~sep:"," vs ~f:str_of_rvalue ^ ")"
   | RClos _ -> "<fun>"
@@ -323,9 +333,19 @@ let prim p args =
   | "Imply", [ RBool a; RBool b ] -> RBool ((not a) || b)
   | "Iff", [ RBool a; RBool b ] -> RBool (Bool.equal a b)
   | "Xor", [ RBool a; RBool b ] -> RBool (not (Bool.equal a b))
+  | "INeg", [ RInt a ] -> RInt (Z.neg a)
+  | "IAdd", [ RInt a; RInt b ] -> RInt (Z.add a b)
+  | "ISub", [ RInt a; RInt b ] -> RInt (Z.sub a b)
+  | "IMul", [ RInt a; RInt b ] -> RInt (Z.mul a b)
+  | "IEq", [ RInt a; RInt b ] -> RBool (Z.equal a b)
+  | "INeq", [ RInt a; RInt b ] -> RBool (not (Z.equal a b))
+  | "ILt", [ RInt a; RInt b ] -> RBool (Z.lt a b)
+  | "ILe", [ RInt a; RInt b ] -> RBool (Z.leq a b)
+  | "IGt", [ RInt a; RInt b ] -> RBool (Z.gt a b)
+  | "IGe", [ RInt a; RInt b ] -> RBool (Z.geq a b)
   | _ -> RPrim (p, args)
 
-let arity_of_prim = function "Not" -> 1 | _ -> 2
+let arity_of_prim = function "Not" | "INeg" -> 1 | _ -> 2
 
 let rec bind r f =
   match r with
@@ -346,6 +366,7 @@ let rec eval_value env = function
       | Some v -> Lazy.force v
       | None -> raise (Stuck ("free variable " ^ Ident.name_of_tvar x)))
   | Const (Bool b) -> RBool b
+  | Const (Int n) -> RInt n
   | Const Unit -> RUnit
   | Const (Prim p) -> RPrim (p, [])
   | Fun (b, body) ->

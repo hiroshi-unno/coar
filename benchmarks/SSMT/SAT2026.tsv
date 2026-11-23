@@ -1,0 +1,63 @@
+# The SAT 2026 SSMT benchmark set (Lin, Su, Jiang and Unno, SAT 2026; artifact github.com/NTU-ALComLab/SSMT,
+# swh:1:rev:2bf82ac73d59097ea47d50966b509fa0cf9cd3ba, directory TB/) and the file of this tree that is each instance.
+# One row per instance, 44 rows; tab-separated, paths relative to the repository root.
+#   json             the artifact's TB/<family>/<name>.json, without the extension
+#   file             the instance as read by -p smt: `same` = an in-house file the artifact's instance is
+#                    semantically identical to (same prefix, equal supports, matrices equivalent under the
+#                    supports, checked with Z3 through script/ssmt_json_to_smt2.py compare); `converted` = written
+#                    by script/ssmt_json_to_smt2.py convert
+#   origin           same | converted
+#   logic            the logic directory under benchmarks/SSMT/
+#   value            the formula's probability; `exact` = derived exactly by hand; `computed` = the A<c> games:
+#                    value at x = 0 an exact lower bound by hand, the value itself computed exactly by MuCyc's
+#                    CAD elimination engine (commit e8e6eaf2d2, 2026-11-07), equal to that
+#                    bound; they were numeric (grid) estimates until then
+#   expected         the answer of -p smt with MuCyc's default threshold 1/2: sat iff value > 1/2 (strict);
+#                    `unsat (boundary)` where the value is exactly 1/2, a sampling answer there being a draw;
+#   threshold_sat    the file asking at a hundredth below the value (expected sat), or -
+#   threshold_unsat  the file asking at a hundredth above the value (expected unsat), or -
+json	file	origin	logic	value	value_status	expected	threshold_sat	threshold_unsat
+base/ex1	benchmarks/SSMT/LRA/sat2026/base_ex1.smt2	converted	LRA	1/2	exact	unsat (boundary)	benchmarks/SSMT/LRA/sat2026/base_ex1_threshold_0_49_sat.smt2	benchmarks/SSMT/LRA/sat2026/base_ex1_threshold_0_51_unsat.smt2
+base/ex2	benchmarks/SSMT/LRA/sat2026/base_ex2.smt2	converted	LRA	0	exact	unsat	-	benchmarks/SSMT/LRA/sat2026/base_ex2_threshold_0_01_unsat.smt2
+base/ex3	benchmarks/SSMT/LRA/sat2026/base_ex3.smt2	converted	LRA	1/2	exact	unsat (boundary)	benchmarks/SSMT/LRA/sat2026/base_ex3_threshold_0_49_sat.smt2	benchmarks/SSMT/LRA/sat2026/base_ex3_threshold_0_51_unsat.smt2
+base/gen1_1	benchmarks/SSMT/LRA/gen1_1.smt2	same	LRA	1	exact	sat	-	-
+base/gen1_2	benchmarks/SSMT/LRA/gen1_2.smt2	same	LRA	1/4	exact	unsat	-	-
+base/gen1_3	benchmarks/SSMT/LRA/gen1_3.smt2	same	LRA	2/3	exact	sat	-	-
+base/gen1_4	benchmarks/SSMT/LRA/gen1_4.smt2	same	LRA	11/14	exact	sat	-	-
+base/gen1_5	benchmarks/SSMT/LRA/gen1_5.smt2	same	LRA	2/3	exact	sat	-	-
+base/gen1_6	benchmarks/SSMT/LRA/gen1_6.smt2	same	LRA	3/5	exact	sat	-	-
+base/gen1_7	benchmarks/SSMT/LRA/gen1_7.smt2	same	LRA	1	exact	sat	-	-
+base/gen1_8	benchmarks/SSMT/LRA/gen1_8.smt2	same	LRA	3/5	exact	sat	-	-
+base/gen1_9	benchmarks/SSMT/LRA/gen1_9.smt2	same	LRA	2/5	exact	unsat	-	-
+base/gen1_10	benchmarks/SSMT/LRA/gen1_10.smt2	same	LRA	0	exact	unsat	-	-
+base/gen1_11	benchmarks/SSMT/LRA/gen1_11.smt2	same	LRA	1	exact	sat	-	-
+base/gen1_12	benchmarks/SSMT/LRA/gen1_12.smt2	same	LRA	1/3	exact	unsat	-	-
+base/gen2_1	benchmarks/SSMT/LRA/gen2_1.smt2	same	LRA	1	exact	sat	-	-
+base/gen2_2	benchmarks/SSMT/LRA/gen2_2.smt2	same	LRA	1/2	exact	unsat (boundary)	-	-
+game/A70	benchmarks/SSMT/LRA/ABgame/A70.smt2	same	LRA	1	exact	sat	-	-
+game/A75	benchmarks/SSMT/LRA/ABgame/A75.smt2	same	LRA	3/4	computed	sat	-	-
+game/A80	benchmarks/SSMT/LRA/ABgame/A80.smt2	same	LRA	1/2	computed	unsat (boundary)	-	-
+game/A85	benchmarks/SSMT/LRA/ABgame/A85.smt2	same	LRA	1/4	computed	unsat	-	-
+game/A90	benchmarks/SSMT/LRA/ABgame/A90.smt2	same	LRA	0	computed	unsat	-	-
+game/A95	benchmarks/SSMT/LRA/ABgame/A95.smt2	same	LRA	0	computed	unsat	-	-
+game/A100	benchmarks/SSMT/LRA/ABgame/A100.smt2	same	LRA	0	computed	unsat	-	-
+game/A105	benchmarks/SSMT/LRA/ABgame/A105.smt2	same	LRA	0	computed	unsat	-	-
+game/A110	benchmarks/SSMT/LRA/ABgame/A110.smt2	same	LRA	0	computed	unsat	-	-
+game/A115	benchmarks/SSMT/LRA/ABgame/A115.smt2	same	LRA	0	computed	unsat	-	-
+game/A120	benchmarks/SSMT/LRA/ABgame/A120.smt2	same	LRA	0	computed	unsat	-	-
+game/A125	benchmarks/SSMT/LRA/ABgame/A125.smt2	same	LRA	0	computed	unsat	-	-
+game/A130	benchmarks/SSMT/LRA/ABgame/A130.smt2	same	LRA	0	computed	unsat	-	-
+game/B30	benchmarks/SSMT/LRA/ABgame/B30.smt2	same	LRA	1	exact	sat	-	-
+game/B35	benchmarks/SSMT/LRA/ABgame/B35.smt2	same	LRA	1	exact	sat	-	-
+game/B40	benchmarks/SSMT/LRA/ABgame/B40.smt2	same	LRA	1	exact	sat	-	-
+game/B45	benchmarks/SSMT/LRA/ABgame/B45.smt2	same	LRA	1	exact	sat	-	-
+game/B50	benchmarks/SSMT/LRA/ABgame/B50.smt2	same	LRA	1/2	exact	unsat (boundary)	-	-
+game/B53	benchmarks/SSMT/LRA/ABgame/B53.smt2	converted	LRA	1/5	exact	unsat	benchmarks/SSMT/LRA/ABgame/B53_threshold_0_19_sat.smt2	benchmarks/SSMT/LRA/ABgame/B53_threshold_0_21_unsat.smt2
+game/B55	benchmarks/SSMT/LRA/ABgame/B55.smt2	same	LRA	0	exact	unsat	-	-
+game/B60	benchmarks/SSMT/LRA/ABgame/B60.smt2	same	LRA	0	exact	unsat	-	-
+prob/binom_R_geq2	benchmarks/SSMT/LRA/sat2026/binom_R_geq2.smt2	converted	LRA	1/6	exact	unsat	benchmarks/SSMT/LRA/sat2026/binom_R_geq2_threshold_0_16_sat.smt2	benchmarks/SSMT/LRA/sat2026/binom_R_geq2_threshold_0_17_unsat.smt2
+prob/binom_R_geq4	benchmarks/SSMT/LRA/sat2026/binom_R_geq4.smt2	converted	LRA	3/8	exact	unsat	benchmarks/SSMT/LRA/sat2026/binom_R_geq4_threshold_0_37_sat.smt2	benchmarks/SSMT/LRA/sat2026/binom_R_geq4_threshold_0_38_unsat.smt2
+prob/binom_EA_geq1	benchmarks/SSMT/LRA/sat2026/binom_EA_geq1.smt2	converted	LRA	1	exact	sat	benchmarks/SSMT/LRA/sat2026/binom_EA_geq1_threshold_0_99_sat.smt2	-
+prob/binom_EA_geq2	benchmarks/SSMT/LRA/sat2026/binom_EA_geq2.smt2	converted	LRA	1	exact	sat	benchmarks/SSMT/LRA/sat2026/binom_EA_geq2_threshold_0_99_sat.smt2	-
+prob/markov_sym_AE	benchmarks/SSMT/NRA/sat2026/markov_sym_AE.smt2	converted	NRA	1	exact	sat	benchmarks/SSMT/NRA/sat2026/markov_sym_AE_threshold_0_99_sat.smt2	-
+prob/markov_sym_EA	benchmarks/SSMT/NRA/sat2026/markov_sym_EA.smt2	converted	NRA	0	exact	unsat	-	benchmarks/SSMT/NRA/sat2026/markov_sym_EA_threshold_0_01_unsat.smt2

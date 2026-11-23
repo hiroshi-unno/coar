@@ -15,11 +15,6 @@ open Core
 open Common.Ext
 open Ast
 
-(* The integer constants occurring in a term, plus 0.  This prints the term
-   and re-reads it as an s-expression rather than folding over it, so it
-   also collects any integer appearing inside a printed sort or symbol
-   name; that is how the branch wrote it and it is kept, but a structural
-   fold would be both cheaper and exact. *)
 (* The indices a lambda body could be sampled at: the integer literals it
    mentions, and 0.  Zero is offered because an array's default is what a
    read outside the stored range returns, so it is always a cell worth
@@ -82,7 +77,8 @@ let refuse_array t =
 (* Read an array-valued term as (its default value, its stored cells).  Only
    the shapes an example atom can carry are covered: a constant array, a
    chain of [store]s over one, and a lambda, whose value is sampled at each
-   integer constant the body mentions.
+   integer constant the body mentions and kept as a function elsewhere unless
+   the body is constant there (see the lambda case below).
 
    It finds, in the array a counterexample model carries, the indices worth
    saying something about.  The intended design takes its indices from the
@@ -116,8 +112,10 @@ type cell_node =
   | Leaf of Logic.term
   | Node of cell_array
   | Lam of (Logic.term -> cell_node)
-      (** an array given as a [lambda] over an index that cannot be counted:
-          it stores nothing enumerable, so it is kept as the function it is
+      (** an array given as a [lambda] over an index that cannot be counted,
+          or over an integer index whose body is not constant off the
+          literals it tests ([lambda x. x + 1]): it stores nothing
+          enumerable beyond those literals, so it is kept as the function it is
           and applied to whatever index a consumer asks about -- the body,
           an [ite] chain over equalities between the bound variable and the
           example's parameters, then becomes a value that is itself an [ite]
@@ -227,12 +225,65 @@ let is_array_expr (t : Logic.term) =
   | App (App (App (Con (ArrayTerm.AStore _, _), _, _), _, _), _, _) -> true
   | _ -> false
 
+(* The integer literals [x] is compared with in [body], when every free
+   occurrence of [x] is one side of an equality or a disequality whose other
+   side is an integer literal; [None] when [x] occurs anywhere else (under
+   arithmetic, an order, a function, or compared with a non-literal).  When it
+   is [Some], the body's value is the same at every index outside the returned
+   literals, since each such test is false there alike.  A binder that rebinds
+   [x] hides its body's occurrences, which are not this [x]'s. *)
+let literal_tests_of (x : Ident.tvar) (body : Logic.term) : Z.t Set.Poly.t option =
+  let open Logic in
+  let is_x = function Var (y, _) -> Ident.tvar_equal x y | _ -> false in
+  let rec go acc (t : term) =
+    match acc with
+    | None -> None
+    | Some s -> (
+        match t with
+        | App (App (TyApp (Con ((BoolTerm.Eq | BoolTerm.Neq), _), _, _), t1, _), t2, _)
+          -> (
+            match (t1, t2) with
+            | _, Con (IntTerm.Int z, _) when is_x t1 -> Some (Set.add s z)
+            | Con (IntTerm.Int z, _), _ when is_x t2 -> Some (Set.add s z)
+            | _ -> go (go acc t1) t2)
+        | Var (y, _) -> if Ident.tvar_equal x y then None else acc
+        | Con _ -> acc
+        | App (t1, t2, _) -> go (go acc t1) t2
+        | Bin (_, y, _, t1, _) -> if Ident.tvar_equal x y then acc else go acc t1
+        | Let (y, _, t1, t2, _) ->
+            let acc = go acc t1 in
+            if Ident.tvar_equal x y then acc else go acc t2
+        | TyApp (t1, _, _) | TyLam (_, t1, _) -> go acc t1)
+  in
+  go (Some Set.Poly.empty) body
+
 (* [params] is the example's parameters WITH their sorts, because the
    simplifier that evaluates a lambda's body at an index converts through the
    first-order representation and needs a sort for every free variable it
    meets; with an empty environment it raises on the first parameter that is
    not a [dummy_]-named one -- which every parameter the instantiation leaves
    behind happens to be, so a run never saw it and a test did at once. *)
+(* The lambda [x. body] applied to the index term [it] and simplified.  The
+   simplifier converts through the first-order representation, whose sort
+   inference for an [ite] over a sort variable looks every variable up in the
+   environment it is given: the example's [params], and also the registered
+   [dummy_] constants -- the instantiation grounds a parameter of a quantified
+   sort at such a constant, and an array over that sort carries it in its body.
+   They are added from the registry rather than from the term's free variables,
+   which leave dummies out by definition.  Without them the conversion raised
+   on the first such constant (a lambda over an integer index holding values of
+   a quantified sort did, the first time it was read lazily at a requested
+   index rather than at its own literals). *)
+let apply_lambda ~(params : Logic.sort_env_map) (x : Ident.tvar) (body : Logic.term)
+    (it : Logic.term) : Logic.term =
+  let t = Logic.ExtTerm.subst (Map.Poly.singleton x it : Logic.term_subst_map) body in
+  let senv =
+    List.fold (LogicOld.get_dummy_term_senv ()) ~init:params ~f:(fun senv (y, s) ->
+        if Map.Poly.mem senv y then senv
+        else Map.Poly.set senv ~key:y ~data:(Logic.ExtTerm.of_old_sort s))
+  in
+  Logic.ExtTerm.simplify_term Map.Poly.empty senv t
+
 let eval_array_expr ~(params : Logic.sort_env_map) (t : Logic.term) : cell_array =
   let open Logic in
   let rec node (t : term) : cell_node =
@@ -245,40 +296,73 @@ let eval_array_expr ~(params : Logic.sort_env_map) (t : Logic.term) : cell_array
         { defv = node default_value; stored = []; params; seq_len = None; seq_term = None }
     | App (Con (ArrayTerm.ALambda (si, _), _), Bin (Lambda, x, _, body, _), _)
       -> (
-        (* sampled at the integer literals the body mentions and at 0; only
-           an integer index has literals to sample at *)
+        (* sampled at the integer literals the body mentions; only an integer
+           index has literals to sample at.  A sample at a concrete index is
+           exact, so every stored cell is the array's own value there.  The
+           DEFAULT is what every other index reads, and it is one value only
+           when the body is constant off the literals it tests: when the bound
+           index occurs only in equalities with integer literals -- the
+           [ite (= x c) ...] chains a solver model writes -- every index
+           outside those literals makes each test false alike, so the value at
+           one such index is the value at all of them.  Any other body
+           ([x + 1], [ite (>= x 0) 1 (- 1)]) varies over the unstored indices
+           and is kept as the function it is, applied to whatever index a
+           consumer asks about, as a lambda over an uncountable index is
+           below.  Reading such a body's value at 0 as the default made every
+           unstored index hold it -- [lambda x. x] read as the array holding 0
+           everywhere -- so a positive example's cells contradicted the very
+           invariant that holds of it, and a body testing [x = 0] had its
+           value at 0 taken for its value everywhere else. *)
         match si with
-        | IntTerm.SInt ->
-            let sample idx =
-              node
-              @@ ExtTerm.simplify_term Map.Poly.empty params
-              @@ ExtTerm.subst
-                   (Map.Poly.singleton x (IntTerm.mk_int idx)
-                     : Logic.term_subst_map)
-                   body
+        | IntTerm.SInt -> (
+            let sample_at it = node @@ apply_lambda ~params x body it in
+            let sample idx = sample_at (IntTerm.mk_int idx) in
+            let literals = collect_const body in
+            let stored_at idxs =
+              List.map idxs ~f:(fun idx ->
+                  let it = IntTerm.mk_int idx in
+                  (term_key it, (it, sample idx)))
             in
-            let stored =
-              List.filter_map (collect_const body) ~f:(fun idx ->
-                  if Z.equal idx Z.zero then None
-                  else
-                    let it = IntTerm.mk_int idx in
-                    Some (term_key it, (it, sample idx)))
-            in
-            { defv = sample Z.zero; stored; params; seq_len = None; seq_term = None }
+            let nonzero = List.filter literals ~f:(fun z -> not (Z.equal z Z.zero)) in
+            (* the firing events of this reading: a lambda over an integer
+               index read at all, one read as a function, and one whose value
+               at 0 is stored apart from its default *)
+            Common.PhaseTime.event "cell-lambda-int";
+            match literal_tests_of x body with
+            | Some tested ->
+                (* an index past every literal fails every test; 0 is stored
+                   exactly when it is tested, so a body that does not test it
+                   is read as it always was *)
+                let fresh = Z.succ @@ List.fold literals ~init:Z.zero ~f:Z.max in
+                let zero =
+                  if Set.mem tested Z.zero then (
+                    Common.PhaseTime.event "cell-lambda-zero-tested";
+                    [ Z.zero ])
+                  else []
+                in
+                {
+                  defv = sample fresh;
+                  stored = stored_at (zero @ nonzero);
+                  params;
+                  seq_len = None;
+                  seq_term = None;
+                }
+            | None ->
+                Common.PhaseTime.event "cell-lambda-varying";
+                {
+                  defv = Lam sample_at;
+                  stored = stored_at nonzero;
+                  params;
+                  seq_len = None;
+                  seq_term = None;
+                })
         | _ ->
             (* no literal to sample at: keep the function and apply it to
                the index a consumer asks about.  Wrapped as a one-level
                array whose default is the closure, so that the levels below
                stay addressable by the same walk *)
             {
-              defv =
-                Lam
-                  (fun i ->
-                    node
-                    @@ ExtTerm.simplify_term Map.Poly.empty params
-                    @@ ExtTerm.subst
-                         (Map.Poly.singleton x i : Logic.term_subst_map)
-                         body);
+              defv = Lam (fun i -> node @@ apply_lambda ~params x body i);
               stored = [];
               params;
               seq_len = None;

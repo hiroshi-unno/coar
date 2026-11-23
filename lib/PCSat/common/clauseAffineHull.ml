@@ -238,11 +238,88 @@ let value_of = function
 
 type result = (Ident.pvar, Formula.t list) Map.Poly.t
 
-(** [analyze ~id ~fenv ~max_coords ~budget clauses]: the hull equalities of
-    every unknown that heads a clause of [clauses], over its formals
-    [x1 ... xn].  At most [budget] solver questions are asked, each with a
-    one-second timeout. *)
-let analyze ~id ~fenv ~max_coords ~budget (clauses : ClauseOld.t list) : result =
+(* [lift_existentials phi]: for [phi] in negation normal form, every
+   existential not under a universal made free, its bound variables renamed
+   to fresh ones, after mini-scoping each universal over a disjunction
+   ([forall x. A(x) \/ B] becomes [(forall x. A(x)) \/ B] when [x] is not
+   free in [B]), so that an existential beside a universal in a disjunction
+   comes out too.  Each step preserves satisfiability, and models agree on
+   the free variables of [phi]: a model of the result restricts to one of
+   [phi] and a model of [phi] extends by the existentials' witnesses (the
+   renaming keeps the new names apart from every other).  Other shapes are
+   kept as they are. *)
+let rec lift_existentials (phi : Formula.t) : Formula.t =
+  match phi with
+  | Formula.BinaryOp (Formula.And, p1, p2, _) ->
+      Formula.mk_and (lift_existentials p1) (lift_existentials p2)
+  | Formula.BinaryOp (Formula.Or, p1, p2, _) ->
+      Formula.mk_or (lift_existentials p1) (lift_existentials p2)
+  | Formula.Bind (Formula.Exists, senv, body, _) ->
+      let sub =
+        Map.Poly.of_alist_exn
+        @@ List.map senv ~f:(fun (x, s) ->
+               (x, Term.mk_var (Ident.mk_fresh_tvar ()) s))
+      in
+      lift_existentials (Formula.subst sub body)
+  | Formula.Bind (Formula.Forall, senv, body, _) ->
+      let bound = Set.Poly.of_list (List.map senv ~f:fst) in
+      let inner, outer =
+        List.partition_tf (Formula.disjuncts_list_of body) ~f:(fun d ->
+            not (Set.is_empty (Set.inter bound (Formula.tvs_of d))))
+      in
+      if List.is_empty outer then phi
+      else
+        let quantified =
+          if List.is_empty inner then []
+          else [ Formula.mk_forall senv (Formula.or_of inner) ]
+        in
+        Formula.or_of (quantified @ List.map outer ~f:lift_existentials)
+  | _ -> phi
+
+(* [relaxed_condition cond]: [cond] in negation normal form with its
+   existentials lifted ([lift_existentials], which keeps the points: models
+   agree on the clause's variables), then with every top-level conjunct that
+   [Z3interface.may_not_return] still refuses (a binder of a sort the solver
+   may not return on, such as a universal over sequences) replaced by
+   [true].  A weakening at worst: [cond] implies the
+   result up to the lifted witnesses, so a clause whose condition is relaxed
+   derives every point it derived before, and possibly more. *)
+let relaxed_condition cond =
+  let cond =
+    try lift_existentials (Formula.nnf_of cond)
+    with exn when not (Common.Timer.is_async exn) -> cond
+  in
+  let cs = Formula.conjuncts_list_of cond in
+  let kept =
+    List.filter cs ~f:(fun c -> not (Z3Smt.Z3interface.may_not_return c))
+  in
+  Formula.and_of kept
+
+(** [analyze ~id ~fenv ~max_coords ~budget ?relax_refused clauses]: the hull
+    equalities of every unknown that heads a clause of [clauses], over its
+    formals [x1 ... xn].  At most [budget] solver questions are asked, each
+    with a one-second timeout.
+
+    [relax_refused] (default [false]): a question the solver may not return
+    on ([Z3interface.may_not_return]), which otherwise ends the family's turn
+    at that clause, is asked instead with the clause's condition relaxed
+    ([relaxed_condition]: existentials not under a universal made free
+    variables, which keeps the clause's points exactly, and then the refused
+    top-level conjuncts dropped), when the relaxed question is not refused
+    itself.  Sound in the direction the contract needs: each relaxed clause
+    derives a superset of the points the clause derives, so the least model
+    of the relaxed clauses contains that of the given ones, its hull contains
+    theirs, and an equality of a completed analysis holds of every point the
+    given clauses derive.  It can only lose equalities that the dropped
+    conjuncts alone implied.  Why: an iterator's
+    step clause whose condition carries an existential over a sequence (a
+    produced prefix that some pointwise rewrite left behind, with the
+    closure's contract instantiated to [true] around it) was refused, so the
+    loop counter's predicate got the hull of its initial fact alone (every
+    coordinate a constant) and never the relation between counter and
+    position that the step preserves. *)
+let analyze ~id ~fenv ~max_coords ~budget ?(relax_refused = false)
+    (clauses : ClauseOld.t list) : result =
   let infos : (string, pinfo) Hashtbl.t = Hashtbl.create (module String) in
   let info_of p sorts =
     Hashtbl.find_or_add infos (Ident.name_of_pvar p) ~default:(fun () ->
@@ -313,8 +390,19 @@ let analyze ~id ~fenv ~max_coords ~budget (clauses : ClauseOld.t list) : result 
               match outside with
               | None -> continue := false
               | Some outside -> (
-                  let phis = (cond :: hulls) @ (fsub fam.guard :: outside :: defs) in
-                  let phi = Formula.and_of phis in
+                  let question cond =
+                    Formula.and_of
+                      ((cond :: hulls) @ (fsub fam.guard :: outside :: defs))
+                  in
+                  let phi = question cond in
+                  let phi =
+                    if
+                      relax_refused && Z3Smt.Z3interface.may_not_return phi
+                    then
+                      (Common.PhaseTime.event "clause-affine-hull/relaxed";
+                       question (relaxed_condition cond))
+                    else phi
+                  in
                   if Z3Smt.Z3interface.may_not_return phi then continue := false
                   else (
                     incr asked;

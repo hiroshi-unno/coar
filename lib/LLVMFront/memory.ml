@@ -1,11 +1,13 @@
 (* The layout of the objects in memory the translation tracks: integer
    variables whose address is taken, arrays, structs, and any nesting of
-   these (no unions).
+   these (no unions, except the pthread mutex, barrier and read-write lock,
+   read as their first words).
 
    An object of element type T, allocated [count] times (1 for a global or
    an ordinary local, the run-time length for a variable-length array), is
    split into components: one per leaf field of T, a leaf being an integer
-   reached through struct fields, with the arrays on the way counted as
+   (or a held floating-point value, Ir.is_held_float) reached through struct
+   fields, with the arrays on the way counted as
    dimensions.  A component is one variable of the LTS; it is an array
    variable when the object is allocated more than once or the leaf is
    inside an array, indexed row-major by the outer count and then the
@@ -23,42 +25,88 @@ type comp = {
   path : int list;  (** the struct fields chosen on the way to the leaf *)
   width : int;
   dims : int list;  (** the lengths of the arrays on the way, outer first *)
+  float : bool;
+      (** a [float] or [double] leaf: reading its term as an integer, or writing
+          a floating-point term into an integer leaf, reads a value the havoc
+          reading does not have exactly *)
 }
 
-let rec components ty =
+let rec components ~floats ty =
   match Llvm.classify_type ty with
-  | Integer -> [ { path = []; width = Llvm.integer_bitwidth ty; dims = [] } ]
+  | Integer ->
+      [
+        {
+          path = [];
+          width = Llvm.integer_bitwidth ty;
+          dims = [];
+          float = false;
+        };
+      ]
+  | (Float | Double | X86fp80) when Ir.is_held_float ~floats ty ->
+      [
+        { path = []; width = Ir.bit_width ~floats ty; dims = []; float = true };
+      ]
   | Array ->
       let n = Llvm.array_length ty in
-      List.map (fun c -> { c with dims = n :: c.dims }) (components (Llvm.element_type ty))
+      List.map
+        (fun c -> { c with dims = n :: c.dims })
+        (components ~floats (Llvm.element_type ty))
+  (* a mutex is its lock word, the i32 at offset 0; a union of more words
+     has one leaf per word, its path the word's number *)
+  | Struct when Ir.is_sync_union ty ->
+      let n = Ir.sync_words ty in
+      List.init n (fun i ->
+          {
+            path = (if n = 1 then [] else [ i ]);
+            width = 32;
+            dims = [];
+            float = false;
+          })
   | Struct when not (Ir.is_union ty || Llvm.is_opaque ty) ->
       List.concat
         (List.mapi
-           (fun i f -> List.map (fun c -> { c with path = i :: c.path }) (components f))
+           (fun i f ->
+             List.map
+               (fun c -> { c with path = i :: c.path })
+               (components ~floats f))
            (Array.to_list (Ir.struct_element_types ty)))
   | _ -> raise (Unsupported ty)
 
 (* The number of leaves of a component in one value of the type. *)
 let count c = List.fold_left ( * ) 1 c.dims
-
 let size layout ty = Llvm_target.DataLayout.abi_size ty layout
 let store_size layout ty = Llvm_target.DataLayout.store_size ty layout
-let field_offset layout ty i = Llvm_target.DataLayout.offset_of_element ty i layout
+
+let field_offset layout ty i =
+  Llvm_target.DataLayout.offset_of_element ty i layout
+
+(* The byte offset, in a value of type [ty], of the leaf a component's
+   [path] reaches.  Assumes no array lies on the way (the component's [dims]
+   is empty); a mutex is its lock word at offset 0, where its path ends. *)
+let rec leaf_offset layout ty path =
+  match path with
+  | [] -> 0L
+  | i :: path -> (
+      match Llvm.classify_type ty with
+      | Struct when not (Ir.is_sync_union ty) ->
+          Int64.add (field_offset layout ty i)
+            (leaf_offset layout (Ir.struct_element_types ty).(i) path)
+      | _ -> invalid_arg "Memory.leaf_offset: a path through a non-struct")
 
 exception Partial
 
 (* The leaves of a value of type [ty] that lie in the bytes [lo, hi): their
    path, their index in each array on the way, their byte offset and
    width.  Raises [Partial] when a leaf lies partly inside. *)
-let leaves_in layout ty ~lo ~hi =
+let leaves_in ~floats layout ty ~lo ~hi =
   let rec go ty base path idx acc =
     match Llvm.classify_type ty with
-    | Integer ->
+    | (Integer | Float | Double | X86fp80) when Ir.is_scalar ~floats ty ->
         let bytes = store_size layout ty in
         let stop = Int64.add base bytes in
         if stop <= lo || base >= hi then acc
         else if base >= lo && stop <= hi then
-          (List.rev path, List.rev idx, base, Llvm.integer_bitwidth ty) :: acc
+          (List.rev path, List.rev idx, base, Ir.bit_width ~floats ty) :: acc
         else raise Partial
     | Array ->
         let e = Llvm.element_type ty in
@@ -69,6 +117,24 @@ let leaves_in layout ty ~lo ~hi =
           let b = Int64.add base (Int64.mul (Int64.of_int j) s) in
           if Int64.add b s > lo && b < hi then
             acc := go e b path (Int64.of_int j :: idx) !acc
+        done;
+        !acc
+    | Struct when Ir.is_sync_union ty ->
+        (* the words; the rest of the union has no leaf *)
+        let n = Ir.sync_words ty in
+        let acc = ref acc in
+        for i = 0 to n - 1 do
+          let base = Int64.add base (Int64.of_int (4 * i)) in
+          let stop = Int64.add base 4L in
+          if stop <= lo || base >= hi then ()
+          else if base >= lo && stop <= hi then
+            acc :=
+              ( List.rev (if n = 1 then path else i :: path),
+                List.rev idx,
+                base,
+                32 )
+              :: !acc
+          else raise Partial
         done;
         !acc
     | Struct ->
@@ -85,13 +151,15 @@ let leaves_in layout ty ~lo ~hi =
   List.rev (go ty 0L [] [] [])
 
 (* The nonzero leaves of a constant of type [ty], as (path, array indices,
-   constant); [Error c] names a part that is not an integer constant.  An
-   [undef] part gives its leaves as [undef] integer constants, which the
-   caller reads as arbitrary values (padding). *)
-let nonzero_leaves init =
+   constant); [Error c] names a part that is not an integer constant (or a
+   held floating-point one, returned as a nonzero leaf unless it is +0).  An
+   [undef] part gives its leaves as [undef] constants, which the caller reads
+   as arbitrary values (padding). *)
+let nonzero_leaves ~floats init =
   let rec undef_leaves ty path idx acc =
     match Llvm.classify_type ty with
-    | Integer -> Ok ((List.rev path, List.rev idx, Llvm.undef ty) :: acc)
+    | (Integer | Float | Double | X86fp80) when Ir.is_scalar ~floats ty ->
+        Ok ((List.rev path, List.rev idx, Llvm.undef ty) :: acc)
     | Array ->
         let rec each i acc =
           if i >= Llvm.array_length ty then Ok acc
@@ -121,6 +189,12 @@ let nonzero_leaves init =
         Ok
           (if Llvm.int64_of_const c = Some 0L then acc
            else (List.rev path, List.rev idx, c) :: acc)
+    | ConstantFP when Ir.is_held_float ~floats (Llvm.type_of c) ->
+        (* +0 is the all-zero pattern, which a zero leaf already holds *)
+        Ok
+          (match Llvm.float_of_const c with
+          | Some f when f = 0.0 && not (Float.sign_bit f) -> acc
+          | _ -> (List.rev path, List.rev idx, c) :: acc)
     | ConstantArray | ConstantDataArray | ConstantStruct ->
         let ty = Llvm.type_of c in
         let is_struct = Llvm.classify_type ty = Struct in
@@ -134,7 +208,9 @@ let nonzero_leaves init =
             match Llvm.aggregate_element c i with
             | None -> Error c
             | Some e -> (
-                let path, idx = if is_struct then (i :: path, idx) else (path, i :: idx) in
+                let path, idx =
+                  if is_struct then (i :: path, idx) else (path, i :: idx)
+                in
                 match go e path idx acc with
                 | Ok acc -> elements (i + 1) acc
                 | Error _ as e -> e)

@@ -3,6 +3,53 @@ open Common.Ext
 
 (** Term variables *)
 
+(* The draw gate, for a check that rewinds the process-global fresh-name
+   counters below ([LogicOld.share_checked] and its kin: a computation run
+   twice from one state of the counters, its two results compared).  Such a
+   check is exact only if no other domain draws a name inside its window:
+   a draw there takes a number the rewind then hands out again, so the
+   other domain's name and one of the checked computation's coincide, and
+   two binders of one formula built by the checked computation could get one
+   name (seen: [forall x. ... forall x. ... P x x 0] where the computation
+   had renamed two binders apart).  [enable_draw_gate ()] is called once at
+   start-up, before any solver domain exists, by a module whose check is
+   switched on; from then on every draw below goes through [gated], and
+   [with_exclusive_draws f] runs [f ()] with every other domain's draws
+   waiting until [f] returns.
+   Contract: off (the default) a draw is the bare atomic operation; on, a
+   draw of another domain never falls inside a [with_exclusive_draws]
+   window, and draws of the window's own domain are never delayed (the
+   window is reentrant for its domain), so a check whose computation waits
+   for no other domain cannot deadlock.  The order and the numbers of the
+   names drawn are unchanged by the gate; only their interleaving with
+   other domains' draws is constrained. *)
+let draw_gate_on = Atomic.make false (* global-ok: per-process, set once at start-up *)
+let draw_gate = Stdlib.Mutex.create ()
+let draw_gate_owner = Atomic.make (-1) (* global-ok: per-process lock owner, the domain inside a window *)
+let self_domain () = (Stdlib.Domain.self () :> int)
+let enable_draw_gate () = Atomic.set draw_gate_on true
+
+let gated_slow f =
+  if Atomic.get draw_gate_owner = self_domain () then f ()
+  else (
+    Stdlib.Mutex.lock draw_gate;
+    match f () with
+    | v -> Stdlib.Mutex.unlock draw_gate; v
+    | exception e -> Stdlib.Mutex.unlock draw_gate; raise e)
+
+let gated f = if Atomic.get draw_gate_on then gated_slow f else f ()
+
+let with_exclusive_draws f =
+  if (not (Atomic.get draw_gate_on))
+     || Atomic.get draw_gate_owner = self_domain ()
+  then f ()
+  else (
+    Stdlib.Mutex.lock draw_gate;
+    Atomic.set draw_gate_owner (self_domain ());
+    Exn.protect ~f ~finally:(fun () ->
+        Atomic.set draw_gate_owner (-1);
+        Stdlib.Mutex.unlock draw_gate))
+
 type tvar = Tvar of string
 
 let tvar_count = Atomic.make 0
@@ -10,11 +57,13 @@ let default_tvar_prefix = "#tvar"
 
 (* Source names can move this counter straight to its numeric boundary. Never
    wrap into negative names: those are outside the reader's reservation rule. *)
-let rec fresh_tvar_id () =
+let rec fresh_tvar_id_ () =
   let id = Atomic.get tvar_count in
   if id = Int.max_value then failwith "Ident: fresh term-variable counter exhausted"
   else if Atomic.compare_and_set tvar_count id (id + 1) then id
-  else fresh_tvar_id ()
+  else fresh_tvar_id_ ()
+
+let fresh_tvar_id () = gated fresh_tvar_id_
 
 (* This domain's replay of fresh names, set only inside
    [with_replayed_fresh_names]: the prefix of the names drawn there and the
@@ -114,9 +163,16 @@ let mk_fresh_tvar_avoiding ~prefix ~taken () =
 let skip_fresh_tvars k =
   if replaying_fresh_names () then
     invalid_arg "Ident.skip_fresh_tvars: inside a replay";
-  for _ = 1 to k do
-    ignore (fresh_tvar_id () : int)
-  done
+  (* one step for all [k]: a caller may skip the formals of every predicate of
+     a problem at each of its equations *)
+  let rec skip () =
+    let id = Atomic.get tvar_count in
+    if id > Int.max_value - k then
+      failwith "Ident: fresh term-variable counter exhausted"
+    else if Atomic.compare_and_set tvar_count id (id + k) then ()
+    else skip ()
+  in
+  if k > 0 then gated skip
 
 let name_of_tvar (Tvar name) = name
 let str_of_tvar x = (*if is_dontcare x then "_" else*) name_of_tvar x
@@ -134,7 +190,7 @@ let dontcare_count = Atomic.make 0
 let mk_dontcare x = Tvar (dontcare_prefix ^ x)
 
 let mk_fresh_dontcare x =
-  let id = Atomic.fetch_and_add dontcare_count 1 in
+  let id = gated (fun () -> Atomic.fetch_and_add dontcare_count 1) in
   Tvar (dontcare_prefix ^ x ^ "@" ^ string_of_int id)
 
 let is_dontcare (Tvar x) = String.is_prefix ~prefix:dontcare_prefix x
@@ -177,7 +233,7 @@ let avoid_tvar x =
           else if Atomic.compare_and_set tvar_count cur (n + 1) then ()
           else bump ()
         in
-        bump ()
+        gated bump
     | None -> ()
 let divide_flag = "_"
 let uninterp (Tvar pid) = Tvar ("U" ^ divide_flag ^ pid ^ divide_flag)
@@ -220,8 +276,12 @@ let src_tvar_of_ne (Tvar p) =
 let dummy_tvar_count = Atomic.make 0
 
 let mk_fresh_dummy_tvar sort_name =
-  let id = Atomic.fetch_and_add dummy_tvar_count 1 in
-  Atomic.incr dummy_tvar_count;
+  let id =
+    gated (fun () ->
+        let id = Atomic.fetch_and_add dummy_tvar_count 1 in
+        Atomic.incr dummy_tvar_count;
+        id)
+  in
   Tvar (sprintf "#dummy_%s_%d" sort_name id)
 
 (** Sort variables *)
@@ -231,7 +291,7 @@ type svar = Svar of string
 let svar_count = Atomic.make 0
 
 let mk_fresh_svar () =
-  let id = Atomic.fetch_and_add svar_count 1 in
+  let id = gated (fun () -> Atomic.fetch_and_add svar_count 1) in
   Svar ("#svar" ^ string_of_int id)
 
 let name_of_svar (Svar name) = name
@@ -245,7 +305,7 @@ type evar = Evar of string
 let evar_count = Atomic.make 0
 
 let mk_fresh_evar () =
-  let id = Atomic.fetch_and_add evar_count 1 in
+  let id = gated (fun () -> Atomic.fetch_and_add evar_count 1) in
   Evar ("#evar" ^ string_of_int id)
 
 let name_of_evar (Evar name) = name
@@ -259,7 +319,7 @@ type rvar = Rvar of string
 let rvar_count = Atomic.make 0
 
 let mk_fresh_rvar () =
-  let id = Atomic.fetch_and_add rvar_count 1 in
+  let id = gated (fun () -> Atomic.fetch_and_add rvar_count 1) in
   Rvar ("#rvar" ^ string_of_int id)
 
 let name_of_rvar (Rvar name) = name
@@ -274,7 +334,7 @@ let pvar_count = Atomic.make 0
 let default_pvar_prefix = "#pvar"
 
 let mk_fresh_pvar ?(prefix = None) () =
-  let id = Atomic.fetch_and_add pvar_count 1 in
+  let id = gated (fun () -> Atomic.fetch_and_add pvar_count 1) in
   let prefix = match prefix with None -> default_pvar_prefix | Some n -> n in
   Pvar (prefix ^ string_of_int id)
 
@@ -299,7 +359,7 @@ let parameter_prefix = "#paramvar"
 let parameter_cout = Atomic.make 0
 
 let mk_fresh_parameter () =
-  let id = Atomic.fetch_and_add parameter_cout 1 in
+  let id = gated (fun () -> Atomic.fetch_and_add parameter_cout 1) in
   Tvar (parameter_prefix ^ string_of_int id)
 
 let is_parameter (Tvar x) = String.is_prefix ~prefix:parameter_prefix x
@@ -309,7 +369,7 @@ let is_parameter (Tvar x) = String.is_prefix ~prefix:parameter_prefix x
 let head_arg_count = Atomic.make 0
 
 let mk_fresh_head_arg () =
-  let id = Atomic.fetch_and_add head_arg_count 1 in
+  let id = gated (fun () -> Atomic.fetch_and_add head_arg_count 1) in
   Tvar ("#head_arg" ^ string_of_int id)
 
 type tvar_map = (tvar, tvar) Map.Poly.t

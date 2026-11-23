@@ -684,13 +684,60 @@ let unit_propagation_reference unknowns
    Before this, a chain of d ground examples took d rounds, each matching every
    undecided literal against every unit: one call took 230-290 s on four to
    five thousand examples. *)
-let unit_propagation_incremental unknowns
+(* What one call of [unit_propagation_incremental] leaves for the next call
+   over the same unknowns, so that a caller that propagates a growing example
+   set once per round (the labeller) does not re-simplify, in every call, the
+   undecided clauses the last call already left at their fixpoint.
+
+   [atoms_pos]/[atoms_neg]: the unit atoms (without their sources) of the last
+   call's answer [`Result]; [stable]: the undecided clauses of that answer that
+   its last simplification mapped to themselves, or that no unit could match
+   after that simplification -- each is mapped to itself, sources included, by
+   [ExClause.simplify_indexed] against any set of units of which no unit
+   outside [atoms_pos]/[atoms_neg] shares a lookup key with one of its
+   literals (no literal is removed, the clause is not subsumed, and its
+   parameters are already normalised).  [normalized]: [ExClause.normalize] of
+   the clauses entered before, a pure function.  Empty after an [`Unsat]
+   answer.  The answer of a call with a memo is the answer without one.  A
+   caller holds it in a [ref] that a call replaces in one assignment at its
+   end, so a call interrupted (a timeout) leaves the last complete memo. *)
+type unitprop_memo = {
+  atoms_pos : ExAtom.t Set.Poly.t;
+  atoms_neg : ExAtom.t Set.Poly.t;
+  stable : ExClause.t Set.Poly.t;
+  normalized : (ExClause.t, ExClause.t) Map.Poly.t;
+}
+
+let unitprop_memo () =
+  ref
+    {
+      atoms_pos = Set.Poly.empty;
+      atoms_neg = Set.Poly.empty;
+      stable = Set.Poly.empty;
+      normalized = Map.Poly.empty;
+    }
+
+let unit_propagation_incremental ?memo unknowns
     (pos_clauses : (ExClause.t * ExClause.t list) Set.Poly.t)
     (neg_clauses : (ExClause.t * ExClause.t list) Set.Poly.t)
     (undecided : (ExClause.t * ExClause.t list) Set.Poly.t) =
+  (* [normalize] through the memo's table, extended by this call *)
+  let normalized =
+    ref (match memo with None -> Map.Poly.empty | Some m -> !m.normalized)
+  in
+  let normalize ex =
+    match memo with
+    | None -> ExClause.normalize ex
+    | Some _ -> (
+        match Map.Poly.find !normalized ex with
+        | Some n -> n
+        | None ->
+            let n = ExClause.normalize ex in
+            normalized := Map.Poly.set !normalized ~key:ex ~data:n;
+            n)
+  in
   let enter =
-    Set.Poly.map ~f:(fun (ex, srcs) ->
-        (ExClause.normalize ex, Set.Poly.of_list srcs))
+    Set.Poly.map ~f:(fun (ex, srcs) -> (normalize ex, Set.Poly.of_list srcs))
   in
   let leave = Set.Poly.map ~f:(fun (ex, srcs) -> (ex, Set.to_list srcs)) in
   let atoms =
@@ -738,9 +785,11 @@ let unit_propagation_incremental unknowns
                 else acc))
   in
   let rec round pos neg pos_atms neg_atms new_pos new_neg =
-    add_units pos_idx pos_by_pvar new_pos;
-    add_units neg_idx neg_by_pvar new_neg;
+    Common.PhaseTime.with_phase "index" (fun () ->
+        add_units pos_idx pos_by_pvar new_pos;
+        add_units neg_idx neg_by_pvar new_neg);
     let conflicts =
+      Common.PhaseTime.with_phase "conflicts" @@ fun () ->
       Set.union
         (conflicts_with new_pos neg_by_pvar ~fresh_positive:true)
         (conflicts_with new_neg pos_by_pvar ~fresh_positive:false)
@@ -756,6 +805,9 @@ let unit_propagation_incremental unknowns
                   if Hashtbl.mem clauses id then Hash_set.add touched id)));
       let falsified = ref false in
       let units = ref [] in
+      Common.PhaseTime.add "simplified-clauses"
+        (Float.of_int (Hash_set.length touched));
+      Common.PhaseTime.with_phase "simplify" (fun () ->
       Hash_set.iter touched ~f:(fun id ->
           let ((cl, _) as ex) = Hashtbl.find_exn clauses id in
           match ExClause.simplify_indexed unknowns pos_idx neg_idx ex with
@@ -769,11 +821,18 @@ let unit_propagation_incremental unknowns
                 Hashtbl.set clauses ~key:id ~data:ex';
                 if Stdlib.compare ex' ex <> 0 then (
                   Hash_set.add unstable id;
-                  if Stdlib.compare cl' cl <> 0 then file id ex')));
+                  if Stdlib.compare cl' cl <> 0 then file id ex'))));
       if !falsified then `Unsat Set.Poly.empty
         (* ToDo: recover conflicting literals *)
       else if List.is_empty !units then
-        `Result (pos, neg, Set.Poly.of_list (Hashtbl.data clauses))
+        `Result
+          ( pos,
+            neg,
+            Set.Poly.of_list (Hashtbl.data clauses),
+            (* every live clause but those this round changed, which the
+               next round would have simplified again *)
+            Hashtbl.fold clauses ~init:[] ~f:(fun ~key:id ~data:(cl, _) acc ->
+                if Hash_set.mem unstable id then acc else cl :: acc) )
       else
         let pos', neg' =
           List.partition_tf !units ~f:(fst >> ExClause.is_unit_positive)
@@ -786,17 +845,75 @@ let unit_propagation_incremental unknowns
           (Set.union pos_atms new_pos) (Set.union neg_atms new_neg) new_pos
           new_neg
   in
-  let pos = enter pos_clauses in
-  let neg = enter neg_clauses in
-  List.iteri (Set.to_list (enter undecided)) ~f:(fun id ex ->
-      Hashtbl.set clauses ~key:id ~data:ex;
-      Hash_set.add unstable id;
-      file id ex);
-  let pos_atms = atoms pos in
-  let neg_atms = atoms neg in
-  match round pos neg pos_atms neg_atms pos_atms neg_atms with
+  let ph = Common.PhaseTime.with_phase in
+  let atoms_only = Set.Poly.map ~f:fst in
+  let pos, neg, pos_atms, neg_atms, known =
+    ph "enter" @@ fun () ->
+    let pos = enter pos_clauses in
+    let neg = enter neg_clauses in
+    let pos_atms = atoms pos in
+    let neg_atms = atoms neg in
+    (* the last call's fixpoint is reusable when its units are among this
+       call's: then a clause it left stable stays so unless a unit new since
+       then can match one of its literals, which the first round looks up *)
+    let known =
+      match Option.map memo ~f:( ! ) with
+      | Some m
+        when Set.is_subset m.atoms_pos ~of_:(atoms_only pos_atms)
+             && Set.is_subset m.atoms_neg ~of_:(atoms_only neg_atms) ->
+          Some m
+      | _ -> None
+    in
+    List.iteri (Set.to_list (enter undecided)) ~f:(fun id ((cl, _) as ex) ->
+        Hashtbl.set clauses ~key:id ~data:ex;
+        (match known with
+        | Some m when Set.mem m.stable cl -> ()
+        | _ -> Hash_set.add unstable id);
+        file id ex);
+    (pos, neg, pos_atms, neg_atms, known)
+  in
+  Common.PhaseTime.add "reused-stable-clauses"
+    (Float.of_int (Hashtbl.length clauses - Hash_set.length unstable));
+  (* the units the first round treats as new: all of them, or with a reusable
+     memo those whose atom the last call did not have.  The pairs of the old
+     units were checked by the last call, which found no conflict among them *)
+  let new_pos, new_neg =
+    match known with
+    | None -> (pos_atms, neg_atms)
+    | Some m ->
+        ( Set.filter pos_atms ~f:(fun (a, _) -> not (Set.mem m.atoms_pos a)),
+          Set.filter neg_atms ~f:(fun (a, _) -> not (Set.mem m.atoms_neg a)) )
+  in
+  let old_pos = Set.diff pos_atms new_pos in
+  let old_neg = Set.diff neg_atms new_neg in
+  (* the old units are indexed before the first round, which indexes and
+     checks only the new ones against all *)
+  add_units pos_idx pos_by_pvar old_pos;
+  add_units neg_idx neg_by_pvar old_neg;
+  let res = ph "rounds" @@ fun () -> round pos neg pos_atms neg_atms new_pos new_neg in
+  (match (memo, res) with
+  | None, _ -> ()
+  | Some m, `Unsat _ ->
+      m :=
+        {
+          atoms_pos = Set.Poly.empty;
+          atoms_neg = Set.Poly.empty;
+          stable = Set.Poly.empty;
+          normalized = !normalized;
+        }
+  | Some m, `Result (pos, neg, _, stable) ->
+      let next =
+        {
+          atoms_pos = Set.Poly.map pos ~f:(fst >> ExClause.exatom_of_uclause);
+          atoms_neg = Set.Poly.map neg ~f:(fst >> ExClause.exatom_of_uclause);
+          stable = Set.Poly.of_list stable;
+          normalized = !normalized;
+        }
+      in
+      m := next);
+  match res with
   | `Unsat conflicts -> `Unsat conflicts
-  | `Result (pos, neg, und) -> `Result (leave pos, leave neg, leave und)
+  | `Result (pos, neg, und, _) -> `Result (leave pos, leave neg, leave und)
 
 (* Do two answers of unit propagation agree: the same conflicts, or the same
    positive, negative and undecided examples with the same sources? *)
@@ -809,12 +926,16 @@ let same_propagation_result r1 r2 =
 
 (* With COAR_UNITPROP_CHECK set in the environment, every call also runs the
    reference implementation and fails loudly if the answers differ: a check of
-   the incremental version on the example sets real runs produce. *)
-let unitprop_check = lazy (Option.is_some (Sys.getenv "COAR_UNITPROP_CHECK"))
+   the incremental version on the example sets real runs produce.  Read at
+   module initialisation: a [lazy] forced for the first time by two solver
+   domains at once raises [Lazy.Undefined] in one. *)
+let unitprop_check =
+  Lazy.from_val (Option.is_some (Sys.getenv "COAR_UNITPROP_CHECK"))
 
-let unit_propagation unknowns pos_clauses neg_clauses undecided =
+let unit_propagation ?memo unknowns pos_clauses neg_clauses undecided =
   let res =
-    unit_propagation_incremental unknowns pos_clauses neg_clauses undecided
+    unit_propagation_incremental ?memo unknowns pos_clauses neg_clauses
+      undecided
   in
   if Lazy.force unitprop_check then (
     let reference =

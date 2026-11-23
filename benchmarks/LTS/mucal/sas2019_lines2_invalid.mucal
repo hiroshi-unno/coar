@@ -1,0 +1,6 @@
+; SAS 2019, lines2-invalid: forall a b. F a b, F =mu G a b \/ F (a + 2) (b + 1),
+; G =nu a > b /\ G (a + 2) (b + 1) /\ F a a.
+(lts "sas2019_lines2.t2")
+(mucal
+  (mu F (or G (dia (and (at 0) F))))
+  (nu G (and (> a b) (dia (and (at 0) G)) (dia (and (at 1) (dia F))))))

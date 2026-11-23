@@ -6,9 +6,17 @@
    predicates passed as [preds]/[copreds] and the constructors' refinement
    predicates renamed to their instantiated names; a type-optimization problem
    by the configured CHC optimizer.  One line per problem is printed:
-   [verdict,iterations] followed by the assertion it answers.  An [unsat] of a
-   problem with an integrable unknown is reported as [unknown] (see the comment
-   at that branch). *)
+   [verdict,iterations] followed by the assertion it answers, where the
+   verdict on an assertion is about the program: [valid] (a refinement typing
+   was found), [invalid] (the program is shown to violate the specification),
+   [unknown] or [timeout].  A refutation of the constraints shows only that no
+   refinement typing exists; it is reported [invalid] only where that implies
+   a violation ([refutation_not_evidence]) or where a run of the program that
+   violates the assertion is found by executing it ([failing_run]; the run is
+   printed after the verdict line under [report_counterexample]), and
+   [unknown] otherwise, as it is for a problem with an integrable unknown or
+   under a placement option that assumes something of the program (see the
+   comments at those branches). *)
 
 open Core
 open Common
@@ -22,12 +30,23 @@ module type SolverType = sig
 
   val solve_all : ?print_sol:bool -> Problem.t list -> (unit, Error.t) Result.t
   val solve : ?print_sol:bool -> Problem.t -> (unit, Error.t) Result.t
+  (** Standalone solving accepts optimization problems.  An assertion problem
+      needs the source-program context retained by [solve_from_file] or
+      [solutions_of_ml_string] and is refused here. *)
+
   val solve_from_file : ?print_sol:bool -> string -> (unit, Error.t) Result.t
 
   val solutions_of_ml_string :
     filename:string -> string -> Problem.solution list Or_error.t
   (** the solutions of the problems of an OCaml structure given as text (named
       [filename] in messages), in order, without printing them *)
+
+  val refuted_by_unfolding : string -> bool
+  (** whether the assertion named [info] of the file last read was answered
+      by a finite unfolding that exceeds its upper bound (the approximant
+      evaluator, in the mode [hfl_prop_as_expectation]): such an [unsat] is a
+      refutation backed by an evaluation in exact rationals, while any other
+      [unsat] of an expectation problem is not evidence *)
 end
 
 module Make (Config : Config.ConfigType) : SolverType = struct
@@ -183,9 +202,383 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     c.never_fail || c.can_fail_only_at_total_apps
     || c.can_cause_temp_eff_only_at_total_apps
 
+  (* Why a refutation of the assertion problem [pcsp] (with fixpoint
+     predicates [preds], [copreds]) is not evidence that the program violates
+     its specification, or [None] when it is.  A refutation proves only that
+     no interpretation of the predicates satisfies the constraints, i.e. that
+     the program has no refinement typing; the type system is incomplete, so
+     a safe program can be untypable (a higher-order one whose closures share
+     the refinement of a function-typed parameter, for instance).  It is
+     evidence of a violation where the constraints are complete for the
+     program -- every program meeting its specification has a solution, the
+     one that reads each predicate as the reachable values -- which is argued
+     for a program in the first-order fragment ([FirstOrderFragment], whose
+     header gives the argument and the conditions), with constraints of a
+     safety specification: no temporal effect and no fixpoint predicate (a
+     termination or temporal specification is violated only by an infinite
+     run, which a finite refutation does not show), and every predicate of
+     ordinary kind whose arguments are of the sorts the argument covers
+     (integers, booleans, tuples and algebraic datatypes over them).  For a
+     relational [[@@@property]] the specification is the property of the
+     functions' graphs, and a refutation shows a tuple of the graphs (their
+     least solution, the functions' input-output relations) violating it.
+     Assumes that a backend's refutation means no interpretation satisfies
+     the constraints it was given, and that every transformation before it
+     (the predicate elimination among them) maps satisfiable constraints to
+     satisfiable ones.  Not proved, and open: the completeness argument over
+     the generator's rules. *)
+  let refutation_not_evidence ~preds ~copreds pcsp =
+    match !Cgen.first_order_fragment with
+    | Error why -> Some ("outside the first-order fragment: " ^ why)
+    | Ok () ->
+        if
+          config.cgen_config.enable_temp_eff
+          || not (Map.Poly.is_empty preds && Map.Poly.is_empty copreds)
+        then
+          Some
+            "a temporal or termination specification, which only an \
+             infinite run violates"
+        else
+          let kinds = PCSP.Problem.kind_map_of pcsp in
+          Map.Poly.to_alist (PCSP.Problem.senv_of pcsp)
+          |> List.find_map ~f:(fun (x, sort) ->
+              let name = Ident.name_of_tvar x in
+              match Map.Poly.find kinds x with
+              | Some kind when not (Kind.is_ord kind) ->
+                  Some (sprintf "the predicate %s is not of ordinary kind" name)
+              | _ -> (
+                  match
+                    List.find (Logic.Sort.args_of sort) ~f:(fun s ->
+                        not
+                        @@ FirstOrderFragment.admitted_sort
+                             (Logic.ExtTerm.to_old_sort s))
+                  with
+                  | None -> None
+                  | Some s ->
+                      Some
+                        (sprintf
+                           "the predicate %s has an argument of sort %s, \
+                            which the completeness argument does not cover"
+                           name
+                           (LogicOld.Term.str_of_sort
+                              (Logic.ExtTerm.to_old_sort s)))))
+
+  (* The failing runs found for the assertions answered [invalid] on that
+     ground, by the problem's name, as the lines [report_counterexample]
+     prints. *)
+  let runs : (string, string list) Hashtbl.t =
+    Hashtbl.create (module String) (* global-ok: cleared for each file [solve_from_file] or [solutions_of_ml_string] reads; one file is solved at a time in one domain *)
+
+  (* The assertions, by name, among those of [runs], whose evidence is a
+     finite unfolding ([unfolding_refutes]) rather than a failing run. *)
+  let unfolding_refuted_key : string Hash_set.t Stdlib.Domain.DLS.key =
+    Stdlib.Domain.DLS.new_key (fun () -> Hash_set.create (module String))
+
+  let unfolding_refuted () = Stdlib.Domain.DLS.get unfolding_refuted_key
+  let refuted_by_unfolding info = Hash_set.mem (unfolding_refuted ()) info
+
+  (* Under [toplevel_failure_run], a failing run of the top level of
+     [program] alone ([ConcreteEval.toplevel_failure]: an [assert] that fails,
+     or a [Division_by_zero] that escapes, while the top-level items are
+     evaluated) that violates the assertion named [info], as the lines
+     [report_counterexample] prints, or [None].  It violates [info] when the
+     item that failed starts before the assertion's own item: an assertion
+     problem carries the constraints of the items before it and not of those
+     after it, so a failure after the assertion is not reported there (its
+     problem may well be solved, and [valid] and [invalid] would then
+     disagree on one program).  Searched also in a [[@@@mode]] program, which
+     [find_violation] refuses: the mode changes what an assertion's result
+     means, and this run reaches no result.  The evaluation is memoised per
+     program: one evaluation answers every assertion. *)
+  let toplevel_runs = ref None (* global-ok: cleared with [runs] for each file, and keyed by the program physically; one file is solved at a time in one domain *)
+
+  let toplevel_run info program =
+    if not config.toplevel_failure_run then None
+    else
+      let found =
+        match !toplevel_runs with
+        | Some (p, found) when phys_equal p program -> found
+        | _ ->
+            let found =
+              match ConcreteEval.toplevel_failure ~program with
+              | Error why ->
+                  Debug.print
+                  @@ lazy
+                       (sprintf "[rcaml:toplevel] no run searched (%s)" why);
+                  None
+              | Ok found -> found
+            in
+            toplevel_runs := Some (program, found);
+            found
+      in
+      let violates =
+        match (found, Hashtbl.find Cgen.assertion_offsets info) with
+        | Some (failed, _), Some asserted -> failed < asserted
+        | _ -> false
+      in
+      Debug.print
+      @@ lazy
+           (sprintf "[rcaml:toplevel] %s : %s" info
+              (match found with
+              | None -> "no failing run of the top level"
+              | Some (failed, _) when violates ->
+                  sprintf "a failing run of the top level (item at offset %d)"
+                    failed
+              | Some (failed, _) ->
+                  sprintf
+                    "a failing run of the top level at offset %d, after the \
+                     assertion's item: not a violation of it"
+                    failed));
+      if violates then
+        Option.map found ~f:(fun (_, run) -> ConcreteEval.lines_of_run run)
+      else None
+
+  (* A run of the program that violates the assertion named [info], found by
+     executing its top level alone ([toplevel_run], under
+     [toplevel_failure_run]) or the program with a call of the asserted
+     function ([ConcreteEval.find_violation]), or [None].  Asked
+     only for a refutation [refutation_not_evidence] does not accept, and only
+     for a safety assertion: no fixpoint predicate and no temporal effect (a
+     termination or temporal specification is violated only by an infinite
+     run, which a finite run does not show).  A run found is an execution of
+     the program that fails, so it is evidence of a violation whatever the
+     completeness of the type system; none found within the search's bounds
+     leaves the answer [unknown].  The integer constants of [refutation] (the
+     solver's evidence for [unsat], when it kept one) are tried first as the
+     values of integer arguments: an order only, every input so built being
+     checked and run as any other. *)
+  let failing_run ?(closed_only = false) info ~preds ~copreds ~refutation =
+    if
+      config.cgen_config.enable_temp_eff
+      || not (Map.Poly.is_empty preds && Map.Poly.is_empty copreds)
+    then None
+    else
+      match
+        Option.bind !Cgen.typed_program ~f:(fun program ->
+            toplevel_run info program)
+      with
+      | Some lines -> Some lines
+      | None -> (
+        match (!Cgen.typed_program, Hashtbl.find Cgen.assertion_specs info) with
+        | Some program, Some (tvar, rty) -> (
+            let seeds = ConcreteEval.seeds_of_refutation refutation in
+            match
+              ConcreteEval.find_violation ~seeds ~closed_only ~program
+                ~fname:(Ident.name_of_tvar tvar) ~rty ()
+            with
+            | Error why ->
+                Debug.print
+                @@ lazy (sprintf "[rcaml:run] %s : no run searched (%s)" info why);
+                None
+            | Ok s ->
+                Debug.print
+                @@ lazy
+                     (sprintf
+                        "[rcaml:run] %s : %s after %d input(s) (%d of them \
+                         from %d seed(s) of a refutation payload %s), %d \
+                         run(s) (%d dropped for a candidate function argument \
+                         that broke its contract), %d step(s)"
+                        info
+                        (if Option.is_some s.found then "a failing run"
+                         else "no failing run")
+                        s.inputs s.seeded (List.length seeds)
+                        (PCSP.Problem.str_of_refutation_kind refutation)
+                        s.runs s.broken
+                        s.steps);
+                Option.map s.found ~f:ConcreteEval.lines_of_run)
+        | _ -> None)
+
+  (* Whether the asserted type [rty] states termination: the computation
+     type reached after all its arguments has the infinite-trace effect
+     [false], so that every infinite run of the call violates it whatever
+     events it emits. *)
+  let states_termination rty =
+    let rec go = function
+      | Rtype.RArrow (_, _, (c : Rtype.c), _) -> (
+          match c.val_type with
+          | Rtype.RArrow _ -> go c.val_type
+          | _ ->
+              let _, (_, phi) = c.temp_eff in
+              LogicOld.Formula.is_false phi)
+      | _ -> false
+    in
+    go rty
+
+  (* whether the external [name]'s [[@@@rtype]] annotation lets a run make
+     it return ([ConcreteEval.admitted_by_annotation]) *)
+  let admitted_external name =
+    ConcreteEval.admitted_by_annotation
+      (Hashtbl.find Cgen.rtype_annotations name)
+
+  (* A looping run of the program that violates the termination assertion
+     named [info] ([ConcreteEval.find_violation] with its looping-run watch),
+     as the lines [report_counterexample] prints, or [None].  Asked under
+     [nonterm_witness] only, with temporal effects enabled, and only for an
+     assertion that [states_termination]; the run is an execution of the
+     program that does not terminate, so it is evidence of a violation
+     whatever the completeness of the type system, as a failing run is for
+     a safety assertion.  It is returned only after its witness has passed
+     [ConcreteEval.check_lasso] (two replays forced to the witness's choices,
+     the second going round the loop once more), and its report then ends
+     with the check's line.  Asked before the constraints are solved
+     ([run_first]): on a diverging program the fixpoint solver typically
+     neither proves nor refutes within the time limit, so a search placed
+     after it would not be reached; the search is bounded by shape, so on a
+     terminating program it costs at most its bounds. *)
+  let nonterm_run info =
+    if not (config.nonterm_witness && config.cgen_config.enable_temp_eff) then
+      None
+    else
+      match (!Cgen.typed_program, Hashtbl.find Cgen.assertion_specs info) with
+      | Some program, Some (tvar, rty) when states_termination rty -> (
+          match
+            ConcreteEval.find_violation ~lasso:admitted_external ~program
+              ~fname:(Ident.name_of_tvar tvar) ~rty ()
+          with
+          | Error why ->
+              Debug.print
+              @@ lazy
+                   (sprintf "[rcaml:loop] %s : no run searched (%s)" info why);
+              None
+          | Ok s ->
+              Debug.print
+              @@ lazy
+                   (sprintf
+                      "[rcaml:loop] %s : %s after %d input(s), %d run(s), %d \
+                       step(s)"
+                      info
+                      (if Option.is_some s.found then "a looping run"
+                       else "no looping run")
+                      s.inputs s.runs s.steps);
+              match (s.found, s.witness) with
+              | Some run, Some w -> (
+                  (* the run is reported only once its witness has passed
+                     the independent check; a witness the check rejects
+                     decides nothing, and solving proceeds as without it *)
+                  match
+                    ConcreteEval.check_lasso ~lasso:admitted_external ~program
+                      ~fname:(Ident.name_of_tvar tvar) ~rty w
+                  with
+                  | Ok () ->
+                      Debug.print
+                      @@ lazy (sprintf "[rcaml:loop] %s : witness checked" info);
+                      Some
+                        (ConcreteEval.lines_of_run run
+                        @ [ ConcreteEval.line_of_checked_witness w ])
+                  | Error why ->
+                      Debug.print
+                      @@ lazy
+                           (sprintf "[rcaml:loop] %s : witness rejected (%s)"
+                              info why);
+                      None)
+              | _ -> None)
+      | _ -> None
+
+  (* Whether a failing run of the assertion [info] is found before its
+     constraints are solved, recording the run in [runs] when it is.  Asked
+     under [run_search_first] only, for a program into which ghost
+     parameters were inserted as for every other.  With ghost parameters the
+     constraints carry functional unknowns, whose refutation the constraint
+     solver rarely finds (it must show that no total function works), and a
+     refutation would not be evidence anyway, so the run, which is evidence
+     on its own, is what decides an unsafe program; without the search first,
+     an unsafe program the plain constraints refute at once and the search
+     then convicts would run to the time limit instead.  Without ghost
+     parameters the same holds of a program outside the fragment where a
+     refutation is evidence: its run is otherwise searched only after a
+     refutation, which can take longer than the time limit although the run
+     is on the first input.  Not asked inside the shared-instance attempt,
+     whose [unsat] answers are not carried over (a run found there would be
+     thrown away and the search repeated by the ordinary run).  The search is
+     bounded, so on a safe program it costs at most its bounds; when it finds
+     nothing, solving proceeds as without it.  Off only in the printer
+     configurations, so that an unsafe program's problem is printed (its
+     ghost instance included) rather than answered [invalid] by the run;
+     every solving configuration leaves it on. *)
+  let run_first info ~preds ~copreds =
+    (config.run_search_first
+    && (!Cgen.ghost_params_inserted > 0
+       || Option.is_none !Rtype.shared_instances)
+    &&
+    (* asked before solving: no refutation exists yet, so no seeds *)
+    match
+      failing_run ~closed_only:true info ~preds ~copreds ~refutation:None
+    with
+    | Some run ->
+        Hashtbl.set runs ~key:info ~data:run;
+        Debug.print
+        @@ lazy
+             (sprintf "[rcaml:first] %s : a failing run found before solving"
+                info);
+        true
+    | None -> false)
+    ||
+    match nonterm_run info with
+    | Some run ->
+        Hashtbl.set runs ~key:info ~data:run;
+        Debug.print
+        @@ lazy
+             (sprintf "[rcaml:first] %s : a looping run found before solving"
+                info);
+        true
+    | None -> false
+
+  (* Whether the assertion [info], in the mode [hfl_prop_as_expectation],
+     asserts an upper bound that a finite unfolding of the program already
+     exceeds ([ExpectationApprox.refute]), recording the evidence in [runs]
+     when it does.  Asked before solving under
+     [expectation_unfolding_refutation]: the evidence is an evaluation, so it
+     needs no completeness theorem, while a refutation of the constraints of
+     such a problem is not evidence.  Not inside the shared-instance attempt
+     (as [run_first]). *)
+  let unfolding_refutes info =
+    config.expectation_unfolding_refutation
+    && Option.is_none !Rtype.shared_instances
+    &&
+    match (!Cgen.typed_program, Hashtbl.find Cgen.assertion_specs info) with
+    | Some program, Some (tvar, rty) -> (
+        match
+          ExpectationApprox.refute ~program ~fname:(Ident.name_of_tvar tvar)
+            ~rty
+        with
+        | Error why ->
+            Debug.print
+            @@ lazy (sprintf "[rcaml:approx] %s : not evaluated (%s)" info why);
+            false
+        | Ok o -> (
+            Debug.print
+            @@ lazy
+                 (sprintf
+                    "[rcaml:approx] %s : %s at depth %d, %d input(s), %d \
+                     step(s)%s"
+                    info
+                    (if Option.is_some o.found then "refuted" else "not refuted")
+                    o.depth_reached o.inputs o.steps
+                    (match o.why_not with
+                    | Some w -> sprintf " (stopped: %s)" w
+                    | None -> ""));
+            match o.found with
+            | Some lines ->
+                Hashtbl.set runs ~key:info ~data:lines;
+                Hash_set.add (unfolding_refuted ()) info;
+                true
+            | None -> false)
+        | exception exn_ when not (Common.Timer.is_async exn_) ->
+            Debug.print
+            @@ lazy
+                 (sprintf "[rcaml:approx] %s : evaluation failed (%s)" info
+                    (Exn.to_string exn_));
+            false)
+    | _ -> false
+
   let solve_problem (info, problem) =
     let open Or_error.Monad_infix in
     match problem with
+    | PAssertion (preds, copreds, _, _) when run_first info ~preds ~copreds
+      ->
+        Ok (AssertSol (info, PCSP.Problem.Unsat None, 0))
+    | PAssertion _ when unfolding_refutes info ->
+        Ok (AssertSol (info, PCSP.Problem.Unsat None, 0))
     | POptimization chcopt_problem ->
         optimizer >>= fun (module Optimizer : CHCOptSolver.Solver.SolverType) ->
         let _, pcsp = chcopt_problem in
@@ -243,6 +636,11 @@ module Make (Config : Config.ConfigType) : SolverType = struct
           (if config.cgen_config.instantiate_svars_to_int then
              PCSP.Problem.instantiate_svars_to_int
            else Fn.id)
+          (* first, a type variable the program leaves ungeneralised and a
+             use instantiates (an assertion about the value at [int]) takes
+             that sort in the unknowns' declarations too: otherwise an unknown
+             declared at the variable is applied to an [int] term *)
+          @@ PCSP.Problem.fix_svars_by_applications
           @@ PCSP.Problem.update_params pcsp
           @@
           let params = PCSP.Problem.params_of pcsp in
@@ -395,6 +793,28 @@ module Make (Config : Config.ConfigType) : SolverType = struct
               PCSP.Problem.Unknown
           | _ -> solution
         in
+        let solution =
+          match solution with
+          | PCSP.Problem.Unsat refutation -> (
+              match refutation_not_evidence ~preds ~copreds pcsp with
+              | None -> solution
+              | Some why -> (
+                  match failing_run info ~preds ~copreds ~refutation with
+                  | Some run ->
+                      Hashtbl.set runs ~key:info ~data:run;
+                      PCSP.Problem.Unsat None
+                  | None ->
+                      Debug.print
+                      @@ lazy
+                           (sprintf
+                              "[ret] %s : unsat withheld (no refinement typing \
+                               exists, but that is not shown to be a \
+                               violation: %s; and no failing run was found), \
+                               reported unknown"
+                              info why);
+                      PCSP.Problem.Unknown))
+          | _ -> solution
+        in
         Debug.print
         @@ lazy
              (sprintf "[ret] %s : %s, %d" info
@@ -402,6 +822,18 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 iter);
         Debug.print @@ lazy "=============================================";
         Ok (AssertSol (info, solution, iter))
+
+  (* The verdict on the program printed for an assertion's answer: [valid]
+     when a refinement typing was found (the program meets the
+     specification), [invalid] for a refutation [solve_problem] kept (one it
+     has shown to be a violation, by the fragment or by a failing run; every
+     other refutation it turned into [unknown]), [unknown] when neither was shown, [timeout] when the time
+     limit was reached. *)
+  let verdict_of = function
+    | PCSP.Problem.Sat _ -> "valid"
+    | Unsat _ -> "invalid"
+    | Unknown | OutSpace _ -> "unknown"
+    | Timeout -> "timeout"
 
   (* [problem] is read only for an optimisation answer *)
   let print_solution_opt ?(print_sol = true) problem i = function
@@ -421,13 +853,16 @@ module Make (Config : Config.ConfigType) : SolverType = struct
            | _ -> ()); *)
         if print_sol then (
           print_endline
-          @@ sprintf "%s,%d   \t@assert %s [#%d] "
-               (PCSP.Problem.str_of_solution solution)
-               iter str (i + 1);
+          @@ sprintf "%s,%d   \t@assert %s [#%d] " (verdict_of solution) iter
+               str (i + 1);
           match solution with
           | PCSP.Problem.Unsat (Some (PCSP.Problem.Counterexample c))
             when config.report_counterexample ->
               List.iter (PCSP.Problem.str_of_counterexample c) ~f:print_endline
+          | PCSP.Problem.Unsat _ when config.report_counterexample -> (
+              match Hashtbl.find runs str with
+              | Some lines -> List.iter lines ~f:print_endline
+              | None -> ())
           | _ -> ())
 
   let rec main_loop rets (problems : Problem.t list) =
@@ -445,11 +880,22 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     List.iteri sols ~f:(fun i ->
         print_solution ~print_sol (List.nth_exn problems i) i)
 
-  let solve_all ?(print_sol = true) (problems : Problem.t list) =
+  let solve_all_unlocked ?(print_sol = true) (problems : Problem.t list) =
     let open Or_error.Monad_infix in
     main_loop [] problems >>= fun sols ->
     print_all ~print_sol problems sols;
     Ok ()
+
+  let solve_all ?(print_sol = true) problems =
+    FrontendGate.protect (fun () ->
+        if
+          List.exists problems ~f:(fun (_, ptype) ->
+              match ptype with PAssertion _ -> true | POptimization _ -> false)
+        then
+          Or_error.error_string
+            "RCaml.Solver.solve_all has no source-program context for an \
+             assertion; use solve_from_file or solutions_of_ml_string"
+        else solve_all_unlocked ~print_sol problems)
 
   let solve ?(print_sol = true) problem = solve_all ~print_sol [ problem ]
 
@@ -701,7 +1147,10 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         (* [`None]: the shared attempt answers for every assertion at once,
            and no inclusion between one of its PCSat problems and one of the
            ordinary run's says the run gives the attempt's answers *)
-        match PCSatCommon.ParallelRace.start ~reads:`None attempt with
+        match
+          PCSatCommon.ParallelRace.start ~reads:`None
+            ~site:"rcaml-shared-instances" attempt
+        with
         | `Won answers -> `Won answers
         | `Racing t ->
             Core_unix.close wr;
@@ -832,21 +1281,29 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 if same_count then carried answers i else None))
 
   let solutions_of_ml_string ~filename text =
-    let open Or_error.Monad_infix in
-    let gen () = Cgen.from_ml_string config.cgen_config ~filename text in
-    if config.merge_instantiation_copies then
-      solve_shared_first ~gen >>| List.map ~f:snd
-    else gen () >>= main_loop []
+    FrontendGate.protect (fun () ->
+        Hashtbl.clear runs;
+        Hash_set.clear (unfolding_refuted ());
+        toplevel_runs := None;
+        let open Or_error.Monad_infix in
+        let gen () = Cgen.from_ml_string config.cgen_config ~filename text in
+        if config.merge_instantiation_copies then
+          solve_shared_first ~gen >>| List.map ~f:snd
+        else gen () >>= main_loop [])
 
   let solve_from_file ?(print_sol = true) filename =
-    match snd (Filename.split_extension filename) with
-    | Some "ml" ->
-        let open Or_error.Monad_infix in
-        let gen () = Cgen.from_ml_file config.cgen_config filename in
-        if config.merge_instantiation_copies then
-          solve_shared_first ~gen >>| fun answered ->
-          List.iteri answered ~f:(fun i (problem, sol) ->
-              print_solution_opt ~print_sol problem i sol)
-        else gen () >>= solve_all ~print_sol
-    | _ -> Or_error.unimplemented "solve_from_file"
+    FrontendGate.protect (fun () ->
+        Hashtbl.clear runs;
+        Hash_set.clear (unfolding_refuted ());
+        toplevel_runs := None;
+        match snd (Filename.split_extension filename) with
+        | Some "ml" ->
+            let open Or_error.Monad_infix in
+            let gen () = Cgen.from_ml_file config.cgen_config filename in
+            if config.merge_instantiation_copies then
+              solve_shared_first ~gen >>| fun answered ->
+              List.iteri answered ~f:(fun i (problem, sol) ->
+                  print_solution_opt ~print_sol problem i sol)
+            else gen () >>= solve_all_unlocked ~print_sol
+        | _ -> Or_error.unimplemented "solve_from_file")
 end

@@ -1,0 +1,245 @@
+{
+  "input": {
+    "path": "for1.c",
+    "sha256": "a12379545420acd2a11fe33e03b7b2e7a5e743062455c1d5833097867fdd9af8",
+    "frama_c": "33.0 (Arsenic)",
+    "args": [],
+    "machdep": "gcc_x86_64"
+  },
+  "mode": "normal",
+  "wrap_integers": null,
+  "check_overflow": false,
+  "unbounded_regions": false,
+  "dropped_globals": [],
+  "scalar_cells": [],
+  "uninit": "keep",
+  "uninit_targets": [],
+  "uninit_parameters": [],
+  "uninit_generators": [],
+  "uninit_elided": [],
+  "violations": [],
+  "memtrack": null,
+  "region_exhausted": null,
+  "end_points": [],
+  "memtrack_points": [],
+  "regions": [],
+  "objects": [],
+  "pointers": [],
+  "names": [
+    {
+      "name": "main",
+      "original": "main",
+      "kind": "function",
+      "role": "program"
+    },
+    {
+      "name": "a",
+      "original": "a",
+      "kind": "local",
+      "role": "program",
+      "function": "main",
+      "type": {
+        "kind": "int",
+        "width": 32,
+        "signed": true
+      }
+    },
+    {
+      "name": "__retres",
+      "original": "__retres",
+      "kind": "local",
+      "role": "program",
+      "function": "main",
+      "type": {
+        "kind": "int",
+        "width": 32,
+        "signed": true
+      }
+    }
+  ],
+  "statements": [
+    {
+      "input": 1,
+      "output": [
+        1
+      ]
+    },
+    {
+      "input": 2,
+      "output": [
+        2
+      ]
+    },
+    {
+      "input": 3,
+      "output": [
+        3
+      ]
+    },
+    {
+      "input": 5,
+      "output": [
+        5
+      ]
+    },
+    {
+      "input": 6,
+      "output": [
+        6
+      ]
+    },
+    {
+      "input": 8,
+      "output": [
+        8
+      ]
+    },
+    {
+      "input": 10,
+      "output": [
+        10
+      ]
+    },
+    {
+      "input": 11,
+      "output": [
+        11
+      ]
+    },
+    {
+      "input": 13,
+      "output": [
+        13
+      ]
+    },
+    {
+      "input": 15,
+      "output": [
+        15
+      ]
+    }
+  ],
+  "source_map": {
+    "input_file": "for1.c",
+    "statements": [
+      {
+        "output_line": 7,
+        "output_column": 3,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 4,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 8,
+        "output_column": 3,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 5,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 9,
+        "output_column": 3,
+        "function": "main",
+        "role": "loop-head",
+        "input": {
+          "line": 5,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 9,
+        "output_column": 3,
+        "function": "main",
+        "role": "branch",
+        "input": {
+          "line": 5,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "cond_negated": false
+      },
+      {
+        "output_line": 9,
+        "output_column": 17,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 5,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 10,
+        "output_column": 3,
+        "function": "main",
+        "role": "branch",
+        "input": {
+          "line": 7,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "cond_negated": false
+      },
+      {
+        "output_line": 10,
+        "output_column": 15,
+        "function": "main",
+        "role": "target",
+        "input": {
+          "line": 7,
+          "column": 15,
+          "function": "main"
+        },
+        "property": "unreach-call",
+        "cond_negated": null
+      },
+      {
+        "output_line": 11,
+        "output_column": 3,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 8,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 12,
+        "output_column": 3,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 8,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "cond_negated": null
+      }
+    ]
+  },
+  "rejected": []
+}

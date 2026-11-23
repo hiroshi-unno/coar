@@ -2,7 +2,9 @@
     "RCaml",
     {
         "cgen_config": {
-            "gen_ref_type_temp_for_constructors": true,
+            "constructor_field_refinement": [
+                "Program_invariant"
+            ],
             "can_fail_only_at_total_apps": true
         },
         "verbose": false

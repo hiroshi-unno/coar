@@ -356,6 +356,113 @@ let red_input ~targets phi =
         event ("mbp-red-in-any-" ^ k)
       done)
 
+(* [forced_assignment phi]: the assignment every model of [phi] makes to the free
+   variables of [phi], when equalities read off [phi]'s conjuncts force all of them,
+   and [None] otherwise.
+
+   Pre: [phi] is quantifier-free (a caller hands it what is left of a formula after
+   substituting a partial model and simplifying).
+   Post: [Some sub] only when [sub] assigns exactly [Formula.fvs_of phi], every
+   binding was read from a conjunct of [phi] that, under the bindings read before it,
+   is an equality in that one variable with a single solution (a linear integer
+   equation whose nonzero coefficient divides its constant, a linear real equation
+   with a nonzero coefficient, or a Boolean variable equal to a ground term), and
+   [phi] evaluates to true under [sub].  So [sub] is a model of [phi] and every model
+   of [phi] agrees with it on [phi]'s free variables: a satisfiability call asked of
+   [phi] can answer nothing else (and cannot answer unsatisfiable).  A value is the
+   term of its [Value], the form in which a solver's integer, rational or Boolean
+   numeral is decoded.  [None] says nothing: a variable no equality forces, a
+   nonlinear or non-arithmetic equation, a conjunct that does not evaluate.
+   Cost: each conjunct is substituted and simplified once, and once more for each of
+   its variables bound after that. *)
+let forced_assignment phi =
+  let conjs = Array.of_list (Formula.conjuncts_list_of phi) in
+  let occ = Hashtbl.Poly.create () in
+  Array.iteri conjs ~f:(fun i c ->
+      Set.iter (Formula.fvs_of c) ~f:(fun x ->
+          Hashtbl.add_multi occ ~key:x ~data:i));
+  let constant_only rest =
+    Map.Poly.for_alli rest ~f:(fun ~key ~data:_ -> Option.is_none key)
+  in
+  let value_of x sort t1 t2 =
+    match sort with
+    | T_int.SInt -> (
+        let m =
+          Normalizer.linear_int_monomials_of (Value.Int Z.one)
+            (T_int.mk_sub t1 t2)
+        in
+        match AffineTerm.find_var_monomial (Term.mk_var x T_int.SInt) m with
+        | Some (c, rest)
+          when constant_only rest && not (Z.equal (Value.int_of c) Z.zero) ->
+            let c = Value.int_of c in
+            let k =
+              Option.value_map (Map.Poly.find rest None) ~default:Z.zero
+                ~f:Value.int_of
+            in
+            if Z.(equal (rem k c) zero) then Some (Value.Int Z.(neg (div k c)))
+            else None
+        | _ -> None)
+    | T_real.SReal -> (
+        let m =
+          Normalizer.linear_real_monomials_of (Value.Real Q.one)
+            (T_real.mk_rsub t1 t2)
+        in
+        match AffineTerm.find_var_monomial (Term.mk_var x T_real.SReal) m with
+        | Some (c, rest)
+          when constant_only rest && not (Q.equal (Value.real_of c) Q.zero) ->
+            let k =
+              Option.value_map (Map.Poly.find rest None) ~default:Q.zero
+                ~f:Value.real_of
+            in
+            Some (Value.Real Q.(neg (k / Value.real_of c)))
+        | _ -> None)
+    | T_bool.SBool -> (
+        let is_x = function
+          | Term.Var (y, _, _) -> Ident.tvar_equal x y
+          | _ -> false
+        in
+        let ground g = Set.is_empty (Term.fvs_of g) in
+        if is_x t1 && ground t2 then Some (Evaluator.eval_term t2)
+        else if is_x t2 && ground t1 then Some (Evaluator.eval_term t1)
+        else None)
+    | _ -> None
+  in
+  let forced_by c =
+    match c with
+    | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _) -> (
+        match Set.to_list (Formula.fvs_of c) with
+        | [ x ] -> (
+            match value_of x (Term.sort_of t1) t1 t2 with
+            | Some v -> Some (x, v)
+            | None -> None
+            | exception exn_ when not (Common.Timer.is_async exn_) -> None)
+        | _ -> None)
+    | _ -> None
+  in
+  let sub = ref Map.Poly.empty in
+  let queue = Queue.of_list (List.init (Array.length conjs) ~f:Fn.id) in
+  while not (Queue.is_empty queue) do
+    let i = Queue.dequeue_exn queue in
+    match forced_by (Evaluator.simplify (Formula.subst !sub conjs.(i))) with
+    | Some (x, v) when not (Map.Poly.mem !sub x) ->
+        sub := Map.Poly.set !sub ~key:x ~data:(Term.of_value (get_dtenv ()) v);
+        List.iter (Hashtbl.find_multi occ x) ~f:(Queue.enqueue queue)
+    | _ -> ()
+  done;
+  let sub = !sub in
+  if
+    Set.for_all (Formula.fvs_of phi) ~f:(Map.Poly.mem sub)
+    &&
+    try Evaluator.eval (Evaluator.simplify (Formula.subst sub phi))
+    with exn_ when not (Common.Timer.is_async exn_) -> false
+  then Some sub
+  else None
+
+(* With COAR_MBP_FORCED_CROSSCHECK set, each completion [forced_assignment] gives is
+   also asked of the solver and the two are compared: events [mbp-forced-same] and
+   [mbp-forced-differs], and the first differences on stderr.  Observation only. *)
+let forced_crosscheck = Option.is_some (Sys.getenv "COAR_MBP_FORCED_CROSSCHECK")
+
 (* Model-based projection of [phi0] onto the variables outside [eliminated0],
    at the model [model0] (which need not assign every variable: the rest is
    completed by one satisfiability call).  Postcondition: the result is
@@ -379,7 +486,7 @@ let red_input ~targets phi =
    the one such caller then had the old behaviour by accident. *)
 let get_mbp_with ~conditionals ?(lets = Inline_lets)
     ?(bv_reuse_unchanged_prepass = false) ?(bv_normalize_once = false)
-    ?(bv_joint_alias_in_projection = false)
+    ?(bv_joint_alias_in_projection = false) ?(forced_completion = false)
     ~check_validity ~print model0 eliminated0 phi0 =
   let resolve_ite_in_projection =
     match conditionals with Model_path_for_targets -> true | _ -> false
@@ -399,16 +506,47 @@ let get_mbp_with ~conditionals ?(lets = Inline_lets)
              ~f:(function Ident.Tvar tvar, value ->
                sprintf "%s |-> %s" tvar (Term.str_of value)));
     let senv = Set.to_list @@ Formula.sort_env_of phi0 in
+    (* One sort per name.  [senv] is a set of (name, sort) pairs, so a name that
+       [phi0] uses at two sorts (a term variable at two sorts, a predicate
+       variable at two lists of argument sorts, or one name as both) is listed
+       twice.  The existential prefix built from [senv] would then bind the name
+       twice, and the sort check in [extend_model] below cannot cover such a
+       name: every model entry for it disagrees with one of its sorts and is
+       dropped, which leaves the name free at two sorts in the rest it hands the
+       satisfiability call, an ill-sorted formula of which neither the
+       simplifier's nor the solver's answer speaks.  The rewriting of
+       conditionals checks its map's sorts against the formula for the same
+       reason.  Such an input is refused here by [failwith], as [extend_model]
+       refuses a rest it cannot extend; every caller reads a raised projection
+       as no projection and takes its own fallback. *)
+    if
+      List.contains_dup senv ~compare:(fun (x, _) (y, _) ->
+          Ident.tvar_compare x y)
+    then failwith "MBP input uses a name at two sorts";
     (* [extend_model model phi]: [model] extended to every free variable of [phi].
 
        Pre: [model] maps variables to ground terms, and [phi] under [model] does
        not simplify to false (that raises).
-       Post: the result agrees with [model] on the domain of [model] and binds
-       every free variable of [phi] whose sort has a default value.  When [phi]
-       under [model] simplifies to a ground formula, that formula alone decides
-       whether the result satisfies [phi] (it does when the formula is true);
-       otherwise the variables still free are given a model of the rest by one
-       satisfiability call, and the result satisfies [phi].
+       Post: the result agrees with [model] on every entry of [model] that
+       gives a name of [phi] a value of the sort [phi] uses it at (and on every
+       entry for a name [phi] does not have free), binds
+       every free variable of [phi] whose sort has a default value, and some
+       model of the theory satisfies [phi] at it (up to the solver's answer).
+       When [phi] under [model] simplifies to true it is accepted as it is.
+       Otherwise the rest is given to one satisfiability call, which gives the
+       variables still free a model of it; a rest that is ground but neither
+       true nor false (an open application such as [1 div 0] or [head nil] that
+       the simplifier leaves, which the model need not satisfy) goes to the
+       same call, with no variable to give, and raises when it is unsatisfiable,
+       as for false.  A ground rest with a quantifier is refused instead of
+       asked, as before this check was added; a non-ground quantified rest is
+       asked, as it always was, under the solver call's own policy.  Both can
+       fail to return; refusing the ground case keeps the check from adding
+       quantified queries that were not asked before, with one exception: a
+       rest left free only in names whose model entries were dropped for their
+       sort (below) is asked, where substituting the wrong-sorted value used to
+       make it ground and refused.  Accepting such a rest unchecked handed the
+       projection a model at which [phi] could be false.
        Why every free variable: the projection reads the sign of every atom of
        [phi] at the result, and the rule removing a variable looks its value up,
        so an atom over a variable the result does not bind cannot be read.
@@ -420,8 +558,40 @@ let get_mbp_with ~conditionals ?(lets = Inline_lets)
        the truth of [phi] at the model (simplification preserves meaning), so
        any value of its sort keeps the result a model of [phi]; the sort's
        default value is taken.  A sort with no default value leaves the
-       variable unbound, as before. *)
+       variable unbound, as before.
+       A function with a definition in the global function environment is a
+       symbol of the theory, read by its definition, not a variable: an entry
+       the caller's model holds under its name (a solver model gives such a
+       name a default value) is not substituted for it, so the simplifier
+       unfolds the application instead of reading the default.  The
+       satisfiability call is given no definitions and would read such an
+       application as an uninterpreted function, whose [sat] need not be a
+       model of the theory; a rest that still applies one is therefore refused
+       (it raises, as for false) instead of asked. *)
     let extend_model model phi =
+      (* the model is substituted into [phi] by name, so an entry giving a name
+         of [phi] a value of another sort than [phi] uses it at ([x |-> true]
+         for an [x : int] of [phi]) would build an ill-sorted rest, of which
+         neither the simplifier's nor the solver's answer speaks (and an entry
+         for a predicate variable, which the substitution leaves in place since
+         an atom's head is not replaced, stays in the model, where the merge
+         with the solver's model below raises if that model gives the name
+         another value).  Such
+         an entry is dropped first, as the rewriting of conditionals drops it
+         from its own map: the name is then free in the rest, so the
+         satisfiability call gives it a value of its sort, or, when the rest
+         simplifies to true or no longer mentions it, the completion gives it
+         its sort's default.  An entry for a name [phi] does not have free is
+         kept. *)
+      let model =
+        let senv = Formula.sort_env_of phi in
+        Map.Poly.filteri model ~f:(fun ~key ~data ->
+            Set.for_all senv ~f:(fun (x, sort) ->
+                (not (Ident.tvar_equal x key))
+                ||
+                try Stdlib.( = ) (Term.sort_of data) sort
+                with exn_ when not (Common.Timer.is_async exn_) -> false))
+      in
       let complete model =
         Set.fold (Formula.term_sort_env_of phi) ~init:model
           ~f:(fun model (x, s) ->
@@ -431,21 +601,63 @@ let get_mbp_with ~conditionals ?(lets = Inline_lets)
               | t -> Map.Poly.set model ~key:x ~data:t
               | exception exn_ when not (Common.Timer.is_async exn_) -> model)
       in
-      let phi' = Evaluator.simplify @@ Formula.subst model phi in
-      if Formula.is_false phi' then
-        failwith "MBP model cannot be extended to the formula"
-      else if Formula.is_ground phi' then complete model
+      let applies_defined phi =
+        let fenv = LogicOld.get_fenv () in
+        Set.filter
+          (Mbp.fun_heads_of_formula Set.Poly.empty phi)
+          ~f:(Map.Poly.mem fenv)
+      in
+      let defined = applies_defined phi in
+      let phi' =
+        Evaluator.simplify
+        @@ Formula.subst
+             (Map.Poly.filter_keys model ~f:(Fn.non (Set.mem defined)))
+             phi
+      in
+      if Formula.is_true phi' then complete model
+      else if
+        Formula.is_false phi'
+        || (Formula.is_ground phi' && not (Formula.is_quantifier_free phi'))
+        || Fn.non Set.is_empty (applies_defined phi')
+      then failwith "MBP model cannot be extended to the formula"
       else
+        let by_solver () =
+          match
+            Z3Smt.Z3interface.check_sat ~id:None (FunEnv.mk_empty ()) [ phi' ]
+          with
+          | `Sat sub ->
+              complete @@ Map.force_merge model @@ Map.Poly.of_alist_exn
+              @@ List.map sub ~f:(function
+                | (x, _s), Some t -> (x, t)
+                | (x, s), None -> (x, Term.mk_dummy s))
+          | `Unsat -> failwith "MBP model cannot be extended to the formula"
+          | _ -> failwith "Z3 timeout/unknown"
+        in
+        (* [forced_completion]: when equalities of the rest force every one of its
+           variables, the satisfiability call has exactly one answer, which is read
+           off here instead (see [forced_assignment]); the extended model is the one
+           the call would give.  A rest of a derivation segment whose clause-local
+           variables are all defined by equations is the case this is for. *)
         match
-          Z3Smt.Z3interface.check_sat ~id:None (FunEnv.mk_empty ()) [ phi' ]
+          if forced_completion then forced_assignment phi' else None
         with
-        | `Sat sub ->
-            complete @@ Map.force_merge model @@ Map.Poly.of_alist_exn
-            @@ List.map sub ~f:(function
-              | (x, _s), Some t -> (x, t)
-              | (x, s), None -> (x, Term.mk_dummy s))
-        | `Unsat -> failwith "Unreachable here"
-        | _ -> failwith "Z3 timeout/unknown"
+        | None -> by_solver ()
+        | Some sub ->
+            Common.PhaseTime.event "mbp-forced";
+            let forced = complete @@ Map.force_merge model sub in
+            (if forced_crosscheck then
+               let asked = by_solver () in
+               let same =
+                 Map.Poly.equal
+                   (fun a b -> String.equal (Term.str_of a) (Term.str_of b))
+                   forced asked
+               in
+               Common.PhaseTime.event
+                 (if same then "mbp-forced-same" else "mbp-forced-differs");
+               if not same then
+                 eprintf "mbp-forced-differs: forced %s | solver %s\n%!"
+                   (TermSubst.str_of forced) (TermSubst.str_of asked));
+            forced
     in
     let phi_bounded = Formula.mk_exists_if_bounded senv phi0 in
     if !Common.PhaseTime.on then (
@@ -502,7 +714,9 @@ let get_mbp_with ~conditionals ?(lets = Inline_lets)
       else if
         match conditionals with
         | All_paths_up_to limit ->
-            Mbp.ite_blowup_upto (limit + 1) phi_bounded <= limit
+            phase_time "ite-blowup" (fun () ->
+                Mbp.ite_blowup_upto (limit + 1) phi_bounded)
+            <= limit
         | _ -> true
       then Formula.elim_ite
       else
@@ -567,6 +781,7 @@ let get_mbp_with ~conditionals ?(lets = Inline_lets)
       match flat with
       | None ->
           let bounds, phi =
+            phase_time "prep" @@ fun () ->
             Formula.split_quantifiers @@ Evaluator.simplify
             @@ LogicOld.Formula.elim_let
             @@ Normalizer.normalize_let ~rename:true
@@ -1040,6 +1255,13 @@ let get_mbp_with ~conditionals ?(lets = Inline_lets)
                | T_bv.SBV _ ->
                    Mbp.BV.model_based_projection_with
                      ~reuse_unchanged:bv_reuse_unchanged_prepass ?known
+               (* no projection rule exists for floating point (no solver has
+                  one): the variable falls back to its model value below,
+                  which satisfies the projection's contract (the model
+                  satisfies the result and the result implies the existential)
+                  but under-approximates it, so a floating-point projection is
+                  never an exact elimination *)
+               | T_fp.SFP _ -> failwith "floating point: no projection rule"
                | _ -> failwith "not supported")
                 ~print model x atoms1
             in
@@ -1099,7 +1321,7 @@ let get_mbp_with ~conditionals ?(lets = Inline_lets)
                   continue_with @@ by_value ())
                 else loop targets idx (eliminated' @ [ (x, s) ]) atoms)
       in
-      let atoms = preprocess atoms in
+      let atoms = phase_time "preprocess" (fun () -> preprocess atoms) in
       let targets = Set.Poly.map ~f:fst eliminated in
       let res =
         phase_time "project" @@ fun () ->

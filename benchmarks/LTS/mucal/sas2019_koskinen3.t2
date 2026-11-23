@@ -1,0 +1,13 @@
+// SAS 2019 problem koskinen3 (sas2019_koskinen3.hes; Koskinen and Terauchi, CSL-LICS 2014):
+//   let rec halt () = Halt; halt ()
+//   let rec bar x = Bar; if x > 0 then bar (x - 2) else x
+//   let rec foo x = Foo; if x <= 0 then foo x else halt ()
+//   let main () = let t = * in if * then foo 0 else foo (bar t)
+START: M;
+FROM: M; x := 0; TO: Foo;
+FROM: M; x := nondet(); TO: Bar;
+FROM: Bar; assume(x > 0); x := x - 2; TO: Bar;
+FROM: Bar; assume(x <= 0); TO: Foo;
+FROM: Foo; assume(x <= 0); TO: Foo;
+FROM: Foo; assume(x > 0); TO: Halt;
+FROM: Halt; TO: Halt;

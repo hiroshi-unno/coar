@@ -1,0 +1,6 @@
+; SAS 2019, infinite1: for all m, n, every run visits A infinitely often:
+; AGF A = nu X. box (mu Y. (A /\ X) \/ box Y).
+(lts "sas2019_infinite1.t2")
+(mucal
+  (nu X (box Y))
+  (mu Y (or (and (at A) X) (box Y))))

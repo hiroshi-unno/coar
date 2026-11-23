@@ -1,0 +1,16 @@
+# Source: Hark, Kaminski, Giesl and Katoen, POPL 2020, https://doi.org/10.1145/3371105 (example numbers of its arXiv
+# version 1904.01117v3), Example 7 (C_geo). Written from the paper: its variables, loop and branches, probabilities
+# and start. Renders QFL/bounds/pldi2026/hark19_ex7_{lb,ub}.qhes, which eliminate the flag a: X(b) = 0.5 * b + 0.5 *
+# X(b + 1) is this loop's equation at a = 1. The start b = 3 is the PLDI 2026 paper's; value 4.
+real a;
+real b;
+
+a := 1.0;
+b := 3.0;
+
+while (not (a = 0.0)){
+	{ a := 0.0; }[1/2]{ b := b + 1.0; }
+}
+
+?Ex [b] >= 4
+?Ex [b] <= 4

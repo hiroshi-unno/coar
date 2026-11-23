@@ -79,6 +79,11 @@ open Core
      will not get and dies with the process.  And [finish] after another race
      of the process was handed over never returns either, so the process
      cannot answer beside the copy whatever order its races finish in.
+   - Races inside a raced computation.  [f] may start races of its own in the
+     copy; a nested copy that wins runs the rest of [f] in place of the copy,
+     and answers the outer race exactly as the copy would have, under the same
+     claim and kill (see "Races started inside a copy's raced computation"
+     below for how the grant reaches it).
 
    Two claims ([two_claims], off by default).  A copy's answer is either final
    (a verdict: a probe's [sat], a refuted problem, a Houdini solution) or a
@@ -153,9 +158,38 @@ type state = Racing | Process_won | Copy_won | Copy_done
      process gives the copy's answer. *)
 type reads = [ `Sat | `Unsat | `Both | `None ]
 
+(* How a copy that gave no answer ended, when it did not end by finding
+   nothing.  A raced computation that raises has not searched to the end, so
+   it is not read as one that found nothing:
+   - [Raised text]: an exception that is not [Common.Timer.is_async] escaped
+     the copy's computation ([text] is the exception, at most 300 bytes);
+   - [Timed_out text]: an exception that is [Common.Timer.is_async] (a
+     timeout, an interrupt, a resource exhaustion) escaped it.
+   Both are "no answer" in the process: no verdict is ever read from them. *)
+type failure = Raised of string | Timed_out of string
+
+(* Strict mode, for the smoke and the tests: with COAR_RACE_STRICT set to
+   anything but [""] or ["0"], [finish] of a race whose copy ended by a
+   non-async exception ([Raised]) raises [Copy_raised (site, text)] in the
+   process that started the race, so that a crash in a raced copy fails the
+   run loudly instead of reading as "the copy found nothing".  Off by default:
+   then a raised copy is only reported (the [race-copy-raised/<site>] event of
+   the phase account) and the run goes on as when the copy found nothing.  A
+   copy's timeout ([Timed_out]) is never re-raised. *)
+exception Copy_raised of string * string
+
+let strict =
+  ref
+    (match Stdlib.Sys.getenv_opt "COAR_RACE_STRICT" with
+    | None | Some ("" | "0") -> false
+    | Some _ -> true)
+
 type t = {
   pid : Pid.t;
-  from_copy : Core_unix.File_descr.t;  (** 'S' (an answer) or 'N' (none) *)
+  from_copy : Core_unix.File_descr.t;
+      (** 'S' (an answer), 'C' (a point to continue from, with [two_claims]),
+          'N' (none), 'R' or 'T' followed by the exception's text (none: the
+          computation raised, see [failure]) *)
   to_copy : Core_unix.File_descr.t;  (** 'g': the copy may answer *)
   state : state Atomic.t;
   reaped : bool Atomic.t;
@@ -172,10 +206,41 @@ type t = {
       (** [Some d]: a process whose own answer is not a verdict waits for this
           copy until [d] ([Common.PhaseTime.now]'s clock) before it kills it
           ([settle_then_finish]); [None]: it is killed at once *)
+  site : string;
+      (** the race's name in the phase account's [race-copy-*/<site>] rows *)
+  skips : bool;
+      (** the process does not run the raced computation itself: it relies on
+          the copy for it (see [start]'s [skips]) *)
+  failure : failure option Atomic.t;
+      (** [Some _] once the process has read that the copy's computation
+          raised; set before the race moves to [Copy_done], so a caller that
+          sees [Copy_done] reads it already set *)
 }
 
-(* [two_claims]: see "Two claims" above; only ever turned on *)
+(* [copy_failure t]: how the copy of [t] ended, when it ended by an exception
+   and the process has read so ([None] for a copy that answered, found
+   nothing, is still at work, or was killed before it said anything) *)
+let copy_failure t = Atomic.get t.failure
+
+(* Legacy defaults for callers outside a configured PCSat solve. *)
 let two_claims = ref false
+
+type policy = {
+  drop_duplicates : bool;
+  early_duplicates : bool;
+  two_claims : bool;
+}
+
+let policy_key : policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_policy policy f =
+  let saved = Domain.DLS.get policy_key in
+  Domain.DLS.set policy_key (Some policy);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set policy_key saved)
+
+let configured_policy () = Domain.DLS.get policy_key
+let two_claims_on () = Option.value_map (configured_policy ()) ~default:!two_claims ~f:(fun p -> p.two_claims)
 
 (* in a process: set once a copy was given the right to print the verdict
    (with [two_claims] only) *)
@@ -323,6 +388,134 @@ let forward_signals t =
             Caml_threads.Thread.delay 0.01
           done))
 
+(* Races started inside a copy's raced computation ("nested" races).
+
+   A copy C of a race R computes [f ()], and [f] may itself start a race R'
+   (a probe's solve reaching a raced Houdini pre-pass, say): C forks C', and
+   when C' answers first, C hands itself over to C' -- C parks and C' runs
+   the rest of C's program.  That rest is still inside [f ()] of R: when it
+   returns, C' is the one that tells R's process that the copy has an
+   answer, and the one that must be told it may answer.  The grant of R
+   arrives as a byte on R's pipe from the process, which C' inherited from
+   C; but the thread that read that pipe and counted the grant was C's, and
+   threads do not survive a fork, so C' would wait for a count that no thread
+   of its own moves while C's thread counted the grant in C's memory: the
+   winner of R' deadlocked with the run's only answer.
+
+   So each copy role -- the right this process (or a descendant that took it
+   over) waits for from a race's process -- is recorded with the process
+   whose thread reads its pipe ([watcher]).  A process that hands itself
+   over to a copy of its own ([hand_over], [continue_copy]) first stops its
+   threads reading the pipes of the roles not yet granted ([release_roles]),
+   and a descendant that reaches the wait of such a role reads that pipe with
+   a thread of its own ([adopt]).  Exactly one thread reads a role's pipe at a
+   time, and never one that left it before the hand-over had stopped it:
+   nothing can arrive on the pipe between the stop and the adoption, since
+   the process grants R only after the descendant has announced its answer,
+   which it does only after the hand-over.
+
+   Contract for a caller of [start] inside a raced computation: the same as
+   at the top level.  A nested copy that wins gives its [`Won] to the caller
+   inside [f], and whatever [f] then returns is the outer copy's answer, with
+   the outer race's single claim and its kill on loss unchanged; the outer
+   process kills the outer copy on loss, and the nested copies die with it
+   (each copy's parent is killed with SIGKILL on Linux, or noticed within
+   100 ms). *)
+type role = {
+  from_process : Core_unix.File_descr.t;
+      (** the pipe from the race's process: 'g' a grant, end of file its death *)
+  go : int Atomic.t;  (** the grants read so far *)
+  watcher : Pid.t Atomic.t;  (** the process whose thread reads [from_process] *)
+  stop : bool Atomic.t;  (** set by [release_roles]: stop reading *)
+  stopped : bool Atomic.t;  (** set by the reading thread once it has stopped *)
+}
+
+(* the copy roles of this process not granted yet, innermost first; inherited
+   at a fork with every role's [watcher] naming the process that reads it *)
+let ungranted : role list ref = ref [] (* global-ok: per process; a copy inherits its ancestors' roles at the fork on purpose *)
+
+(* in the copy (or a descendant that took the copy's role over): watch the
+   race's process; on its death kill this process's group, on 'g' count a
+   grant in the role's [go]; once [release_roles] stops it, read nothing more
+   and only watch the parent.  [parent]: the process whose death (seen as a
+   change of parent) ends this one; [None] for an adopted role, whose
+   process dies with the copy it was adopted from *)
+let spawn_copy_watcher ?parent role =
+  let buf = Bytes.create 1 in
+  Atomic.set role.watcher (Core_unix.getpid ());
+  Atomic.set role.stop false;
+  Atomic.set role.stopped false;
+  let die () =
+    quietly (fun () ->
+        Signal_unix.send_i Signal.kill (`Group (Core_unix.getpid ())));
+    exit_now 1
+  in
+  let check_parent () =
+    match parent with
+    | Some parent when not (Pid.equal (Core_unix.getppid_exn ()) parent) ->
+        die ()
+    | _ -> ()
+  in
+  let rec idle () =
+    check_parent ();
+    Caml_threads.Thread.delay 0.1;
+    idle ()
+  in
+  let rec loop () =
+    check_parent ();
+    if Atomic.get role.stop then (
+      Atomic.set role.stopped true;
+      idle ())
+    else
+      match
+        Core_unix.select ~restart:true ~read:[ role.from_process ] ~write:[]
+          ~except:[] ~timeout:(`After (Time_ns.Span.of_ms 100.)) ()
+      with
+      | exception exn when not (Common.Timer.is_async exn) -> die ()
+      | ready when List.is_empty ready.read -> loop ()
+      | _ -> (
+          match Core_unix.read role.from_process ~buf ~pos:0 ~len:1 with
+          | 1 ->
+              if Char.equal (Bytes.get buf 0) 'g' then Atomic.incr role.go;
+              loop ()
+          | _ | (exception _) -> die ())
+  in
+  ignore
+    (Caml_threads.Thread.create
+       (fun () ->
+         (* the run's timer signals belong to the main thread *)
+         Common.Timer.keep_off_this_thread ();
+         loop ())
+       ()
+      : Caml_threads.Thread.t)
+
+(* in a process about to grant a copy of its own the computation: stop this
+   process's threads reading the pipes of its ungranted roles, waiting (up to
+   2 s; a thread is back at its check within 100 ms of being scheduled) until
+   each has stopped, so that the descendant that will reach those roles'
+   waits is the only reader ([adopt]).  Roles read by another process are
+   left alone: that process releases them when it hands over in turn. *)
+let release_roles () =
+  let me = Core_unix.getpid () in
+  List.iter !ungranted ~f:(fun r ->
+      if Pid.equal (Atomic.get r.watcher) me && not (Atomic.get r.stop) then (
+        Atomic.set r.stop true;
+        let deadline = Common.PhaseTime.now () +. 2. in
+        while
+          (not (Atomic.get r.stopped))
+          && Float.(Common.PhaseTime.now () < deadline)
+        do
+          Caml_threads.Thread.delay 0.005
+        done))
+
+(* in a copy about to wait for [role]'s grant: when the role's pipe is read
+   by another process -- an ancestor that handed itself over to this one --
+   read it here from now on.  That ancestor released it before the grant
+   that led here ([release_roles]). *)
+let adopt role =
+  if not (Pid.equal (Atomic.get role.watcher) (Core_unix.getpid ())) then
+    spawn_copy_watcher role
+
 (* in the process: give the copy the right to answer, wait for it and exit with
    its status *)
 let hand_over ~report ~log t =
@@ -350,6 +543,9 @@ let hand_over ~report ~log t =
         do
           Caml_threads.Thread.delay 0.01
         done);
+  (* the copy may run on into the raced computation of a race whose copy
+     this process is: it reads those races' grants from here on *)
+  release_roles ();
   quietly (fun () ->
       ignore (Core_unix.single_write_substring t.to_copy ~buf:"g" : int));
   let status = Core_unix.waitpid t.pid in
@@ -393,6 +589,8 @@ let continue_copy ~report ~log t =
   Common.Timer.disarm_for_hand_over ();
   Atomic.set computing (Some t);
   forward_signals t;
+  (* as in [hand_over] *)
+  release_roles ();
   quietly (fun () ->
       ignore (Core_unix.single_write_substring t.to_copy ~buf:"g" : int));
   let buf = Bytes.create 1 in
@@ -445,6 +643,58 @@ let continue_copy ~report ~log t =
   in
   loop ()
 
+(* in the process, after the letter 'R' or 'T': the exception's text the copy
+   wrote with it.  The copy writes the letter and the text in one write of at
+   most 301 bytes, below the pipe's atomic size, so the text is in the pipe
+   once the letter is; read without blocking, at most 1024 bytes. *)
+let read_failure_text t =
+  match
+    Core_unix.select ~restart:true ~read:[ t.from_copy ] ~write:[] ~except:[]
+      ~timeout:`Immediately ()
+  with
+  | exception exn when not (Common.Timer.is_async exn) -> ""
+  | ready when List.is_empty ready.read -> ""
+  | _ -> (
+      let buf = Bytes.create 1024 in
+      match Core_unix.read t.from_copy ~buf ~pos:0 ~len:1024 with
+      | exception exn when not (Common.Timer.is_async exn) -> ""
+      | n -> Bytes.To_string.sub buf ~pos:0 ~len:n)
+
+(* in the process: the copy ended with no answer.  [said] is what it wrote:
+   'N' (it found nothing), 'R'/'T' (its computation raised; see [failure]),
+   or [None] at end of file.  A raised copy is recorded on the race before the
+   race leaves [Racing] and reported, at every site, as the phase account's
+   event [race-copy-raised/<site>] or [race-copy-timeout/<site>] with a
+   [phase-time-race] line carrying the exception's text (when the account is
+   on), and, when the process relies on the copy for a computation it skips
+   ([skips]), [race-uncovered/<site>]: that computation was not done.  Nothing
+   here reads a verdict: the race ends as when the copy found nothing. *)
+let copy_said_none t said =
+  (match said with
+  | Some (('R' | 'T') as c) ->
+      let text = read_failure_text t in
+      let failure, kind =
+        if Char.equal c 'R' then (Raised text, "raised")
+        else (Timed_out text, "timeout")
+      in
+      Atomic.set t.failure (Some failure);
+      Common.PhaseTime.event (sprintf "race-copy-%s/%s" kind t.site);
+      if t.skips then Common.PhaseTime.event ("race-uncovered/" ^ t.site);
+      if !Common.PhaseTime.on || !Common.PhaseTime.in_child then
+        quietly (fun () ->
+            prerr_endline
+              (sprintf "phase-time-race%s: at=%.3f race-copy-%s/%s: %s"
+                 (Common.PhaseTime.copy_tag ())
+                 (Common.PhaseTime.now () -. Common.PhaseTime.t0)
+                 kind t.site text);
+            Out_channel.flush stderr)
+  | Some _ | None -> ());
+  if Atomic.compare_and_set t.state Racing Copy_done then (
+    quietly (fun () ->
+        ignore (Core_unix.waitpid t.pid : Core_unix.Exit_or_signal.t));
+    Atomic.set t.reaped true;
+    Atomic.decr racing)
+
 (* in the process: read what the copy said, without blocking; [true] when the
    process must hand over *)
 let read_copy t =
@@ -469,13 +719,13 @@ let read_copy t =
                thread reading it set always finds a hand-over under way. *)
             Atomic.compare_and_set t.state Racing Copy_won
             && Atomic.compare_and_set handed false true
+        | 1 ->
+            (* 'N', 'R' or 'T': the copy has no answer and left *)
+            copy_said_none t (Some (Bytes.get buf 0));
+            false
         | _ ->
-            (* 'N' or end of file: the copy found nothing and left *)
-            if Atomic.compare_and_set t.state Racing Copy_done then (
-              quietly (fun () ->
-                  ignore (Core_unix.waitpid t.pid : Core_unix.Exit_or_signal.t));
-              Atomic.set t.reaped true;
-              Atomic.decr racing);
+            (* end of file: the copy left without a word *)
+            copy_said_none t None;
             false)
 
 (* in the process, with [two_claims]: [read_copy]'s counterpart.  'S' (a
@@ -508,18 +758,17 @@ let read_copy_two t =
               && Atomic.compare_and_set handed false true
             then `Continue
             else `Nothing
+        | 1 ->
+            copy_said_none t (Some (Bytes.get buf 0));
+            `Nothing
         | _ ->
-            if Atomic.compare_and_set t.state Racing Copy_done then (
-              quietly (fun () ->
-                  ignore (Core_unix.waitpid t.pid : Core_unix.Exit_or_signal.t));
-              Atomic.set t.reaped true;
-              Atomic.decr racing);
+            copy_said_none t None;
             `Nothing)
 
 (* [has_spoken t]: whether the copy of [t] has written to its pipe and the
-   process has not read it yet -- an answer ('S', 'C') or that it found
-   nothing ('N'), or end of file.  Non-blocking; [false] when the pipe cannot
-   be polled. *)
+   process has not read it yet -- an answer ('S', 'C') or that it has none
+   ('N', 'R', 'T'), or end of file.  Non-blocking; [false] when the pipe
+   cannot be polled. *)
 let has_spoken t =
   match
     Core_unix.select ~restart:true ~read:[ t.from_copy ] ~write:[] ~except:[]
@@ -563,7 +812,7 @@ let take_announced t =
 let spawn_process_watcher ~report ~log t =
   let rec loop () =
     match Atomic.get t.state with
-    | Racing when !two_claims -> (
+    | Racing when two_claims_on () -> (
         match read_copy_two t with
         | `Final -> answer_final ~report ~log t
         | `Continue -> continue_copy ~report ~log t
@@ -576,40 +825,6 @@ let spawn_process_watcher ~report ~log t =
           Caml_threads.Thread.delay 0.05;
           loop ())
     | _ -> ()
-  in
-  ignore
-    (Caml_threads.Thread.create
-       (fun () ->
-         (* the run's timer signals belong to the main thread *)
-         Common.Timer.keep_off_this_thread ();
-         loop ())
-       ()
-      : Caml_threads.Thread.t)
-
-(* in the copy: watch the process; on its death kill the copy's group, on 'g'
-   count a grant in [go] *)
-let spawn_copy_watcher ~parent ~from_process (go : int Atomic.t) =
-  let buf = Bytes.create 1 in
-  let die () =
-    quietly (fun () ->
-        Signal_unix.send_i Signal.kill (`Group (Core_unix.getpid ())));
-    exit_now 1
-  in
-  let rec loop () =
-    if not (Pid.equal (Core_unix.getppid_exn ()) parent) then die ();
-    match
-      Core_unix.select ~restart:true ~read:[ from_process ] ~write:[] ~except:[]
-        ~timeout:(`After (Time_ns.Span.of_ms 100.))
-        ()
-    with
-    | exception _ -> die ()
-    | ready when List.is_empty ready.read -> loop ()
-    | _ -> (
-        match Core_unix.read from_process ~buf ~pos:0 ~len:1 with
-        | 1 ->
-            if Char.equal (Bytes.get buf 0) 'g' then Atomic.incr go;
-            loop ()
-        | _ | (exception _) -> die ())
   in
   ignore
     (Caml_threads.Thread.create
@@ -706,6 +921,14 @@ module Duplicate = struct
      there is the process's would only ask the process's refutation questions
      again; set from the PCSat configuration ([races.duplicates = Drop_early_and_end]) *)
   let early = ref false
+
+  let dropping () =
+    Option.value_map (configured_policy ()) ~default:!drop_duplicates
+      ~f:(fun p -> p.drop_duplicates)
+
+  let early_on () =
+    Option.value_map (configured_policy ()) ~default:!early ~f:(fun p ->
+        p.early_duplicates)
 
   (* Probe scope.  A probe run in the process's sequential order (a
      re-reading of the input with unknowns defined or relaxed, solved under a
@@ -847,7 +1070,7 @@ module Duplicate = struct
   let set_up = ref false
 
   let register t =
-    if !drop_duplicates then (
+    if dropping () then (
       if not !set_up then (
         set_up := true;
         at_exit (fun () -> quietly remove_owned);
@@ -856,7 +1079,7 @@ module Duplicate = struct
       active := t :: !active)
 
   let forget t =
-    if !drop_duplicates then (
+    if dropping () then (
       active := List.filter !active ~f:(fun t' -> not (phys_equal t t'));
       remove_files t.stem)
 
@@ -868,7 +1091,7 @@ module Duplicate = struct
     written := [];
     checked := [];
     match reads with
-    | (`Sat | `Unsat | `Both) when !drop_duplicates ->
+    | (`Sat | `Unsat | `Both) when dropping () ->
         mine := Some (stem, leave, Core_unix.getpid (), reads)
     | `Sat | `Unsat | `Both | `None -> mine := None
 
@@ -980,7 +1203,7 @@ module Duplicate = struct
     | Some _ | None -> None
 
   let wanted ~at =
-    !drop_duplicates
+    dropping ()
     && (Option.is_some (mine_here ~at) || not (List.is_empty (pending ~at)))
 
   (* [at] names the checkpoint ([""], the final one, by default); the two
@@ -1039,12 +1262,34 @@ end
    [reads] (default [`Sat]) says which verdict the copy answers with, and so
    in which direction [Duplicate] may drop it (see [reads] and
    [Duplicate.covers_for]); a caller whose copy's answer is not an answer of
-   the process's problem by an inclusion of constraints passes [`None]. *)
+   the process's problem by an inclusion of constraints passes [`None].
+
+   A copy whose computation raises.  [f ()] raising is not [f ()] returning
+   [None]: a computation that crashed has not searched to its end.  So the
+   copy ends with no answer either way, but says which: 'N' for [None], 'R'
+   with the exception's text for one that is not [Common.Timer.is_async],
+   'T' with its text for one that is.  An async exception is not converted
+   into [None] nor taken as a crash, and it does not propagate out of the
+   copy either: past [start] the copy would run the process's continuation
+   (its timeout handlers print a verdict) beside the process, so the copy's
+   computation ends there and the process records a timeout.  In the process
+   'R' and 'T' are no answer, exactly as 'N' (no verdict is read from them,
+   and [wait_settled], [settle_then_finish] and [decide_in_copy] treat them
+   as a copy that found nothing), but each is recorded on the race
+   ([copy_failure]) and reported whether or not [log] is given (see
+   [copy_said_none]).  [site] names the race in those reports.  [skips]
+   (default [false]) says that the process does not run [f]'s computation
+   itself because the copy runs it -- a caller that then reads the race's
+   end as "searched, found nothing" must look at [copy_failure] first and,
+   for [Raised], run its sequential path or report the computation as not
+   done ([race-uncovered/<site>] is that report).  The only change from a
+   copy that found nothing is this record and report, and, under
+   COAR_RACE_STRICT ([strict]), the exception [finish] then raises. *)
 let start
     ?(report = fun () -> Common.PhaseTime.report ~reason:"copy-answered")
     ?(log = fun (_ : string) -> ()) ?(nice = 0) ?settle_by
     ?growth ?(final = fun (_ : 'a) -> true) ?(reads = (`Sat : reads))
-    (f : unit -> 'a option) :
+    ?(site = "unnamed") ?(skips = false) (f : unit -> 'a option) :
     [ `Racing of t | `Won of 'a | `Not_started ] =
   Stdlib.flush_all ();
   let growth =
@@ -1091,8 +1336,18 @@ let start
           (* under COAR_PHASE_OPEN_DIR, where the copy is, written once a
              second, for a copy killed without a chance to report *)
           Common.PhaseTime.track_in_copy ();
-          let go = Atomic.make 0 in
-          spawn_copy_watcher ~parent ~from_process:p_rd go;
+          let role =
+            {
+              from_process = p_rd;
+              go = Atomic.make 0;
+              watcher = Atomic.make (Core_unix.getpid ());
+              stop = Atomic.make false;
+              stopped = Atomic.make false;
+            }
+          in
+          let go = role.go in
+          ungranted := role :: !ungranted;
+          spawn_copy_watcher ~parent role;
           let say c =
             ignore (Core_unix.single_write_substring c_wr ~buf:c : int)
           in
@@ -1104,33 +1359,69 @@ let start
               quietly (fun () -> say "N");
               exit_now 0);
           (* every exception ends the copy: one that escaped would run the
-             process's continuation in the copy without an answer *)
-          let answer = try f () with _ -> None in
+             process's continuation in the copy without an answer.  Which
+             exception it was is said to the process ('R' or 'T', see above),
+             so that a crash is not read as a run that found nothing *)
+          let outcome =
+            match f () with
+            | v -> `Returned v
+            | exception e when Common.Timer.is_async e -> `Async e
+            | exception e (* catch-all-ok: every exception ends the copy, and is reported *) ->
+                `Raised e
+          in
+          (* the exception's text, on one line, at most 300 bytes: with its
+             letter one write below the pipe's atomic size *)
+          let text e =
+            String.prefix
+              (String.map (Exn.to_string e) ~f:(function
+                | '\n' | '\r' -> ' '
+                | c -> c))
+              300
+          in
           log
-            (if Option.is_some answer then "the copy has an answer"
-             else "the copy has none");
-          (match answer with
-          | None ->
-              quietly (fun () -> say "N");
-              exit_now 0
-          | Some v -> (
-              let letter = if !two_claims && not (final v) then "C" else "S" in
-              try say letter
-              with _ (* catch-all-ok: the copy ends here whatever failed *) ->
-                exit_now 1));
+            (match outcome with
+            | `Returned (Some _) -> "the copy has an answer"
+            | `Returned None -> "the copy has none"
+            | `Raised e -> "the copy has none (raised " ^ text e ^ ")"
+            | `Async e -> "the copy has none (timed out: " ^ text e ^ ")");
+          let answer =
+            match outcome with
+            | `Returned None ->
+                quietly (fun () -> say "N");
+                exit_now 0
+            | `Raised e ->
+                quietly (fun () -> say ("R" ^ text e));
+                exit_now 0
+            | `Async e ->
+                quietly (fun () -> say ("T" ^ text e));
+                exit_now 0
+            | `Returned (Some v) ->
+                (let letter =
+                   if two_claims_on () && not (final v) then "C" else "S"
+                 in
+                 try say letter
+                 with _ (* catch-all-ok: the copy ends here whatever failed *) ->
+                   exit_now 1);
+                v
+          in
+          (* when this is a descendant that took the copy over in a race
+             started inside [f], the copy's thread reading the grant was left
+             behind in the copy: read it here *)
+          adopt role;
           while Atomic.get go < 1 do
             Caml_threads.Thread.delay 0.01
           done;
+          ungranted := List.filter !ungranted ~f:(fun r -> not (phys_equal r role));
           (* given the computation, the copy is the run: a later checkpoint
              (the rest of the preprocessing after a raced pass, a later solve)
              must not find it a duplicate of a process that has parked, or the
              run would end with neither side answering *)
           Duplicate.handed_the_run ();
+          (* nor the first the out-of-memory killer takes any more *)
+          Common.ForkGuard.now_the_run ();
           (* given the computation only: the verdict is asked for later *)
-          (match answer with
-          | Some v when !two_claims && not (final v) ->
-              pending_verdict := Some (c_wr, go)
-          | _ -> ());
+          if two_claims_on () && not (final answer) then
+            pending_verdict := Some (c_wr, go);
           (* the copy is now the run: it answers and leaves through the
              ordinary exit path, within what is left of the caller's budget
              (see "The caller's budget" above) *)
@@ -1139,7 +1430,7 @@ let start
              takes over from here: it reports the copy's phases at its exit
              or on a termination signal, labelled as the copy's *)
           Common.PhaseTime.resume_in_copy ();
-          `Won (Option.value_exn answer)
+          `Won answer
       | `In_the_parent pid ->
           Core_unix.close c_wr;
           Core_unix.close p_rd;
@@ -1156,6 +1447,9 @@ let start
               probe_depth = Duplicate.probe_depth ();
               reads;
               settle_by;
+              site;
+              skips;
+              failure = Atomic.make None;
             }
           in
           Duplicate.register t;
@@ -1202,12 +1496,27 @@ let wait_settled t ~ms =
     Caml_threads.Thread.delay 0.02
   done
 
+(* [raise_if_strict t]: under COAR_RACE_STRICT ([strict]), in the process that
+   started [t], raise [Copy_raised (site, text)] when its copy's computation
+   raised a non-async exception; nothing otherwise *)
+let raise_if_strict t =
+  if !strict && Pid.equal t.owner (Core_unix.getpid ()) then
+    match Atomic.get t.failure with
+    | Some (Raised text) -> raise (Copy_raised (t.site, text))
+    | Some (Timed_out _) | None -> ()
+
 (* [finish t]: the process keeps its own answer, killing and reaping the copy;
    after a lost race -- this one or another of the process's -- it never
-   returns *)
+   returns.  Under COAR_RACE_STRICT it first takes what the copy has already
+   written ([take_announced], so that a crash written just before the call is
+   not killed unread) and, after the kill, raises [Copy_raised] when the copy
+   had raised ([raise_if_strict]); without the variable a raised copy ends
+   the race as one that found nothing. *)
 let finish t =
   Duplicate.forget t;
-  if !two_claims && not (Pid.equal t.owner (Core_unix.getpid ())) then (
+  if !strict && Pid.equal t.owner (Core_unix.getpid ()) then
+    ignore (take_announced t : bool);
+  if two_claims_on () && not (Pid.equal t.owner (Core_unix.getpid ())) then (
     (* a race inherited at a fork: its copy is a sibling, which its parent
        may have given the verdict; it is not this copy's to kill *)
     quietly (fun () -> Core_unix.close t.from_copy);
@@ -1231,7 +1540,8 @@ let finish t =
     | Racing | Process_won | Copy_done ->
         quietly (fun () -> Core_unix.close t.from_copy);
         quietly (fun () -> Core_unix.close t.to_copy);
-        if Atomic.get handed then wait_forever ()
+        if Atomic.get handed then wait_forever ();
+        raise_if_strict t
 
 (* [settle_then_finish ~verdict t]: [finish t], after waiting for the copy
    ([wait_settled]) until [t.settle_by] when [verdict] is false.
@@ -1287,7 +1597,8 @@ let settle_then_finish ~verdict t =
      the process would have continued from [f ()] returning [v]; the process
      exits with the copy's status (see the contract of [start]).
    - [`Undecided `Answered], returned in the process: the copy's [f ()] was
-     not decisive, or raised, within [ms] milliseconds;
+     not decisive, or raised, within [ms] milliseconds (a raise is reported
+     as [start] reports it, and read as undecided, never as decided);
      [`Undecided `Killed]: the copy had not answered within [ms]
      milliseconds and was killed and reaped.  An answer the copy has written
      to its pipe by the deadline is taken ([take_announced]), not killed
@@ -1302,9 +1613,9 @@ let settle_then_finish ~verdict t =
    of [f] as undecided gets from this call the answers of [f ()] itself,
    bounded in time, and loses only answers [f ()] would have given after
    [ms]. *)
-let decide_in_copy ?log ~ms ~decisive f =
+let decide_in_copy ?log ?site ~ms ~decisive f =
   match
-    start ?log (fun () ->
+    start ?log ?site (fun () ->
         let v = f () in
         if decisive v then Some v else None)
   with

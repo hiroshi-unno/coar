@@ -1,0 +1,11 @@
+[
+    "RCaml",
+    {
+        "verbose": false,
+        "cgen_config": {
+            "pred_poly_encoding": [
+                "Full_universal"
+            ]
+        }
+    }
+]

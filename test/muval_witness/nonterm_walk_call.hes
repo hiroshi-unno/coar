@@ -1,0 +1,14 @@
+/* the shape of a program that runs a deterministic initialisation loop of
+   600 rounds and then loops forever calling a function that always returns
+   its argument (the termination of the callee, W_tick_0, is a fixpoint whose
+   body is true; its return summary T_tick_0 is false exactly at the value
+   returned): the stem is longer than the deepest question the linear path
+   search asks from the query, and the walk, which follows one application
+   per step, walks into the callee and stops there: invalid */
+true => W_main_0
+s.t.
+W_main_0: bool =mu W_main_1 0;
+W_main_1 (i:int): bool =mu (i < 600 => W_main_1 (i + 1)) /\ (not (i < 600) => W_main_2 i);
+W_main_2 (i:int): bool =mu W_tick_0 i /\ (forall (r:int). T_tick_0 i r \/ W_main_2 r);
+W_tick_0 (c:int): bool =mu true;
+T_tick_0 (c:int) (r:int): bool =nu not (r = c);

@@ -1,0 +1,7 @@
+// SAS 2019 problem infinite3 (sas2019_infinite3.hes): F x =nu G x;
+// G y =mu F (y - 1) /\ (y >= 0 \/ G (y + 1)): G has a successor F at y - 1 and, when
+// y < 0, a successor G at y + 1.  Location A is F.
+START: A;
+FROM: A; TO: G;
+FROM: G; x := x - 1; TO: A;
+FROM: G; assume(x < 0); x := x + 1; TO: G;

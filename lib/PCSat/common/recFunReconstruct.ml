@@ -166,7 +166,30 @@ let questions = Atomic.make 0
    candidate (a lemma, or a reconstruction the question would have shown), never
    adds one, so the pass stays sound and can lose what Z3 would have proved.
    [false] (the default): every question is asked. *)
-let refuse_seq_quantified = Atomic.make false
+let refuse_seq_quantified = Atomic.make false (* global-ok: direct-caller compatibility default *)
+let qual_limit = Atomic.make 0 (* global-ok: direct-caller compatibility default *)
+
+type policy = { qual_limit : int; refuse_seq_quantified : bool }
+
+let policy_key : policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_policy policy f =
+  let saved = Domain.DLS.get policy_key in
+  Domain.DLS.set policy_key (Some policy);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set policy_key saved)
+
+let current_policy () =
+  match Domain.DLS.get policy_key with
+  | Some policy -> policy
+  | None ->
+      {
+        qual_limit = Atomic.get qual_limit;
+        refuse_seq_quantified = Atomic.get refuse_seq_quantified;
+      }
+
+let current_qual_limit () = (current_policy ()).qual_limit
+let refuses_seq_quantified () = (current_policy ()).refuse_seq_quantified
 
 (* [true] when [phi] has the shape [refuse_seq_quantified] refuses.  Tested
    only when the refusal is on or the phase account is (where it is reported
@@ -175,7 +198,7 @@ let refuse_seq_quantified = Atomic.make false
    without looking at [phi]. *)
 let seq_quantified phi =
   if
-    (Atomic.get refuse_seq_quantified || !Common.PhaseTime.on)
+    (refuses_seq_quantified () || !Common.PhaseTime.on)
     && Z3Smt.Z3interface.may_not_return phi
   then (
     Common.PhaseTime.event "recon-seq-quantified-question";
@@ -183,7 +206,7 @@ let seq_quantified phi =
   else false
 
 let z3_valid ~(fenv : FunEnv.t) phi =
-  if seq_quantified phi && Atomic.get refuse_seq_quantified then (
+  if seq_quantified phi && refuses_seq_quantified () then (
     Common.PhaseTime.event "recon-seq-quantified-refused";
     false)
   else
@@ -1392,10 +1415,6 @@ let extend_property formals prop extra =
 
 (* ---------------------------------------------------------------------- *)
 (* The pass                                                                *)
-
-(* Names the template and the Houdini pre-pass read their vocabulary from,
-   and the vocabulary limit; set once, by the solver, before solving. *)
-let qual_limit = Atomic.make 0
 
 (* [COAR_RECON_TRACE] set: the pass says on stderr what it reconstructed,
    refused (and why) and proved, whatever the solver's tracing *)

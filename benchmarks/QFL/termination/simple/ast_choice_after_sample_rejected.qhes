@@ -1,0 +1,7 @@
+/* A nondeterministic choice (min) made after a sample r is drawn, and depending on it: the
+   condition a supermartingale must meet is then on the integral of a maximum over the branches,
+   which the almost-sure checker's selections outside the integral do not express.  It refuses the
+   input with one error line. */
+forall (x : real). X x >= 1.0 s.t.
+X (x : real) : real =mu if x > 0.0 then unif r. min (X (x - r)) (X (x - 1.0 + r)) else Y;
+Y : real =nu Y;

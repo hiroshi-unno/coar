@@ -1,0 +1,6 @@
+/* An 8-bit counter counted down by 2 keeps its parity, wrapping included,
+   so from an odd start it never reaches 0: the least fixpoint fails at
+   x = 1.  Its twin counts down by 1. */
+forall (x: bv8). W x
+s.t.
+W (x: bv8): bool =mu x = 0b00000000 \/ W (x sub8 0b00000010);

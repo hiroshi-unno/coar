@@ -1,0 +1,13 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, GuaranteeRW (arXiv
+# 2405.17304v1, App. B.6). Written from the paper: x_{t+1} = (2x + 1) 2(2w - 1) for x >= 0, (2x - 1) 2(2w - 1) for x <
+# 0, w ~ Bernoulli(0.5), property G(x >= -10) -> F(x >= 1000); asked from every x (the file's question), with the
+# file's hand invariant |x| >= 3 on the states with -10 <= x < 1000: a state there outside it is accepted (the file's
+# Y), a run that emits hi for ever. Each step emits lo (x < -10), hi (x >= 1000) or mid.
+real x
+real w
+while (true) {
+  if (x < 0.0 - 10.0) { event(lo) } else { if (x >= 1000.0) { event(hi) } else { if (x <= 0.0 - 3.0 || x >= 3.0) { event(mid) } else { while (true) { event(hi) } } } }
+  { w := 1.0 } [1/2] { w := 0.0 }
+  if (x >= 0.0) { x := (2.0 * x + 1.0) * 2.0 * (2.0 * w - 1.0) } else { x := (2.0 * x - 1.0) * 2.0 * (2.0 * w - 1.0) }
+}
+?Omega["G !lo -> F hi"] >= 1

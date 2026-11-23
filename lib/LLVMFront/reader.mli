@@ -9,11 +9,14 @@
 
 (** The C data model of the target: 32-bit [int], [long] and pointers, or
     64-bit [long] and pointers. *)
-type data_model = ILP32 | LP64
+type data_model = LLVMBind.Reader.data_model = ILP32 | LP64
 
 val string_of_data_model : data_model -> string
 
-type input = { llmodule : Llvm.llmodule; data_model : data_model }
+type input = LLVMBind.Reader.input = {
+  llmodule : Llvm.llmodule;
+  data_model : data_model;
+}
 
 val install_fatal_error_handler : unit -> unit
 (** Routes LLVM's fatal errors to one [error: ] line on standard error and

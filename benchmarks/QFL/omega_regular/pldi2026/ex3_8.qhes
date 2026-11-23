@@ -1,0 +1,16 @@
+/* Kura and Unno, "A Hierarchy of Supermartingales for omega-Regular Verification", PLDI 2026
+   (doi:10.1145/3808257), Example 3.8 as modified for the experiments in the arXiv long version
+   (arXiv 2512.00270), Appendix F.1, first equation system, with the Streett pair
+   ({(l0, x) | floor x >= 1}, {(l0, x) | floor x = 0} u {(l1, x)}), and without the invariant x >= 0
+   that F.1 gives.  The source asks the property from every state of N; this file asks it from (l0, 0). */
+X0 0.0 >= 1.0 s.t.
+X0_2 (x : real) : real =nu
+  if x >= 1.0 then X0 (x - 1.0) else X1 2.0;
+X1_2 (x : real) : real =nu
+  (1.0/2.0) * X1 (2.0 * x) + (1.0/2.0) * X0 x;
+X0_3 (x : real) : real =mu
+  if x >= 1.0 then X0 (x - 1.0) else X1 2.0;
+X0 (x : real) : real =nu
+  if x >= 1.0 then X0_3 x else X0_2 x;
+X1 (x : real) : real =nu
+  X1_2 x;

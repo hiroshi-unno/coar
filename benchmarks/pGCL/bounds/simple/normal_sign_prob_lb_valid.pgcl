@@ -1,0 +1,5 @@
+# z ~ Normal(0, 1).  By hand: the density is symmetric about 0, so Pr(z >= 0) = 1/2.
+# Query Pr(z >= 0) >= 0.5: the exact value. Expected: valid.
+real z;
+z := normal(0, 1);
+?Ex [[z >= 0]] >= 0.5

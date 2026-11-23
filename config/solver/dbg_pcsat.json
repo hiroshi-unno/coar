@@ -3,11 +3,11 @@
   {
     "preprocessor": [
       "Filename",
-      "./config/pcsat/preprocessor/dbg_enable.json"
+      "./config/pcsat/preprocessor/dbg_enable_fn_skolem_wf_goals.json"
     ],
     "coordinator": [
       "Filename",
-      "./config/pcsat/coordinator/dbg_tbq_ar.json"
+      "./config/pcsat/coordinator/dbg_tbq_ar_preimage_quals.json"
     ],
     "sol_printer": [
       "Filename",
@@ -15,6 +15,18 @@
     ],
     "load_oracle_sol": false,
     "check_problem": true,
-    "check_solution": true
+    "check_solution": true,
+    "probes": {
+      "inner_skolem": {
+        "mode": [
+          "Raced"
+        ]
+      },
+      "fn_assumption": {
+        "mode": [
+          "Raced"
+        ]
+      }
+    }
   }
 ]

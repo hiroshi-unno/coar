@@ -1,0 +1,4 @@
+/* a guard on a Poisson sample needs e^-l: refused, never a verdict */
+P >= 0.5
+where
+P : real =mu draw z ~ poisson(1.0). if z >= 1.0 then 1.0 else 0.0;

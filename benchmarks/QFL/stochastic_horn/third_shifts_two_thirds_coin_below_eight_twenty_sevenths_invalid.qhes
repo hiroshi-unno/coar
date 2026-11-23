@@ -1,0 +1,13 @@
+/* The system of quarter_shifts_sixteenth_valid.qhes with shifts up to 1/3 and the run continuing with
+   probability 2/3: from x < 1, with probability 1/3 the run stops safely, otherwise an adversary shifts x by
+   some w in [0, 1/3]; x >= 1 is failure.  Start x = 0.
+   Exact value: V(x) = (2/3)^ceil(3(1 - x)) for x < 1 is a nondecreasing fixed point (the adversary shifts by
+   1/3), hence above the least one; the strategy w = 1/3 fails from x with probability exactly V(x), hence below
+   it.  From 0 three shifts are needed: 8/27. */
+/* The bound 29/100 fails; the sibling third_shifts_two_thirds_coin_eight_twenty_sevenths_valid.qhes asks 8/27. */
+P 0.0 <= 0.29
+s.t.
+P (x : real) : real =mu
+  if x >= 1.0 then 1.0
+  else (rnd u in [0.0, 1.0].
+          if u <= 2.0 / 3.0 then (sup w. if 0.0 <= w and w <= 1.0 / 3.0 then P (x + w) else 0.0) else 0.0);

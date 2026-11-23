@@ -1,0 +1,6 @@
+/* a loop writes 2 into the cells 0 .. n-1 of an array of ones and ends; at the end every cell
+   below n holds 2 (a property quantified over the cells): valid */
+forall (n: int). n >= 0 => Fill (const 1) 0 n
+s.t.
+Fill (a: int ->> int) (i: int) (n: int): bool =mu
+  (i >= n /\ (forall (j: int). 0 <= j /\ j < n => a[j] = 2)) \/ (i < n /\ Fill (store a i 2) (i + 1) n);

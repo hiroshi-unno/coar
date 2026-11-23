@@ -1,0 +1,17 @@
+[
+    "Printer",
+    {
+        "frontend": {
+            "llvmfront": "./config/llvmfront/llvmfront_bv.json"
+        },
+        "homc_sat": {
+            "solver": [
+                "Filename",
+                "./config/solver/horsat2.json"
+            ]
+        },
+        "smt_format": [
+            "String"
+        ]
+    }
+]

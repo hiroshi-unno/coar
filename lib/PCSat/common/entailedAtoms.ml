@@ -43,6 +43,11 @@ let rec bv_free_int_term t =
   | Term.FunApp (_, args, _) -> List.for_all args ~f:bv_free_int_term
   | Term.LetTerm _ -> false
 
+(* A malformed or not-yet-supported term is not an integer atom.  Asynchronous
+   exceptions are control flow and must leave this optional rewrite. *)
+let classify_or_false f =
+  try f () with exn_ when not (Common.Timer.is_async exn_) -> false
+
 (** whether [atom] compares two integer terms free of bit-vectors, embedded
     formulas and [ite] *)
 let is_int_atom = function
@@ -51,11 +56,10 @@ let is_int_atom = function
           ( T_int.Leq | T_int.Geq | T_int.Lt | T_int.Gt | T_bool.Eq
           | T_bool.Neq ),
         [ t1; t2 ],
-        _ ) -> (
-      try
+        _ ) ->
+      classify_or_false (fun () ->
         Term.is_int_sort (Term.sort_of t1)
-        && bv_free_int_term t1 && bv_free_int_term t2
-      with _ -> false)
+        && bv_free_int_term t1 && bv_free_int_term t2)
   | _ -> false
 
 (* the atom of an integer literal, with its sign *)

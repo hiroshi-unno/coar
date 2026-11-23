@@ -1194,7 +1194,10 @@ struct
         Debug.print @@ lazy (sprintf "  %s: %s" key (Formula.str_of data)));
     let fenv = Map.Poly.empty in
     (*TODO: generate fenv*)
-    match Z3Smt.Z3interface.check_sat_unsat_core ~id fenv constraints with
+    match
+      Common.PhaseTime.with_phase "dt-leaves" (fun () ->
+          Z3Smt.Z3interface.check_sat_unsat_core ~id fenv constraints)
+    with
     | `Sat model ->
         Debug.print
         @@ lazy
@@ -1207,9 +1210,10 @@ struct
             let template_params = DecisionTreeTemplate.collect_params dt in
             let obj, abs_constraints = sum_of_abs_params template_params in
             match
-              Z3Smt.Z3interface.check_opt ~id fenv
-                (Map.Poly.data constraints @ abs_constraints)
-                ~max:true (T_int.mk_neg obj)
+              Common.PhaseTime.with_phase "dt-leaves-opt" (fun () ->
+                  Z3Smt.Z3interface.check_opt ~id fenv
+                    (Map.Poly.data constraints @ abs_constraints)
+                    ~max:true (T_int.mk_neg obj))
             with
             | Some (_, _, model) -> model
             | None ->
@@ -1374,7 +1378,27 @@ struct
     let project_transition, params_int, restore_bools =
       int_coordinates params
     in
-    if List.is_empty params_int then
+    let no_positive_examples () =
+      let _, _, pos_ex, ppos_ex =
+        TruthTable.papps_of (TruthTable.get_table table pvar) labeling
+      in
+      Set.is_empty pos_ex && Set.is_empty ppos_ex
+    in
+    if List.is_empty params_int && no_positive_examples () then
+      (* With no transition example to contain, the empty relation is the
+         candidate the decision tree would build (a single leaf), and it is
+         well-founded over any domain, so it is answered without ranking any
+         coordinate.  This is the case of a WF predicate whose arguments were
+         all eliminated (a loop that re-reads every variable from a
+         nondeterministic input): refusing here aborted the prove side on its
+         first iteration, before the labeler could refute the nullary
+         self-loop ((),()) that no well-founded relation contains. *)
+      Ok
+        [
+          ( Map.Poly.empty (* parameters of parametric candidate*),
+            (pvar, (params, Formula.mk_false ())) );
+        ]
+    else if List.is_empty params_int then
       Or_error.error_string
         (sprintf
            "DT_WFClassifier: %s has no integer or Bool arguments; the \
@@ -1396,6 +1420,7 @@ struct
       in
       try
         let wf =
+          Common.PhaseTime.with_phase "dt-wf" @@ fun () ->
           try
             decision_tree_main ~id:None (*ToDo*) Lexicographic.gt table
               params_int

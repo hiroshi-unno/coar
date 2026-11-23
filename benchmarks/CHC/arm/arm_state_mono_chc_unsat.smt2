@@ -15,7 +15,7 @@
 ; `s` -- i.e. the answer refinement cannot mention the state at all.  The program's answer *is*
 ; the state (`counter` returns `init`), so the specification becomes unprovable and the system
 ; is refuted.  This is exactly the "should be typable but comes out unsat" that the `(*ctx*)`
-; arguments of benchmarks/OCaml/popl24/arm/state-SAT.ml were added to repair; measured on the
+; arguments of benchmarks/OCaml/safety/popl24/arm/state-SAT.ml were added to repair; measured on the
 ; program itself, RCaml gives `unsat,13` on the ghost-free source and `sat,18` with the ghosts.
 ;
 ; Plain CHC: no `declare-forall-fun` occurs, which is the syntactic signature of a context-free

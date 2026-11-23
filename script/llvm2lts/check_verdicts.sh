@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Translates the inputs of athena/llvm2lts/test/translate, test/arrays,
+# Translates the inputs of test/llvm2lts/translate, test/arrays,
 # test/structs and test/intmodes (for unreach-call) and
-# athena/llvm2lts/test/termination (for termination) with llvm2lts, in each
+# test/llvm2lts/termination (for termination) with llvm2lts, in each
 # --mode (bv and the four Int readings), solves each T2 file with CoAR (-p
-# ltssafebv / ltssafe, -p ltstermbv / ltsterm), and compares the answer with
+# ltssafe / -p ltsterm; a bv file under muval_yesno_bv.json, whose t2_integers
+# is Bit_vector, every other under muval_yesno.json), and compares the answer with
 # the one the file name states: *_true.ll must give YES (reach_error is
 # unreachable; every execution terminates), *_false.ll NO, except where the
 # table below says that a mode reads the program differently.  An input a mode
@@ -20,7 +21,7 @@ set -uo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 image=${1:-coar:svcomp}
-exe=${LLVM2LTS:-$root/_build_llvm2lts/default/athena/llvm2lts/bin/main.exe}
+exe=${LLVM2LTS:-$root/_build_llvm2lts/default/lib/llvm2lts/bin/main.exe}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -43,7 +44,7 @@ nsw_true int-wrap-all NO
 "
 
 translate() {  # directory, property, tag
-  for f in "$root/athena/llvm2lts/test/$1"/*.ll; do
+  for f in "$root/test/llvm2lts/$1"/*.ll; do
     b=$(basename "$f" .ll)
     for m in $modes; do
       "$exe" --property "$2" --mode "$m" -o "$work/$b.$3.$m.t2" "$f" 2> "$work/$b.$3.$m.err" \
@@ -63,8 +64,9 @@ export LD_LIBRARY_PATH=$coar/lib/dg:$coar/lib/apron:$coar/lib/deps
 cd $coar
 for f in /w/*.t2; do
   b=$(basename "$f" .t2)
-  case $b in *.safe.bv) p=ltssafebv ;; *.safe.*) p=ltssafe ;; *.term.bv) p=ltstermbv ;; *) p=ltsterm ;; esac
-  timeout 30 ./bin/coar -c ./config/solver/muval_yesno.json -p $p "$f" \
+  case $b in *.safe.*) p=ltssafe ;; *) p=ltsterm ;; esac
+  case $b in *.bv) c=muval_yesno_bv ;; *) c=muval_yesno ;; esac
+  timeout 30 ./bin/coar -c ./config/solver/$c.json -p $p "$f" \
     > "/w/$b.out" 2> "/w/$b.coar.err"
 done
 EOF

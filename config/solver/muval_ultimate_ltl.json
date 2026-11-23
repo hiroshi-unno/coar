@@ -1,0 +1,11 @@
+[
+    "MuVal",
+    {
+        "temporal_semantics": {
+            "names": ["Globals"],
+            "atom_read": ["After_step"],
+            "initial": ["Main_entry"],
+            "abort_exit": ["Abort_no_run"]
+        }
+    }
+]

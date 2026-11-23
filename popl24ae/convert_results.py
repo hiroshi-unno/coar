@@ -25,9 +25,12 @@ def records(path):
                 if len(row) != 2:
                     raise ValueError(f'{path}:{reader.line_num}: malformed exclusion')
                 elapsed = ''
-            elif verdict in ('sat', 'unsat', 'unknown', 'abort', 'refused', 'timeout'):
+            elif verdict in ('valid', 'invalid', 'sat', 'unsat', 'unknown', 'abort', 'refused', 'timeout'):
                 if len(row) not in (3, 4):
                     raise ValueError(f'{path}:{reader.line_num}: malformed result')
+                # RCaml prints `valid`/`invalid` about the program; result files of
+                # earlier versions say `sat`/`unsat` for the same two answers.
+                verdict = {'sat': 'valid', 'unsat': 'invalid'}.get(verdict, verdict)
                 elapsed = row[2]
                 if elapsed or verdict != 'timeout':
                     number(elapsed, f'{path}:{reader.line_num}: elapsed time')
@@ -52,8 +55,12 @@ def table1(rows, label):
             answer, elapsed = '-', 'timeout'
         elif verdict == '(excluded)':
             answer, elapsed = '(excluded)', '-'
-        elif verdict in ('unknown', 'abort'):
+        elif verdict == 'abort':
             answer, elapsed = 'abort', '-'
+        elif verdict == 'unknown':
+            # Neither shown: no refinement typing was found, but the program was
+            # not shown to violate its specification either.
+            answer, elapsed = 'unknown', '-'
         elif verdict == 'refused':
             # The tool declined the input (status 1, an `error:` line): neither an
             # answer nor a crash, so it keeps its own word.
@@ -62,7 +69,8 @@ def table1(rows, label):
             match = re.search(r'-(SAT|UNSAT)\.ml$', basename)
             if match is None:
                 raise ValueError(f'{label}: missing expected-verdict suffix: {name!r}')
-            answer = 'Yes' if verdict.upper() == match[1] else 'No'
+            expected = {'SAT': 'valid', 'UNSAT': 'invalid'}[match[1]]
+            answer = 'Yes' if verdict == expected else 'No'
         output.append([basename, answer, elapsed])
     return output
 
@@ -92,7 +100,7 @@ def table2(rows):
         row = [program]
         for role in ('DS', 'CPS', 'CPS_opt'):
             verdict, elapsed = group[role]
-            row.extend([{'sat': 'Yes', 'unsat': 'No'}.get(verdict, verdict), elapsed])
+            row.extend([{'valid': 'Yes', 'invalid': 'No'}.get(verdict, verdict), elapsed])
         output.append(row)
     return output
 

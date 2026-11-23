@@ -1,0 +1,6 @@
+/* A greatest fixpoint asked under a precondition: from x >= 0 the walk never
+   leaves [x >= 0], so the value is 1 there; at x < 0 it is 0, so the bound
+   holds only because of the precondition. */
+forall (x : real). x >= 0.0 => X x >= 1.0
+s.t.
+X (x : real) : real =nu if x >= 0.0 then 0.5 * X (x + 1.0) + 0.5 * X (x + 2.0) else 0.0;

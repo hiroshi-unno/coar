@@ -1,0 +1,6 @@
+/* Not every byte is at most 0b01111111 (127) in unsigned order:
+   0b10000000 is 128.  Its twin asks the same in signed order, where it
+   holds; the two differ only in the comparison's signedness. */
+forall (x: bv8). P x
+s.t.
+P (x: bv8): bool =mu x ule8 0b01111111;

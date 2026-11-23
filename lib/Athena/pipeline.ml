@@ -22,13 +22,16 @@ open Core
 
 (* the question a run answers: whether no call of reach_error is reachable,
    whether every execution ends, whether no memory-safety violation is
-   reachable, or whether every execution of a program without one ends *)
+   reachable, whether no signed operation overflows, whether every allocated
+   block is freed, whether no data race is reachable, or whether every
+   execution of a program without a memory-safety violation ends *)
 type property =
   | Unreach_call
   | Termination
   | Memory_safety
   | No_overflow
   | Memory_cleanup
+  | No_data_race
   | Termination_memory_safe
 
 (* the question one translated problem states *)
@@ -38,6 +41,7 @@ type question =
   | Q_memory_safety
   | Q_no_overflow
   | Q_memory_cleanup
+  | Q_no_data_race
 type data_model = LP64 | ILP32
 (* [Holds]: the property holds without a problem to solve *)
 type 'p answer = Problem of 'p | Unknown of string | Holds
@@ -85,23 +89,39 @@ let base_name src =
 
 (* The C-to-C step.  [--scalar-cells]: a one-cell region allocated once and
    never moved from is held in a scalar, so that a bound read through such a
-   pointer needs no invariant about an array.  [Modulo] makes the
+   pointer needs no invariant about an array.  [May_fail] allocations are
+   [--allocation-may-fail]: each malloc, calloc and realloc may also return
+   NULL.  [Modulo] makes the
    wrap-arounds explicit; [Auto] lets the rewriting choose the reading, and
-   its value analysis, which has no time bound of its own, is given up after
-   [eva_timeout_s] seconds: the program is then rewritten again without it,
+   its value analysis, run at level [eva_precision] and with no time bound
+   of its own, is given up after [eva_timeout_s] seconds: the program is then rewritten again without it,
    every reduction kept and the reading still chosen.  The question adds its
    own mode: a termination question [--assume-safety] when [assume_safety],
    a memory-safety one [--memory-safety] with every violation a call of
-   reach_error, which the translations read as the error location, a
+   reach_error, which the translations read as the error location (with a
+   [memsafety_target] other than [Any_check], each violation a call of a
+   marker of its own, as for memory cleanup), a
    no-overflow one [--check-overflow] (a signed operation that overflows at
    the data model's widths calls reach_error, the input's own renamed), a
    memory-cleanup one [--memory-cleanup] with each violation a call of a
-   marker of its own ([select_marker]). *)
+   marker of its own ([select_marker]), a no-data-race one
+   [--check-data-race] (each access of a shared location is checked against
+   the other threads' pending accesses in an atomic region, a race calling
+   reach_error, the input's own renamed). *)
 let memtrack (cfg : Config.t) =
   match cfg.memtrack with
   | Not_checked -> [ "--memtrack-check=none" ]
   | Halting -> []
   | Nonterminating_too -> [ "--memtrack-nonterminating" ]
+
+(* The options of a memory-safety question's valid-memtrack check: when, and
+   how its set of lost blocks is guessed *)
+let memtrack_safety (cfg : Config.t) =
+  memtrack cfg
+  @
+  match (cfg.memtrack, cfg.memtrack_guess) with
+  | Not_checked, _ | _, Whole_heap -> []
+  | _, By_component -> [ "--memtrack-narrow" ]
 
 (* The reading of signed overflow of a configuration [normalise]d *)
 let signed_overflow (cfg : Config.t) =
@@ -126,6 +146,19 @@ let wraps_signed_in_rewriting (cfg : Config.t) ~question =
   | (Modulo | Bit_vector), Wraps, _ -> true
   | _ -> false
 
+(* Whether llvm2lts's Int mode reads a signed overflow as stopping the
+   execution (its [--signed-overflow=stops]): under [Undefined] with
+   [Mathematical] integers, and with [Modulo] ones when the rewriting wraps
+   only the unsigned operations, so that an nsw operation is still the C
+   program's signed arithmetic.  The direct route reads these so too.  Not
+   when the rewriting makes signed wrap-around explicit, whose reductions
+   take the sums an nsw guard would cut off, nor with [Unbounded] or [Auto]
+   integers. *)
+let signed_overflow_stops_in_int (cfg : Config.t) ~question =
+  match (cfg.integers, signed_overflow cfg) with
+  | (Mathematical | Modulo), Undefined -> not (wraps_signed_in_rewriting cfg ~question)
+  | _ -> false
+
 let rewrite (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~src
     ~c_file ~record =
   let open Or_error.Monad_infix in
@@ -134,33 +167,85 @@ let rewrite (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~src
     @ (match (cfg.regions, cfg.integers) with
       | ( Unbounded_regions,
           (Mathematical | Modulo | Auto | Unbounded | Wrapping | Wrap_unsigned | Wrap_all) )
-        ->
+        -> (
           [ "--unbounded-regions" ]
+          @
+          (* the memory-checking modes stop anyway; no-data-race is left
+             as it was until it is measured *)
+          match (cfg.allocation_counter, question) with
+          | Stopping_but_termination, (Q_unreach_call | Q_no_overflow) ->
+              [ "--allocation-counter-stops" ]
+          | ( Stopping_but_termination,
+              (Q_termination | Q_memory_safety | Q_memory_cleanup | Q_no_data_race) )
+          | Cycling, _ ->
+              [])
       | Unbounded_regions, Bit_vector | Bounded, _ -> [])
     @ (if wraps_signed_in_rewriting cfg ~question then [ "--wrap-integers=all" ]
        else
          match cfg.integers with
          | Modulo -> [ "--wrap-integers" ]
-         | Auto -> [ "--integers=auto" ]
+         | Auto ->
+             [ "--integers=auto";
+               "--integers-eva-precision=" ^ Int.to_string cfg.eva_precision ]
          | Mathematical | Bit_vector | Unbounded | Wrapping | Wrap_unsigned | Wrap_all -> [])
     @ (match cfg.preprocessor with
       | Clang -> [ "--clang=" ^ from_here ~program:true cfg.clang ]
       | Gcc -> [ "--gcc" ])
+    @ (match cfg.allocation with
+      | Never_fails -> []
+      | May_fail -> [ "--allocation-may-fail" ])
+    @ (match (cfg.print_strings, question) with
+      | Skip_outside_safety, (Q_termination | Q_unreach_call | Q_no_overflow) ->
+          [ "--skip-printed-strings" ]
+      | ( Skip_outside_safety,
+          (Q_memory_safety | Q_memory_cleanup | Q_no_data_race) )
+      | Read_strings, _ ->
+          [])
     @
     match question with
     | Q_termination when assume_safety -> [ "--assume-safety" ]
     | Q_termination | Q_unreach_call -> []
     | Q_no_overflow -> [ "--check-overflow" ]
     | Q_memory_safety ->
-        [ "--memory-safety"; "--violation-markers=reach-error" ] @ memtrack cfg
+        [
+          "--memory-safety";
+          (match cfg.memsafety_target with
+          | Any_check -> "--violation-markers=reach-error"
+          | Valid_deref | Valid_free | Valid_memtrack | Labelled ->
+              "--violation-markers=split");
+        ]
+        @ memtrack_safety cfg
     | Q_memory_cleanup ->
         [ "--memory-cleanup"; "--violation-markers=split" ] @ memtrack cfg
+    | Q_no_data_race -> [ "--check-data-race" ]
   in
   let env =
     match cfg.framac_share with
     | Some share ->
         [| "DUNE_DIR_LOCATIONS=frama-c:share:" ^ from_here share |]
     | None -> [||]
+  in
+  (* Frama-C refuses a variable length on an inner dimension: such an array
+     is flattened first where that keeps the program's accesses (VlaFlatten),
+     and the rewriting reads the flattened copy *)
+  let src =
+    let out = String.chop_suffix_if_exists c_file ~suffix:"_Ptr2ArrFC.c" ^ "_flat.c" in
+    match
+      VlaFlatten.run
+        ~clang:(from_here ~program:true cfg.clang)
+        ~args:
+          ((match data_model with LP64 -> "-m64" | ILP32 -> "-m32") :: cfg.clang_flags)
+        ~dir ~src ~out
+    with
+    | Some names ->
+        prerr_endline
+          ("note: the arrays " ^ String.concat ~sep:", " names
+         ^ " have a variable-length inner dimension and are read as \
+            one-dimensional arrays of their rows one after another; an \
+            access past the end of a row but inside the array, undefined in \
+            C, is read as an ordinary access");
+        dir ^/ out
+    | None -> src
   in
   let p2a ?timeout options =
     P2aEntry.run ~env ?timeout ~cwd:dir
@@ -197,7 +282,7 @@ let record_reads_bv record =
   | exception (Yojson.Json_error _ | Sys_error _) -> false
 
 (* clang 19 with the flags both translations expect: no optimisation, the
-   loops not assumed finite, no floating-point contraction, debug
+   loops not assumed finite (unless [progress_rule] reads them), no floating-point contraction, debug
    information, and the errors a modern clang makes of old C's implicit
    declarations turned back into warnings.  For the direct route also
    clang's trapping check of a signed left shift, which is otherwise an
@@ -206,8 +291,13 @@ let record_reads_bv record =
    two's complement) and the caller passes [~shift_check:false]. *)
 let compile (cfg : Config.t) ~data_model ~shift_check ~dir ~c_file ~ll =
   let args =
-    [ "-S"; "-emit-llvm"; "-O0"; "-Xclang"; "-disable-O0-optnone";
-      "-fno-finite-loops"; "-ffp-contract=off" ]
+    [ "-S"; "-emit-llvm"; "-O0"; "-Xclang"; "-disable-O0-optnone" ]
+    (* without the flag clang marks every loop C11 6.8.5p6 lets it assume to
+       end ([llvm.loop.mustprogress]), which the LLVM frontend then reads *)
+    @ (match cfg.progress_rule with
+      | Off -> [ "-fno-finite-loops" ]
+      | Silent_divergence_is_ub -> [])
+    @ [ "-ffp-contract=off" ]
     @ (if shift_check then
          [ "-fsanitize=shift-base"; "-fsanitize-trap=shift-base" ]
        else [])
@@ -251,7 +341,9 @@ let missing_steps (cfg : Config.t) ~direct_available =
 type prepared =
   | Declined of string
   | Holds_unchecked  (** no check of the property was placed: it holds *)
-  | Lts_file of { file : string; bv_mode : bool }
+  | Lts_file of { file : string; bv_mode : bool; inexact : string option }
+      (** [inexact]: why a NO of the LTS is not one of the program, when the
+          translation over-approximates it *)
   | Ir_file of {
       file : string;
       bv_mode : bool;
@@ -262,7 +354,26 @@ type prepared =
               configuration states where it is not the file's default *)
     }
 
-(* The IR [ir] with the memory-cleanup marker as the error event.  The
+(* [overrides] with the LLVM frontend's integer reading added where the
+   program is read in BV mode: the frontend's configuration states that
+   reading (its [integers] member), so a BV run is the file's configuration
+   with ["integers": ["Bit_vector", {}]] replacing whatever the file says, and an
+   Int run leaves the file's own reading (the frontend's default,
+   [Mathematical], in every file this module chooses). *)
+let llvmfront_overrides ~bv_mode overrides =
+  if bv_mode then
+    List.filter overrides ~f:(fun (k, _) -> not (String.equal k "integers"))
+    @ [ ("integers", `List [ `String "Bit_vector"; `Assoc [] ]) ]
+  else overrides
+
+(* The split markers of the memory-safety checks, as the rewriting names
+   them: [__p2a_violation_<check>] *)
+let memory_safety_markers =
+  [ "valid_deref"; "valid_free"; "valid_memtrack"; "uninit_read" ]
+
+(* The IR [ir] with each split marker [m] of [renames] renamed to the error
+   event [renames] pairs it with: reach_error, or a labelled error event
+   [__coar_error_event_<label>].  The
    translations have one error event, a call of reach_error (or
    __VERIFIER_error); with split markers the rewriting writes each violation
    as a call of a function of its own, __p2a_violation_<property>, defined
@@ -270,14 +381,19 @@ type prepared =
    input's reach_error and __VERIFIER_error are renamed to
    __p2a_input_reach_error and __p2a_input___VERIFIER_error, which the
    translations read as the end of an execution (they are not the property
-   at hand), and the marker to reach_error, so that a deref or free
-   violation (undefined behaviour, after which nothing is required) ends the
-   execution rather than counting as a leak; a defined reach_error is still
-   the error event, its body not followed.  An LLVM global name is matched
-   whole: the character after it is not one an unquoted name may hold.
-   [`Absent]: no marker, so no check was placed and the property holds;
-   [`Conflict]: the input already names a target. *)
-let select_marker ir =
+   at hand), and each marker of [renames] to its error event; a marker not
+   in [renames] keeps its _Exit body, so that a violation of another
+   property ends the execution rather than counting as this one: for the
+   memory-cleanup marker, a deref or free violation (undefined behaviour,
+   after which nothing is required) is not a leak; for one memory-safety
+   check's marker, the other two checks' violations end the execution, so a
+   reachable marker is an execution's first violation.  A defined
+   reach_error is still the error event, its body not followed.  An LLVM
+   global name is matched whole: the character after it is not one an
+   unquoted name may hold.  [`Absent]: no marker of [renames], so no check
+   was placed and the property holds; [`Conflict]: the input already names
+   a target. *)
+let select_markers ~renames ir =
   let name_char c = Char.is_alphanum c || String.mem "-$._" c in
   let occurs text name =
     let pat = "@" ^ name and n = String.length text in
@@ -302,16 +418,67 @@ let select_marker ir =
     go 0;
     Buffer.contents buf
   in
-  let marker = "__p2a_violation_valid_memcleanup" in
-  if occurs ir "__p2a_input_reach_error" || occurs ir "__p2a_input___VERIFIER_error"
+  if
+    occurs ir "__p2a_input_reach_error"
+    || occurs ir "__p2a_input___VERIFIER_error"
+    || List.exists renames ~f:(fun (_, into) ->
+        (not (String.equal into "reach_error")) && occurs ir into)
   then `Conflict
-  else if not (occurs ir marker) then `Absent
+  else if not (List.exists renames ~f:(fun (m, _) -> occurs ir m)) then `Absent
   else
     `Selected
-      (ir
-      |> rename ~from:"reach_error" ~into:"__p2a_input_reach_error"
-      |> rename ~from:"__VERIFIER_error" ~into:"__p2a_input___VERIFIER_error"
-      |> rename ~from:marker ~into:"reach_error")
+      (List.fold renames
+         ~init:
+           (ir
+           |> rename ~from:"reach_error" ~into:"__p2a_input_reach_error"
+           |> rename ~from:"__VERIFIER_error" ~into:"__p2a_input___VERIFIER_error")
+         ~f:(fun text (from, into) -> rename text ~from ~into))
+
+(* [termination_inlined_passes config]: the [passes] member of the LLVM
+   frontend's configuration file [config] with the program's loop-free
+   functions called inside a loop inlined ([inline], [inline_keep_all_loops],
+   [inline_keep_outside_loops], Ptr2Arr's [p2a_check] kept as a call as on
+   the termination reading of [./config/llvmfront/termcomp.json]), the
+   file's other passes kept; [None] when the file inlines already ([inline]
+   true: [termcomp.json], the [Unbounded] reading's file, whose own choice
+   of what stays a call was measured on termCOMP and stands) or cannot be
+   read as a JSON object (the run reading it then reports the error).  The
+   direct route asks this for a termination question when the Athena
+   configuration names no frontend file.  A loop-free function called
+   inside a loop and kept as a call puts a call
+   summary -- its termination predicate and a universally quantified
+   post-state -- between the loop's iterations, and a non-termination
+   running through the call needs a recurrent set across that summary, which
+   the solver did not find (a loop reading characters with a defined [fgetc]
+   and never seeing their end: NO in seconds inlined, no answer in 600 s
+   kept).  A function with a loop stays a call wherever it is called: inlined
+   into a loop it made nested loops over the caller's state, where its
+   summary had answered (a defined [read] called until it returns 0: NO in
+   1.4 s kept, no answer in 300 s inlined).  A function called outside
+   every loop stays a call too: inlined, its arithmetic joined the entry of
+   the loop it bounds (a remainder of a nondeterministic value, then its
+   absolute value: YES in a second kept, no answer in 300 s inlined). *)
+let termination_inlined_passes config =
+  match Yojson.Safe.from_file config with
+  | `Assoc members ->
+      let passes =
+        match List.Assoc.find members ~equal:String.equal "passes" with
+        | Some (`Assoc p) -> p
+        | _ -> []
+      in
+      let set key value p = List.Assoc.add p ~equal:String.equal key value in
+      (match List.Assoc.find passes ~equal:String.equal "inline" with
+      | Some (`Bool true) -> None
+      | _ ->
+          Some
+            ( "passes",
+              `Assoc
+                (passes
+                |> set "inline" (`Bool true)
+                |> set "inline_keep_all_loops" (`Bool true)
+                |> set "inline_keep_outside_loops" (`Bool true)
+                |> set "inline_keep" (`List [ `String "p2a_check" ])) ))
+  | _ | (exception (Yojson.Json_error _ | Sys_error _)) -> None
 
 (* The steps before the solver for [question], in [dir], their files named
    after [stem]. *)
@@ -331,10 +498,35 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
         | Mathematical | Modulo | Unbounded | Wrapping | Wrap_unsigned | Wrap_all -> false
       in
       (* the compiled IR as the translations are to read it *)
+      let one check = Some [ ("__p2a_violation_" ^ check, "reach_error") ] in
+      let renames =
+        match (question, cfg.memsafety_target) with
+        | Q_memory_cleanup, _ -> one "valid_memcleanup"
+        | Q_memory_safety, Valid_deref -> one "valid_deref"
+        | Q_memory_safety, Valid_free -> one "valid_free"
+        | Q_memory_safety, Valid_memtrack -> one "valid_memtrack"
+        | Q_memory_safety, Labelled ->
+            (* an exhausted region is reported as a violation, as the
+               reach-error markers report it, under a label of its own *)
+            let into check =
+              match cfg.route with
+              | Direct -> "__coar_error_event_" ^ check
+              | Llvm2lts -> "reach_error"
+            in
+            Some
+              (List.map ("region_exhausted" :: memory_safety_markers) ~f:(fun check ->
+                   ( (if String.equal check "region_exhausted" then "__p2a_region_exhausted"
+                      else "__p2a_violation_" ^ check),
+                     into check )))
+        | Q_memory_safety, Any_check
+        | (Q_unreach_call | Q_termination | Q_no_overflow | Q_no_data_race), _
+          ->
+            None
+      in
       let select ll k =
-        match question with
-        | Q_memory_cleanup -> (
-            match select_marker (In_channel.read_all (dir ^/ ll)) with
+        match renames with
+        | Some renames -> (
+            match select_markers ~renames (In_channel.read_all (dir ^/ ll)) with
             | `Absent -> Ok Holds_unchecked
             | `Conflict ->
                 Ok
@@ -346,7 +538,7 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
                 let sel = Filename.chop_suffix ll ".ll" ^ "_sel.ll" in
                 Out_channel.write_all (dir ^/ sel) ~data:text;
                 k sel)
-        | Q_unreach_call | Q_termination | Q_memory_safety | Q_no_overflow -> k ll
+        | None -> k ll
       in
       match cfg.route with
       | Llvm2lts -> (
@@ -370,9 +562,30 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
                     | Wraps -> Int_wrap_all
                     | Undefined | Arbitrary_value -> Int_wrap_unsigned)
               in
+              if
+                match cfg.external_calls with
+                | External_havoc -> true
+                | External_refused | External_no_effect -> false
+              then
+                Ok
+                  (Declined
+                     "external_calls External_havoc is read on the direct \
+                      route only")
+              else
               Llvm2ltsEntry.translate
                 ~unbounded_nondet:
                   (match cfg.integers with Unbounded -> true | _ -> false)
+                ~nondet_any:
+                  (match cfg.nondet_range with
+                  | Unconstrained -> true
+                  | Type_range -> false)
+                ~assume_exits:
+                  (match cfg.assume with Assume_exits -> true | Assume_loops -> false)
+                ~external_may_not_return:
+                  (match cfg.external_return with
+                  | May_not_return -> true
+                  | Returns -> false)
+                ~signed_overflow_stops:(signed_overflow_stops_in_int cfg ~question)
                 ~hoist:(match cfg.hoist with Hoisted -> true | Not_hoisted -> false)
                 ~accumulator_recursion:
                   (match cfg.tail_recursion with
@@ -382,22 +595,43 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
                   (match cfg.control_flow with
                   | Simplified -> true
                   | As_compiled -> false)
+                ~external_no_effect:
+                  (match cfg.external_calls with
+                  | External_no_effect | External_havoc -> true
+                  | External_refused -> false)
+                ~floats_havoc:
+                  (match cfg.floats with Floats_havoc -> true | Floats_refused -> false)
+                ~wrap_cases:(match cfg.wrap_form with Wrap_cases -> true | Wrap_modulo -> false)
                 ~data_model:
                   (match data_model with LP64 -> LP64 | ILP32 -> ILP32)
                 ~mode
                 ~property:
                   (match question with
                   | Q_unreach_call | Q_memory_safety | Q_no_overflow
-                  | Q_memory_cleanup ->
+                  | Q_memory_cleanup | Q_no_data_race ->
                       Unreach_call
                   | Q_termination -> Termination)
                 (dir ^/ ll)
               >>| function
               | Failed reason -> Declined reason
-              | T2 text ->
+              | T2 { text; floats_held; externals_widened; assumptions } ->
                   let t2 = dir ^/ stem ^ ".t2" in
                   Out_channel.write_all t2 ~data:text;
-                  Lts_file { file = t2; bv_mode = reads_bv })
+                  (* printed before solving, so each must hold whatever
+                     the answer *)
+                  List.iter assumptions ~f:(fun a -> prerr_endline ("assumption: " ^ a));
+                  Lts_file
+                    {
+                      file = t2;
+                      bv_mode = reads_bv;
+                      inexact =
+                        (if floats_held then Some "float values read as arbitrary (floats Floats_havoc)"
+                         else if externals_widened then
+                           Some
+                             "an external function's result read in both ranges of its width (its C \
+                              signedness is not known)"
+                         else None);
+                    })
       | Direct -> (
           let ll = stem ^ "_direct.ll" in
           let shift_check =
@@ -411,7 +645,7 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
                 match (cfg.llvmfront, cfg.integers) with
                 | Some file, _ -> file
                 | None, Modulo -> "./config/llvmfront/modulo.json"
-                | None, Unbounded -> "./config/llvmfront/unbounded.json"
+                | None, Unbounded -> "./config/llvmfront/termcomp.json"
                 | None, (Wrapping | Wrap_unsigned | Wrap_all) -> (
                     match signed_overflow cfg with
                     | Wraps -> "./config/llvmfront/wrap_all.json"
@@ -426,10 +660,59 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
                 | Unbounded, _ | _, (None | Some (Wraps | Undefined)) -> []
                 | _, Some Arbitrary_value ->
                     [ ("signed_overflow", `List [ `String "Arbitrary_value" ]) ])
+                @ (match cfg.undefined_behaviour with
+                  | Path_stops -> []
+                  | Is_violation -> [ ("ub_reading", `List [ `String "Literal_c" ]) ]
+                  | Three_valued ->
+                      (* each of [run_three_valued]'s two runs states its own
+                         reading *)
+                      [])
+                @ (match cfg.progress_rule with
+                  | Off -> []
+                  | Silent_divergence_is_ub -> [ ("progress_rule", `Bool true) ])
+                (* how a declared-only function is read, the range of a
+                   nondeterministic value and the reading of a declared-only
+                   assume are this configuration's on both routes, whatever
+                   the frontend file says, so that the two routes read one
+                   program alike *)
+                @ [ ( "external_calls",
+                      `List
+                        [ `String
+                            (match cfg.external_calls with
+                            | External_refused -> "External_refused"
+                            | External_no_effect -> "External_no_effect"
+                            | External_havoc -> "External_havoc") ] );
+                    ( "external_return",
+                      `List
+                        [ `String
+                            (match cfg.external_return with
+                            | Returns -> "Returns"
+                            | May_not_return -> "May_not_return") ] );
+                    ( "nondet_range",
+                      `List
+                        [ `String
+                            (match cfg.nondet_range with
+                            | Type_range -> "Type_range"
+                            | Unconstrained -> "Unconstrained") ] );
+                    ( "assume_reading",
+                      `List
+                        [ `String
+                            (match cfg.assume with
+                            | Assume_loops -> "Assume_loops"
+                            | Assume_exits -> "Assume_exits") ] ) ]
                 @
-                match cfg.undefined_behaviour with
-                | Path_stops -> []
-                | Is_violation -> [ ("ub_reading", `List [ `String "Literal_c" ]) ]
+                (* [floats] is the frontend's [float_reading] here: [Floats_havoc]
+                   is its [Havoc], the same over-approximation (a YES holds for
+                   the program, a NO where a float was read is answered MAYBE),
+                   and [Floats_refused] leaves the file's own reading *)
+                (match cfg.floats with
+                | Floats_refused -> []
+                | Floats_havoc -> [ ("float_reading", `List [ `String "Havoc" ]) ])
+                @
+                match (cfg.llvmfront, question) with
+                | None, Q_termination ->
+                    Option.to_list (termination_inlined_passes config)
+                | _ -> []
               in
               Ok (Ir_file { file = dir ^/ ll; bv_mode = reads_bv; config; overrides })))
 
@@ -439,6 +722,7 @@ let question_of = function
   | Memory_safety -> Q_memory_safety
   | No_overflow -> Q_no_overflow
   | Memory_cleanup -> Q_memory_cleanup
+  | No_data_race -> Q_no_data_race
   | Termination_memory_safe ->
       invalid_arg "Pipeline: Termination_memory_safe is two questions"
 
@@ -495,7 +779,7 @@ let run (cfg : Config.t) ~data_model ~property ~direct_available ~direct ~lts
         attempt (as_bv cfg) ~stem:(stem ^ "_bv")
     | Declined reason -> Ok (Unknown reason)
     | Holds_unchecked -> Ok Holds
-    | Lts_file { file; bv_mode } -> lts ~bv_mode file
+    | Lts_file { file; bv_mode; inexact } -> lts ~bv_mode ?inexact file
     | Ir_file { file; bv_mode; config; overrides } -> (
         direct ~bv_mode ~config ~overrides file >>= function
         (* [Auto] in Int mode: a form Int mode cannot write that the
@@ -528,14 +812,166 @@ let last_line file =
       | None -> "")
   | exception Sys_error _ -> ""
 
+(* [config_with_overrides ~file config overrides]: the LLVMFront
+   configuration file a separate run of this executable reads for the IR
+   [file], where [prepare] asked for [config] with the members [overrides]:
+   [config] itself when there are none, else a copy written beside [file]
+   with each member of [overrides] replacing the member of that name or
+   added.  A run in this process passes [overrides] to the loader instead;
+   a spawned run reads only the file its solver configuration names
+   ([solver_config_with_llvmfront]), so without the copy it would read the
+   file's own setting where the Athena configuration states
+   another.  A file that is not a JSON object is passed unchanged, and the
+   run reading it reports the error. *)
+let config_with_overrides ~file config overrides =
+  match overrides with
+  | [] -> config
+  | _ -> (
+      match Yojson.Safe.from_file config with
+      | `Assoc members ->
+          let kept =
+            List.filter members ~f:(fun (k, _) ->
+                not (List.Assoc.mem overrides ~equal:String.equal k))
+          in
+          let copy = file ^ ".llvmfront.json" in
+          Yojson.Safe.to_file copy (`Assoc (kept @ overrides));
+          copy
+      | _ | (exception (Yojson.Json_error _ | Sys_error _)) -> config)
+
+(* [solver_config_with_llvmfront ~file solver_config llvmfront]: the solver
+   configuration a separate run of this executable is given for the IR
+   [file], a copy of the configuration file [solver_config] written beside
+   [file] whose [frontend] member names [llvmfront] as the LLVM frontend's
+   configuration (the other members of [frontend] kept).  A portfolio's copy
+   names it in every stage, each of which must be written inline, as a
+   configuration this process wrote out is.  An error when the file is not a
+   backend configuration with members, or a stage is named by its file. *)
+let solver_config_with_llvmfront ~file solver_config llvmfront =
+  let rec with_llvmfront = function
+    | `List [ `String "Portfolio"; `Assoc members ] ->
+        let stage = function
+          | `Assoc fields -> (
+              match List.Assoc.find fields ~equal:String.equal "solver" with
+              | Some (`List [ `String "Instance"; cfg ]) ->
+                  with_llvmfront cfg |> Result.map ~f:(fun cfg ->
+                      `Assoc
+                        (List.Assoc.add fields ~equal:String.equal "solver"
+                           (`List [ `String "Instance"; cfg ])))
+              | _ ->
+                  Error
+                    "a portfolio stage whose configuration is not written                      inline")
+          | _ -> Error "a portfolio stage that is not an object"
+        in
+        (match List.Assoc.find members ~equal:String.equal "stages" with
+        | Some (`List stages) ->
+            Result.all (List.map stages ~f:stage) |> Result.map ~f:(fun stages ->
+                `List
+                  [ `String "Portfolio";
+                    `Assoc
+                      (List.Assoc.add members ~equal:String.equal "stages"
+                         (`List stages)) ])
+        | _ -> Error "a portfolio without stages")
+    | `List [ (`String _ as backend); `Assoc members ] ->
+        let frontend =
+          match List.Assoc.find members ~equal:String.equal "frontend" with
+          | Some (`Assoc fields) -> fields
+          | _ -> []
+        in
+        let frontend =
+          List.Assoc.add frontend ~equal:String.equal "llvmfront"
+            (`String llvmfront)
+        in
+        Ok
+          (`List
+            [ backend;
+              `Assoc
+                (List.Assoc.add members ~equal:String.equal "frontend"
+                   (`Assoc frontend)) ])
+    | _ -> Error "not a backend configuration with members"
+  in
+  match Yojson.Safe.from_file solver_config with
+  | json -> (
+      match with_llvmfront json with
+      | Ok json ->
+          let copy = file ^ ".solver.json" in
+          Yojson.Safe.to_file copy json;
+          Ok copy
+      | Error what ->
+          Or_error.error_string
+            (sprintf "Athena: the solver configuration %s: %s" solver_config
+               what))
+  | exception (Yojson.Json_error msg | Sys_error msg) ->
+      Or_error.error_string
+        (sprintf "Athena: the solver configuration %s: %s" solver_config msg)
+
+(* [solver_config_reading_bv ~file solver_config]: the solver configuration
+   [solver_config] made to read a T2 file's integers as bit-vectors, a copy
+   beside [file] whose backend object states ["t2_integers": ["Bit_vector", {}]].
+   Requires [solver_config] to be a file this module's callers wrote from a
+   loaded configuration, [[NAME, {...}]], whose backend is one that takes a
+   transition system (each of them carries the field); anything else is
+   refused, since a run that silently read the integers would answer another
+   question. *)
+let solver_config_reading_bv ~file solver_config =
+  match Yojson.Safe.from_file solver_config with
+  | `List [ (`String _ as name); `Assoc members ] ->
+      let copy = file ^ ".solver_bv.json" in
+      Yojson.Safe.to_file copy
+        (`List
+           [
+             name;
+             `Assoc
+               (List.filter members ~f:(fun (k, _) ->
+                    not (String.equal k "t2_integers"))
+               @ [ ("t2_integers", `List [ `String "Bit_vector"; `Assoc [] ]) ]);
+           ]);
+      Ok copy
+  | _ | (exception (Yojson.Json_error _ | Sys_error _)) ->
+      Or_error.error_string
+        ("Athena: the bit-vector reading of a T2 file is stated in the solver \
+          configuration (t2_integers), and this one is not a backend's \
+          [NAME, {...}] object: " ^ solver_config)
+
+(* One side of [run_term_memsafe], prepared in [dir]: the termination
+   question with every memory violation ending the execution, or the
+   memory-safety question ([--assume-safety] acts on the former only).  The
+   memory-safety side asks about every check, whatever [memsafety_target]
+   says: any violation decides the combined answer. *)
+let memsafe_side (cfg : Config.t) ~data_model ~dir ~base ~src ~term =
+  let cfg = { cfg with memsafety_target = Any_check } in
+  if term then
+    prepare cfg ~data_model ~question:Q_termination ~assume_safety:true ~dir
+      ~stem:(base ^ "_term") ~src
+  else
+    prepare cfg ~data_model ~question:Q_memory_safety ~assume_safety:true ~dir
+      ~stem:(base ^ "_safety") ~src
+
+(* [run_term_memsafe]'s two sides, prepared as it prepares them and given to
+   [show] in turn (the termination side first) instead of being solved: for a
+   solver that prints a problem rather than answering it, whose output the
+   side-by-side runs would read as no answer and drop. *)
+let show_term_memsafe (cfg : Config.t) ~data_model ~direct_available ~show src =
+  let open Or_error.Monad_infix in
+  normalise cfg >>= fun cfg ->
+  missing_steps cfg ~direct_available >>= fun () ->
+  with_work_dir cfg @@ fun dir ->
+  let base = base_name src in
+  let src = Filename_unix.realpath src in
+  memsafe_side cfg ~data_model ~dir ~base ~src ~term:true >>= fun term ->
+  show ~term:true term >>= fun () ->
+  memsafe_side cfg ~data_model ~dir ~base ~src ~term:false >>= fun safety ->
+  show ~term:false safety
+
 (* Termination of a program with no reachable memory-safety violation,
    answered as termCOMP's C_MemorySafety wrapper answers it: the
    termination question with every violation ending the execution
    ([--assume-safety]: sound here, since a program with a reachable violation
    has no correct answer and on a safe one no execution is ended) and, side by
    side, the memory-safety question.  Each is solved by a run of this
-   executable under the solver configuration [solver_config] ([-p ltsterm],
-   [-p ltssafe], or their BV forms), in a session of its own.
+   executable under the solver configuration [solver_config], in a session
+   of its own: [-p ltsterm] and [-p ltssafe] on the llvm2lts route's T2
+   files, [-p llvmterm] and [-p llvmsafe] with the LLVMFront configuration
+   on the direct route's LLVM IR, or their BV forms.
 
    The answer: [UNSAFE] when the safety side answers NO -- a reachable
    violation, which decides the answer whatever the termination side says,
@@ -548,47 +984,70 @@ let last_line file =
    answer whenever proving safety took the whole budget, as on string
    scans.  A termination question the steps decline is MAYBE before the
    safety side runs; a safety question they decline only means that no
-   violation is reported.  The llvm2lts route only. *)
-let run_term_memsafe (cfg : Config.t) ~data_model ~solver_config src =
+   violation is reported. *)
+let run_term_memsafe (cfg : Config.t) ~data_model ~direct_available
+    ~solver_config src =
   let open Or_error.Monad_infix in
-  (match cfg.route with
-  | Llvm2lts -> Ok ()
-  | Direct ->
-      Or_error.error_string
-        "Athena: -p ctermmemsafe takes the llvm2lts route only (route \
-         Llvm2lts)")
-  >>= fun () ->
   normalise cfg >>= fun cfg ->
-  missing_steps cfg ~direct_available:false >>= fun () ->
+  missing_steps cfg ~direct_available >>= fun () ->
   with_work_dir cfg @@ fun dir ->
   let base = base_name src in
   let src = Filename_unix.realpath src in
-  let side ~question ~stem =
-    prepare cfg ~data_model ~question ~assume_safety:true ~dir ~stem ~src
+  (* a side's run of this executable on a prepared file: the T2 file as an
+     LTS, the LLVM IR with its LLVMFront configuration *)
+  let side_args ~term ~bv_solver_config prepared =
+    match prepared with
+    | Lts_file { file; bv_mode; inexact = _ } ->
+        Ok
+          ( (match bv_solver_config with
+            | Some bv_config when bv_mode -> bv_config
+            | _ -> solver_config),
+            [ "-p"; (if term then "ltsterm" else "ltssafe"); file ] )
+    | Ir_file { file; bv_mode; config; overrides } ->
+        let config =
+          config_with_overrides ~file config
+            (llvmfront_overrides ~bv_mode overrides)
+        in
+        solver_config_with_llvmfront ~file solver_config config
+        >>| fun solver_config ->
+        (solver_config, [ "-p"; (if term then "llvmterm" else "llvmsafe"); file ])
+    | Declined _ | Holds_unchecked -> assert false
   in
-  side ~question:Q_termination ~stem:(base ^ "_term") >>= function
-  | Declined reason | Ir_file { file = reason; _ } -> Ok (`Unknown reason)
+  let start (solver_config, args) ~out =
+    Process.spawn_session Sys_unix.executable_name ("-c" :: solver_config :: args)
+      ~stdout:out
+  in
+  memsafe_side cfg ~data_model ~dir ~base ~src ~term:true >>= function
+  | Declined reason -> Ok (`Unknown reason)
   | Holds_unchecked -> Ok (`Unknown "no check was placed")
-  | Lts_file term -> (
-      side ~question:Q_memory_safety ~stem:(base ^ "_safety") >>= fun safety ->
-      let start problem (file, bv_mode) ~out =
-        Process.spawn_session Sys_unix.executable_name
-          [ "-c"; solver_config; "-p";
-            (if bv_mode then problem ^ "bv" else problem); file ]
-          ~stdout:out
-      in
-      let term_out = dir ^/ "ltsterm.out" and safe_out = dir ^/ "ltssafe.out" in
-      let term_pid = start "ltsterm" (term.file, term.bv_mode) ~out:term_out in
+  | (Lts_file _ | Ir_file _) as term -> (
+      memsafe_side cfg ~data_model ~dir ~base ~src ~term:false >>= fun safety ->
+      (* a T2 side read over bit-vectors runs under a copy of the solver
+         configuration that states that reading *)
+      (match (term, safety) with
+      | Lts_file { bv_mode = true; _ }, _ | _, Lts_file { bv_mode = true; _ } ->
+          solver_config_reading_bv ~file:(dir ^/ base) solver_config
+          >>| Option.some
+      | _ -> Ok None)
+      >>= fun bv_solver_config ->
+      side_args ~term:true ~bv_solver_config term >>= fun term_args ->
+      (match safety with
+      | Lts_file _ | Ir_file _ ->
+          side_args ~term:false ~bv_solver_config safety >>| Option.some
+      | Declined _ | Holds_unchecked -> Ok None)
+      >>= fun safe_args ->
+      let term_out = dir ^/ "term.out" and safe_out = dir ^/ "safe.out" in
+      let term_pid = start term_args ~out:term_out in
       let safe_pid =
-        match safety with
-        | Lts_file { file; bv_mode } ->
-            Some (start "ltssafe" (file, bv_mode) ~out:safe_out)
-        | Declined reason | Ir_file { file = reason; _ } ->
+        match (safety, safe_args) with
+        | (Lts_file _ | Ir_file _), Some args -> Some (start args ~out:safe_out)
+        | (Lts_file _ | Ir_file _), None -> None
+        | Declined reason, _ ->
             prerr_endline
               ("the safety side was not translated, so no violation is \
                 reported: " ^ reason);
             None
-        | Holds_unchecked -> None
+        | Holds_unchecked, _ -> None
       in
       let live = ref (term_pid :: Option.to_list safe_pid) in
       let stop pid =
@@ -601,6 +1060,10 @@ let run_term_memsafe (cfg : Config.t) ~data_model ~solver_config src =
             true)
       in
       let decided term = String.equal term "YES" || String.equal term "NO" in
+      (* a side whose translation over-approximates the program: its NO is
+         not one of the program *)
+      let inexact = function Lts_file { inexact; _ } -> inexact | _ -> None in
+      let term_inexact = inexact term and safe_inexact = inexact safety in
       let deadline =
         Option.map cfg.safety_wait_s ~f:(fun s -> started +. Float.of_int s)
       in
@@ -610,10 +1073,18 @@ let run_term_memsafe (cfg : Config.t) ~data_model ~solver_config src =
           let rec loop ~term_done ~safe_done ~safe_result =
             let safe_done, safe_result =
               match safe_pid with
-              | Some pid when (not safe_done) && ended pid ->
-                  ( true,
+              | Some pid when (not safe_done) && ended pid -> (
+                  let result =
                     List.hd (String.split (last_line safe_out) ~on:',')
-                    |> Option.value ~default:"" )
+                    |> Option.value ~default:""
+                  in
+                  match safe_inexact with
+                  | Some reason when String.equal result "NO" ->
+                      prerr_endline
+                        ("the safety side's violation is one of an over-approximation (" ^ reason
+                       ^ "), so no violation is reported");
+                      (true, "")
+                  | _ -> (true, result))
               | _ -> (safe_done, safe_result)
             in
             if String.equal safe_result "NO" then (
@@ -649,9 +1120,218 @@ let run_term_memsafe (cfg : Config.t) ~data_model ~solver_config src =
           with
           | `Unsafe ->
               prerr_endline
-                "MAYBE: a memory-safety violation is reachable (ltssafe \
-                 answered NO)";
+                "MAYBE: a memory-safety violation is reachable (the safety \
+                 side answered NO)";
               Ok `Unsafe
           | `Term ->
               let term = last_line term_out in
-              Ok (if decided term then `Answer term else `Answer "MAYBE")))
+              match term_inexact with
+              | Some reason when String.equal term "NO" ->
+                  prerr_endline ("unknown: a refutation of an over-approximation (" ^ reason ^ ")");
+                  Ok (`Answer "MAYBE")
+              | _ -> Ok (if decided term then `Answer term else `Answer "MAYBE")))
+
+(* The three-valued verdict of [Three_valued]: the property holds under every
+   compilation ([Robust_yes]), fails under every compilation ([Robust_no]),
+   holds when every undefined operation traps and fails under some
+   compilation that exploits one ([Ub_dependent]), or is not decided
+   ([Undecided]). *)
+type three_valued = Robust_yes | Robust_no | Ub_dependent | Undecided
+
+(* What one of the two runs answered: YES, NO, or anything else (MAYBE, an
+   error, nothing) *)
+type side = Side_yes | Side_no | Side_other
+
+let side_of_line line =
+  match List.hd (String.split line ~on:',') with
+  | Some "YES" -> Side_yes
+  | Some "NO" -> Side_no
+  | _ -> Side_other
+
+(* [three_valued_verdict ~chaos ~stop]: the verdict the two runs decide so
+   far, [chaos] the run with undefined behaviour read as anything at all
+   ([Literal_c], whose YES says the property holds however the program is
+   compiled) and [stop] the run with undefined behaviour read as stopping
+   ([Stop_path], whose NO says it fails on an execution free of undefined
+   behaviour); [None] for a run still going.  [None] when a run still going
+   can change the verdict, so the caller waits.
+
+   Contract: [Some Robust_yes] exactly when [chaos] is YES and [stop] is not
+   NO; [Some Robust_no] exactly when [stop] is NO and [chaos] is not YES;
+   [Some Ub_dependent] exactly when [chaos] is NO and [stop] YES; [Error]
+   when [chaos] is YES and [stop] NO, which two sound runs never give (a
+   compilation exists that stops at every undefined operation, so holding
+   under every compilation implies holding with undefined behaviour read as
+   stopping); [Some Undecided] when both have ended otherwise.  So a decided
+   verdict never changes when a run still going ends later: YES and NO need
+   only their own run, and the only verdict that needs both waits for both. *)
+let three_valued_verdict ~(chaos : side option) ~(stop : side option) =
+  match (chaos, stop) with
+  | Some Side_yes, Some Side_no ->
+      Or_error.error_string
+        "the run with undefined behaviour read as anything answered YES and \
+         the run with it read as stopping answered NO, which two sound runs \
+         never do"
+  | Some Side_yes, _ -> Ok (Some Robust_yes)
+  | _, Some Side_no -> Ok (Some Robust_no)
+  | Some Side_no, Some Side_yes -> Ok (Some Ub_dependent)
+  | Some _, Some _ -> Ok (Some Undecided)
+  | None, _ | _, None -> Ok None
+
+(* [ub_reading_override reading overrides]: [overrides] with the LLVM
+   frontend's [ub_reading] stated as [reading], whatever it stated before *)
+let ub_reading_override reading overrides =
+  List.filter overrides ~f:(fun (k, _) -> not (String.equal k "ub_reading"))
+  @ [ ("ub_reading", `List [ `String reading ]) ]
+
+(* [run_overrides ~arbitrary reading overrides]: the LLVM frontend's members
+   of one run of [Three_valued], [reading] being its [ub_reading]
+   ([Literal_c] or [Stop_path]) and [arbitrary] whether signed overflow is
+   [Arbitrary_value]: [ub_reading_override], and for the stop run under
+   [Arbitrary_value] the angelic [value_choice] as well.  Why: the stop run's
+   NO is the validity of the dual of its problem, which quantifies an
+   overflow's value the other way round; written angelically, that dual
+   covers every value, so the NO holds whatever value an implementation
+   yields (robustly false over those implementations), and the YES says
+   that some choice of values makes the property hold. *)
+let run_overrides ~arbitrary reading overrides =
+  let o =
+    List.filter (ub_reading_override reading overrides) ~f:(fun (k, _) ->
+        not (String.equal k "value_choice"))
+  in
+  if arbitrary && String.equal reading "Stop_path" then
+    o @ [ ("value_choice", `List [ `String "Angelic" ]) ]
+  else o
+
+(* The answer of [Three_valued] for reach-error safety ([property]
+   [Unreach_call]) or termination ([Termination]) on the direct route: the
+   program is prepared once, and the LLVM IR is solved by two runs of this
+   executable under the solver configuration [solver_config], side by side
+   and each in a session of its own, [-p llvmsafe]/[-p llvmterm] (or their BV
+   forms) with the LLVM frontend's [ub_reading] [Literal_c] in one and
+   [Stop_path] in the other.  A run is stopped as soon as the other has
+   decided the verdict ([three_valued_verdict]).  Contract: [Ok verdict],
+   with [Undecided] for a program the steps decline (the reason on standard
+   error) or for runs that decide nothing; an error for any other property,
+   for a configuration that is not [Three_valued] on the direct route, and
+   for two runs that contradict each other.
+
+   What the verdict is about: the chaos points are the undefined operations
+   the direct translation guards (the [nsw]/[nuw] breaches its integer
+   reading reads, a division by zero or of the minimum by -1, a shift out of
+   range, [unreachable], clang's sanitizer traps); an undefined operation it
+   does not guard (an access out of bounds under [memory] [Unchecked]) is
+   not one, so a YES says nothing about it.  The progress rule of C11
+   6.8.5p6 is read as [progress_rule] says (each run reads it alike).  Under
+   [Arbitrary_value] overflow is no chaos point but a choice of value,
+   demonic in the [Literal_c] run and angelic in the [Stop_path] run
+   ([run_overrides]).  The integer reading is the configuration's, and only
+   [Wrapping] reads C's unsigned arithmetic as wrapping. *)
+let run_three_valued (cfg : Config.t) ~data_model ~property ~direct_available
+    ~solver_config src =
+  let open Or_error.Monad_infix in
+  normalise cfg >>= fun cfg ->
+  (match (cfg.route, cfg.undefined_behaviour) with
+  | Direct, Three_valued -> Ok ()
+  | _ ->
+      Or_error.error_string
+        "Pipeline.run_three_valued: a configuration with undefined_behaviour \
+         Three_valued on the direct route")
+  >>= fun () ->
+  (match property with
+  | Unreach_call -> Ok (Q_unreach_call, "llvmsafe")
+  | Termination -> Ok (Q_termination, "llvmterm")
+  | Memory_safety | No_overflow | Memory_cleanup | No_data_race
+  | Termination_memory_safe ->
+      Or_error.error_string
+        "Athena: undefined_behaviour Three_valued answers reach-error safety \
+         (-p csafe) and termination (-p cterm) only")
+  >>= fun (question, kind) ->
+  missing_steps cfg ~direct_available >>= fun () ->
+  with_work_dir cfg @@ fun dir ->
+  let base = base_name src in
+  let src = Filename_unix.realpath src in
+  let assume_safety =
+    match cfg.memory with Assumed_safe -> true | Unchecked -> false
+  in
+  prepare cfg ~data_model ~question ~assume_safety ~dir ~stem:base ~src
+  >>= function
+  | Declined reason ->
+      prerr_endline ("unknown: " ^ reason);
+      Ok Undecided
+  | Holds_unchecked | Lts_file _ ->
+      (* [prepare] gives these for a memory-safety question or the llvm2lts
+         route only *)
+      Or_error.error_string
+        "Pipeline.run_three_valued: no LLVM IR was prepared"
+  | Ir_file { file; bv_mode; config; overrides } -> (
+      (* the LLVM frontend's configuration of one run: a copy of [config]
+         stating [reading]; a file that is not a JSON object cannot state
+         it, and both runs would read one reading *)
+      let config_for reading =
+        let copy =
+          config_with_overrides
+            ~file:(file ^ "." ^ reading)
+            config
+            (run_overrides
+               ~arbitrary:
+                 (match signed_overflow cfg with
+                 | Arbitrary_value -> true
+                 | Undefined | Wraps -> false)
+               reading
+               (llvmfront_overrides ~bv_mode overrides))
+        in
+        if String.equal copy config then
+          Or_error.error_string
+            ("Athena: undefined_behaviour Three_valued needs the LLVM \
+              frontend's configuration as a JSON object, to state each run's \
+              ub_reading: " ^ config)
+        else Ok copy
+      in
+      config_for "Literal_c" >>= fun chaos_config ->
+      config_for "Stop_path" >>= fun stop_config ->
+      solver_config_with_llvmfront ~file:chaos_config solver_config chaos_config
+      >>= fun chaos_config ->
+      solver_config_with_llvmfront ~file:stop_config solver_config stop_config
+      >>= fun stop_config ->
+      let start config ~out =
+        Process.spawn_session Sys_unix.executable_name
+          [ "-c"; config; "-p"; kind; file ]
+          ~stdout:out
+      in
+      let chaos_out = dir ^/ "chaos.out" and stop_out = dir ^/ "stop.out" in
+      let chaos_pid = start chaos_config ~out:chaos_out in
+      let stop_pid = start stop_config ~out:stop_out in
+      let live = ref [ chaos_pid; stop_pid ] in
+      let finished pid out =
+        if List.mem !live pid ~equal:Int.equal then
+          if Process.ended pid then (
+            live := List.filter !live ~f:(fun p -> p <> pid);
+            Some (side_of_line (last_line out)))
+          else None
+        else Some (side_of_line (last_line out))
+      in
+      Exn.protect
+        ~finally:(fun () -> List.iter !live ~f:Process.stop)
+        ~f:(fun () ->
+          let rec loop () =
+            let chaos = finished chaos_pid chaos_out in
+            let stop = finished stop_pid stop_out in
+            three_valued_verdict ~chaos ~stop >>= function
+            | Some verdict ->
+                let name = function
+                  | None -> "stopped"
+                  | Some Side_yes -> "YES"
+                  | Some Side_no -> "NO"
+                  | Some Side_other -> "no YES or NO"
+                in
+                prerr_endline
+                  (sprintf
+                     "three-valued: ub_reading Literal_c answered %s, Stop_path %s"
+                     (name chaos) (name stop));
+                Ok verdict
+            | None ->
+                Caml_unix.sleepf 0.2;
+                loop ()
+          in
+          loop ()))

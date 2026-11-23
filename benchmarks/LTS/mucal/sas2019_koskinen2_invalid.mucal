@@ -1,0 +1,4 @@
+; SAS 2019, koskinen2: some run violates "F Print", i.e. EG not Print.
+(lts "sas2019_koskinen2.t2")
+(mucal
+  (nu Z (and (not (at Print)) (dia Z))))

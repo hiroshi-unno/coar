@@ -1,0 +1,10 @@
+/* The system of asat_closed_requires_domain_excludes_failing_states_valid.qhes asked from the initial call
+   X 2.0.  X declares `requires x >= 0.0`: inside it, x >= 1.0 steps to x - 1.0 (still in the domain) and
+   0 <= x < 1 moves to the sink Y (a greatest fixpoint, an even priority), so every run from the domain
+   reaches Y and stays there; below 0 the body loops in X (a least fixpoint) for ever.  The initial call
+   is in X's domain, so the invariant templates are asked inside the domain and the domain must be closed
+   under the transitions from the invariant's states.  Expected: valid. */
+X 2.0 >= 1.0 s.t.
+X (x : real) : real requires x >= 0.0 =mu
+  if x >= 1.0 then X (x - 1.0) else if x >= 0.0 then Y else X x;
+Y : real =nu Y;

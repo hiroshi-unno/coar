@@ -1,0 +1,4 @@
+# Programs script/gen_rcaml_dq.sh and script/check_rcaml_dq_cache.sh do not give to the generator, one path per line,
+# each with the reason its instance would be a wrong benchmark rather than a hard one.  The three tacas2015
+# programs listed here before (a datatype over function values printed so that reading the instance back failed) read
+# back since the printer qualifies the constructors of two instances of one datatype.

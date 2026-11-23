@@ -1,0 +1,21 @@
+/* A walk with a non-translation update:  x := s; while (0 < x && x < 8) { x := 2 * x [1/2] x := x - 1 }  with
+   the success indicator [x >= 8] after the loop (reach 8 or more before 0), from an integer start in 1..7.
+   Exact value from the linear system P(x) = 1/2 P(2x) + 1/2 P(x - 1) on x = 1..7 with P(0) = 0 and P(y) = 1
+   for y >= 8, solved in exact rational arithmetic: P = 11/37, 22/37, 29/37, 33/37, 35/37, 36/37, 73/74 at
+   x = 1..7.  The loop terminates almost surely (finitely many transient states, each reaching an exit).
+   Why this is outside the t = e^a reduction: that reduction turns an exponential template's obligation into a
+   polynomial inequality in t that no longer mentions x, which needs every update to be a translation
+   x -> x + d (t^(x + d) / t^x = t^d).  Under x -> 2x the ratio t^(2x) / t^x = t^x still depends on x, so the
+   obligation stays an exponential inequality quantified over the guard region (here a bounded interval, where
+   Wang et al.'s vertex check still applies to the convex form; on an unbounded guard it would not).  The exact
+   value function is not of the form c * t^x; what a single exponential proves here was not computed.
+
+   This file: start s = 3, value 29/37; asked: the exact value as a lower bound, >= 29/37.
+   Proved by: post-fixed point (AST).
+   Expected: valid. */
+P 3.0 >= 29.0 / 37.0
+s.t.
+P (x : real) : real =mu
+  if x > 0.0 /\ x < 8.0 then (1.0 / 2.0) * P (2.0 * x) + (1.0 / 2.0) * P (x - 1.0)
+  else if x >= 8.0 then 1.0
+  else 0.0;

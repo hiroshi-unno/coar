@@ -102,3 +102,38 @@ let ask_gated ~refuse ~on_refused ~here phi =
     on_refused ();
     `Unknown "a shape the solver may not return on")
   else here phi
+
+(** [native_in_copy ~budget_ms ~kill_margin_ms native]: a sweep question's
+    native check [native ~timeout] (the check of the clause's negation, before
+    any fallback) asked first in a forked copy with the same Z3 budget
+    [budget_ms], killed [kill_margin_ms] after it
+    ([ForkedQuery.first_in_copy]).  [`Unsat] (the clause is valid) and every
+    answer without a model come back as the copy gave them; [`Sat] (a
+    countermodel) is asked again in this process, [native ~timeout:(Some
+    budget_ms)], so that a refutation always carries an in-process model, as
+    without the copy; a copy that runs out of its kill, dies or raises gives
+    [`Timeout], the answer the budget gives; when no copy can be made the
+    question is asked here as without it.
+
+    Contract: every answer is one [native] gives (in the copy or here) under
+    the budget [budget_ms], except [`Timeout] for a call that did not return
+    within [budget_ms + kill_margin_ms]; so for [sweep], which reads only a
+    refutation, the result differs from the in-process ask only where that ask
+    would have overrun its own budget.
+
+    Why: Z3 5.1.0 does not always honour the timeout of a question that has a
+    quantifier and reads a sequence ([Z3interface.may_ignore_timeout]): one
+    sweep question, a universal over an integer index read by [seq.nth],
+    undecided at 500 ms in the runs where it returned, grew the process from
+    0.45 GB to a 6 GB memory cap in about 25 s in the others, in a pushed
+    context and in a never-pushed one alike.  A WORKAROUND for that Z3. *)
+let native_in_copy ~budget_ms ~kill_margin_ms native =
+  ForkedQuery.first_in_copy ~copy_timeout:(Some budget_ms)
+    ~ms:(budget_ms + Int.max kill_margin_ms 0)
+    ~event:"sweep-seq-fork" ~ask:native ~lost:`Timeout
+    ~here_for:(function `Sat _ -> true | _ -> false)
+    ~label:(function
+      | `Sat _ -> "invalid"
+      | `Unsat -> "valid"
+      | `Timeout -> "lost"
+      | _ -> "unknown")

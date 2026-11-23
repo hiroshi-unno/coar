@@ -1,0 +1,4 @@
+// The countdown of countdown_loop.t2 whose terminal location 2 has no transition.
+START: 1;
+FROM: 1; assume(i >= 1); i := i - 1; TO: 1;
+FROM: 1; assume(i <= 0); TO: 2;

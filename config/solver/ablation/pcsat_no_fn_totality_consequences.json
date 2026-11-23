@@ -1,0 +1,24 @@
+[
+    "PCSat",
+    {
+        "preprocessor": [
+            "Filename",
+            "./config/pcsat/preprocessor/enable_no_fn_totality_consequences.json"
+        ],
+        "coordinator": [
+            "Filename",
+            "./config/pcsat/coordinator/tbq_ar_preimage_quals.json"
+        ],
+        "sol_printer": [
+            "Filename",
+            "./config/pcsat/sol_printer/enable.json"
+        ],
+        "probes": {
+            "inner_skolem": {
+                "mode": [
+                    "Raced"
+                ]
+            }
+        }
+    }
+]

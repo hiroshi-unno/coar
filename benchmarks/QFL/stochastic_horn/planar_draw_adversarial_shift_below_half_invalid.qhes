@@ -1,0 +1,24 @@
+/* The draw-until-exit loop of planar_draw_until_exit_* with an adversary: after seeing the drawn state
+   (u, v) an adversary moves x by some s in [-1/4, 0].  From a state (x, y) with 1/2 < x + y < 1 the next
+   state is (u + s, v), u from the density 2u and v from the density 2 - 2v on [0, 1]; x + y <= 1/2 is
+   failure and x + y >= 1 a safe exit.  Query state (1/4, 1/2).
+   Strategy: every iterate V_n from 0 is 1 below the band, a constant c_n in [0, 1] on it and 0 above, so it
+   is nonincreasing in x + y and the supremum over s is attained at s = -1/4; the drawn point fails iff
+   u + v <= 3/4 and exits iff u + v >= 5/4.
+   Exact value: with Pr(u + v <= t) = (2/3) t^3 - (1/6) t^4 for t in [0, 1], a = Pr(u + v <= 3/4) =
+   9/32 - 27/512 = 117/512, and by the symmetry of u + v - 1 (u and 1 - v share the density 2s)
+   b = Pr(u + v >= 5/4) = 117/512.  c_{n+1} = a + (1 - a - b) c_n converges to a / (a + b) = 1/2, the value.
+   Runs revisit the band, so the bound needs an inductive argument.
+   The closure assumption is expected to hold (linear guards and updates).
+   Simulation (4 * 10^6 runs, seed 20261110): with s = -1/4 estimate 0.499813, 99 % interval
+   [0.499169, 0.500457], containing 1/2; the constant strategies s = 0 and s = -1/8 estimate 0.1273 and
+   0.2826. */
+/* The bound 485/1000 (3 % below 1/2) fails; the sibling planar_draw_adversarial_shift_half_valid.qhes
+   asks 1/2. */
+P 0.25 0.5 <= 0.485
+s.t.
+P (x : real) (y : real) : real =mu
+  if x + y <= 0.5 then 1.0
+  else if x + y >= 1.0 then 0.0
+  else (rnd u in [0.0, 1.0] ~ (2.0 * u). rnd v in [0.0, 1.0] ~ (2.0 - 2.0 * v).
+          sup s. if -0.25 <= s and s <= 0.0 then P (u + s) v else 0.0);

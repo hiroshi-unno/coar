@@ -1,0 +1,60 @@
+# Duplicates among the .hes inputs script/gen_gensys_hes.py generates (benchmarks/muCLP/gensys/), for removing them
+# when a run's file list is built.  Columns: file <TAB> duplicate_of <TAB> how_decided.
+# THERE ARE NONE (decided 2026-11-10): no two generated files are byte-identical, and every file below that shares
+# a source with another benchmark is a different game -- the turn order (GenSys's controller moves first, POPL 2014's
+# and rpgsolve's games differ), the initial region (the ASE 2023 games fix one, the FSE 2021 ones ask for a non-empty
+# winning region over Real variables), the capacity or the objective differ -- so none is removed.
+# The related pairs follow as comments, for the record: file, related benchmark, how they relate.  Paths:
+# muCLP/popl2014_games/* are tracked; "issy NAME" is benchmarks/muCLP/issy/NAME.hes (script/gen_issy_hes.py from
+# the submodule source NAME); "ConSynth" is a .qarmc file of gensys-ltl tools/consynth/Benchmarks
+# (script/fetch/consynth.manifest); "SimSat" a cinderella .rg game of benchmarks/QSMT/ijcai2016.
+file	duplicate_of	how_decided
+#   benchmarks/muCLP/gensys/ase23-samuel-01-cinderella-c2.hes	muCLP/popl2014_games/cinderella_cap2_safety_valid.hes	same source (POPL 2014 G2; Stepmother moves first there, Cinderella here)
+#   benchmarks/muCLP/gensys/ase23-samuel-01-cinderella-c2.hes	ConSynth ehsf/popl14/{old,template}/g2-cindy-20.qarmc	same source (E-HSF encoding of POPL 2014 G2)
+#   benchmarks/muCLP/gensys/ase23-samuel-02-cinderella-c3.hes	muCLP/popl2014_games/cinderella_cap3_safety_valid.hes	same source (turn order differs)
+#   benchmarks/muCLP/gensys/ase23-samuel-02-cinderella-c3.hes	ConSynth ehsf/popl14/{old,template}/g1-cindy-30.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-02-cinderella-c3.hes	fse21-samuel-cinderella-c3.0	same source (FSE 2021 form: Real, no init, winning region non-empty)
+#   benchmarks/muCLP/gensys/ase23-samuel-02-cinderella-c3.hes	issy popl24-heim-cinderella-30	same source (rpgsolve game, its own turn order and encoding)
+#   benchmarks/muCLP/gensys/ase23-samuel-01-cinderella-c2.hes	issy popl24-heim-cinderella-20	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-09-cinderella-scalability-test.hes	issy popl24-heim-cinderella-19	same source (c = 1.9 there, 1.99999999999999999999 here: related, not the same instance)
+#   benchmarks/muCLP/gensys/ase23-samuel-09-cinderella-scalability-test.hes	fse21-samuel-cinderella-c1.99999	same source (c differs: 1.99999 there)
+#   benchmarks/muCLP/gensys/ase23-samuel-06-cinderella-environment-reach.hes	muCLP/popl2014_games/cinderella_cap1_4_stepmother_reach_valid.hes	same source (POPL 2014 G3; turn order differs)
+#   benchmarks/muCLP/gensys/ase23-samuel-06-cinderella-environment-reach.hes	ConSynth ehsf/popl14/{old,template}/g3-stepmother-14.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-06-cinderella-environment-reach.hes	issy popl24-heim-cinderella-14	same source (Cinderella's safety at 1.4 there, the dual question)
+#   benchmarks/muCLP/gensys/ase23-samuel-07-cinderella-buchi.hes	muCLP/popl2014_games/cinderella_cap1_4_buchi_no_overflow_valid.hes	same source (POPL 2014 G4 win(0); turn order differs)
+#   benchmarks/muCLP/gensys/ase23-samuel-07-cinderella-buchi.hes	ConSynth ehsf/popl14/{old,template}/g4-parity.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-08-cinderella-genltl.hes	muCLP/popl2014_games/cinderella_cap1_4_parity_win0_or_win2_valid.hes	same source (POPL 2014 G5 parity; GenSys-LTL's LTL is its own reading of it)
+#   benchmarks/muCLP/gensys/ase23-samuel-08-cinderella-genltl.hes	ConSynth ehsf/popl14/{old,template}/g5-parity.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-01-cinderella-c2.hes	SimSat ijcai2016 cinderella c=2 .rg	same source (reachability game form)
+#   benchmarks/muCLP/gensys/ase23-samuel-02-cinderella-c3.hes	SimSat ijcai2016 cinderella c=3 .rg	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-03-repair-lock.hes	muCLP/popl2014_games/repair_lock_suspect_only_valid.hes	same source (POPL 2014 G6; suspect-choices-only encoding there)
+#   benchmarks/muCLP/gensys/ase23-samuel-03-repair-lock.hes	ConSynth ehsf/popl14/old/g6-repair-lock.qarmc, ctlstar-cav13/{Easy,Hard}/g6-repair-lock.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-03-repair-lock.hes	fse21-samuel-repair-lock	same game re-encoded except: Real domain and no init (winning region non-empty) in the FSE form
+#   benchmarks/muCLP/gensys/ase23-samuel-04-repair-critical-safety.hes	muCLP/popl2014_games/repair_critical_suspect_only_valid.hes	same source (POPL 2014 G8)
+#   benchmarks/muCLP/gensys/ase23-samuel-04-repair-critical-safety.hes	ConSynth ehsf/popl14/old/g8-repair-critical.qarmc, ctlstar-cav13/{Easy,Hard}/g8-repair-critical.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-10-repair-critical-genltl.hes	ase23-samuel-04-repair-critical-safety	same source (same arena, liveness objective instead of safety)
+#   benchmarks/muCLP/gensys/ase23-samuel-05-synth-synchronization.hes	muCLP/popl2014_games/synth_synchronization_suspect_only_valid.hes	same source (POPL 2014 G9)
+#   benchmarks/muCLP/gensys/ase23-samuel-05-synth-synchronization.hes	ConSynth ehsf/popl14/old/g9-synth-synchronization.qarmc, ctlstar-cav13/{Easy,Hard}/g9-synth-synchronization.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-11-elevator3.hes	issy fmcad22-maderbacher-elevator-simple-3	same source (Raboniel's elevator, TSL-MT)
+#   benchmarks/muCLP/gensys/ase23-samuel-12-elevator4.hes	issy fmcad22-maderbacher-elevator-simple-4	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-13-elevator5.hes	issy fmcad22-maderbacher-elevator-simple-5	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-14-elevator8.hes	issy fmcad22-maderbacher-elevator-simple-8	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-15-elevator10.hes	issy fmcad22-maderbacher-elevator-simple-10	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-16-watertank-safety.hes	issy fmcad22-maderbacher-watertanks-double-safety	same source (GenSys's Implies-moves differ)
+#   benchmarks/muCLP/gensys/ase23-samuel-17-watertank-liveness.hes	issy fmcad22-maderbacher-watertank-single-liveness	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-19-sort4.hes	issy fmcad22-maderbacher-sort4	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-20-sort5.hes	issy fmcad22-maderbacher-sort5	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-21-box.hes	issy tacas16-neider-game-box, tacas16-neider-formula-box; ConSynth ctlstar-cav13/{Easy,Hard}/63-box-game*.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-21-box.hes	fse21-samuel-box	same source (FSE form: Real, no init)
+#   benchmarks/muCLP/gensys/ase23-samuel-22-box-limited.hes	issy tacas16-neider-game-box-limited, tacas16-neider-formula-box-limited; ConSynth ctlstar-cav13/{Easy,Hard}/66-limited-box-game*.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-22-box-limited.hes	fse21-samuel-box-limited	same source (FSE form)
+#   benchmarks/muCLP/gensys/ase23-samuel-23-diagonal.hes	issy tacas16-neider-game-diagonal, tacas16-neider-formula-diagonal; ConSynth ctlstar-cav13/{Easy,Hard}/62-diagonal-limited.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-23-diagonal.hes	fse21-samuel-diagonal	same source (FSE form)
+#   benchmarks/muCLP/gensys/ase23-samuel-24-evasion.hes	issy tacas16-neider-game-evasion, tacas16-neider-formula-evasion; ConSynth ctlstar-cav13/{Easy,Hard}/59-evasion-distance.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-24-evasion.hes	fse21-samuel-evasion	same source (FSE form; no init, so no forced collision)
+#   benchmarks/muCLP/gensys/ase23-samuel-25-follow.hes	issy tacas16-neider-game-follow, tacas16-neider-formula-follow; ConSynth ctlstar-cav13/Easy/61-follow-game.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-25-follow.hes	fse21-samuel-follow	same source (FSE form)
+#   benchmarks/muCLP/gensys/ase23-samuel-26-solitary-box.hes	ConSynth ctlstar-cav13/{Easy,Hard}/65-solitary-box-game*.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-26-solitary-box.hes	fse21-samuel-box-solitary	same source (FSE form)
+#   benchmarks/muCLP/gensys/ase23-samuel-27-square.hes	issy tacas16-neider-game-square-5x5, tacas16-neider-formula-square-5x5; ConSynth ctlstar-cav13/Easy/64-5-square.qarmc	same source
+#   benchmarks/muCLP/gensys/ase23-samuel-27-square.hes	fse21-samuel-square	same source (FSE form)

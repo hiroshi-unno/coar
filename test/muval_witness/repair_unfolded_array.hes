@@ -1,0 +1,4 @@
+S_main_0
+s.t.
+P (x:int) (m:int ->> int): bool =nu x >= 3 \/ P (x + 1) (store m x 42);
+S_main_0: bool =nu forall (n:int ->> int). P 0 n;

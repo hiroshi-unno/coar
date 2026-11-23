@@ -229,6 +229,20 @@ module Config = struct
        hypothesis space only, so it cannot bear on the soundness of a
        verdict. *)
     affine_value_terms : int; [@default 0]
+    (* Relate a cell's value to its index shifted and SCALED: the qualifiers
+       [v = c * (j + t)] and [v = c * t] for [t] as in
+       [cells.affine_value_terms] (zero, the integer parameters and the
+       reached integer terms; with that field at 0 only zero and the
+       parameters) and [c] each of at most this many distinct integer
+       constants of absolute value two or more that multiply a term in the
+       problem's clauses, first occurrence first; 0, the default, adds none.
+       This is the vocabulary of a sequence produced by mapping a function
+       over a range: an iterator [Map<Range, |x| x * 10>] has produced
+       [forall k. 0 <= k < len v => v[k] = 10 * (r.start + k)], the factor
+       is stated only by the closure's postcondition [result = x * 10], and
+       the affine family offers slope one only.  It changes the hypothesis
+       space only, so it cannot bear on the soundness of a verdict. *)
+    scaled_value_coeffs : int; [@default 0]
     (* Compare a cell's integer index with the positions the problem WRITES
        to: for every array write [store A t v] in a clause that also applies
        this predicate to arguments over which [t] can be written -- each
@@ -595,6 +609,17 @@ module Config = struct
             [selector_paths] compares a field with one other term at a
             time.  Qualifiers only enlarge the hypothesis space, so this
             cannot bear on the soundness of a verdict. *)
+    seq_decomposition : int; [@default 0]
+        (** Offer at most this many sequence decomposition qualifiers
+            ([seq_decomposition_quals]): for two sequences that are one field
+            of two parameters of one sort, [b] and [c], and a sequence [a] of a
+            third parameter, the length equation [|b| = |a| + |c|], the shifted
+            suffix [b[|a| + k] = c[k]] and the prefix [b[k] = m(a[k])] for [m]
+            the identity or a field of [a]'s element type -- together [b = map
+            m a ++ c], an iterator over a slice whose handed-out items are the
+            slice's elements or references to them.  0, the default, adds
+            none.  Qualifiers only enlarge the hypothesis space, so this cannot
+            bear on the soundness of a verdict. *)
     related_positions : related_positions; [@default All_positions]
     opaque_clause_shapes_only : bool; [@default false]
         (** Offer the pairwise equalities over a reached term of an opaque
@@ -725,6 +750,32 @@ module Config = struct
         it, where the DNF template's affine conjuncts find it in a few rounds.
         Only enlarges the hypothesis space, so it cannot bear on the soundness
         of a verdict. *)
+    non_ucore_affine_atoms_without_arrays_from_disj : int; [@default 0]
+    (** The number of base disjuncts from which
+        [non_ucore_affine_atoms_without_arrays] applies: below it an
+        array-free predicate's main arm stays a disjunction of qualifiers.
+        [0] (the default) applies it from the first template.  Why: atoms in
+        every disjunct from the start enlarge every array-free predicate's
+        template, including those the qualifiers alone settle in a few rounds;
+        the predicates that need an atom outside the vocabulary are the ones
+        whose qualifier disjunction keeps growing, so waiting for growth gives
+        the atoms only to them.  The number of disjuncts grows on a failure and
+        goes back on a restart, so the atoms come and go with it.  Only
+        enlarges the hypothesis space, so it cannot bear on the soundness of a
+        verdict. *)
+    non_ucore_affine_atoms_without_arrays_disjuncts : int; [@default 0]
+    (** How many of the main arm's disjuncts get the array-free atoms when
+        they apply: the first that many, the others staying qualifier holes;
+        [0] (the default) gives them to every disjunct.  Why: with atoms in
+        every disjunct the template's unknowns grow with the number of
+        disjuncts times the atoms, and once growth has reached five or six
+        disjuncts the question that fits the template to the examples is one
+        Z3 no longer answers within the synthesis budget, so labels time out
+        and the restart ladder undoes the growth the predicate needed; a
+        single disjunct with the atoms adds a fixed number of unknowns
+        however far the disjunction grows, and an invariant needing one atom
+        outside the vocabulary needs it in one disjunct.  Only enlarges the
+        hypothesis space, so it cannot bear on the soundness of a verdict. *)
     reconstructed_fun_terms : reconstructed_fun_terms; [@default Scalar_result_only]
         (** Which reconstructed functions (the names in
             [PCSP.Problem.reconstructed_functions]) stay in the function
@@ -909,6 +960,30 @@ module Config = struct
         candidate rounds without growth at the previous shape, and every
         count c is revisited with period 2^c in epochs, the small shapes most
         often. *)
+    restart_ladder_after_growth : bool; [@default true]
+    (** With [restart_ladder] on: whether an epoch in which the template grew
+        also advances the ladder.  Off: it does not (above).  On (the
+        default): every restart advances p and restarts at init.nd + r(p) - 1
+        disjuncts, grown epoch or
+        not; the growth an epoch makes on top of its starting count is undone
+        at its restart as before.  Why: a restart happens only after a whole
+        stretch of candidate rounds without any template update, so an epoch
+        that grew early and then stalled at its peak gives the same evidence as
+        one that never grew -- candidates fitting the examples keep existing at
+        that shape and keep failing validation.  Off, such epochs never move the
+        ladder, every restart goes back to init.nd, and when each epoch's
+        growth stalls below the number of disjuncts an invariant needs (one
+        over seven variables needs six: its three two-literal clauses with two
+        boolean guards, in disjunctive normal form) the template never states
+        it.  Measured there: off, fifteen restarts all to one disjunct, the
+        peak four; started at six disjuncts, answered in 18 s.  Only the
+        starting count of later epochs changes; the hypothesis space of each
+        shape, the growth steps and every other restart field are unchanged,
+        so the change cannot make an answer wrong, only move which shapes are
+        visited when.  Its cost where it acts: a later epoch can start larger
+        than the one before, so a file that answered within its first few
+        epochs at one or two disjuncts can take longer (a 2 s answer took 10
+        and 26 s in two runs). *)
     grow_keeping_disjuncts : bool; [@default false]
     (** Grow the non-ucore template by keeping its built disjuncts.  Off, every
        build draws every hole afresh.  On, a build whose inputs are the last
@@ -995,6 +1070,15 @@ module Config = struct
     clause_affine_budget : int; [@default 2000]
         (** With [clause_affine_quals], the most solver questions the analysis
             asks (each with a one-second timeout), once per problem. *)
+    clause_affine_relax_refused : bool; [@default false]
+        (** With [clause_affine_quals], ask a hull question the solver may not
+            return on (a binder over sequences in the clause's condition)
+            with the condition's existentials made free variables (exact for
+            the points) and its still-refused conjuncts dropped, instead of
+            giving that clause up ([ClauseAffineHull.analyze]'s
+            [relax_refused]: a weakening of the clauses at worst, so the
+            equalities of a completed analysis still hold of every point the
+            clauses derive).  Off, such a clause contributes no point. *)
     (* Whether the unsat-core variant templates (all but the [only_bools]
        one) also take the qualifiers over algebraic datatype parameters, not
        only the Bool ones; see [ucore_arm_keeps_qualifier] for what a variant
@@ -1059,6 +1143,10 @@ module type ArgType = sig
      length ([i < seq.len s]), the scalar fact its instance states. *)
   val sequence_cells : bool
   val sequence_sentinel_cell : bool
+
+  (* the argument positions this template may not read yet (a template tier
+     restriction of the solution template; empty without one) *)
+  val hidden_positions : unit -> int list
 end
 
 type parameter = {
@@ -1192,6 +1280,120 @@ let seq_length_sum_quals ~limit (params : sort_env_list) =
       in
       List.take quals limit
 
+(* The sequence decomposition qualifiers of a predicate over [params], at most
+   [limit] of them ([limit <= 0] gives none).  Let a SEQUENCE TERM be a
+   parameter of a sequence sort, or a term of a sequence sort reached from a
+   parameter through the selectors of single-constructor datatypes (at most
+   three, in declaration order), and call two sequence terms PARTNERS when they
+   are reached from two different parameters of one sort by one selector chain
+   -- the same field of two values of one type, as the start and end states
+   of an iterator's [produces(s, visited, o)] are.  For partners [b], [c] (in
+   both orders) of element sort [F] and every sequence term [a] reached from a
+   third parameter, of element sort [E]:
+   - [seq.len b = seq.len a + seq.len c];
+   - [forall k. 0 <= k < seq.len c => seq.nth b (seq.len a + k) = seq.nth c k]
+     (the rest of [b] after [|a|] elements is [c]);
+   - for every element map [m] from [E] to [F] -- the identity when [E = F],
+     and each selector of a single-constructor datatype [E] whose field has
+     sort [F] --, [forall k. 0 <= k < seq.len a => seq.nth b k = m(seq.nth a
+     k)] (the first [|a|] elements of [b] are [a]'s, read through [m]).
+   Together they state [b = map m a ++ c], which is what an iterator over a
+   slice or a vector of references is: the slice it started from is what it
+   handed out followed by what is left, and an element handed out as a
+   mutable reference carries the slice's current and final value at that
+   position in its two fields.  No other family of this template reads the
+   elements of a sequence of datatype values (a sequence cell holds a scalar
+   only), so without it no candidate can relate the handed-out references to
+   the slice, and two examples that differ only in those values look alike to
+   every qualifier.
+   The order is fixed by the signature (partners in parameter order, then [a]
+   in parameter order, the length equation and the suffix before the maps), so
+   a cap keeps the same qualifiers on every run.  The bound variable is one
+   fixed name, not a fresh one: the template is rebuilt many times, and a fresh
+   name would make each rebuild's qualifiers distinct from the last.  It cannot
+   capture a parameter, whose names are the template's own [x1 ... xn] or the
+   clause variables, and never [sdk].  Only enlarges the hypothesis space. *)
+let seq_decomposition_quals ~limit (params : sort_env_list) =
+  if limit <= 0 then []
+  else
+    let rec reach depth chain t sort =
+      match sort with
+      | T_seq.SSeq se -> [ (chain, t, se) ]
+      | T_dt.SDT dt when depth > 0 -> (
+          match Datatype.conses_of dt with
+          | [ cons ] ->
+              List.concat_map (Datatype.sels_of_cons cons) ~f:(fun sel ->
+                  let name = Datatype.name_of_sel sel in
+                  reach (depth - 1) (chain @ [ name ])
+                    (T_dt.mk_sel dt name t)
+                    (Datatype.sort_of_sel dt sel))
+          | _ -> [])
+      | _ -> []
+    in
+    let seqs =
+      List.concat_mapi params ~f:(fun i (x, s) ->
+          List.map (reach 3 [] (Term.mk_var x s) s) ~f:(fun (chain, t, se) ->
+              (i, s, chain, t, se)))
+    in
+    let k = Ident.Tvar "sdk" in
+    let kt = Term.mk_var k T_int.SInt in
+    let in_range len =
+      Formula.and_of [ Formula.leq (T_int.zero ()) kt; Formula.lt kt len ]
+    in
+    let maps esrc edst =
+      (if Stdlib.( = ) esrc edst then [ Fn.id ] else [])
+      @
+      match esrc with
+      | T_dt.SDT dt -> (
+          match Datatype.conses_of dt with
+          | [ cons ] ->
+              List.filter_map (Datatype.sels_of_cons cons) ~f:(fun sel ->
+                  if Stdlib.( = ) (Datatype.sort_of_sel dt sel) edst then
+                    Some (T_dt.mk_sel dt (Datatype.name_of_sel sel))
+                  else None)
+          | _ -> [])
+      | _ -> []
+    in
+    let quals =
+      List.concat_map seqs ~f:(fun (ib, sb, chb, b, fb) ->
+          List.concat_map seqs ~f:(fun (ic, sc, chc, c, fc) ->
+              if
+                ib = ic
+                || (not (Stdlib.( = ) sb sc))
+                || (not (List.equal String.equal chb chc))
+                || not (Stdlib.( = ) fb fc)
+              then []
+              else
+                List.concat_map seqs ~f:(fun (ia, _, _, a, ea) ->
+                    if ia = ib || ia = ic then []
+                    else
+                      let len_a = T_seq.mk_len ea a in
+                      let len_b = T_seq.mk_len fb b in
+                      let len_c = T_seq.mk_len fc c in
+                      Formula.eq len_b (T_int.mk_add len_a len_c)
+                      :: Formula.mk_forall
+                           [ (k, T_int.SInt) ]
+                           (Formula.mk_imply (in_range len_c)
+                              (Formula.eq
+                                 (T_seq.mk_nth fb b (T_int.mk_add len_a kt))
+                                 (T_seq.mk_nth fc c kt)))
+                      :: List.map (maps ea fb) ~f:(fun m ->
+                             Formula.mk_forall
+                               [ (k, T_int.SInt) ]
+                               (Formula.mk_imply (in_range len_a)
+                                  (Formula.eq (T_seq.mk_nth fb b kt)
+                                     (m (T_seq.mk_nth ea a kt))))))))
+    in
+    let seen = Hash_set.create (module String) in
+    List.take
+      (List.filter quals ~f:(fun q ->
+           let key = Formula.str_of q in
+           if Hash_set.mem seen key then false
+           else (
+             Hash_set.add seen key;
+             true)))
+      limit
+
 (* At most [limit] of [quals]: all of them when there are no more, and
    otherwise the [limit] smallest by [Formula.ast_size], ties broken by the
    set's own order, so that the result is a function of the set and not of how
@@ -1206,7 +1408,7 @@ let cap_qualifiers ~limit (quals : Formula.t Set.Poly.t) =
               Int.compare (Formula.ast_size a) (Formula.ast_size b)))
          (max 0 limit)
 (* Whether a qualifier enters the holes of an unsat-core variant template
-   ([gen_template ~ucore:(Some (_, _, only_bools))]).  Such a variant builds
+   ([gen_template ~ucore:(Some (_, _, only_bools, _))]).  Such a variant builds
    its disjuncts from affine atoms over the predicate's numeric parameters and
    terms, and takes from the qualifiers only what those atoms cannot say: a
    qualifier is kept exactly when every variable it mentions is of a Bool
@@ -1608,6 +1810,63 @@ let cell_affine_value_quals ~values
                  | _ -> [])
          | _ -> [])
 
+(* The scaled counterparts of [cell_affine_value_quals]: [v = c * (j + t)]
+   and [v = c * t] for every [c] of [coeffs] and [t] of [values], over the
+   same cells (a single integer index and an integer value). *)
+let cell_scaled_value_quals ~coeffs ~values
+    (celled_paths :
+      (CellQual.array_path * ('a * (Term.t list * Term.t) list)) list) =
+  List.dedup_and_sort ~compare:Stdlib.compare
+  @@ List.concat_map celled_paths ~f:(fun (path, (_, cells)) ->
+         match path.CellQual.index_sorts with
+         | [ isort ]
+           when Term.is_int_sort isort && Term.is_int_sort path.CellQual.elem_sort
+           ->
+             List.concat_map cells ~f:(fun (idxs, value) ->
+                 match idxs with
+                 | [ idx ] ->
+                     List.concat_map coeffs ~f:(fun c ->
+                         let c = T_int.mk_int c in
+                         List.concat_map values ~f:(fun t ->
+                             let shifted =
+                               if T_int.is_zero t then idx else T_int.mk_add idx t
+                             in
+                             Formula.eq value (T_int.mk_mul c shifted)
+                             ::
+                             (if T_int.is_zero t then []
+                              else [ Formula.eq value (T_int.mk_mul c t) ])))
+                 | _ -> [])
+         | _ -> [])
+
+(* The distinct integer constants [c] with [|c| >= 2] that occur as an
+   operand of an integer multiplication in [phis], first occurrence first
+   (formulas in order, the terms of one formula in [filtered_terms_of]'s
+   order), at most [limit] of them; [limit <= 0] gives none.  Only reads
+   [phis]. *)
+let mul_constants ~limit (phis : Formula.t list) : Z.t list =
+  if limit <= 0 then []
+  else
+    let seen = Hash_set.create (module String) in
+    let found =
+      List.concat_map phis ~f:(fun phi ->
+          List.concat_map
+            (Set.to_list
+            @@ Formula.filtered_terms_of ~f:T_int.is_mul (Formula.elim_let phi))
+            ~f:(function
+              | Term.FunApp (T_int.Mul, args, _) ->
+                  List.filter_map args ~f:(function
+                    | Term.FunApp (T_int.Int n, [], _)
+                      when Z.Compare.(Z.abs n >= Z.of_int 2) ->
+                        let key = Z.to_string n in
+                        if Hash_set.mem seen key then None
+                        else (
+                          Hash_set.add seen key;
+                          Some n)
+                    | _ -> None)
+              | _ -> []))
+    in
+    List.take found limit
+
 (* The positions of [params] that hold a universal relation; the definition
    and its contract are at [CellQual.universal_array_positions], shared with
    the resolver's loop-depth bound. *)
@@ -1855,7 +2114,7 @@ let int_cell_index_columns
    reads a value column.  With no integer index column the template is
    returned unchanged.  The disjunction only grows, so every candidate of the
    original template is still a candidate. *)
-let with_cell_guard_disjuncts ?(bound_terms = []) ~print ~int_params
+let with_cell_guard_disjuncts ?(bound_terms = []) ?hidden ~print ~int_params
     ~gen_params ~quals celled_paths (template : Templ.templ_pred) =
   let cell_columns =
     Set.Poly.of_list
@@ -1876,7 +2135,8 @@ let with_cell_guard_disjuncts ?(bound_terms = []) ~print ~int_params
   List.fold (int_cell_index_columns celled_paths) ~init:template
     ~f:(fun (acc : Templ.templ_pred) idx ->
       let guard =
-        Templ.gen_dnf ~print ~eq_atom:false ~br_bools:false ~only_bools:false
+        Templ.gen_dnf ~print ?hidden ~eq_atom:false ~br_bools:false
+          ~only_bools:false
           {
             consts = [];
             terms = [];
@@ -1926,14 +2186,15 @@ let clause_affine_memo :
     (ClauseOld.t list Lazy.t * ClauseAffineHull.result) option ref =
   ref None
 
-let clause_affine_hull ~id ~fenv ~budget (clauses : ClauseOld.t list Lazy.t) =
+let clause_affine_hull ~id ~fenv ~budget ~relax_refused
+    (clauses : ClauseOld.t list Lazy.t) =
   match !clause_affine_memo with
   | Some (key, r) when phys_equal key clauses -> r
   | _ ->
       let r =
         Common.PhaseTime.with_phase "clause-affine-hull" @@ fun () ->
         ClauseAffineHull.analyze ~id ~fenv ~max_coords:24 ~budget
-          (Lazy.force clauses)
+          ~relax_refused (Lazy.force clauses)
       in
       clause_affine_memo := Some (clauses, r);
       r
@@ -1956,7 +2217,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         ubd = Option.map config.bounds.atom.const.initial ~f:Z.of_int;
         s =
           (match config.bounds.atom.const.seeds with
-          | None -> Set.Poly.singleton Z.zero
+          | None -> Vocabulary.default_seeds
           | Some s -> Set.Poly.of_list @@ List.map s ~f:Z.of_int);
       }
 
@@ -2191,7 +2452,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         ubd = Option.map config.bounds.atom.const.initial ~f:Z.of_int;
         s =
           (match config.bounds.atom.const.seeds with
-          | None -> Set.Poly.singleton Z.zero
+          | None -> Vocabulary.default_seeds
           | Some s -> Set.Poly.of_list @@ List.map s ~f:Z.of_int);
       }
     else
@@ -2200,7 +2461,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         nq = 1;
         ubc = Some Z.one;
         ubd = Some Z.zero;
-        s = Set.Poly.singleton Z.zero;
+        s = Vocabulary.default_seeds;
       }
 
   let name_of () = Arg.name
@@ -2332,7 +2593,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
        parameter the growth actions move under [term_depth_follows_shape] *)
     let hspace =
       Common.PhaseTime.with_phase "qualifiers-of" @@ fun () ->
-      HypSpace.qualifiers_of ?keep_generated:(Lazy.force keep_related)
+      Vocabulary.complete ?keep_generated:(Lazy.force keep_related)
         ?keep_opaque_term:(Lazy.force keep_opaque)
         ~func_apps_at_reached_sorts_only:
           config.extra_quals.func_apps_at_reached_sorts_only
@@ -2355,7 +2616,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         ~selector_path_consts:
           (if config.extra_quals.selector_paths then Lazy.force Arg.problem_int_consts
            else [])
-        ~add_bv_quals:true
+        ~add_bv_quals:Vocabulary.arrays_bv_quals
         (if config.term_depth_follows_shape then !param.nq
          else config.number_of_qpa)
         hspace
@@ -2380,6 +2641,29 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
               (Set.length extra)
               (String.concat_map_set ~sep:", " extra ~f:Formula.str_of));
       { hspace with quals = Set.union hspace.quals extra }
+    in
+    (* UNREACHABLE BY DEFAULT (extra_quals.seq_decomposition).  Normalised as
+       the qualifiers above are; the phase-time event counts the templates it
+       acts on, so a census can say where the option fires. *)
+    let hspace =
+      if config.extra_quals.seq_decomposition <= 0 then hspace
+      else
+        let extra =
+          Set.Poly.of_list
+          @@ List.map
+               (seq_decomposition_quals
+                  ~limit:config.extra_quals.seq_decomposition hspace.params)
+               ~f:Evaluator.(simplify >> Normalizer.normalize >> simplify)
+        in
+        if not (Set.is_empty extra) then
+          Common.PhaseTime.event "template/seq-decomposition-quals";
+        Debug.print
+        @@ lazy
+             (sprintf "[%s] sequence decomposition qualifiers (%d): %s"
+                (Ident.name_of_tvar Arg.name)
+                (Set.length extra)
+                (String.concat_map_set ~sep:", " extra ~f:Formula.str_of));
+        { hspace with quals = Set.union hspace.quals extra }
     in
     (* UNREACHABLE BY DEFAULT (extra_quals.loop_rate_terms).  Computed once, over
        [x1 ... xn], and renamed onto this template's parameters by position. *)
@@ -2517,7 +2801,9 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
           Option.value ~default:[]
           @@ Map.Poly.find
                (clause_affine_hull ~id:Arg.id ~fenv:Arg.fenv
-                  ~budget:config.clause_affine_budget Arg.problem_clauses)
+                  ~budget:config.clause_affine_budget
+                  ~relax_refused:config.clause_affine_relax_refused
+                  Arg.problem_clauses)
                (Ident.tvar_to_pvar Arg.name)
         in
         let extra =
@@ -2528,6 +2814,8 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
                      >> Evaluator.(simplify >> Normalizer.normalize >> simplify)))
                config.clause_affine_quals
         in
+        if not (Set.is_empty extra) then
+          Common.PhaseTime.event "template/clause-affine-quals";
         Debug.print
         @@ lazy
              (sprintf "[%s] clause affine-hull qualifiers (%d): %s"
@@ -2575,7 +2863,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
        default) reconstructed a function: the applications of the functions
        a reconstruction pass added, at the terms the parameters reach. *)
     let hspace =
-      let limit = Atomic.get PCSatCommon.RecFunReconstruct.qual_limit in
+      let limit = PCSatCommon.RecFunReconstruct.current_qual_limit () in
       let names =
         Set.union
           (Atomic.get PCSP.Problem.reconstructed_functions)
@@ -2669,6 +2957,8 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
              Out_channel.eprintf "HSPACEFAM %s %d %s\n%!"
                (Ident.name_of_tvar Arg.name) n k);
       r
+
+  let reads_generated_qualifiers () = true
 
   let kind_cert_template () = None
 
@@ -3140,7 +3430,47 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
           @ reachable_int_bounds ~limit:config.cells.affine_value_terms
               hspace.params
         in
-        Set.Poly.of_list @@ cell_affine_value_quals ~values celled_paths
+        let quals =
+          Set.Poly.of_list @@ cell_affine_value_quals ~values celled_paths
+        in
+        (* counted in the phase-time report, so a census can say where the
+           option acts *)
+        if not (Set.is_empty quals) then
+          Common.PhaseTime.event "template/affine-value-quals";
+        quals
+    in
+    (* UNREACHABLE BY DEFAULT (cells.scaled_value_coeffs). *)
+    let scaled_value_quals =
+      if config.cells.scaled_value_coeffs <= 0 || List.is_empty celled_paths
+      then Set.Poly.empty
+      else
+        let coeffs =
+          mul_constants ~limit:config.cells.scaled_value_coeffs
+            (Lazy.force Arg.problem_formulas)
+        in
+        let values =
+          (T_int.zero ()
+          :: List.filter_map hspace.params ~f:(fun (x, srt) ->
+                 if Term.is_int_sort srt then Some (Term.mk_var x srt) else None)
+          )
+          @ reachable_int_bounds ~limit:config.cells.affine_value_terms
+              hspace.params
+        in
+        let quals =
+          Set.Poly.of_list
+          @@ cell_scaled_value_quals ~coeffs ~values celled_paths
+        in
+        if not (Set.is_empty quals) then
+          Common.PhaseTime.event "template/scaled-value-quals";
+        Debug.print
+        @@ lazy
+             (sprintf "[%s] scaled value cell qualifiers (%d, factors %s): %s"
+                (Ident.name_of_tvar Arg.name)
+                (Set.length quals)
+                (String.concat_map_list ~sep:"," coeffs ~f:Z.to_string)
+                (String.concat_map_list ~sep:", " (Set.to_list quals)
+                   ~f:Formula.str_of));
+        quals
     in
     (* The write indices and anchors over the predicate's parameters; empty
        unless [cells.store_index_quals] is on and the predicate has cells. *)
@@ -3246,6 +3576,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
           pair_quals;
           cross_array_quals;
           affine_value_quals;
+          scaled_value_quals;
           cross_index_value_quals;
           pair_index_eqs;
           store_index_quals;
@@ -3328,22 +3659,87 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         kept
     in
     let hspace = { hspace with quals } in
+    (* A template tier restriction: the parameters at [Arg.hidden_positions]
+       are read by no qualifier, no term and no affine atom of this template
+       (the cell guards included); the predicate still takes every argument.
+       The positions are the unknown's, so they index [hspace.params]; a
+       space whose parameters do not match the unknown's arity is left
+       unrestricted.  The restriction narrows the candidates proposed, never
+       what a candidate must satisfy, which the solver checks as always. *)
+    let hidden =
+      match Arg.hidden_positions () with
+      | [] -> Set.Poly.empty
+      | ps when List.length hspace.params = List.length Arg.sorts ->
+          Set.Poly.of_list
+          @@ List.filter_mapi hspace.params ~f:(fun i (x, _) ->
+              if List.mem ps i ~equal:Int.equal then Some x else None)
+      | _ -> Set.Poly.empty
+    in
+    let hspace =
+      if Set.is_empty hidden then hspace
+      else (
+        (* a report only: counts the templates built under a restriction *)
+        Common.PhaseTime.event "synthesis/template-tiers-hidden";
+        Debug.print
+        @@ lazy
+             (sprintf "[%s] template tiers: not reading %s yet"
+                (Ident.name_of_tvar Arg.name)
+                (String.concat_map_set ~sep:", " hidden ~f:Ident.name_of_tvar));
+        {
+          hspace with
+          quals =
+            Set.filter hspace.quals ~f:(fun q ->
+                Set.are_disjoint (Formula.tvs_of q) hidden);
+          terms =
+            Set.filter hspace.terms ~f:(fun t ->
+                Set.are_disjoint (Term.tvs_of t) hidden);
+        })
+    in
     (* affine atoms per disjunct of the main ([non-ucore]) arm; the array-free
        override applies only to a predicate with no array-sorted parameter *)
     let main_arm_affine_atoms =
       if List.exists Arg.sorts ~f:Term.is_array_sort then
         config.extra_quals.non_ucore_affine_atoms
-      else
-        max config.extra_quals.non_ucore_affine_atoms
-          config.extra_quals.non_ucore_affine_atoms_without_arrays
+      else if
+        config.extra_quals.non_ucore_affine_atoms_without_arrays
+        > config.extra_quals.non_ucore_affine_atoms
+        && !param.nd
+           >= config.extra_quals.non_ucore_affine_atoms_without_arrays_from_disj
+      then (
+        (* a report only: counts the main-arm templates given the array-free
+           atoms *)
+        Common.PhaseTime.event "synthesis/main-arm-atoms-without-arrays";
+        config.extra_quals.non_ucore_affine_atoms_without_arrays)
+      else config.extra_quals.non_ucore_affine_atoms
+    in
+    (* atoms per disjunct of the main arm, one entry per disjunct: when the
+       array-free atoms apply, only the first
+       [non_ucore_affine_atoms_without_arrays_disjuncts] disjuncts (all at 0)
+       get them and the rest keep [non_ucore_affine_atoms] *)
+    let main_arm_shape () =
+      let limit = config.extra_quals.non_ucore_affine_atoms_without_arrays_disjuncts in
+      let override_applies =
+        main_arm_affine_atoms <> config.extra_quals.non_ucore_affine_atoms
+      in
+      List.init !param.nd ~f:(fun i ->
+          if (not override_applies) || limit <= 0 || i < limit then
+            main_arm_affine_atoms
+          else config.extra_quals.non_ucore_affine_atoms)
     in
     (* The template built from nothing at the current shape: the base DNF
        and, where they apply, the cell guards around it. *)
     let fresh_template () =
       let template =
         match ucore with
-        | Some (shp, eq_atom, only_bools) ->
-            Templ.gen_dnf ~print:Debug.print ~eq_atom ~br_bools:false ~only_bools
+        | Some (shp, eq_atom, only_bools, no_core) ->
+            (* the coefficient bound is not hard, so it is asserted only for
+               an unknown of fewer arguments than the solver's limit *)
+            let single_term_atoms =
+              no_core
+              && List.length (params_of ()) < Templ.soft_bounds_arity_limit
+            in
+            Templ.gen_dnf ~print:Debug.print ~hidden ~eq_atom ~single_term_atoms
+              ~br_bools:false ~only_bools
               {
                 consts = Set.to_list hspace.consts;
                 terms = Set.to_list hspace.terms;
@@ -3389,8 +3785,8 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
               { bec = Option.map config.bounds.atom.coeff.per_coefficient ~f:Z.of_int }
               gen_params
         | None ->
-            Templ.gen_dnf ~print:Debug.print ~eq_atom:false ~br_bools:false
-              ~only_bools:false
+            Templ.gen_dnf ~print:Debug.print ~hidden ~eq_atom:false
+              ~br_bools:false ~only_bools:false
               (if main_arm_affine_atoms <= 0 then
                  {
                    consts = [];
@@ -3406,7 +3802,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
                    consts = Set.to_list hspace.consts;
                    terms = Set.to_list hspace.terms;
                    quals = Set.to_list (Set.add hspace.quals (Formula.mk_false ()));
-                   shp = List.init !param.nd ~f:(fun _ -> main_arm_affine_atoms);
+                   shp = main_arm_shape ();
                    ubc = !param.ubc;
                    ubd = !param.ubd;
                    s = !param.s;
@@ -3452,7 +3848,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
                  (sprintf "[%s] cell guard bounds reached from the parameters: %s"
                     (Ident.name_of_tvar Arg.name)
                     (String.concat_map_list ~sep:", " reachable ~f:Term.str_of));
-          with_cell_guard_disjuncts
+          with_cell_guard_disjuncts ~hidden
             ~bound_terms:
               ((if config.cells.guard_bound_terms then Set.to_list hspace.terms
                 else [])
@@ -3488,7 +3884,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
           ( Set.to_list hspace.quals,
             List.map ~f:fst gen_params,
             List.map ~f:snd gen_params,
-            ( !guards_enabled,
+            ( (!guards_enabled, Set.to_list hidden),
               List.map store_index_writes ~f:snd,
               Set.to_list hspace.terms,
               List.map ~f:fst hspace.params,
@@ -3502,7 +3898,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         | Some (key', nd', (t' : Templ.templ_pred)) when same key' && !param.nd > nd' ->
             Common.PhaseTime.event "synthesis/grow-keeping/kept";
             let (delta : Templ.templ_pred) =
-              Templ.gen_dnf ~print:Debug.print ~eq_atom:false
+              Templ.gen_dnf ~print:Debug.print ~hidden ~eq_atom:false
                 ~br_bools:false ~only_bools:false
                 {
                   consts = [];
@@ -3916,7 +4312,8 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
   (* Contract: with [restart_ladder] off, exactly the restart action (the
      shape becomes [init]).  On, see [restart_ladder]: [init] after an epoch
      that grew, [init] with init.nd + ruler p - 1 disjuncts (p advanced) after
-     one that did not.  With the phase-time report on it counts
+     one that did not -- and after every epoch when
+     [restart_ladder_after_growth] is on as well.  With the phase-time report on it counts
      [synthesis/restart/nd=K] for a restart to K disjuncts and
      [synthesis/restart-undo/nd=K] when the restart takes away disjuncts the
      epoch had grown to K. *)
@@ -3926,7 +4323,14 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
       Common.PhaseTime.event (sprintf "synthesis/restart-undo/nd=%d" !param.nd);
     let p, _ = restart (!param, []) in
     let p =
-      if config.restart_ladder && not grew then (
+      if
+        config.restart_ladder
+        && ((not grew) || config.restart_ladder_after_growth)
+      then (
+        (* the census counter of [restart_ladder_after_growth]: a restart
+           whose shape it decided *)
+        if grew then
+          Common.PhaseTime.event "synthesis/restart-ladder-after-growth";
         incr ladder_pos;
         let nd = init.nd + ruler !ladder_pos - 1 in
         Debug.print

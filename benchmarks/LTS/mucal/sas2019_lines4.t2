@@ -1,0 +1,3 @@
+// SAS 2019 problem lines4 (sas2019_lines4.hes): F and G step (c, d) to (c + a, d + b).
+START: 0;
+FROM: 0; c := c + a; d := d + b; TO: 0;

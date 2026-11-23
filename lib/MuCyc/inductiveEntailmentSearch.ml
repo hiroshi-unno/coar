@@ -23,7 +23,15 @@ exception UnfoldFailed
 exception ValidRuleUnknown
 exception Unkown
 
-let livept = ref (LivePT.mk_root ())
+(* The incomplete proof tree is evidence for this search.  A child starts
+   from the tree at its fork but must not splice its proof steps into the
+   parent or a sibling search. *)
+let livept_key : LivePT.t Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id LivePT.mk_root
+
+let proof_tree_snapshot () = Domain.DLS.get livept_key
+let update_proof_tree f = Domain.DLS.set livept_key (f (proof_tree_snapshot ()))
+let reset_proof_tree () = Domain.DLS.set livept_key (LivePT.mk_root ())
 
 (* [open_exists phi]: [phi] with every existential quantifier that is reached
    through conjunctions and disjunctions only removed, its variables renamed to
@@ -158,8 +166,8 @@ let unfold_and_induct ~print ~config unfolded depth defs lemmas sequent pvam =
   match lookup defs pvam with
   | None -> raise UnfoldFailed
   | Some atms_phi_list ->
-      livept := LivePT.mk_induct !livept;
-      livept := LivePT.mk_unfold pvam (List.length atms_phi_list) !livept;
+      update_proof_tree LivePT.mk_induct;
+      update_proof_tree (LivePT.mk_unfold pvam (List.length atms_phi_list));
       print @@ lazy (sprintf ":: Unfolded %s@." (Atom.str_of @@ fst pvam));
       let hyp =
         let pv_senv_list, phis =
@@ -353,7 +361,7 @@ let fold ~print ~config defs lemmas sequent =
   let mk_fold_pt =
     if List.is_empty added_atms then Fn.id
     else fun pt ->
-      livept := LivePT.mk_fold !livept;
+      update_proof_tree LivePT.mk_fold;
       print
       @@ lazy
            (sprintf ":: Folded (added %s)@."
@@ -610,7 +618,7 @@ let apply ~print ~config lemmas sequent =
            (Format.asprintf ":: Applied %a@."
               (Sequent.pr ~wo_guard:false)
               applied_seq);
-      livept := LivePT.mk_apply (Set.Poly.of_list applied_ids) !livept;
+      update_proof_tree (LivePT.mk_apply (Set.Poly.of_list applied_ids));
       fun pt -> Apply (sequent, applied_lemmas, pt)
     end
   in
@@ -670,7 +678,7 @@ let chc_of (defs : MuCLP.Pred.t list) (sequent : Sequent.t) =
    or a sequent with atoms on its right, leaves the rule undecided. *)
 let valid ~print ~config ~solve_chc depth defs sequent =
   let mk_valid () =
-    livept := LivePT.mk_valid !livept;
+    update_proof_tree LivePT.mk_valid;
     print @@ lazy ":: Valid@.";
     Valid sequent
   in
@@ -683,7 +691,7 @@ let valid ~print ~config ~solve_chc depth defs sequent =
           match solve_chc penv chcs with
           | `Valid -> mk_valid ()
           | `Invalid -> (
-              livept := LivePT.mk_invalid !livept;
+              update_proof_tree LivePT.mk_invalid;
               print @@ lazy ":: Invalid (CHC solver)@.";
               (* the model is a report: a point of the pure part where the
                  sequent fails, when Z3 finds one *)
@@ -771,7 +779,7 @@ let counterexample_of defs (seq : Sequent.t) =
 (* proof search strategy *)
 let rec strategy unfolded depth ~print ~config ~solve_chc defs lemmas sequent =
   print
-  @@ lazy (Format.asprintf ":: Proof tree overview:@.   %a@." LivePT.pr !livept);
+  @@ lazy (Format.asprintf ":: Proof tree overview:@.   %a@." LivePT.pr (proof_tree_snapshot ()));
   let init_seq = Sequent.simplify sequent in
   print
   @@ lazy (Format.asprintf "%a" EntailmentProofTree.pr_judgement (defs, lemmas, init_seq));
@@ -860,7 +868,7 @@ let rec strategy unfolded depth ~print ~config ~solve_chc defs lemmas sequent =
                  found the branch is undecided. *)
               match counterexample_of defs folded_seq with
               | Some model ->
-                  livept := LivePT.mk_invalid !livept;
+                  update_proof_tree LivePT.mk_invalid;
                   print @@ lazy ":: Invalid@.";
                   InValid (folded_seq, model)
               | None -> raise Unkown))))
@@ -889,7 +897,7 @@ let solve ~print ~config pcsp_solver problem =
       | Ok _ | Error _ -> `Unknown
     in
     let rec solve_aux problem =
-      livept := LivePT.mk_root () (* initialization *);
+      reset_proof_tree ();
       print
       @@ lazy
            (Format.asprintf "@.@[<v 3>:: Target Problem:@;%a@]@." Problem.pr

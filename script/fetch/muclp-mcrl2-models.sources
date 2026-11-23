@@ -1,0 +1,3 @@
+# The archive read by script/gen_muclp_pbes.sh mcrl2-models: GitHub's tarball of mCRL2 at commit 2f268707358dd01add3f82001032f0b476922ec9
+# (the commit of the other mCRL2 sets); id, URL, sha256, kind, attribution and licence, licence text to reproduce.
+mcrl2	https://codeload.github.com/mCRL2org/mCRL2/tar.gz/2f268707358dd01add3f82001032f0b476922ec9	70b8bbef91e1453f74ae4ece282f7436b417de719df3063575db6e8187021801	tgz	mCRL2 (https://github.com/mCRL2org/mCRL2) at commit 2f268707358dd01add3f82001032f0b476922ec9, its examples/ and tests/regression/ (specifications and modal formulas).  Copyright (C) 2005-2026 Eindhoven University of Technology (mCRL2's README).  Licence: Boost Software License 1.0 (mCRL2's COPYING).	mCRL2-2f268707358dd01add3f82001032f0b476922ec9/COPYING

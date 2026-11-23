@@ -1,0 +1,11 @@
+# Expected verdicts of the three RERS 2018 programs of Han and He's ICSE 2023 Table III (benchmarks/C/termination/rers2018-icse23,
+# materialised by script/fetch_benchmarks.sh rers2018-icse23 from the sv-comp submodule at 06ef45a2a1 (same bytes at f3feef51a0), and their T2 translations in
+# benchmarks/LTS/termination/rers2018-icse23_llvm2lts by rers2018-icse23-t2).
+# The expected verdict NO is the paper's (§ VI.C, read from the author PDF feihe.github.io/materials/icse23.pdf on 2026-11-14:
+# "Event-Condition-Action (ECA) loops that do not terminate"; RSLearn proves Problem10 in 0.623 s and Problem13 in 500.214 s,
+# times out on Problem16; Ultimate proves Problem10). It holds under termCOMP's unbounded reading too: the main loop reads an
+# input among a fixed set of constants forever, and its non-termination does not rest on wrap-around (not checked file by file).
+# Columns: program <TAB> expected <TAB> source file in the submodule <TAB> paper's LOC and variables (Table III)
+benchmarks/C/termination/rers2018-icse23/Problem10.c	NO	c/eca-rers2018/Problem10.c	1253 LOC, 30 variables
+benchmarks/C/termination/rers2018-icse23/Problem13.c	NO	c/eca-rers2018/Problem13.c	118009 LOC, 301 variables
+benchmarks/C/termination/rers2018-icse23/Problem16.c	NO	c/eca-rers2018/Problem16.c	664167 LOC, 986 variables

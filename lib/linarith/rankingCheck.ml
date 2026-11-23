@@ -479,7 +479,7 @@ let scale_to_integers (cs, c0) =
 (* The questions [lex_ranking ~base_session] asked against a session's base.
    Printed to stderr at exit when COAR_LEX_SESSION_COUNT is set; it is what
    proves a run read the switch, and a test reads it to see the switch act. *)
-let session_asks = ref 0
+let session_asks = Atomic.make 0 (* global-ok: process-wide measurement total across ranking sessions *)
 
 let () =
   match Sys.getenv "COAR_LEX_SESSION_COUNT" with
@@ -487,15 +487,16 @@ let () =
   | Some _ ->
       Stdlib.at_exit (fun () ->
           Stdlib.prerr_endline
-          @@ sprintf "lex-session: questions asked against a base %d" !session_asks)
+          @@ sprintf "lex-session: questions asked against a base %d"
+               (Atomic.get session_asks))
 
 (* With COAR_CONST_RUNG_COUNT set, the answers of questions asked with
    constant rungs ([lex_ranking ~const_first]) are counted by the rung that
    answered (the first two rungs, then any later one), with the questions no
    rung answered and the free question then answered, printed to stderr at
    exit: "const-rungs: rung1 A rung2 B later C free D none E".  A diagnostic
-   only; the counts are not synchronised across domains. *)
-let const_rung_counts = [| 0; 0; 0; 0; 0 |]
+   only. *)
+let const_rung_counts = Array.init 5 ~f:(fun _ -> Atomic.make 0)
 
 let () =
   match Sys.getenv "COAR_CONST_RUNG_COUNT" with
@@ -505,7 +506,45 @@ let () =
           let c = const_rung_counts in
           Stdlib.prerr_endline
           @@ sprintf "const-rungs: rung1 %d rung2 %d later %d free %d none %d"
-               c.(0) c.(1) c.(2) c.(3) c.(4))
+               (Atomic.get c.(0)) (Atomic.get c.(1)) (Atomic.get c.(2))
+               (Atomic.get c.(3)) (Atomic.get c.(4)))
+
+(* With COAR_LEX_ASK_LOG=<file> set, each question [lex_ranking] asks
+   outside a base session is appended to <file> as one line: the call's
+   number in this process, the form (int, rat), the coefficient bound (-
+   for none), the level, whether a constant rung was added (rung, free),
+   the number of regions kept so far in the question and of regions
+   remaining at the level, the component answered (or none) and the
+   milliseconds the question took.  A diagnostic only: nothing is read
+   back, and without the variable nothing is written or timed. *)
+let lex_ask_log =
+  match Sys.getenv "COAR_LEX_ASK_LOG" with
+  | None | Some "" -> None
+  | Some file -> Some file
+
+(* The levels [lex_ranking ~level_refutation] answered "none" by its one
+   question, printed to stderr at exit when COAR_LEX_REFUTE_COUNT is set:
+   what proves a run read the switch. *)
+let level_refutations = Atomic.make 0 (* global-ok: process-wide measurement total *)
+
+let () =
+  match Sys.getenv "COAR_LEX_REFUTE_COUNT" with
+  | None | Some "" -> ()
+  | Some _ ->
+      Stdlib.at_exit (fun () ->
+          Stdlib.prerr_endline
+          @@ sprintf "lex-refute: levels refuted %d" (Atomic.get level_refutations))
+
+let lex_ask_call = Atomic.make 0 (* global-ok: process-wide call number of the diagnostic log *)
+
+let log_lex_ask line =
+  match lex_ask_log with
+  | None -> ()
+  | Some file -> (
+      try
+        Out_channel.with_file ~append:true file ~f:(fun oc ->
+            Out_channel.output_string oc (line ^ "\n"))
+      with exn when not (Common.Timer.is_async exn) -> ())
 
 (* With COAR_DUMP_LEX_RANKING=<file> set, each [lex_ranking] question set is
    appended to <file> as one line, read back by the measurement tool that
@@ -663,11 +702,12 @@ let dump_lex_question ~n ~depth ~coef_bound ~direct_points regions =
 let lex_ranking ?(id = None) ?(timeout_ms = 1000) ?(rational = false)
     ?(scale = scale_to_integers) ?(integral = false) ?coef_bound ?const_bound ?const_first ?(skip_first_ask = false) ?(first_ask_only = false)
     ?(direct_points = false) ?(base_session = false) ?(session_drop_base = false)
-    ~depth ~n regions =
+    ?(level_refutation = false) ~depth ~n regions =
   let num = if rational then Num.real_num else Num.int_num in
   let farkas_rows = farkas_rows ~num ~direct_points in
   let open LogicOld in
   dump_lex_question ~n ~depth ~coef_bound ~direct_points regions;
+  let call = Atomic.fetch_and_add lex_ask_call 1 in
   Common.PhaseTime.with_phase "lex-ranking" @@ fun () ->
   try
     if
@@ -764,7 +804,7 @@ let lex_ranking ?(id = None) ?(timeout_ms = 1000) ?(rational = false)
                   Common.PhaseTime.with_phase "lp-build" (fun () ->
                       Formula.and_of (extra @ List.concat_map ranked ~f:strict))
                 in
-                session_asks := !session_asks + 1;
+                Atomic.incr session_asks;
                 Common.PhaseTime.with_phase "lp-ask" (fun () ->
                     match
                       Z3Smt.Z3interface.base_session_check ~id s
@@ -785,11 +825,30 @@ let lex_ranking ?(id = None) ?(timeout_ms = 1000) ?(rational = false)
                       Option.map (int_model ~id ~timeout_ms phis) ~f:(fun m ->
                           (List.map cs ~f:m, m c0)))
           in
+          let ask_once ~extra ranked =
+            match lex_ask_log with
+            | None -> ask_once ~extra ranked
+            | Some _ ->
+                let t0 = Common.PhaseTime.now () in
+                let r = ask_once ~extra ranked in
+                log_lex_ask
+                  (sprintf "%d %s %s %d %s %d %d %s %.1f" call
+                     (if rational then "rat" else "int")
+                     (match coef_bound with None -> "-" | Some b -> Z.to_string b)
+                     k
+                     (if List.is_empty extra then "free" else "rung")
+                     (List.length ranked) (List.length remaining)
+                     (match r with
+                     | Some (cs, c0) -> str_of_components [ (cs, c0) ]
+                     | None -> "none")
+                     (1000. *. (Common.PhaseTime.now () -. t0)));
+                r
+          in
           let ask ranked =
             if List.is_empty const_rungs then ask_once ~extra:[] ranked
             else
               let bump i =
-                const_rung_counts.(i) <- const_rung_counts.(i) + 1
+                Atomic.incr const_rung_counts.(i)
               in
               match
                 List.find_mapi const_rungs ~f:(fun i extra ->
@@ -808,12 +867,77 @@ let lex_ranking ?(id = None) ?(timeout_ms = 1000) ?(rational = false)
                       None)
           in
           let component f = f in
+          (* [level_refutation]: one question that every question of the
+             level's greedy pass implies.  Its unknowns are the level's
+             coefficients and constant (with the level's bounds and every
+             remaining region's non-increase, the base) and a slack
+             [d_r >= 0] per remaining region, with [f(x) - f(y) >= d_r] on
+             region [r] and [sum_r d_r >= 1].  A pass question over a list
+             holding [r] states the base, [f(x) - f(y) >= 1] on [r] and more
+             (the bound [f(x) >= 0], other regions, a constant rung), so any
+             answer to it answers this one with [d_r = 1] and every other
+             slack 0, in the same arithmetic.  So when this one is unsat no
+             region can be ranked at this level, and the level is answered
+             "none" without asking its regions one by one -- the outcome the
+             pass would reach, every one of its questions being unsat.  Any
+             other answer (sat, undecided) asks the pass as without the
+             field. *)
+          let refuted () =
+            level_refutation
+            &&
+            let ds =
+              List.map remaining ~f:(fun _ ->
+                  Term.mk_var (Ident.mk_fresh_tvar ~prefix:(Some "RD_") ()) num.sort)
+            in
+            let ext =
+              Common.PhaseTime.with_phase "lp-build" (fun () ->
+                  Formula.geq (num.sum ds) (num.of_z Z.one)
+                  :: List.concat
+                       (List.map2_exn remaining ds ~f:(fun (_, rows) d ->
+                            Formula.geq d zero
+                            :: farkas_rows ~n rows delta (num.neg d))))
+            in
+            let t0 = Common.PhaseTime.now () in
+            let unsat =
+              Common.PhaseTime.with_phase "lp-refute" (fun () ->
+                  match session with
+                  | Some (s, fenv) -> (
+                      match
+                        Z3Smt.Z3interface.base_session_check ~read_model:false ~id s
+                          ~timeout:(Some timeout_ms) fenv (Formula.and_of ext)
+                      with
+                      | `Unsat -> true
+                      | _ -> false)
+                  | None -> (
+                      match
+                        Z3Smt.Z3interface.check_sat ~timeout:(Some timeout_ms) ~id
+                          (get_fenv ()) [ Formula.and_of (base @ ext) ]
+                      with
+                      | `Unsat -> true
+                      | _ -> false))
+            in
+            (* the empty phase [lp-refuted] counts the levels refuted in the
+               phase report, which a run cut at its limit still prints *)
+            if unsat then (
+              Atomic.incr level_refutations;
+              Common.PhaseTime.with_phase "lp-refuted" (fun () -> ()));
+            if Option.is_some lex_ask_log then
+              log_lex_ask
+                (sprintf "%d %s %s %d refute 0 %d %s %.1f" call
+                   (if rational then "rat" else "int")
+                   (match coef_bound with None -> "-" | Some b -> Z.to_string b)
+                   k (List.length remaining)
+                   (if unsat then "unsat" else "open")
+                   (1000. *. (Common.PhaseTime.now () -. t0)));
+            unsat
+          in
           let first =
             if k = 1 && skip_first_ask then None else ask remaining
           in
           match first with
           | Some m -> Some (List.rev (component m :: acc))
           | None when k = 1 && first_ask_only -> None
+          | None when refuted () -> None
           | None -> (
               let ranked, model =
                 List.fold remaining ~init:([], None) ~f:(fun (s, m) r ->
@@ -1564,7 +1688,7 @@ let str_of_sign_cells pieces =
    linear real arithmetic is decided in Z3's incremental core as well.
    [~session:false] asks every question on its own, as a reference. *)
 (* the ranking questions [multi_location_llrf] answered from a round's session *)
-let multi_location_session_asks = ref 0
+let multi_location_session_asks = Atomic.make 0 (* global-ok: process-wide measurement total across ranking sessions *)
 
 let multi_location_llrf ?(id = None) ?(session = true) ~dims transitions =
   let open LogicOld in
@@ -1676,10 +1800,10 @@ let multi_location_llrf ?(id = None) ?(session = true) ~dims transitions =
                       s ~timeout:None fenv (Formula.and_of ext))
               with
               | Some (`Sat _) ->
-                  incr multi_location_session_asks;
+                  Atomic.incr multi_location_session_asks;
                   true
               | Some `Unsat ->
-                  incr multi_location_session_asks;
+                  Atomic.incr multi_location_session_asks;
                   false
               | Some `Unknown | None -> ok @@ ask (base @ ext))
         in

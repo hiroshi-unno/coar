@@ -1,0 +1,4 @@
+/* Derived from benchmarks/QHFL/icfp24/two_coin_conditioning.ml (Kura and Unno, ICFP 2024), the first component of f: with probability 1/4 recurse, 1/4 score 1, 1/4 diverge (least fixpoint 0), 1/4 score 0; F = F/4 + 1/4, least solution 1/3. The bound 3/10 fails; the sibling conditioned_coin_third_valid.qhes asks 1/3. */
+F <= 0.3
+s.t.
+F : real =mu rnd u in [0.0, 1.0]. if u <= 0.25 then F else if u <= 0.5 then 1.0 else 0.0;

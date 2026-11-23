@@ -1,0 +1,6 @@
+/* an uninterpreted predicate p over int, declared universally quantified over the whole problem;
+   Holds x is the least fixpoint "p holds at x or below", so p[x] implies it: valid */
+declare-forall-fun (p: int ->> bool);
+forall (x: int). p[x] => Holds x
+s.t.
+Holds (x: int): bool =mu p[x] \/ Holds (x - 1);

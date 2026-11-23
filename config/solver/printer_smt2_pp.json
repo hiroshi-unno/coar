@@ -1,0 +1,15 @@
+[
+    "Printer",
+    {
+        "preprocessor": [
+            "Filename",
+            "./config/pcsat/preprocessor/enable.json"
+        ],
+        "homc_sat": {
+            "solver": [
+                "Filename",
+                "./config/solver/horsat2.json"
+            ]
+        }
+    }
+]

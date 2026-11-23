@@ -1,0 +1,12 @@
+/* the shape of a deterministic outer loop (i from 1 to 10, then back to 0)
+   around an inner loop of ten rounds that calls a checking function, whose
+   return summary T_check_0 is false exactly when the function returns: the
+   lasso's round is about a hundred steps and every inner step reads a
+   return summary: invalid */
+true => W_main_0
+s.t.
+W_main_0: bool =mu W_main_1 0;
+W_main_1 (i:int): bool =mu W_main_2 (i + 1) 0;
+W_main_2 (i:int) (j:int): bool =mu (j < 10 => W_check_0 i /\ (T_check_0 i \/ W_main_2 i (j + 1))) /\ (not (j < 10) => (i > 9 => W_main_1 0) /\ (not (i > 9) => W_main_1 i));
+W_check_0 (c:int): bool =mu true;
+T_check_0 (c:int): bool =nu not (0 <= c /\ c <= 10);

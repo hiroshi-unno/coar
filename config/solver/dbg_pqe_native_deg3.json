@@ -1,0 +1,10 @@
+[
+    "PolyQEnt",
+    {
+        "backend": [
+            "Native"
+        ],
+        "native_degree": 3,
+        "verbose": true
+    }
+]

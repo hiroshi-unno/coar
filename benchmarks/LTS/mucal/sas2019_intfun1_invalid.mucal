@@ -1,0 +1,5 @@
+; SAS 2019, intfun1-invalid: for all x, every run from g visits A infinitely often.
+(lts "sas2019_intfun1.t2")
+(mucal
+  (nu X (box Y))
+  (mu Y (or (and (at A) X) (box Y))))

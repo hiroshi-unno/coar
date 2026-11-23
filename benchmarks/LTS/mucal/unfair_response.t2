@@ -1,0 +1,6 @@
+// fair_response.t2 whose answer to a positive draw is any value: a run that draws x > 0 for ever and answers
+// y := 0 for ever has x > 0 infinitely often and y > 0 never.
+START: 1;
+FROM: 1; x := nondet(); TO: 2;
+FROM: 2; assume(x > 0); y := nondet(); TO: 1;
+FROM: 2; assume(x <= 0); y := 0; TO: 1;

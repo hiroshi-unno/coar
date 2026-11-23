@@ -1,0 +1,9 @@
+/* A variant of Example 3.9 of Kura and Unno, "A Hierarchy of Supermartingales for omega-Regular
+   Verification", PLDI 2026 (doi:10.1145/3808257): the inner count-down is a random walk, m - 1 with
+   probability 2/3 and m + 1 with probability 1/3.  Table 1 of the paper runs it as ex_3_9_rw; neither the
+   paper nor its arXiv long version describes it, so this file is its own source.  No invariant. */
+X0 0.0 0.0 >= 1.0 s.t.
+X0 (m : real) (n : real) : real =nu
+  X1 n n;
+X1 (m : real) (n : real) : real =mu
+  if m > 0.0 then (2.0 / 3.0) * X1 (m - 1.0) n + (1.0 / 3.0) * X1 (m + 1.0) n else X0 m (n + 1.0);

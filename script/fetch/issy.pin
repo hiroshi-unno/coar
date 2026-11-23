@@ -1,0 +1,22 @@
+# The issy build every generated .hes corpus must be made with.  script/gen_issy_hes.py reads `commit`
+# and `patch` to build it (--build) and records the identity of the binary it ran on a `# issy:` line
+# of OUT/STATUS.tsv; script/check_generated_corpus.sh refuses a corpus whose recorded issy is not this
+# one.  A corpus made with issy v3.0 lists parity equations lowest colour first and so means another
+# game; one read without this check was taken for a current corpus and its refusals for issy's.
+#
+#   commit  SHA          the upstream commit (github.com/phheim/issy)
+#   patch   PATH SHA256  a patch applied on top of it, in the order listed (first 16 hex digits of its sha256)
+#   binary  SHA256       a known build of commit + patches (first 16 hex digits of the binary's sha256);
+#                        a build that records commit and patches beside it (`--build` writes DIR/SOURCE)
+#                        is accepted without being listed
+commit	c59b2ac094cfd7be11f80cec5bf42af36a192d95
+patch	script/fetch/issy-qvar-sort.patch	c022ff48f19abbf8
+patch	script/fetch/issy-muclp-mod-toreal.patch	8127ea6cb0e9dff4
+# c59b2ac09 + both patches, built 2026-11-10 (full sha256 fbfc16873d8558c94f53e9b7b2abb570c77ca402f1423507dd435696103a8188).
+binary	fbfc16873d8558c9
+# c59b2ac09 + issy-qvar-sort.patch only (2026-11-07).  Kept as known: the second patch changes only how the MuCLP
+# printer writes mod/div (that build stopped mid-encoding, a partial output the post-processor refuses) and an integer
+# term in a real context (that build printed it bare, which the post-processor's sort check refuses), so every file
+# that build wrote is the file the patched build writes -- 20 of 20 sampled sources gave byte-identical outputs from
+# both builds.
+binary	9c99da923e0663f6

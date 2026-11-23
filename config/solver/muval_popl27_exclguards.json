@@ -6,6 +6,12 @@
         ],
         "guarded_disjunctions": [
             "Factor_exclusive_guards"
+        ],
+        "fixpoint_reduction": [
+            "Wf_reduction",
+            {
+                "record_on_head": false
+            }
         ]
     }
 ]

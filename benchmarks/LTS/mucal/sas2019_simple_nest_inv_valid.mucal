@@ -1,0 +1,7 @@
+; SAS 2019, simple-nest-inv (sas2019_simple-nest-inv.hes): forall n. n < 0 \/ X n, where
+; X x =nu X (x + 1) /\ Y x and Y y =mu y = 0 \/ Y (y - 1).
+(lts "sas2019_simple_nest.t2")
+(mucal
+  (nu Q (or (< x 0) X))
+  (nu X (and (dia (and (at U) X)) (dia (and (at D) Y))))
+  (mu Y (or (= x 0) (box Y))))

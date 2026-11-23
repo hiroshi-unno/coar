@@ -91,7 +91,9 @@ open Ast.LogicOld
 (* evaluated now: a [lazy] forced by two domains at once raises [Lazy.Undefined] *)
 let enabled = Lazy.from_val (Option.is_some (Sys.getenv "COAR_MUSTRAT_JOINT_WALL"))
 
-let refinements = ref 0
+let refinements = Atomic.make 0 (* global-ok: process-wide diagnostic labels must be unique across concurrent reports *)
+
+let next_refinement () = Atomic.fetch_and_add refinements 1 + 1
 
 type status = Vacuous | Lose | Mixed | Contained | Undecided
 
@@ -159,14 +161,12 @@ let truncate s =
    [played]. *)
 let max_choice_steps = 6
 
-let choice_steps_capped = ref 0
-
-let choice_step clauses counter (node : ChainRegions.play_node) next_idx xs
-    xs' =
+let choice_step clauses counter capped (node : ChainRegions.play_node) next_idx
+    xs xs' =
   match List.nth node.children next_idx with
   | None -> None
   | Some _ when !counter >= max_choice_steps ->
-      incr choice_steps_capped;
+      incr capped;
       None
   | Some child ->
       let cs = PassedChoices.clauses_with_head clauses node.pvar in
@@ -214,7 +214,7 @@ let choice_step clauses counter (node : ChainRegions.play_node) next_idx xs
    keys as its decisions.  Never raises but an asynchronous exception. *)
 let report ~clauses ~chain_pairs ~chain_regions ~plays ~before ~after =
   if Lazy.force enabled then (
-    incr refinements;
+    let n_ref = next_refinement () in
     (* the check's clauses, as [PassedChoices] reads them; none when they
        cannot be read *)
     let clauses =
@@ -223,7 +223,6 @@ let report ~clauses ~chain_pairs ~chain_regions ~plays ~before ~after =
     in
 
     let choices = ref 0 in
-    let n_ref = !refinements in
     let wf0, fn0 = before and wf1, fn1 = after in
     ignore wf0;
     (* the terms each key is bound to: those this refinement added, or all
@@ -364,11 +363,13 @@ let report ~clauses ~chain_pairs ~chain_regions ~plays ~before ~after =
                 in
                 let played = collect () in
                 (* the choices between disjuncts bound to any alternative *)
-                choice_steps_capped := 0;
+                let choice_steps_capped = ref 0 in
                 let free =
                   let free =
                     collect ~only_bound:true
-                      ~bind_step:(choice_step clauses choices) ()
+                      ~bind_step:
+                        (choice_step clauses choices choice_steps_capped)
+                      ()
                   in
                   if List.length free = List.length played then
                     List.map2_exn free played ~f:(fun (t, c) (p, _) ->

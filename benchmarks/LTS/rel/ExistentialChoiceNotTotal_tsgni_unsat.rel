@@ -1,0 +1,10 @@
+; termination-sensitive GNI whose existential copy makes an explicit choice r that
+; is not total (the soundness counterexample to Theorems 3 and 4 of Unno, Terauchi
+; and Koskinen, CAV 2021): copy 2 steps to its final location only with r = 0, and
+; post is false, so the property fails.  A choice function that picks a disabled
+; r (r = 1) and leaves copy 2 at its start satisfies the paper's clauses; the
+; generated problem demands that the chosen r enables a step, so an answer sat
+; would be wrong.
+(property tsgni)
+(copies (P1 "FinalAtStart.t2") (P2 "ChooseZeroThenStop.t2"))
+(post false)

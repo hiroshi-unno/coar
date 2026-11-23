@@ -31,6 +31,17 @@ fi
 # did not end by itself, `path<TAB>event<TAB>status<TAB>seconds`, the event being `restart`
 # (an abort or refusal retried; the row shows only the last attempt) or `killed` (KILL after
 # the grace).  The rows' format is unchanged; this file is where retries become visible.
+venv_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# PolyQEnt's back end runs `python3` and needs `pysmt`, which a system python lacks: a whole run on
+# 2026-11-10 failed every PolyQEnt call with "No module named 'pysmt'" because the virtual environment
+# was not on PATH.  So the repository's `.venv/bin` (beside this script's directory), or else the EC2
+# hosts' `$HOME/coar/.venv/bin`, is put first on PATH when it exists and is not there already.
+for venv_bin in "$venv_root/.venv/bin" "$HOME/coar/.venv/bin"; do
+	if [ -x "$venv_bin/python3" ] || [ -x "$venv_bin/python" ]; then
+		case ":$PATH:" in *":$venv_bin:"*) ;; *) PATH=$venv_bin:$PATH; export PATH ;; esac
+		break
+	fi
+done
 if [ -z "$cmd" ]; then
         # echo "e.g., cmd=_build/default/main.exe ... $0"
         cmd="_build/default/main.exe"
@@ -630,7 +641,7 @@ if [ -n "$convert" ]; then
         # Conversion belongs to this worker, including when input basenames repeat.
         solver_input="$RB_OUTPUT.smt2"
         RB_CONVERTED=$solver_input
-        if _build/default/main.exe -c ./config/solver/printer_smt2.json -p "${convert#smt2:}" "$2" >"$solver_input"; then
+        if _build/default/main.exe -c ./config/solver/printer_smt2_pp.json -p "${convert#smt2:}" "$2" >"$solver_input"; then
                 :
         else
                 convert_ret=$?

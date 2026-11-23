@@ -1,0 +1,27 @@
+# benchmarks/upstream/heim-thesis-prog: the 22 .prog games of the artifact of P. Heim's Ph.D. thesis (Zenodo record
+# 21706885, artifact-heim-thesis.zip, the zip heim-thesis reads): cav25-azzopardi-* (15) and tacas16-neider-game-* (7),
+# in an earlier version of sweap's .prog format.  The artifact states no licence for benchmarks/; the games are
+# sweap's (GPL-3.0), so they are fetched, never redistributed.  script/gen_sweap_hes.py --progs makes their .hes.
+# source <TAB> destination <TAB> sha256; upstream's bytes.
+benchmarks/cav25-azzopardi-arbiter-paper-unreal.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-arbiter-paper-unreal.prog	bb7ff29244111d10ab7b324998c046a862c171a2f139e1a3d728384a11ca9372
+benchmarks/cav25-azzopardi-arbiter-with-failure.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-arbiter-with-failure.prog	f22a9a529fefafae8ec57ec91613363ab8ea18cb93a3297c39ea4ab9c419a6fb
+benchmarks/cav25-azzopardi-elevator-paper.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-elevator-paper.prog	13d7ad018de1b3afcad503c95e6ca273c8cdf2fbb89299fe7e7db08a964f12f8
+benchmarks/cav25-azzopardi-infinite-race-u.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-infinite-race-u.prog	dd3dfe61941abce8f252ed530e3aed5dd3cccb3a1b2e2d5df162a1e1ed6bfe2a
+benchmarks/cav25-azzopardi-infinite-race-unequal-1.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-infinite-race-unequal-1.prog	b343719c2f13a35b36fb4cb9252ab691501c2381c8bd9b0b83c9f54ae6adb3a9
+benchmarks/cav25-azzopardi-infinite-race-unequal-2.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-infinite-race-unequal-2.prog	78601e77d6e53823641427909a39da0bd2ffec5b868809d9ba26288ce54ae7c4
+benchmarks/cav25-azzopardi-infinite-race.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-infinite-race.prog	78b1fba50dd6e2820649e1d2e7288b670e1075ea2518ea4bc1fed9456dba4ef3
+benchmarks/cav25-azzopardi-reversible-lane-r.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-reversible-lane-r.prog	39977ca56c4fef161f4f2441f785ec8f5713e3f7eeb285250abf398453b05918
+benchmarks/cav25-azzopardi-reversible-lane-u.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-reversible-lane-u.prog	d5199385cc22f0c5bb8fa01de170323dcf2efb6117c11200b151125d4702b3f4
+benchmarks/cav25-azzopardi-robot-collect-samples-v4.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-robot-collect-samples-v4.prog	6eb7b24839e9895dca7829e7573c37df5a03c4b7ec28b14d7c7d805fda6a6bae
+benchmarks/cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-1d.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-1d.prog	4e562c0a9eb548ac84142fd41276e58520bd32aa14ad0b96dd5d8f10bb3b9130
+benchmarks/cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-2d.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-2d.prog	95e443f2326f5969e17ec1df924c7f4bc43bc7dad976d630b10638d68ac085d3
+benchmarks/cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-6d.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-6d.prog	ab515d80861a99613b23f252683cfdf9e7e0fa37141f589f60e81bdc57f2dd35
+benchmarks/cav25-azzopardi-taxi-service-u.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-taxi-service-u.prog	7a423e3386a5f54e42ff7ad766b4547c90e2945d1f543691eaf946d181e4d8a3
+benchmarks/cav25-azzopardi-taxi-service.prog	benchmarks/upstream/heim-thesis-prog/cav25-azzopardi-taxi-service.prog	3a6a285bda548737904e809319d1400bc406d79a94fcaa94ed30233819892c84
+benchmarks/tacas16-neider-game-box-limited.prog	benchmarks/upstream/heim-thesis-prog/tacas16-neider-game-box-limited.prog	67c8c8719d84bc914dce34a0aab494099d8a9a8004c34eea3f8d5828f28cc18e
+benchmarks/tacas16-neider-game-box.prog	benchmarks/upstream/heim-thesis-prog/tacas16-neider-game-box.prog	fd45a2220a2702cb28814c9161c31b01d75eb1b34eb44f5a258cd68c5b809cd0
+benchmarks/tacas16-neider-game-diagonal.prog	benchmarks/upstream/heim-thesis-prog/tacas16-neider-game-diagonal.prog	8062de4eab3bdded3924395f1a11a96b3609be899f200585e021de4c31f30606
+benchmarks/tacas16-neider-game-evasion.prog	benchmarks/upstream/heim-thesis-prog/tacas16-neider-game-evasion.prog	ef1da7083312acb106f1b7fe671ec8dd61d7fbe4f463befaff65478dbf59989f
+benchmarks/tacas16-neider-game-follow.prog	benchmarks/upstream/heim-thesis-prog/tacas16-neider-game-follow.prog	3f941545a76c352aab7420e0a1f0ea55a80c3b4168c32672bc830883732523ff
+benchmarks/tacas16-neider-game-solitary.prog	benchmarks/upstream/heim-thesis-prog/tacas16-neider-game-solitary.prog	1a417030bea99b7643cbd5e5c7afed1466ebe74734ae237536ffb199a681e0c9
+benchmarks/tacas16-neider-game-square-5x5.prog	benchmarks/upstream/heim-thesis-prog/tacas16-neider-game-square-5x5.prog	fee59d3e48ac4e24ae8e935b8f4f33e01b823e462f9deb97e52b7572c607a07e

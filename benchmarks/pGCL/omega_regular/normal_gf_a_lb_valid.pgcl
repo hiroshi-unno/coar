@@ -1,0 +1,11 @@
+# Each round adds a normal(0, 1) draw to a quantity y that no guard reads, and a fair coin emits a or b:
+# a recurs with probability 1, whatever the draws.
+real y
+real z
+y := 0
+while (true) {
+  z := normal(0, 1)
+  y := y + z
+  {event(a)} [1/2] {event(b)}
+}
+?Omega["G F a"] >= 0.9

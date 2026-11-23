@@ -1,0 +1,8 @@
+# x, y ~ U[0, 1] independently.  By hand: the region x + y <= 1/2 of the unit square is a right triangle with legs
+# 1/2, so Pr(x + y <= 1/2) = 1/8 = 0.125.
+# Query Pr(x + y <= 0.5) >= 0.13: above the value 1/8. Expected: invalid.
+real x;
+real y;
+x := unif_c(0, 1);
+y := unif_c(0, 1);
+?Ex [[x + y <= 0.5]] >= 0.13

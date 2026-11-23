@@ -80,13 +80,32 @@ let true_subst pcsp ps = true_subst_senv (PCSP.Problem.senv_of pcsp) ps
 (** what the last probe did, for the tests: [`Not_tried] when nothing
     qualified or the probe is off, [`Answered] when its [sat] was the answer,
     [`Discarded] when its outcome was dropped and the problem solved as given *)
-let last_probe : [ `Not_tried | `Answered | `Discarded ] ref = ref `Not_tried
+type probe_status = [ `Not_tried | `Answered | `Discarded ]
+
+let last_probe : probe_status ref = ref `Not_tried (* global-ok: direct-caller fallback; solver operations use inherited domain-local state *)
+
+let last_probe_key : probe_status option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let last_probe_here () =
+  Option.value (Domain.DLS.get last_probe_key) ~default:!last_probe
+
+let set_last_probe status = Domain.DLS.set last_probe_key (Some status)
 
 (** what the last lower-bound probe did ([probes.lower_bound] of the PCSat
     configuration), for the tests: as [last_probe], [`Answered] when its
     [unsat] was the answer *)
-let last_lower_bound_probe : [ `Not_tried | `Answered | `Discarded ] ref =
-  ref `Not_tried
+let last_lower_bound_probe : probe_status ref = ref `Not_tried (* global-ok: direct-caller fallback; solver operations use inherited domain-local state *)
+
+let last_lower_bound_probe_key : probe_status option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let last_lower_bound_probe_here () =
+  Option.value (Domain.DLS.get last_lower_bound_probe_key)
+    ~default:!last_lower_bound_probe
+
+let set_last_lower_bound_probe status =
+  Domain.DLS.set last_lower_bound_probe_key (Some status)
 
 (* [only_forced ~forced defined]: whether every unknown in [defined] (names)
    is in [forced], the unknowns the forced-true reading defined as [true]

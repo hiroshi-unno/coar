@@ -1,0 +1,13 @@
+; the C form of ../SimpleTS_GNI1_inc_only_unsat.rel (copies written in C, translated by clang and llvm2lts)
+; termination-sensitive GNI of "while (*) { x++; }; return (high + x);" from
+; equal x and any high, as benchmarks/pfwnCSP/cav2021rel/SimpleTS_GNI1_inc_only_unsat.clp
+; states it.  The property fails: with high_1 = 0, high_2 = 1 and copy 1
+; leaving the loop at once, copy 1 returns x_1 and every run of copy 2
+; returns at least x_1 + 1.  (The file the CAV 2021 paper ran as SimpleTS_GNI1
+; encoded this program unsoundly and was answered sat: its angelic choice was a
+; head disjunction in the consecution clause and another one in the
+; well-foundedness clause, which choose independently.)
+(property tsgni)
+(copies (P1 "SimpleTS_GNI1_inc_only.c") (P2 "SimpleTS_GNI1_inc_only.c"))
+(pre (= x_1 x_2))
+(post (= ret_1 ret_2))

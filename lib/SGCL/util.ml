@@ -807,6 +807,8 @@ let problem_of ?filename ~print (sgcl : Program.t) =
     in
     QFL.Problem.Check
       {
+        eparams = [];
+        econstr = Formula.mk_true ();
         params = query_params;
         left =
           (match (nonnegative_query_domain query_params, antecedent) with

@@ -1,0 +1,5 @@
+X 10.0 >= 0.6
+s.t.
+X (x : real) : real =mu 0.6 * Y x + 0.4 * Z x;
+Y (x : real) : real =mu if x >= 0.0 then unif r. Y (x + r * 3.0 - 2.0) else 1.0;
+Z (x : real) : real =mu if x >= 0.0 then unif r. Z (x + r * 3.0 - 1.0) else 1.0;

@@ -56,14 +56,14 @@ If you want to run the tool on a single benchmark, use the following command.
 # Activate the Python virtual environment for PolyQEnt
 source .venv/bin/activate
 
-# Run the tool on ./benchmarks/QFL/ert_random_walk_2nd_lb.qhes
-./_build/default/main.exe -c ./config/solver/muval_qfl_polyqent_deg3.json -p qfl ./benchmarks/QFL/ert_random_walk_2nd_lb.qhes
+# Run the tool on ./benchmarks/QFL/bounds/pldi2026/ert_random_walk_2nd_lb.qhes
+./_build/default/main.exe -c ./config/solver/muval_qfl_polyqent_deg3.json -p qfl ./benchmarks/QFL/bounds/pldi2026/ert_random_walk_2nd_lb.qhes
 ```
 Here, `./config/solver/muval_qfl_polyqent_deg3.json` is a configuration file.
 
 If you would like to see debug output (including synthesized certificates), use a debug configuration:
 ```bash
-./_build/default/main.exe -c ./config/solver/dbg_muval_qfl_polyqent_deg3.json -p qfl ./benchmarks/QFL/ert_random_walk_2nd_lb.qhes
+./_build/default/main.exe -c ./config/solver/dbg_muval_qfl_polyqent_deg3.json -p qfl ./benchmarks/QFL/bounds/pldi2026/ert_random_walk_2nd_lb.qhes
 ```
 
 After the (potentially long) debug output, the synthesized certificates (cf. Theorem 4.1 in the paper) appear at the very end of the output:
@@ -95,7 +95,7 @@ Note that conditionals in the debug output are enclosed by `(<` and `>)`.
 for each configuration prints a heading and one CSV row per benchmark, for example
 ```
 Config A (muval_qfl_polyqent_deg3)
-./benchmarks/QFL/ert_coin_flip_lb.qhes,valid,0.209,
+./benchmarks/QFL/bounds/pldi2026/ert_coin_flip_lb.qhes,valid,0.209,
 ```
 It also writes the rows to `results/pldi26ae_lower/<config>.csv` and keeps each run's full output, including the
 verified bound, in `results/pldi26ae_lower/logs/<config>/<benchmark>.log`.
@@ -115,7 +115,7 @@ muval_qfl_polyqent_deg3_180` prints a run's command. `timeout=60 ./pldi26ae_lowe
 
 
 The benchmark
-`benchmarks/QFL/chatterjee22_fig23_lb.qhes`
+`benchmarks/QFL/bounds/pldi2026/chatterjee22_fig23_lb.qhes`
 raised the following exception when the paper was written:
 `Uncaught exception: "failed to solve Problem 1"`, which the runner records as `abort`.
 This is indicated as "unknown" in Table 2.
@@ -126,9 +126,9 @@ This is indicated as "unknown" in Table 2.
 ### Input Format
 
 As we explained in Section 5 of the paper, the input of our tool is a queried equation system.
-Accordingly, each benchmark file (`benchmarks/QFL/*.qhes`) consists of a query followed by a list of least-fixed-point equations.
+Accordingly, each benchmark file (`benchmarks/QFL/bounds/pldi2026/*.qhes`) consists of a query followed by a list of least-fixed-point equations.
 
-For example, in `benchmarks/QFL/ert_random_walk_2nd_lb.qhes` (shown below), the query is `X2 1.0 >= 33.0`, and there are two least-fixed-point equations.
+For example, in `benchmarks/QFL/bounds/pldi2026/ert_random_walk_2nd_lb.qhes` (shown below), the query is `X2 1.0 >= 33.0`, and there are two least-fixed-point equations.
 The query and the equations are separated by `s.t.`.
 
 Each least fixed-point equation defines a quantitative predicate variable, declared on the left-hand side.

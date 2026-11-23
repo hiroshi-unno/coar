@@ -1,1 +1,1 @@
-["Athena", { "integers": ["Modulo"] }]
+["Athena", { "integers": ["Modulo"], "signed_overflow": ["Wraps"] }]

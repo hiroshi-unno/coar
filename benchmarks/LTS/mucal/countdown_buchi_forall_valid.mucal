@@ -1,0 +1,3 @@
+; Every run of the countdown visits the terminal location 2 infinitely often.
+(lts "countdown_loop.t2")
+(buchi forall (at 2))

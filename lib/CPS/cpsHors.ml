@@ -134,7 +134,36 @@ let boolean_rules n_slots =
   @ pair "Imply" "ImplyP" "imply"
   @ pair "Iff" "IffP" "iff"
 
-(* [lift rules]: lambda lifting of target rules into an RSFD *)
+(* [disambiguate_params ~taken rules] gives every parameter of a rule its own
+   name.  Lifting puts a lambda's captured variables before its own
+   parameters under the program's names, so a parameter that shadows a
+   captured variable (or an earlier parameter) gives the rule two parameters
+   of one name, and which one the body denotes would be the checker's
+   reading.  By the source's scoping an occurrence denotes the innermost
+   binder, the last parameter of that name, so each earlier parameter of a
+   repeated name is renamed to a name nothing else has; callers pass
+   arguments by position, so nothing outside the rule changes.  Contract: the
+   result's rules have pairwise distinct parameters, and each body denotes
+   the same binders as before. *)
+let disambiguate_params ~taken (rules : HOMC.RSFD.t) : HOMC.RSFD.t =
+  List.map rules ~f:(fun (nt, (params, body)) ->
+      let rec go = function
+        | [] -> []
+        | x :: rest ->
+            let x =
+              if List.mem rest x ~equal:Ident.tvar_equal then
+                Ident.mk_fresh_tvar_avoiding
+                  ~prefix:("shadowed_" ^ Ident.name_of_tvar x)
+                  ~taken:(fun v -> taken v || List.mem params v ~equal:Ident.tvar_equal)
+                  ()
+              else x
+            in
+            x :: go rest
+      in
+      (nt, (go params, body)))
+
+(* [lift rules]: lambda lifting of target rules into an RSFD whose rules have
+   pairwise distinct parameters *)
 let lift ~taken (rules : (tvar * (tvar list * tterm)) list) : HOMC.RSFD.t =
   let out = ref [] in
   let rec go = function
@@ -150,7 +179,7 @@ let lift ~taken (rules : (tvar * (tvar list * tterm)) list) : HOMC.RSFD.t =
           (List.map captured ~f:(fun x -> HOMC.RSFD.Var x))
   in
   let top = List.map rules ~f:(fun (nt, (ps, t)) -> (nt, (ps, go t))) in
-  top @ List.rev !out
+  disambiguate_params ~taken (top @ List.rev !out)
 
 type options = { eta_mode : SchemeO24.eta_mode; complete_enum : bool }
 

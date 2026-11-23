@@ -31,11 +31,11 @@
 
 open Parsetree
 
-let counter = ref 0
+let counter = Atomic.make 0 (* global-ok: process-wide fresh-name supply *)
 
 let fresh prefix =
-  incr counter;
-  Printf.sprintf "__rcaml_guard_%s%d" prefix !counter
+  let n = Atomic.fetch_and_add counter 1 + 1 in
+  Printf.sprintf "__rcaml_guard_%s%d" prefix n
 
 let lid ~loc name = Location.mkloc (Longident.Lident name) loc
 let evar ~loc name = Ast_helper.Exp.ident ~loc (lid ~loc name)

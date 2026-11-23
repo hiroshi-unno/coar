@@ -1,0 +1,7 @@
+// A sized nondet compared only with numerals: the loop at 1 is taken while x = 7, and 7 is an int, so the run that
+// draws 7 every time is infinite.
+// expected: -p ltsterm NO, -p ltsnterm YES
+START: 0;
+FROM: 0; TO: 1;
+FROM: 1; x := nondet_int(); assume(x = 7); TO: 1;
+FROM: 1; x := nondet_int(); assume(x != 7); TO: 2;

@@ -71,6 +71,12 @@ Constructs and their translation (each is exact; anything not listed is refused,
                             finite union of well-founded relations): (declare-dwfp q (S..S) Bool).
   name(..X..X..) := F       a repeated macro parameter is head unification: the arguments at its
                             positions are equated.
+  exists([W..], H) :- id(T), B
+                            id(T) labels the clause: s<T> is its Skolem relation, the relation E-HSF
+                            finds for it (SPIN 2014, section 2).  When another clause uses s<T>, the
+                            clause becomes B(v) => exists W. s<T>(v, W) and B(v) /\ s<T>(v, W) => H,
+                            with s<T>'s arguments those of skolem_template(s<T>, [V..], ..), which must
+                            be the clause's variables; otherwise the label is dropped.  (Problem.skolemise.)
   prog_rep(Vars, Init, Next) the tool's own copy of the program (initial condition and transition),
                             used by its search; it constrains no unknown and is kept as a comment.
   query_naming(..), query_finite_sorts(..), skolem_template(..)
@@ -88,8 +94,9 @@ Constructs and their translation (each is exact; anything not listed is refused,
 Refused (the file gets no output; the reason is printed on stderr and in the exit status 1):
   template(q, ..) when q occurs in a clause -- a template on an unknown that appears only in bodies
   restricts the solution space and is part of the problem; its semantics is not in the paper;
-  id(..) in a body, a body atom q(..) or q-[..] naming a Skolem relation by the tool's own
-  convention, the HSF list notation q-[..] (its identity with q(..) is not documented);
+  id(..) anywhere but as a body conjunct of its own, a label on two clauses, a labelled clause
+  whose Skolem relation is used but not determined as below, the HSF list notation q-[..] (its
+  identity with q(..) is not documented);
   integer division, min, max; anything not in the table.
 
 Sorts: every variable is `Int` (the programs are C programs over int); `--sort Real` gives the
@@ -484,6 +491,9 @@ class Problem:
         self.next_cases = None    # (cur, pri, [(guard, {primed: e(cur)})]): next as guarded equations
         self.onepoint_on = True   # eliminate an existential successor of next by the one-point rule
         self.onepoint_alt = {}    # clause index -> its one-point form (b, [], h)
+        self.sk_vars = {}         # Skolem relation name -> argument lists of its skolem_template(s)
+        self.labelled = []        # (s<T>, first and past-last clause index, moved?, next?) per id(T) clause
+        self.skolemised = 0       # labelled clauses replaced by their Skolem relation's two clauses
 
     def fresh_var(self, base):
         return '%s_m%d' % (base, next(self.fresh))
@@ -692,6 +702,14 @@ class Problem:
                 self.macros[key] = (ps, rhs)
             elif t[0] == 'app' and t[1] in HINTS:
                 self.hints.setdefault(t[1], []).append(show(t))
+                # skolem_template(s, [V1..Vn], ..): the argument list of the Skolem relation s, which a
+                # clause labelled id(..) defines (see skolemise); recorded only when it is a list of
+                # distinct named variables
+                if t[1] == 'skolem_template' and len(t[2]) >= 2 and t[2][0][0] == 'app' \
+                        and not t[2][0][2] and t[2][1][0] == 'list':
+                    vs = [x[1] for x in t[2][1][1] if x[0] == 'var' and x[1] != '_']
+                    if len(vs) == len(t[2][1][1]) and len(set(vs)) == len(vs):
+                        self.sk_vars.setdefault(t[2][0][1], []).append(vs)
             elif t[0] == 'app' and t[1] == 'template':
                 # template(q, Vars, Def, ParamConstraint), or template([(q, Vars, Def), ..], ParamConstraint)
                 first = t[2][0] if t[2] else None
@@ -732,6 +750,7 @@ class Problem:
             else:
                 head, body = t, ('app', 'true', [])
             self.clause(head, body)
+        self.skolemise()
         # macros used as unknowns would have been inlined; check wf targets
         for (q, n, _) in self.wf:
             if q not in self.arity:
@@ -781,6 +800,17 @@ class Problem:
         # `next` as a conjunct of its own is inlined as written, and its stutter arm is split off
         # below; nexts maps its index to its current and primed argument terms.
         srcs = self.src_conj(body)
+        # id(T) as a body conjunct of its own is a label, not a premise: it names the clause whose
+        # Skolem relation is s<T> (skolemise).  Any other position of id is refused in formula().
+        labels = [t for t in srcs if t[0] == 'app' and t[1] == 'id' and len(t[2]) == 1]
+        if labels:
+            if len(labels) > 1:
+                raise Refuse('id(..) twice in one clause')
+            a = labels[0][2][0]
+            if not ((a[0] == 'app' and not a[2]) or a[0] == 'int'):
+                raise Refuse('id(%s): the label is not an atom or an integer' % show(a))
+            srcs = [t for t in srcs if t is not labels[0]] or [('app', 'true', [])]
+            n0 = len(self.clauses)
         groups, nexts = [], {}
         for i, t in enumerate(srcs):
             key = (t[1], len(t[2])) if t[0] == 'app' else None
@@ -878,6 +908,66 @@ class Problem:
             arms = out
         for n, (gs, hh, nx, st) in enumerate(arms):
             self.emit(gs, ws, hh, nx, moved, st, n == 0, len(srcs))
+        if labels:
+            a = labels[0][2][0]
+            self.labelled.append(('s' + str(a[1]), n0, len(self.clauses), bool(moved), bool(nexts)))
+
+    def skolemise(self):
+        """A clause labelled id(T) whose Skolem relation s<T> another clause mentions.
+
+        E-HSF solves B(v) => exists W. H(v, W) by finding a Skolem relation sk with the two clauses
+        B(v) => exists W. sk(v, W) (every v allowed by B has a witness) and B(v) /\\ sk(v, W) => H(v, W)
+        (Beyene, Brockschmidt, Rybalchenko, CTL+FO Verification as Constraint Solving, SPIN 2014,
+        section 2).  The tool's inputs name that relation: the clause carries the label id(T) as a body
+        conjunct, the relation is s<T>, and skolem_template(s<T>, [V1..Vn], ..) gives its argument
+        list by the clause's variable names; another clause may then use s<T> as an unknown (the CTL+FO
+        encoders seed the rest of the problem with the chosen witness: aux(v, X) :- s1(v, X), init(v)).
+        So the labelled clause is replaced by the two clauses above, with sk = s<T> applied to the
+        template's variables, and s<T> becomes an unknown like any other: a solution of the result
+        gives the original clauses a solution with that Skolem relation, and conversely.  The template's
+        definition is a search hint as for every skolem_template (dropped).
+
+        Translated only when that reading is determined by the file: s<T> is used by a clause, there is
+        exactly one skolem_template for it, its variables are the clause's free variables and the bound
+        ones (each once, so no witness is made to depend on fewer variables than the clause has), the
+        clause has no body conjunct moved under the existential and no stuttered next, and it emitted
+        exactly one clause.  A label whose relation no clause uses is inert and is dropped.  Otherwise
+        the file is refused.  So is a label on two clauses: they would share one Skolem relation, which
+        couples their witnesses even when no clause uses it."""
+        names = [x[0] for x in self.labelled]
+        for sk in names:
+            if names.count(sk) > 1:
+                raise Refuse('id: %d clauses carry the label of the Skolem relation %s, which they would share'
+                             % (names.count(sk), sk))
+        for sk, i0, i1, moved, nexts in self.labelled:
+            if sk not in self.arity:
+                continue
+            vl = self.sk_vars.get(sk, [])
+            if len(vl) != 1:
+                raise Refuse('id: the Skolem relation %s is used and has %d skolem_template(s), not one'
+                             % (sk, len(vl)))
+            vs = vl[0]
+            if moved or nexts or i1 - i0 != 1 or i0 in self.onepoint_alt:
+                raise Refuse('id: the clause defining the Skolem relation %s has a moved conjunct or a next'
+                             % sk)
+            b, ws, h = self.clauses[i0]
+            if not ws:
+                raise Refuse('id: the clause labelled for %s has no existential' % sk)
+            fv = set()
+            for g in b + h:
+                fvars(g, fv)
+            if set(vs) != fv | set(ws):
+                raise Refuse('id: skolem_template(%s, ..) lists %s, not the clause\'s variables %s'
+                             % (sk, ','.join(vs), ','.join(sorted(fv | set(ws)))))
+            if self.arity[sk] != len(vs):
+                raise Refuse('id: %s is used at arity %d, its template has %d variables'
+                             % (sk, self.arity[sk], len(vs)))
+            atom = ('pred', sk, [('var', v) for v in vs])
+            if not any(not has_pred(g) and fvars(g) & set(ws) for g in h):
+                self.bare_exists -= 1
+            self.clauses[i0] = (b, ws, [atom])
+            self.clauses.append((b + [atom], [], h))
+            self.skolemised += 1
 
     def reflexive_wf(self, g):
         """g is q(t, t) for a (d)wf unknown q of arity 2n: no well-founded relation, and no disjunctively

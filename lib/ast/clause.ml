@@ -31,12 +31,25 @@ let of_old_clause (uni_senv, pos, neg, phi) =
    variable, constructor and selector -- converted the whole graph of
    datatypes it reaches again; on a Thrust closure input whose 2,400 clauses
    apply an unknown over nested tuple and reference datatypes, converting the
-   clause set filled 6 GB.  Process-global (set once from the preprocessor's
-   configuration), since the conversion is reached from every backend. *)
+   clause set filled 6 GB.  The atomic is a direct-helper fallback; configured
+   preprocessing overrides it in inherited domain-local storage. *)
 let shared_dt_conversion : bool Atomic.t = Atomic.make false
 
+let dt_conversion_policy_key : bool option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_dt_conversion_policy enabled f =
+  let previous = Domain.DLS.get dt_conversion_policy_key in
+  Domain.DLS.set dt_conversion_policy_key (Some enabled);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set dt_conversion_policy_key previous)
+
+let dt_conversion_policy () =
+  Option.value (Domain.DLS.get dt_conversion_policy_key)
+    ~default:(Atomic.get shared_dt_conversion)
+
 let with_dt_scope f =
-  if Atomic.get shared_dt_conversion then
+  if dt_conversion_policy () then
     ExtTerm.with_shared_datatype_conversion f
   else f ()
 
@@ -363,11 +376,15 @@ let normalize_uni_senv ((senv, ps, ns, phi) : t) =
     Map.Poly.of_alist_exn
     @@ List.mapi vars ~f:(fun i tvar -> (tvar, Ident.Tvar (sprintf "x%d" i)))
   in
+  (* renamed with sharing kept ([rename_shared], equal values): the pure
+     part of a clause of a reduced fixpoint problem shares subterms on many
+     paths, and renaming it as a tree held gigabytes (an SV-COMP termination
+     input) *)
   canon
     ( Map.rename_keys_and_drop_unused senv ~f:(Map.Poly.find sub),
-      Set.Poly.map ps ~f:(ExtTerm.rename sub),
-      Set.Poly.map ns ~f:(ExtTerm.rename sub),
-      ExtTerm.rename sub phi )
+      Set.Poly.map ps ~f:(ExtTerm.rename_shared sub),
+      Set.Poly.map ns ~f:(ExtTerm.rename_shared sub),
+      ExtTerm.rename_shared sub phi )
 
 let normalize_uni_senv_formula (senv, phi) =
   let senv, _, _, phi =

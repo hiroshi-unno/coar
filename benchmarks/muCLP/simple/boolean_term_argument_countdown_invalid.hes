@@ -1,0 +1,7 @@
+/* As boolean_term_argument_countdown_valid.hes, but the step goes up while
+   x > 3 holds, so the run from any x > 3 never ends: the least fixpoint is
+   false there and the query does not hold. */
+forall (x:int). W x
+s.t.
+W (x:int): bool =mu V x (<x > 3>);
+V (x:int) (b:bool): bool =mu (b = (<false>) => true) /\ (b = (<true>) => W (x + 4));

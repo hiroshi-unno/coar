@@ -1,0 +1,23 @@
+/* A two-dimensional draw repeated until it leaves a band, no adversary.  From a state (x, y) with
+   1/2 < x + y < 1, a new state (u, v) is drawn, u from the density 2u and v from the density 2 - 2v, both
+   on [0, 1]; x + y <= 1/2 is failure and x + y >= 1 a safe exit.  Query state (1/4, 1/2), inside the band.
+   Runs revisit the band any number of times, so the bound needs an inductive argument, not a finite
+   unfolding.
+   Exact value: the next state does not depend on the current one, so the value is one constant c on the
+   band, with c = a + (1 - a - b) c for a = Pr(u + v <= 1/2) and b = Pr(u + v >= 1).  For t in [0, 1],
+   Pr(u + v <= t) = integral over u in [0, t] of 2u (2 (t - u) - (t - u)^2) = (2/3) t^3 - (1/6) t^4, so
+   a = 1/12 - 1/96 = 7/96.  u and 1 - v are independent with the same density 2s, so u + v - 1 is symmetric
+   about 0 and b = 1/2.  The least fixed point is the limit of c_{n+1} = a + (1 - a - b) c_n from 0, i.e.
+   c = a / (a + b) = (7/96) / (55/96) = 7/55 (about 0.127273); the value function is 1 below the band, 7/55
+   on it and 0 above, a piecewise-constant inductive bound.
+   The closure assumption is expected to hold (linear guards, the state is the draw).
+   Simulation (4 * 10^6 runs, seed 20261110): estimate 0.127263, 99 % interval [0.126834, 0.127692],
+   containing 7/55. */
+/* The bound 123/1000 (about 3.4 % below 7/55) fails; the sibling
+   planar_draw_until_exit_seven_fifty_fifths_valid.qhes asks 7/55. */
+P 0.25 0.5 <= 0.123
+s.t.
+P (x : real) (y : real) : real =mu
+  if x + y <= 0.5 then 1.0
+  else if x + y >= 1.0 then 0.0
+  else (rnd u in [0.0, 1.0] ~ (2.0 * u). rnd v in [0.0, 1.0] ~ (2.0 - 2.0 * v). P u v);

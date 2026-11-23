@@ -1,0 +1,7 @@
+[
+    "MuVal",
+    {
+        "verbose": true,
+        "qfl": { "adm_clauses": ["Adm_only"] }
+    }
+]

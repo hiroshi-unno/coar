@@ -1,6 +1,7 @@
 # pCSP/rethfl-aplas2020: the systems script/gen_rethfl_pcsp.sh makes ReTHFL (hopv/rethfl cca07d6cef) write for the
 # ten benchmark/inputs/higher_nonterminating/*.in of hopv/rethfl 6aca90544f, with default options and --no-inlining,
-# and for nine of its ml/*.ml translated by ml2hfl -non-termination (Hogeyama/ml2hfl 541cc1ee63), likewise.
+# and for its ten ml/*.ml translated by ml2hfl -non-termination (Hogeyama/ml2hfl 541cc1ee63 with
+# script/fetch/ml2hfl-remove-pair-attr.patch), likewise.
 # The source column names the input and the option; the sha256 is that of the generated system.
 # source	destination	sha256
 benchmark/inputs/higher_nonterminating/alternate.in default	benchmarks/pCSP/rethfl-aplas2020/alternate.smt2	9748c38847b82ee2b9a6b7428be18a759d82fdc751e18bc5e7ff9035deb65b3c
@@ -41,3 +42,5 @@ benchmark/inputs/higher_nonterminating/ml/loopHO.ml ml2hfl -non-termination, def
 benchmark/inputs/higher_nonterminating/ml/loopHO.ml ml2hfl -non-termination, --no-inlining	benchmarks/pCSP/rethfl-aplas2020/loopHO-ml-no-inlining.smt2	902eee0758bc1f48219f1d3c78422df0dbab354167ebba73aba84855bfe69218
 benchmark/inputs/higher_nonterminating/ml/passing_cond.ml ml2hfl -non-termination, default	benchmarks/pCSP/rethfl-aplas2020/passing_cond-ml.smt2	f3e0eec9e3a24e2c817103395a3d788c8aa003d5d1d5a71e518933d10ea21edb
 benchmark/inputs/higher_nonterminating/ml/passing_cond.ml ml2hfl -non-termination, --no-inlining	benchmarks/pCSP/rethfl-aplas2020/passing_cond-ml-no-inlining.smt2	325fc0b9776e8bc8a94f9f32dfc8a3e2f71663c3a6343d5905664d4186b3eb99
+benchmark/inputs/higher_nonterminating/ml/unfoldr_nonterm.ml ml2hfl -non-termination, default	benchmarks/pCSP/rethfl-aplas2020/unfoldr_nonterm-ml.smt2	b0ee8267a4354f41c0bd97c986c41e546667b32c6d028442319288beeec13b24
+benchmark/inputs/higher_nonterminating/ml/unfoldr_nonterm.ml ml2hfl -non-termination, --no-inlining	benchmarks/pCSP/rethfl-aplas2020/unfoldr_nonterm-ml-no-inlining.smt2	021e815db6cb1c967d8501eb6fc94635ebf9cb5e07f0fe863aff14a26f1dd34a

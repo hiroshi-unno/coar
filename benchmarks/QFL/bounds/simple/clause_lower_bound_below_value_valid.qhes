@@ -1,0 +1,5 @@
+// A true lower bound for the clause route of the QFL solver: X has value 1/2, so X >= 0.4 is valid
+// (a post-fixed point 1/2 and the ranking 2 of the difference system X = 0.5 X).
+X >= 0.4
+s.t.
+X : real =mu 0.5 * X + 0.25;

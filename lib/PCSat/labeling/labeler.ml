@@ -169,6 +169,64 @@ module Config = struct
             decide it; answers can be lost, never decided wrongly.  Without
             it one labeling phase was observed asking for minutes, most
             questions answering undecided after about a second. *)
+    truth_table_valid_rlimit : ms_option; [@default Stdlib.Option.none]
+        (** a resource limit (Z3's [rlimit] count) for each validity question
+            the truth tables ask while this phase runs, alone or beside
+            [truth_table_valid_timeout_ms] ([TruthTable.with_valid_rlimit]).
+            A question not decided within it leaves its cell undecided, as
+            under the time budget, so answers can be lost and none decided
+            wrongly; unlike a time budget it does not depend on the machine's
+            load.  [None] (or a value of 0 or less) adds none. *)
+    truth_table_cvc5_refuter_ms : ms_option; [@default Stdlib.Option.none]
+        (** with [truth_table_valid_timeout_ms]: a cell Z3 leaves undecided
+            within that budget is asked once more as a refutation, by cvc5
+            with model-based instantiation within this many milliseconds, and
+            is decided "not valid" only when Z3 confirms cvc5's model of its
+            negation ([TruthTable.with_refuter]).  [None] asks nothing.  A
+            refutation without a confirmed model is never read, so a cell can
+            stay undecided but is never decided wrongly.  The confirmation is
+            Z3's, not an evaluation by this tool: Z3 is asked, in a fresh
+            context with the same budget, whether the negation is satisfiable
+            once cvc5's model is pinned (each uninterpreted sort closed to the
+            model's elements, every constant and function fixed to the
+            model's value).  A finite evaluation cannot do it, since the cells
+            also quantify over integers, which the model does not bound. *)
+    truth_table_finite_sorts : ms_option; [@default Stdlib.Option.none]
+        (** [Some n]: before a truth-table cell's validity question reaches a
+            solver, rewrite it by [Ast.FiniteSortExpansion.expand
+            ~max_instances:n] ([TruthTable.with_finite_sorts]): array reads of
+            store chains and constant arrays by read over write, then every
+            quantifier over a sort variable expanded into its instances at
+            the question's ground terms of that sort and as many fresh
+            variables as the sort's quantifier rank, when the question has the
+            shape stated there (the sort used only by equations, containers
+            observed only at ground positions) and no body gets more than [n]
+            instances.  An equivalence for validity on that shape, and the
+            question as given off it, so a cell can be decided where it was
+            not and is never decided wrongly.  [None] (or a value of 0 or
+            less) rewrites nothing.  Why: cells whose atoms carry finite maps
+            indexed by a sort variable, quantified over that sort, were left
+            "unknown" by Z3 after 18-46 s each; rewritten, two of them were
+            decided in 0.1-0.2 s. *)
+    truth_table_finite_sorts_svar_free_definitions : bool; [@default false]
+        (** with [truth_table_finite_sorts], a question whose defining
+            context (the defined functions passed to the solver) is not empty
+            is still rewritten when every definition either reads only sorts
+            in which no sort variable occurs (through containers and
+            datatype fields), or is not applied by the question (directly or
+            through other definitions) and is either not recursive or a
+            datatype's generated size function; otherwise it is
+            asked as given ([TruthTable.with_finite_sorts_svar_free_definitions]).
+            The first kind constrains no sort the rewrite restricts and the
+            second is a conservative extension, so the rewrite stays an
+            equivalence for validity (the argument is in
+            [Ast.FiniteSortExpansion]); [false]: every nonempty context
+            declines.  Why: on Rust-derived inputs whose recursive
+            definitions are an integer power and a sum over an integer
+            sequence, every one of 45-32,073 cell questions per run was
+            declined for its defining context, so the rewrite did nothing;
+            the unapplied definitions there are generated datatype size
+            functions and non-recursive predicates over datatypes. *)
     discharge_guards_globally : bool; [@default false]
         (** ask once whether the guards of *all* the parametric example atoms
             hold together, and if they do, drop every one of them for this
@@ -290,6 +348,9 @@ end
 module Make
     (RLCfg : RLConfig.ConfigType)
     (Cfg : Config.ConfigType)
+    (TruthTablePolicy : sig
+      val policy : TruthTable.policy
+    end)
     (APCSP : PCSP.Problem.ProblemType) : ClassifierType = struct
   let config = Cfg.config
   let id = PCSP.Problem.id_of APCSP.problem
@@ -488,12 +549,22 @@ module Make
            Set.Poly.map neg ~f:(fun atm -> (atm, PropLogic.Formula.mk_false ()));
          ]
 
+  (* The labelling [assign] gives the atoms of [map]: an atom labelled by a
+     proposition goes to the side its value in [assign] says, the first
+     binding of the proposition in [assign] deciding as [List.Assoc.find]
+     would, and is left out when [assign] does not bind it (a don't-care).
+     The bindings are looked up in a table made once, rather than by a scan
+     of [assign] per atom, which made a labelling quadratic in the number of
+     undecided atoms. *)
   let of_assignment map assign =
+    let value : (string, bool) Hashtbl.t = Hashtbl.Poly.create () in
+    List.iter assign ~f:(fun (v, b) ->
+        ignore (Hashtbl.add value ~key:v ~data:b : [ `Ok | `Duplicate ]));
     Map.Poly.fold map ~init:(Set.Poly.empty, Set.Poly.empty)
       ~f:(fun ~key:app ~data:prop (pos, neg) ->
         match prop with
         | PropLogic.Formula.Atom (bvar, _) -> (
-            match List.Assoc.find assign bvar ~equal:Stdlib.( = ) with
+            match Hashtbl.find value bvar with
             | None (*ignore don't care*) -> (pos, neg)
             | Some true -> (Set.add pos app, neg)
             | Some false -> (pos, Set.add neg app))
@@ -609,14 +680,19 @@ module Make
                   Map.Poly.find (Map.of_set_exn @@ snd oracle) pvar
                   >>= fun pred ->
                   match
-                    TruthTable.eval_pred
+                    TruthTable.eval_pred ~policy:TruthTablePolicy.policy
                       ~print:
                         (if print_log then Debug.print ~id else fun _ -> ())
                       ~id vs.fenv qdep pred atom
                   with
                   | Some true -> Some prop
                   | Some false -> Some (PropLogic.Formula.mk_neg prop)
-                  | None -> assert false)
+                  (* the solution's value at the atom is not decided: a
+                     parametric atom on whose parameters the solution's value
+                     depends, or a cell the truth table leaves undecided.  No
+                     literal is forced for it; the atom is labelled by the
+                     constraint alone, as under [SAT] *)
+                  | None -> None)
               |> PropLogic.Formula.and_of |> SAT.Problem.of_prop_formula
               |> SatSolver.solve
               >>= function
@@ -798,7 +874,7 @@ module Make
                     Map.Poly.find (Map.of_set_exn @@ snd oracle) pvar
                     >>= fun pred ->
                     match
-                      TruthTable.eval_pred
+                      TruthTable.eval_pred ~policy:TruthTablePolicy.policy
                         ~print:
                           (if print_log then Debug.print ~id else fun _ -> ())
                         ~id vs.fenv Map.Poly.empty pred atom
@@ -809,7 +885,8 @@ module Make
                           ( SAT.Problem.of_prop_formula
                               (PropLogic.Formula.mk_neg prop),
                             1 )
-                    | None -> assert false)
+                    (* undecided, as under [ORACLE_SAT]: no soft literal *)
+                    | None -> None)
               in
               SatSolver.opt_solve soft (Lazy.force constr_problem) >>= function
               | SAT.Problem.Unsat -> Ok None
@@ -923,7 +1000,13 @@ module Make
              merge_abstractions (Lazy.force undecided_abs)
                (abstractions map (Set.union lcls block_prev_assignments)))
         in
-        search_labeling_with iters vs wfpvs dwfpvs map abs cls config.labeling
+        (* under an assumption on functional unknowns ([FnAssume]) the
+           solve's oracle is the assumption, and every atom of an assumed
+           unknown is labelled by it as [ORACLE_SAT] labels, so an
+           unsatisfiable labelling refutes the assumption *)
+        search_labeling_with iters vs wfpvs dwfpvs map abs cls
+          (if FnAssume.active () then Config.ORACLE_SAT config.labeling
+           else config.labeling)
         >>= function
         | None -> Ok (None, lcls)
         | Some ((pos, neg), sample_examples) ->
@@ -2206,6 +2289,15 @@ module Make
             reports a timeout";
       Ok State.Timeout
 
+  (* The propagation's memo between this labeller's rounds
+     ([ExClauseSet.unitprop_memo]): each round propagates the version space's
+     examples again, most of them already at the last round's fixpoint.  Taken
+     out of the slot for the duration of a call, so that a second domain
+     calling at the same time propagates without it rather than sharing it. *)
+  let unitprop_memo_slot =
+    (* global-ok: one per labeller instance, for its own example set *)
+    Atomic.make (Some (ExClauseSet.unitprop_memo ()))
+
   let unit_propagation vs () =
     Debug.print @@ lazy ">>> unit propagation";
     let dpos, dneg, undecided = VersionSpace.pos_neg_und_examples_of vs in
@@ -2229,7 +2321,12 @@ module Make
     in
     let res =
       Common.PhaseTime.with_phase "propagate" @@ fun () ->
-      ExClauseSet.unit_propagation
+      let memo = Atomic.exchange unitprop_memo_slot None in
+      Common.Timer.protect
+        ~finally:(fun () ->
+          Option.iter memo ~f:(fun m -> Atomic.set unitprop_memo_slot (Some m)))
+      @@ fun () ->
+      ExClauseSet.unit_propagation ?memo
         (Map.key_set @@ PCSP.Problem.senv_of APCSP.problem)
         (Set.Poly.map dpos ~f:(fun ex -> (ex, [ ex ])))
         (Set.Poly.map dneg ~f:(fun ex -> (ex, [ ex ])))
@@ -2281,34 +2378,56 @@ module Make
       | Some ms when ms > 0 -> Stdlib.Option.some ms
       | _ -> Stdlib.Option.none)
     @@ fun () ->
+    TruthTable.with_valid_rlimit
+      (match config.truth_table_valid_rlimit with
+      | Some r when r > 0 -> Stdlib.Option.some r
+      | _ -> Stdlib.Option.none)
+    @@ fun () ->
+    TruthTable.with_refuter
+      (match config.truth_table_cvc5_refuter_ms with
+      | Some ms when ms > 0 -> Stdlib.Option.some ms
+      | _ -> Stdlib.Option.none)
+    @@ fun () ->
+    TruthTable.with_finite_sorts
+      (match config.truth_table_finite_sorts with
+      | Some n when n > 0 -> Stdlib.Option.some n
+      | _ -> Stdlib.Option.none)
+    @@ fun () ->
+    TruthTable.with_finite_sorts_svar_free_definitions
+      config.truth_table_finite_sorts_svar_free_definitions
+    @@ fun () ->
     Ok e
     >>=? (fun vs () ->
     Common.PhaseTime.with_phase "unit-propagation" (unit_propagation vs))
     >>=? search_labeling iters
 
   let run_phase iters e =
-    if RLCfg.config.enable then (
-      if RLCfg.config.show_elapsed_time then (
-        RLConfig.lock ();
-        Debug.print_stdout @@ lazy "begin labeler";
-        RLConfig.unlock ());
-      let tm = Timer.make () in
-      let res = run_phase iters e in
-      if RLCfg.config.show_elapsed_time then (
-        RLConfig.lock ();
-        Debug.print_stdout @@ lazy (sprintf "end labeler: %f" (tm ()));
-        RLConfig.unlock ());
-      res)
-    else run_phase iters e
+    TruthTable.with_policy TruthTablePolicy.policy (fun () ->
+        if RLCfg.config.enable then (
+          if RLCfg.config.show_elapsed_time then (
+            RLConfig.lock ();
+            Debug.print_stdout @@ lazy "begin labeler";
+            RLConfig.unlock ());
+          let tm = Timer.make () in
+          let res = run_phase iters e in
+          if RLCfg.config.show_elapsed_time then (
+            RLConfig.lock ();
+            Debug.print_stdout @@ lazy (sprintf "end labeler: %f" (tm ()));
+            RLConfig.unlock ());
+          res)
+        else run_phase iters e)
 end
 
-let make rl_config config pcsp =
+let make ~truth_table_policy rl_config config pcsp =
   (module Make
             (struct
               let config = rl_config
             end)
             (struct
               let config = config
+            end)
+            (struct
+              let policy = truth_table_policy
             end)
             (struct
               let problem = pcsp

@@ -1,0 +1,9 @@
+/* A formula passed as a Boolean argument, written (<phi>) as the term printer
+   writes a formula standing as a term (the direct route prints a C comparison
+   assigned to a variable this way).  W x asks whether the countdown from x
+   ends: V receives whether x > 3 and steps down by 4 while it holds, so every
+   countdown ends.  The muCLP reader takes (<phi>) as the Boolean term phi. */
+forall (x:int). W x
+s.t.
+W (x:int): bool =mu V x (<x > 3>);
+V (x:int) (b:bool): bool =mu (b = (<false>) => true) /\ (b = (<true>) => W (x - 4));

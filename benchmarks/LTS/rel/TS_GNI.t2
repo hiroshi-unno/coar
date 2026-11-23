@@ -1,0 +1,18 @@
+// The program of benchmarks/pfwnCSP/cav2021rel/TS_GNI_*.clp; the result is x
+// at location 3, and location 4 loops forever.
+//   if (high) {
+//     x = *;
+//     if (x >= low) { return x; } else { while (1) { } }
+//   } else {
+//     x = low;
+//     while (*) { x++; }
+//     return x;
+//   }
+START: 0;
+FROM: 0; assume(high != 0); x := nondet(); TO: 1;
+FROM: 1; assume(x >= low); TO: 3;
+FROM: 1; assume(x < low); TO: 4;
+FROM: 4; skip; TO: 4;
+FROM: 0; assume(high == 0); x := low; TO: 2;
+FROM: 2; x := x + 1; TO: 2;
+FROM: 2; skip; TO: 3;

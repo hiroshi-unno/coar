@@ -45,6 +45,11 @@ module Config = struct
         (** how an existential quantifier is eliminated *)
     share_witnesses : witness_sharing; [@default No_witness_sharing]
         (** read only under [SkolemPred]; off by default *)
+    bool_witness : bool; [@default false]
+        (** under [SkolemPred]: a Boolean bound variable [b] of an
+            existential gets an integer witness [i] like any other, read as
+            [i = 1], instead of being expanded into the disjunction of the
+            body at [true] and at [false]; off by default *)
     verbose : bool; [@default false]
   }
   [@@deriving yojson]
@@ -383,6 +388,43 @@ module Make (Cfg : Config.ConfigType) = struct
       List.filter bounds ~f:(fst >> Set.mem fv)
       |> List.partition_tf ~f:(snd >> Term.is_bool_sort)
     in
+    (* [bool_witness]: [exists b. body] is [exists i. body[(i = 1)/b]] for a
+       fresh integer [i], since [i = 1] takes both truth values as [i] ranges
+       over the integers.  The Shannon expansion below copies the body once
+       per Boolean, so a chain of nested Boolean existentials (one per
+       nondeterministic Boolean of a program, in a dual) doubles the formula
+       at each link; the witness keeps one copy. *)
+    let bool_params, arith_params, body =
+      if (not config.bool_witness) || List.is_empty bool_params then
+        (bool_params, arith_params, body)
+      else
+        let taken =
+          Set.union
+            (Set.Poly.map ~f:Ident.name_of_tvar (Formula.tvs_of body))
+            (Set.Poly.of_list
+               (List.map (bounds @ bound_tvars) ~f:(fst >> Ident.name_of_tvar)))
+        in
+        let ints =
+          List.map bool_params ~f:(fun (b, _) ->
+              let rec fresh k =
+                let n = sprintf "%s_bw%d" (Ident.name_of_tvar b) k in
+                if Set.mem taken n then fresh (k + 1) else Ident.Tvar n
+              in
+              (b, fresh 0))
+        in
+        let sub =
+          Map.Poly.of_alist_exn
+          @@ List.map ints ~f:(fun (b, i) ->
+                 ( b,
+                   T_bool.of_formula
+                     (Formula.mk_atom
+                        (T_bool.mk_eq (Term.mk_var i T_int.SInt) (T_int.one ())))
+                 ))
+        in
+        ( [],
+          arith_params @ List.map ints ~f:(fun (_, i) -> (i, T_int.SInt)),
+          Formula.subst sub body )
+    in
     let other_pvars = bound_pvars @ Set.to_list @@ Kind.pvars_of unknowns in
     let _, pvars' =
       List.fold_left ~init:([], []) arith_params
@@ -705,7 +747,38 @@ module Make (Cfg : Config.ConfigType) = struct
     in
     (Problem.make (add_preds @ muclp.Problem.preds) query', unknowns)
 
-  let elim_exists_in_preds ?(conv_forall = false) (muclp, unknowns) =
+  (* Run inside one sharing scope of the predicate substitution and of the
+     simplifier ([LogicOld.with_shared_subst_preds],
+     [Evaluator.with_shared_simplify_scope]): both exact (the same values, the
+     same draws), so the result is the same problem, with a body part the input
+     shares on many paths encoded once instead of copied per path. *)
+  let rec elim_exists_in_preds ?(conv_forall = false) (muclp, unknowns) =
+    (* the term substitution's scope ([LogicOld.with_shared_subst]) and the
+       free-variable reading's ([LogicOld.with_shared_tvs]: a substitution
+       reads the free variables of its range, terms shared on many paths)
+       and the quantifier-free test's ([LogicOld.with_shared_quantifier_free]:
+       the encoding asks it of every subformula on its way down) too, exact by the same argument: the renaming of each eliminated binder to
+       its "#exists_" name is then shared where the body is, and so is the
+       simplification of the encoded formula, which the simplifier's scope
+       remembers by node identity and so missed on a renamed tree *)
+    LogicOld.share_checked "elim-exists-preds"
+      ~plain:(fun () ->
+        LogicOld.with_shared_subst_preds @@ fun () ->
+        Evaluator.with_shared_simplify_scope @@ fun () ->
+        elim_exists_in_preds_unshared ~nnf_of:Formula.nnf_of ~conv_forall
+          (muclp, unknowns))
+      ~shared:(fun () ->
+        LogicOld.with_shared_subst_preds @@ fun () ->
+        LogicOld.with_shared_subst @@ fun () ->
+        LogicOld.with_shared_tvs @@ fun () ->
+        LogicOld.with_shared_quantifier_free @@ fun () ->
+        Evaluator.with_shared_simplify_scope @@ fun () ->
+        (* each body in negation normal form by one walk per shared node
+           ([Formula.nnf_of_shared], the same value as [nnf_of]) *)
+        elim_exists_in_preds_unshared ~nnf_of:Formula.nnf_of_shared
+          ~conv_forall (muclp, unknowns))
+
+  and elim_exists_in_preds_unshared ~nnf_of ~conv_forall (muclp, unknowns) =
     let reserved = problem_names muclp in
     let bound_pvars = Pred.pvars_of_list muclp.Problem.preds in
     let preds', unknowns =
@@ -714,7 +787,7 @@ module Make (Cfg : Config.ConfigType) = struct
           let add_preds, body, _pvars, unknowns =
             let prefix = Ident.name_of_pvar pred.name ^ Ident.divide_flag in
             encode_exists_reserved ~reserved ~conv_forall prefix pred.args bound_pvars unknowns
-              (Formula.nnf_of pred.body)
+              (nnf_of pred.body)
           in
           (add_preds @ ({ pred with body } :: preds), unknowns))
     in

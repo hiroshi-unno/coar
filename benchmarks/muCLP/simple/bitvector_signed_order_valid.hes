@@ -1,0 +1,5 @@
+/* Every byte is at most 0b01111111 (127) in signed order, since a byte read
+   signed lies in [-128, 127].  Its twin asks the same in unsigned order. */
+forall (x: bv8). P x
+s.t.
+P (x: bv8): bool =mu x sle8 0b01111111;

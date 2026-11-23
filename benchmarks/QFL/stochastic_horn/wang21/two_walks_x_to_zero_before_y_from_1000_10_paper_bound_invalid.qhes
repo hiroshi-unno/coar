@@ -1,0 +1,28 @@
+/* After Wang, Sun, Fu, Chatterjee and Goharshady, Quantitative Analysis of Assertion Violations in Probabilistic
+   Programs, PLDI 2021, https://doi.org/10.1145/3453483.3454102.
+   2DWalk: from (x, y) = (1000, 10), each step moves x (+1 w.p. 3/4, -1 w.p. 1/4) or y (-1 w.p. 3/4, +1 w.p. 1/4),
+   each with 1/2, while y >= 1; the assertion fails when x reaches 0.
+   Translated by script/gen_wang21_qhes.py from PLDI21/Benchmarks/u2dwalk_1.txt of the paper's replication package
+   (https://doi.org/10.1145/3410310; MIT licence, Copyright (c) 2021 Jinyi Wang).
+   Asked: an upper bound on the probability that the assertion fails (reaching f).
+   The paper's figure: Table 1, 2DWalk, (x, y) = (1000, 10).
+   No exact value (infinite state).  Rigorous bounds on it: 1.65740e-573 <= value <= 2.68884e-570,
+   lower: the series over the hitting time m of the x-walk and the number k of y-steps before it, truncated at
+   m <= x0 + 2500, k <= 5000, y <= y0 + 300 and rounded down; upper: the pre-fixed point r^x s^y with
+   r = 5359/20000, s = 864073/500000.
+   This file asks the paper's bound, c = 1.00000e-655, below the lower bound: invalid
+   (decided by the bounds, not by the paper). */
+L_init 1000.0 10.0 <= 1.0 / 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0
+s.t.
+L_init (x : real) (y : real) : real =mu
+    if y >= 1.0 then (1.0 / 2.0) * L_cx x y + (1.0 / 2.0) * L_cy x y
+    else if y <= 0.0 then 0.0
+    else 0.0;
+L_cx (x : real) (y : real) : real =mu
+    (3.0 / 4.0) * L_la (x + 1.0) y + (1.0 / 4.0) * L_la (x - 1.0) y;
+L_cy (x : real) (y : real) : real =mu
+    (3.0 / 4.0) * L_la x (y - 1.0) + (1.0 / 4.0) * L_la x (y + 1.0);
+L_la (x : real) (y : real) : real =mu
+    if x <= 0.0 then 1.0
+    else if x >= 1.0 then L_init x y
+    else 0.0;

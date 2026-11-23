@@ -4,8 +4,8 @@ After creating the Docker image, convert it to an Apptainer image. The Integer T
 ## Obtaining benchmarks (for testing)
 If testing is to be performed afterward, clone the termCOMP benchmark repositories registered as submodules.
 ```bash
-git submodule update benchmarks/term-comp/
-git submodule update benchmarks/term-comp-ari/
+git submodule update benchmarks/upstream/term-comp/
+git submodule update benchmarks/upstream/term-comp-ari/
 ```
 
 ## Creating the Docker image
@@ -97,7 +97,7 @@ Benchmark results are written to the following files.
 - `termcomp_bench_results/C_muval_"%Y-%m-%d_%H-%M-%S_sorted.csv`: sorted benchmark results
 ## The rewritten C pipeline (`solver_llvm2lts.sh`)
 `solver_llvm2lts.sh` takes the same arguments as `solver.sh` and answers the C categories through the rewritten
-pipeline: the new Ptr2Arr (`athena/Ptr2ArrFC`), clang 19.1.7 and llvm2lts (`athena/llvm2lts`), then MuVal with the
+pipeline: the new Ptr2Arr (`lib/Ptr2ArrFC`), clang 19.1.7 and llvm2lts (`lib/llvm2lts`), then MuVal with the
 same configuration as `solver.sh`, all in one run of CoAR under an Athena configuration the script writes
 (`-p cterm`; CoAR built with Frama-C 33 and the LLVM 19 OCaml bindings). `C` and `C_assume` read integers as
 mathematical integers, `C_Mod` adds `--wrap-integers` (unsigned arithmetic wraps as in C), and `C_BV` reads every value

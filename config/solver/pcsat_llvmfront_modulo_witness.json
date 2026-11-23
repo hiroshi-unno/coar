@@ -1,0 +1,32 @@
+[
+    "PCSat",
+    {
+        "frontend": {
+            "llvmfront": "./config/llvmfront/modulo_witness.json"
+        },
+        "preprocessor": [
+            "Filename",
+            "./config/pcsat/preprocessor/enable_fn_skolem_wf_goals.json"
+        ],
+        "coordinator": [
+            "Filename",
+            "./config/pcsat/coordinator/tbq_ar_preimage_quals.json"
+        ],
+        "sol_printer": [
+            "Filename",
+            "./config/pcsat/sol_printer/enable.json"
+        ],
+        "probes": {
+            "inner_skolem": {
+                "mode": [
+                    "Raced"
+                ]
+            },
+            "fn_assumption": {
+                "mode": [
+                    "Raced"
+                ]
+            }
+        }
+    }
+]

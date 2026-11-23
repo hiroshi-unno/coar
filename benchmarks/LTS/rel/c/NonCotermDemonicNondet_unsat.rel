@@ -1,0 +1,7 @@
+; the C form of ../NonCotermDemonicNondet_unsat.rel (copies written in C, translated by clang and llvm2lts)
+; g terminates but f, whose decrement is chosen demonically, need not: the
+; direction of benchmarks/pfwnCSP/cav2021rel/coterm/NonCotermDemonicNondet_unsat.clp
+; (which asks both directions at once) that fails
+(property coterm)
+(copies (g "CotermDec_g.c") (f "CotermDemonic_f.c"))
+(pre (= x_1 x_2))

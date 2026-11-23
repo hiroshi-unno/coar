@@ -1,0 +1,5 @@
+// SAS 2019 problem hofmann1 (sas2019_hofmann1.hes; Hofmann and Chen, CSL-LICS 2014):
+//   let rec f () = A; B; f ()
+START: A;
+FROM: A; TO: B;
+FROM: B; TO: A;

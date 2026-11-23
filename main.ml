@@ -16,6 +16,8 @@ let problem =
   Command.Arg_type.create (fun problem ->
       match ProblemKind.of_string problem with
       | Some p -> Or_error.return p
+      | None when Option.is_some (ProblemKind.removed_name problem) ->
+          failwith (Option.value_exn (ProblemKind.removed_name problem))
       | None ->
           failwith
             (sprintf "invalid problem: %s (accepted: %s)" problem
@@ -27,16 +29,20 @@ let problem =
    (MuVal with the parity-progress-measure reduction for 10 s, then MuStrat for
    60 s, then MuVal with that reduction again to the end of the run) exactly
    for muCLP validity ([PMuCLP]) and integer-transition-system termination
-   ([PPLTSTerm]), and [fallback_default_config_file] (MuVal) for every other
-   [p], whether or not MuVal accepts it (an unaccepted pairing is refused
+   ([PPLTSTerm]), [quantitative_default_config_file] exactly for QFL validity
+   ([PQFL]), pGCL verification ([PPGCL]) and SGCL verification ([PSGCL]),
+   [constraint_default_config_file] (PCSat) exactly for the predicate
+   constraint classes ([PPCSP], which [-p chc] and [-p pcsp] both name) and
+   SyGuS ([PSyGuS]), and [fallback_default_config_file]
+   (MuVal) for every other [p], whether or not MuVal accepts it (an unaccepted pairing is refused
    afterwards, as with an explicit [-c]).  The list is explicit rather than
    "every class both stages accept" because those two are the classes the
    portfolio was measured on: on one binary at 300 s it answered 200 of 202
    muCLP inputs and 1170 of 1222 termination inputs, against 195 and 1154 for
    MuVal-with-PPM alone and 200 and 1168 for MuStrat 60 s then MuVal-with-PPM;
    the short first stage answers the inputs MuVal settles at once without
-   paying MuStrat's 60 s.  Other classes both stages accept (CHC, pCSP, SyGuS,
-   the LTS and LTL/CTL classes) keep MuVal until measured.  The portfolio is
+   paying MuStrat's 60 s.  The other classes both stages accept (the LTS and
+   LTL/CTL classes) keep MuVal until measured.  The portfolio is
    sound wherever it is offered: it prints the answer of one stage, each run
    on the original input.  Both paths are relative, so this default, like
    every configuration, assumes the repository root as the working
@@ -46,8 +52,53 @@ let portfolio_default_config_file =
 
 let fallback_default_config_file = "./config/solver/muval.json"
 
+(* The default for the predicate constraint classes and SyGuS: PCSat, which
+   solves the clauses as given.  MuVal, the default these classes had before,
+   reduces a predicate constraint problem to least fixpoints, and that
+   reduction cannot state a clause with two or more unknowns in its head
+   ([P(x) \/ Q(y) <= phi], extended CHC as ReTHFL (Katsura et al., APLAS 2020)
+   writes for non-termination): such a clause has no least solution, so MuVal
+   refuses the problem, while PCSat takes such heads as they are.  MuVal stays
+   available with [-c ./config/solver/muval.json]. *)
+let constraint_default_config_file = "./config/solver/pcsat.json"
+
+(* The default for the quantitative classes [PQFL], [PPGCL] and [PSGCL] (the
+   last two are programs reduced to a QFL problem): MuVal's QFL solver with
+   this tool's own polynomial quantified-entailment encoder as the constraint
+   solver -- PolyQEnt's method (degree-1 Handelman templates, Farkas'
+   lemma) built in and solved with Z3, every certificate it returns checked
+   against the original entailments -- run to the end of the run or to its
+   answer, and then, only when it gave no definite answer ([unknown], an
+   error, or no output), MuVal at its defaults (PCSat as the constraint
+   solver).  The same first configuration answers bound queries, among them
+   the almost-sure ones ([F e >= 1]) and the omega-regular ones: the
+   omega-regular route's default certificate is the lexicographic
+   parity-progress-measure supermartingale, so it needs no configuration of
+   its own.  The second stage keeps the answers PCSat's templates find and
+   the certificates do not.  Measured with the external PolyQEnt
+   tool in the first stage: on the 467 QFL and pGCL inputs shipped with this
+   tool, at 120 s, the portfolio answered 199 and MuVal with PCSat alone 146
+   (57 inputs answered only by the portfolio, 4 only by the other, three runs
+   each, never a different verdict); on the 70 SGCL inputs (the 22 of this
+   tool and Diabolo's 48), 27 against 19 (8 only by the portfolio, none only
+   by the other).  The built-in encoder that replaced the external tool
+   answered 158 of 382 QFL and pGCL inputs at 300 s against its 155 (three
+   runs each on every difference), with no input lost once a failed
+   level-by-level lexicographic synthesis is retried as one problem. *)
+let quantitative_default_config_file =
+  "./config/solver/portfolio_muval_qfl_native_deg1_muval.json"
+
+(* The default for [-p pqe]: CoAR's own PQE solver (the PolyQEnt backend
+   with [Native]: positivity certificates encoded here and decided by the Z3
+   CoAR links, every answer checked against the entailments), the same
+   configuration the quantitative default hands its entailments to. *)
+let pqe_default_config_file = "./config/solver/pqe.json"
+
 let default_config_file = function
   | PMuCLP | PPLTSTerm -> portfolio_default_config_file
+  | PPQE -> pqe_default_config_file
+  | PQFL | PPGCL | PSGCL -> quantitative_default_config_file
+  | PPCSP | PSyGuS | PLTSRel -> constraint_default_config_file
   | _ -> fallback_default_config_file
 
 let cmd =
@@ -59,8 +110,11 @@ let cmd =
            ~doc:
              (sprintf
                 "<config> specify solver configuration file (default: %s for \
-                 muclp and pltsterm, %s otherwise)"
-                portfolio_default_config_file fallback_default_config_file)
+                 muclp and pltsterm, %s for qfl, pgcl and sgcl, %s for chc, \
+                 pcsp and sygus, %s for pqe, %s otherwise)"
+                portfolio_default_config_file quantitative_default_config_file
+                constraint_default_config_file pqe_default_config_file
+                fallback_default_config_file)
       +> flag "--problem"
            (optional_with_default (Or_error.return PMuCLP) problem)
            ~aliases:[ "-p" ]
@@ -72,48 +126,18 @@ let cmd =
            ~doc:
              "print the frontend's diagnostics while reading the input (the \
               solver's own tracing is set by verbose in the config)"
-      +> flag "--c-bound-wide-nondets" no_arg
-           ~doc:
-             "C frontend: bound 32-/64-bit __VERIFIER_nondet_* results by \
-              their width, as the LTS frontend does (default: unsigned ones \
-              are only x >= 0, signed ones unbounded)"
-      +> flag "--bv-default"
-           (optional_with_default "32s" string)
-           ~doc:
-             "WIDTH[s|u] width and signedness assumed for a bit-vector whose \
-              input specifies neither, e.g. a T2 file without TYPE \
-              declarations in BV mode (default: 32s)"
       +> flag "--btor2-witness" (optional string)
            ~doc:
              "stdout|PATH -p btor2: on a sat answer, write a counterexample \
               in the BTOR2 witness format to standard output (in place of \
               the sat line, which is its first line) or to the file PATH \
               (default: no witness is computed)"
-      +> flag "--btor2-witness-strict" no_arg
-           ~doc:
-             "-p btor2, with --btor2-witness: withhold a sat answer whose \
-              witness cannot be built (default: answer sat without it)"
-      +> flag "--llvm-config" (optional string)
-           ~doc:
-             "PATH -p llvm*: the LLVM frontend's JSON configuration, the \
-              readings and encodings that are a choice (default: every \
-              field at its default)"
       +> flag "--c-data-model"
            (optional_with_default "LP64" string)
            ~doc:
              "LP64|ILP32 -p cterm, csafe, cmemsafe, cmemcleanup, cnooverflow, \
-              ctermmemsafe: the data model the C program is read and \
-              compiled in, as the task states it (default: LP64)"
-      +> flag "--c-signed-overflow" (optional string)
-           ~doc:
-             "wrap|undefined|arbitrary -p cterm, csafe, cmemsafe, \
-              cmemcleanup, ctermmemsafe: what an overflowing signed operation \
-              yields, as the task's compiler is not stated: its \
-              two's-complement value (as with -fwrapv), undefined behaviour \
-              (the execution stops, as SV-COMP reads it; also the answer for \
-              a build that traps), or an arbitrary value of its type, every \
-              choice covered (the direct route only); -p cnooverflow reads \
-              none (default: the configuration's signed_overflow)")
+              cnodatarace, ctermmemsafe: the data model the C program is read and \
+              compiled in, as the task states it (default: LP64)")
 
 (* A refusal of the command line itself -- a malformed flag, a solver and a
    problem class that do not go together, an input that does not exist -- is
@@ -207,6 +231,122 @@ let load_hosat filename =
    Assumes no domain other than the main one exists yet: OCaml refuses to fork
    once one has been spawned, and nothing before a solver is built spawns
    one. *)
+(* [solve_pcsp_parts ~filename parts]: the answer to an SMT-LIB constraint file
+   from the answers to its parts over disjoint unknowns
+   ([PCSP.ComponentSplit.split]), each solved by this same executable, with
+   the same arguments, on a file holding only that part.
+
+   Contract: the file is the conjunction of its parts, so it is [unsat] when
+   some part is (the first such part's output is printed as it is, and the
+   parts after it are not solved), [sat] when every part is (one [sat] line
+   whose count is the sum of the parts' counts, then each part's solution
+   lines in order), and otherwise the first answer that is neither (an
+   [unknown], a [timeout], or no answer at all, printed as [unknown]): a part
+   left undecided leaves the file undecided whatever the others answer, but a
+   later part can still refute it, so every part is solved before that answer
+   is given.  The parts run one at a time, fewest unknowns first, each in a
+   process of its own: a part is then read and solved exactly as an input of
+   its own would be, re-readings of the input under other reader switches
+   included, and no state of one part's solve reaches another's.  A part's
+   diagnostics go to this process's standard error as they come.  Each part's
+   file is written to the current directory and removed once its process has
+   ended.
+
+   Why: a constraint file emitted per function of a program (one group of
+   unknowns for each function's contract and invariants) is solved as one
+   problem, and the problem's candidate search then moves every unknown's
+   template together; three such parts of a closure client, each answered in
+   under a second alone, had no answer in 300 s together. *)
+let solve_pcsp_parts ~filename parts =
+  let argv = Sys.get_argv () in
+  let prog = Sys_unix.executable_name in
+  let pid = Core_unix.getpid () |> Pid.to_int in
+  let run_part k text =
+    let part_file = sprintf "temp_part_%d_%d.smt2" pid k in
+    Out_channel.write_all part_file ~data:text;
+    let args =
+      Array.map argv ~f:(fun a -> if String.equal a filename then part_file else a)
+    in
+    Out_channel.flush stdout;
+    Out_channel.flush stderr;
+    let rd, wr = Caml_unix.pipe ~cloexec:true () in
+    let child =
+      Caml_unix.create_process prog args Caml_unix.stdin wr Caml_unix.stderr
+    in
+    Common.ForkGuard.register child;
+    Caml_unix.close wr;
+    let ic = Caml_unix.in_channel_of_descr rd in
+    let out = In_channel.input_all ic in
+    In_channel.close ic;
+    (try ignore (Caml_unix.waitpid [] child) with Caml_unix.Unix_error _ -> ());
+    Common.ForkGuard.unregister child;
+    (try Stdlib.Sys.remove part_file with Sys_error _ -> ());
+    out
+  in
+  let verdict out =
+    match String.split_lines out with
+    | first :: _ -> (
+        match String.lsplit2 first ~on:',' with
+        | Some (v, _) -> v
+        | None -> String.strip first)
+    | [] -> ""
+  in
+  let count out =
+    match String.split_lines out with
+    | first :: _ -> (
+        match String.lsplit2 first ~on:',' with
+        | Some (_, c) -> (
+            match String.lsplit2 c ~on:',' with
+            | Some (c, _) -> Option.value ~default:0 (Int.of_string_opt c)
+            | None -> Option.value ~default:0 (Int.of_string_opt c))
+        | None -> 0)
+    | [] -> 0
+  in
+  let rec loop k sats undecided = function
+    | [] -> (
+        match undecided with
+        | Some out ->
+            let first =
+              match String.split_lines out with
+              | first :: _ when not (String.is_empty (String.strip first)) ->
+                  first
+              | _ -> "unknown"
+            in
+            print_endline first
+        | None ->
+            let sats = List.rev sats in
+            printf "sat,%d\n"
+              (List.sum (module Int) sats ~f:count);
+            List.iter sats ~f:(fun out ->
+                match String.split_lines out with
+                | _ :: rest -> List.iter rest ~f:print_endline
+                | [] -> ()))
+    | text :: rest -> (
+        let out = run_part k text in
+        match verdict out with
+        | "unsat" -> print_string out
+        | "sat" -> loop (k + 1) (out :: sats) undecided rest
+        | _ ->
+            loop (k + 1) sats
+              (match undecided with None -> Some out | some -> some)
+              rest)
+  in
+  loop 0 [] None parts;
+  Out_channel.flush stdout;
+  Ok ()
+
+(* the parts of [filename] when the configuration asks for the split and the
+   input is a plain SMT-LIB file that has two or more *)
+let split_parts cfg filename =
+  match cfg with
+  | CoAR.Solver.Config.PCSat c
+    when c.PCSat.Config.split_parts
+         && Option.equal String.equal
+              (snd (Filename.split_extension filename))
+              (Some "smt2") ->
+      PCSP.ComponentSplit.split (In_channel.read_all filename)
+  | _ -> None
+
 let solve_smt ~print ~report_error ~solve filename =
   match snd (Filename.split_extension filename) with
   | Some "smt2" -> (
@@ -287,6 +427,13 @@ let load_pcsp ~print filename =
           Ok pcsp)
   | _ -> wrong_extension ~expected:["clp"; "smt2"; "smt2.gz"] filename
 
+(* [.smt2] in the input language of the PolyQEnt tool; [PolyQEnt.Input] says
+   what is read and what is refused *)
+let load_pqe ?int_as_real ~print filename =
+  match snd (Filename.split_extension filename) with
+  | Some "smt2" -> PolyQEnt.Input.from_file ?int_as_real ~print filename
+  | _ -> wrong_extension ~expected:[ "smt2" ] filename
+
 let load_sygus filename =
   match snd (Filename.split_extension filename) with
   | Some "sl" -> SyGuS.Parser.from_file filename
@@ -299,10 +446,14 @@ let load_chcmax ~print filename =
         load_pcsp ~print filename >>= (CHCOpt.Problem.of_pcsp >> Or_error.return))
   | _ -> wrong_extension ~expected:["smt2"] filename
 
+(* [.smt2] is the SMT-LIB2 spelling of a fixpoint-equation system with [mu] and
+   [nu] marker constants (MuFolder's input format); [MuCLP.FixSmt2] says what is
+   read and what is refused. *)
 let load_muclp ~print filename =
   match snd (Filename.split_extension filename) with
   | Some "hes" -> MuCLP.Util.from_file ~print filename
-  | _ -> wrong_extension ~expected:["hes"] filename
+  | Some "smt2" -> MuCLP.FixSmt2.from_file ~print filename
+  | _ -> wrong_extension ~expected:["hes"; "smt2"] filename
 
 (* An HFL problem is read by its solver, which tells an HES ([.in], the
    tools' extension, or [.hfl]) from its OCaml representation ([.ml]);
@@ -338,20 +489,20 @@ let load_sgcl ~print filename =
   | Some "sgcl" -> SGCL.Util.from_file ~print filename
   | _ -> wrong_extension ~expected:["sgcl"] filename
 
-let load_cltl ~print filename =
+let load_cltl ~print ~semantics filename =
   match snd (Filename.split_extension filename) with
-  | Some "c" -> C.Parser.from_cltl_file ~print filename
+  | Some "c" -> C.Parser.from_cltl_file_with ~print ~semantics filename
   | _ -> wrong_extension ~expected:["c"] filename
 
-let load_cctl ~print filename =
+let load_cctl ~print ~semantics filename =
   match snd (Filename.split_extension filename) with
-  | Some "c" -> C.Parser.from_cctl_file ~print filename
+  | Some "c" -> C.Parser.from_cctl_file_with ~print ~semantics filename
   | _ -> wrong_extension ~expected:["c"] filename
 
-let load_lts ?division ~bv_mode filename =
+let load_lts ?division ~integers filename =
   match snd (Filename.split_extension filename) with
   | Some "t2" ->
-      Result.bind (LTS.Parser.from_file ?division ~bv_mode filename)
+      Result.bind (LTS.Parser.from_file ?division ~integers filename)
         ~f:(fun ((start, _, _, _, trans, _) as lts) ->
           (* A file with neither a START line nor a transition (an empty
              file, or one holding only comments) has no runs, so every mode
@@ -369,6 +520,94 @@ let load_lts ?division ~bv_mode filename =
           else Ok lts)
   | _ -> wrong_extension ~expected:["t2"] filename
 
+(* The T2 text of a relational specification's copy written in C ([.c],
+   [.i]) or LLVM IR ([.ll], [.bc]): clang 19 with Athena's flags (a C file),
+   then llvm2lts for the termination property, so that returning from
+   [main] is a move to a location with no successor, the copy's final
+   state.  The integers are mathematical and a [__VERIFIER_nondet_T] is any
+   integer, as in the T2 copies and the paper's programs; a global declared
+   only has an arbitrary initial value (llvm2lts's no-effect reading of
+   externals), which is how a copy states its inputs.  The assumptions
+   llvm2lts makes are printed on stderr; a translation that held a float
+   value is refused, since it over-approximates the program. *)
+let rel_translate path =
+  let open Or_error.Monad_infix in
+  (if Athena.Llvm2ltsEntry.available then Ok ()
+   else
+     (* the stub's reason, which says how to obtain the translation *)
+     Athena.Llvm2ltsEntry.translate ~data_model:LP64 ~mode:Int
+       ~property:Termination path
+     |> Or_error.tag
+          ~tag:"a copy in C or LLVM IR is not supported by this build"
+     >>= fun _ ->
+     Or_error.error_string
+       "a copy in C or LLVM IR is not supported by this build")
+  >>= fun () ->
+  (match Athena.Config.of_yojson (`Assoc []) with
+  | Ok cfg -> Ok cfg
+  | Error e -> Or_error.error_string ("Athena's default configuration: " ^ e))
+  >>= fun cfg ->
+  Athena.Pipeline.with_work_dir cfg @@ fun dir ->
+  let path = Filename_unix.realpath path in
+  (match snd (Filename.split_extension path) with
+  | Some ("c" | "i") -> (
+      let ll = dir ^/ "copy.ll" in
+      match
+        Athena.Pipeline.compile cfg ~data_model:Athena.Pipeline.LP64
+          ~shift_check:false ~dir ~c_file:path ~ll
+      with
+      | None -> Ok ll
+      | Some reason -> Or_error.error_string reason)
+  | _ -> Ok path)
+  >>= fun ll ->
+  Athena.Llvm2ltsEntry.translate ~unbounded_nondet:true
+    ~external_no_effect:true ~data_model:LP64 ~mode:Int ~property:Termination
+    ll
+  >>= function
+  | Athena.Llvm2ltsEntry.Failed reason -> Or_error.error_string reason
+  | T2 { floats_held = true; _ } ->
+      Or_error.error_string
+        "the translation holds a float value, so it over-approximates the \
+         program"
+  | T2 { text; floats_held = false; assumptions } ->
+      List.iter assumptions ~f:(fun a ->
+          prerr_endline (sprintf "assumption (%s): %s" path a));
+      Ok text
+
+(* A relational specification ([.rel]) names copies of T2 transition systems
+   (or C programs and LLVM IR, through [rel_translate]) and the relation
+   between their runs; [PCSP.LtsRel] reads it and generates the constraint
+   problem. *)
+let load_rel ~print ~prophecy ~projection filename =
+  match snd (Filename.split_extension filename) with
+  | Some "rel" ->
+      Ok
+        (PCSP.LtsRel.clauses_of_file ~print ~prophecy ~projection
+           ~translate:rel_translate filename)
+  | _ -> wrong_extension ~expected:["rel"] filename
+
+(* A temporal specification ([.mucal]) names a T2 program and a modal
+   mu-calculus, CTL, LTL or Buechi property of it; [C.LtsLtl] reduces the
+   first two to a muCLP problem ([MuCLP.LtsMuCal]) and the last two to a
+   transition system with a Buechi set, through an automaton product for
+   LTL. *)
+let load_mucal ~print ~division ~route ~semantics filename =
+  match snd (Filename.split_extension filename) with
+  | Some "mucal" ->
+      (* a program in C or LLVM IR: llvm2lts's translation, with every global
+         [g_x] named [x], as a relational specification's copy reads it *)
+      let translate path =
+        let open Or_error.Monad_infix in
+        rel_translate path >>= fun text ->
+        LTS.Parser.from_string ~integers:Ast.IntegerReading.Mathematical text
+        >>| fun lts ->
+        PCSP.LtsRel.of_translated ~cname:"program" ~file:path lts
+      in
+      Ok
+        (C.LtsLtl.problem_of_file ~print ~division ~route ~semantics
+           ~translate filename)
+  | _ -> wrong_extension ~expected:["mucal"] filename
+
 (* The HWMCC 2019 word-level track names 181 of its BTOR2 models [.btor], and none of them is
    in the legacy BTOR format: the extension does not tell the two apart, and only BTOR2 is
    read, so a legacy file is refused by the reader at its first line that BTOR2 lacks. *)
@@ -383,7 +622,8 @@ let load_plts ~print filename =
   | Some "smt2" -> PLTS.Parser.from_file ~print filename
   | _ -> wrong_extension ~expected:["smt2"] filename
 
-(* The direct LLVM frontend's answer: a muCLP problem to solve, or UNKNOWN,
+(* The direct LLVM frontend's answer: a muCLP problem to solve, several
+   named ones (-p llvmconc) answered one line each, or UNKNOWN,
    which is answered MAYBE (the LTS vocabulary the competition wrappers read)
    with its reason on standard error.  With the map from the loop heads to
    the C program, a YES whose backend returns the solution is followed by one
@@ -391,21 +631,29 @@ let load_plts ~print filename =
    or why there is none (LLVMWitness.Cinvariant).  A YES without a solution
    is followed by nothing, which a correctness witness reads as no
    invariant. *)
-let llvm_answer ~solve_muclp = function
-  | LlvmEntry.Problem (p, None) -> solve_muclp ?after_verdict:None p
-  | LlvmEntry.Problem (p, Some map) ->
+let llvm_answer ~solve_muclp ~solve_obligations = function
+  | LlvmEntry.Problem (p, map, refutation, var_priority) ->
+      (* the variable priority is a tier per argument position of the
+         problem's predicates; MuVal reads it only when its configuration's
+         [template_tiers] asks, and every other backend ignores it *)
       solve_muclp
-        ?after_verdict:(Some (LLVMWitness.Cinvariant.after_verdict map))
+        ?after_verdict:(Option.map map ~f:LLVMWitness.Cinvariant.after_verdict)
+        ?inexact:
+          (match refutation with
+          | LlvmEntry.Sound -> None
+          | Unsound reason -> Some reason)
+        ?template_tiers:(Some var_priority)
         p
+  | LlvmEntry.Problems { problems; derived; approximate } -> solve_obligations ~approximate ~derived problems
   | LlvmEntry.Unknown reason ->
       prerr_endline ("unknown: " ^ reason);
       print_endline "MAYBE";
       Or_error.return ()
 
-let load_llvm ~bv_mode ~property ~config filename =
+let load_llvm ~property ~config filename =
   match snd (Filename.split_extension filename) with
   | Some ("ll" | "bc") ->
-      LlvmEntry.translate ~bv_mode ~property ~config filename
+      LlvmEntry.translate ~property ~config filename
   | _ -> wrong_extension ~expected:["ll"; "bc"] filename
 
 (* Athena's route reads a C program, preprocessed or not *)
@@ -421,15 +669,11 @@ let load_xmltype filename =
   | Some "xt" -> Grammar.RegTreeExpReader.from_file filename
   | _ -> wrong_extension ~expected:[ "xt" ] filename
 
-let main filename solver problem verbose c_bound_wide_nondets bv_default
-    btor2_witness btor2_witness_strict llvm_config c_data_model
-    c_signed_overflow () =
+let main filename solver problem verbose btor2_witness c_data_model () =
   let open Or_error.Monad_infix in
-  if btor2_witness_strict && Option.is_none btor2_witness then
-    usage_error "--btor2-witness-strict: requires --btor2-witness";
   (* an empty target is what a wrapper passes when its certificate argument is missing; read
-     as a path, it would make every witness fail to be written, and under strict every [sat]
-     be withheld *)
+     as a path, it would make every witness fail to be written, and under a configuration
+     that withholds an unwitnessed answer every [sat] be withheld *)
   if Option.exists btor2_witness ~f:String.is_empty then
     usage_error
       "--btor2-witness: expected stdout or a file path, got an empty string";
@@ -440,18 +684,6 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
     | other ->
         usage_error
           (sprintf "--c-data-model: expected LP64 or ILP32, got %s" other)
-  in
-  let signed_overflow =
-    Option.map c_signed_overflow ~f:(function
-      | "wrap" -> Athena.Config.Wraps
-      | "undefined" -> Athena.Config.Undefined
-      | "arbitrary" -> Athena.Config.Arbitrary_value
-      | other ->
-          usage_error
-            (sprintf
-               "--c-signed-overflow: expected wrap, undefined or arbitrary, \
-                got %s"
-               other))
   in
   (* COAR_PHASE_TIME set: the phase-time account is on from the start of
      solving, for every backend (PCSat's own [phase_time_report] starts it only
@@ -465,21 +697,6 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
     if Option.is_some (Sys.getenv "COAR_PHASE_TIME") then
       Common.PhaseTime.enable ()
   in
-  C.CSyntax.bound_wide_nondets := c_bound_wide_nondets;
-  (match
-     Scanf.sscanf bv_default "%d%s" (fun w s ->
-         match s with
-         | "" | "s" -> Some (w, true)
-         | "u" -> Some (w, false)
-         | _ -> None)
-   with
-  | Some (w, signed) when w > 0 ->
-      Ast.LogicOld.T_bv.default_bits := w;
-      Ast.LogicOld.T_bv.default_signed := signed
-  | _ | (exception _) ->
-      usage_error
-        (sprintf "--bv-default: expected WIDTH[s|u] (e.g. 32s, 64u), got %s"
-           bv_default));
   let module Debug =
     Debug.Make ((val Debug.Config.(if verbose then enable else disable))) in
   (* What reaches the end of this function as an [Error], or as a [Refused],
@@ -518,15 +735,59 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
             if ProblemKind.equal problem PSMT then cfg
             else Solver.Config.stage_to_run ~print:Debug.print cfg
           in
+          (* process-wide, and before any solver domain exists (and before
+             the phase account's writer thread) *)
+          if Solver.Config.hold_z3_objects cfg then
+            Z3Smt.Z3interface.hold_objects ();
           if not (ProblemKind.equal problem PSMT) then enable_phase_time ();
       let module Config = struct
         let config = cfg
       end in
       let module Solver = Solver.Make (Config) in
+      (* the frontend's choices the configuration states; the two the
+         readers take from process-wide state are set here, before any file
+         is read: every T2 file the user names (the input itself, or the
+         program of a .mucal or .rel specification) is read with the block
+         reading, and every C program with the range of wide
+         nondeterministic values *)
+      let frontend = Solver.frontend () in
+      C.CSyntax.bound_wide_nondets :=
+        (match frontend.c_wide_nondets with
+        | Width_bounded -> true
+        | Sign_bounded -> false);
+      LTS.Problem.file_block_reading :=
+        (match frontend.t2_block_reading with
+        | Simultaneous -> LTS.Problem.Simultaneous
+        | Sequential -> LTS.Problem.Sequential);
+      let omega_translation =
+        match frontend.omega_translation with
+        | Syntactic -> PGCL.Util.Syntactic
+        | Product -> PGCL.Util.Product
+      in
+      let omega_mode =
+        match frontend.omega_equations with
+        | Dep -> QFL.OmegaTrans.Dep
+        | Plain -> QFL.OmegaTrans.Plain
+      in
+      let llvm_config = frontend.llvmfront in
       (* the T2 reader's reading of [/] in LTL-VerP's dialect is the
          backend configuration's choice *)
       let load_lts =
         load_lts ~division:(Solver.lts_division ())
+      in
+      (* and its reading of the integers, the configuration's [t2_integers] *)
+      let lts_reading () = Solver.lts_integers () in
+      (* the classes whose T2 programs are read over the integers only *)
+      let integers_only what =
+        lts_reading () >>= function
+        | Ast.IntegerReading.Mathematical -> Or_error.return ()
+        | Ast.IntegerReading.Bit_vector _ ->
+            Or_error.error_string
+              (sprintf
+                 "%s reads the program's transition system over the \
+                  integers only; this configuration's t2_integers asks for \
+                  the bit-vector reading, which is not supported"
+                 what)
       in
       Debug.print
       @@ lazy
@@ -573,7 +834,10 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
           | _ -> Solver.solve_homc homc)
       | PSyGuS ->
           load_sygus filename >>= Solver.solve_sygus ~filename:(Some filename)
-      | PPCSP ->
+      | PPCSP -> (
+          match split_parts cfg filename with
+          | Some parts -> solve_pcsp_parts ~filename parts
+          | None ->
           (* PCSat reads an [.smt2] input a second time when its configuration
              asks the reader for a switch, and a third time to learn which
              unknowns every solution makes [true]; with [reader.laws.read_once] the
@@ -581,7 +845,6 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
              and the reading keeps its assertions for that question *)
           (match cfg with
           | CoAR.Solver.Config.PCSat c when c.PCSat.Config.reader.laws.read_once ->
-              PCSat.Solver.set_law_reader_switches c;
               PCSP.Parser.keep_plain_assertions := true;
               (* and the least-definition probe builds its problem from the
                  assertions the problem in hand was made from, when they are
@@ -590,6 +853,20 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
                 (match c.PCSat.Config.probes.least_definition.mode with
                 | Off -> false
                 | Sequential | Raced -> true)
+          | CoAR.Solver.Config.MuCyc c -> (
+              (* MuCyc's UCHC procedure reads the assertions as written *)
+              match c.MuCyc.Config.proof_search with
+              | Uchc_refine | Uchc_bounded_unfolding ->
+                  PCSP.Parser.keep_plain_assertions := true
+              | Frame_search | Relational -> ())
+          (* so do MuVal's and MuStrat's: a universally quantified Horn
+             system is solved from its assertions as written *)
+          | CoAR.Solver.Config.MuVal _ | CoAR.Solver.Config.MuStrat _ ->
+              PCSP.Parser.keep_plain_assertions := true
+          (* the printer's muCLP form of a UCHC system reads them too *)
+          | CoAR.Solver.Config.Printer
+              { Printer.Config.pcsp_format = Printer.Config.Uchc_as_muclp; _ } ->
+              PCSP.Parser.keep_plain_assertions := true
           | _ -> ());
           (* with PCSat's [phase_time_report], the account starts here, so
              that the first reading of the input and the solving entry's
@@ -600,18 +877,33 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
           | CoAR.Solver.Config.PCSat c when c.PCSat.Config.phase_time_report ->
               Common.PhaseTime.enable ()
           | _ -> ());
-          Common.PhaseTime.with_phase "read-input" (fun () ->
-              load_pcsp ~print:Debug.print filename)
-          >>= Solver.solve_pcsp ~filename:(Some filename)
-                ~require_context_model:
-                  (has_ext_or_gz [ "smt2" ] filename
-                  &&
-                  match cfg with
-                  | CoAR.Solver.Config.Printer _ -> false
-                  | _ -> true)
+          let read_and_solve () =
+            Common.PhaseTime.with_phase "read-input" (fun () ->
+                load_pcsp ~print:Debug.print filename)
+            >>= Solver.solve_pcsp ~filename:(Some filename)
+                  ~require_context_model:
+                    (has_ext_or_gz [ "smt2" ] filename
+                    &&
+                    match cfg with
+                    | CoAR.Solver.Config.Printer _ -> false
+                    | _ -> true)
+          in
+          (match cfg with
+          | CoAR.Solver.Config.PCSat c ->
+              PCSat.Solver.with_reader_policy c read_and_solve
+          | _ -> read_and_solve ()))
       | PCHCMax ->
           load_chcmax ~print:Debug.print filename
           >>= Solver.solve_chcopt ~filename:(Some filename)
+      | PPQE ->
+          (* the reading of a declared Int is the PolyQEnt backend's
+             configuration ([int_reading]) *)
+          let int_as_real =
+            match cfg with
+            | CoAR.Solver.Config.PolyQEnt { PolyQEnt.Config.int_reading = As_real; _ } -> true
+            | _ -> false
+          in
+          load_pqe ~int_as_real ~print:Debug.print filename >>= Solver.solve_pqe
       | PMuCLP ->
           Common.PhaseTime.with_phase "read-input" (fun () ->
               load_muclp ~print:Debug.print filename)
@@ -622,25 +914,46 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
       | PQFL -> load_qfl ~print:Debug.print filename >>= Solver.solve_qfl
       | PPGCL when (match cfg with CoAR.Solver.Config.Printer _ -> true | _ -> false) ->
           (* the QFL problem the program reduces to, in the syntax of [-p qfl] *)
-          load_pgcl ~print:Debug.print filename >>= fun pgcl ->
-          let problem, header =
-            PGCL.Util.printable_problem_of ~print:Debug.print pgcl
+          load_pgcl ~print:Debug.print filename >>= fun programs ->
+          (* one problem per query of the file, in order *)
+          let printed =
+            List.map programs
+              ~f:(PGCL.Util.printable_problem_of ~omega_translation ~omega_mode
+                    ~print:Debug.print)
           in
-          Solver.solve_qfl ?header [ problem ]
+          Solver.solve_qfl
+            ?header:(Option.bind (List.hd printed) ~f:snd)
+            (List.map printed ~f:fst)
       | PPGCL -> (
-          print_endline "Solving pGCL...";
-          load_pgcl ~print:Debug.print filename >>= fun pgcl ->
-          match PGCL.Util.problem_of ~print:Debug.print pgcl with
-          | Some problem ->
-              Debug.print
-              @@ lazy
-                   (sprintf "*********** QFL problem ************\n%s"
-                      (QFL.Problem.str_of problem));
-              Solver.solve_qfl [ problem ]
+          (* A progress note, so it goes with the frontend diagnostics: stdout carries the
+             answers only, and a runner reads the verdict from its first line. *)
+          Debug.print @@ lazy "Solving pGCL...";
+          load_pgcl ~print:Debug.print filename >>= fun programs ->
+          (* a file may ask several bounds of one program: the reader returns
+             one program per query, in order, and each is answered on its own
+             line; the first query that is not a bound query ends the run as
+             before *)
+          let problems =
+            List.map programs ~f:(fun p ->
+                (p,
+                  PGCL.Util.problem_of ~omega_translation ~omega_mode
+                    ~print:Debug.print p))
+          in
+          match
+            List.find problems ~f:(fun (_, problem) -> Option.is_none problem)
+          with
+          | None ->
+              let problems = List.filter_map problems ~f:snd in
+              List.iter problems ~f:(fun problem ->
+                  Debug.print
+                  @@ lazy
+                       (sprintf "*********** QFL problem ************\n%s"
+                          (QFL.Problem.str_of problem)));
+              Solver.solve_qfl problems
           (* Only a bound query is reduced to a solvable problem.  This used to be
              [Or_error.return ()], so the run printed "Solving pGCL..." and exited 0 with no
              answer -- indistinguishable from success, and the quietest way to be broken. *)
-          | None ->
+          | Some (pgcl, _) ->
               (* Printed and exited rather than returned as an [Or_error]: the whole command
                  ends in [ok_exn], so an error value reaches the user as an OCaml backtrace,
                  which is the wrong shape for "this input asks for something the tool does not
@@ -661,39 +974,91 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
                 ~header:(SGCL.SgclSyntax.Program.str_of sgcl)
                 [ SGCL.Util.problem_of ~filename ~print:Debug.print sgcl ]
           | _ ->
-              print_endline "Solving SGCL...";
+              Debug.print @@ lazy "Solving SGCL...";
               load_sgcl ~print:Debug.print filename >>= fun sgcl ->
               Or_error.return
                 [ SGCL.Util.problem_of ~filename ~print:Debug.print sgcl ]
               >>= Solver.solve_qfl)
-      | PCLTL -> load_cltl ~print:Debug.print filename >>= Solver.solve_muclp
-      | PCCTL -> load_cctl ~print:Debug.print filename >>= Solver.solve_muclp
-      | PLTSSafe bv_mode ->
-          load_lts ~bv_mode filename >>= fun lts ->
+      | PCLTL ->
+          load_cltl ~print:Debug.print
+            ~semantics:(Solver.temporal_semantics ())
+            filename
+          >>= Solver.solve_muclp
+      | PCCTL ->
+          load_cctl ~print:Debug.print
+            ~semantics:(Solver.temporal_semantics ())
+            filename
+          >>= Solver.solve_muclp
+      | PLTSSafe ->
+          lts_reading () >>= fun integers ->
+          load_lts ~integers filename >>= fun lts ->
           Solver.solve_lts ~print:Debug.print (lts, LTS.Problem.Safe)
-      | PLTSNSafe bv_mode ->
-          load_lts ~bv_mode filename >>= fun lts ->
+      | PLTSNSafe ->
+          lts_reading () >>= fun integers ->
+          load_lts ~integers filename >>= fun lts ->
           Solver.solve_lts ~print:Debug.print (lts, LTS.Problem.NonSafe)
-      | PLTSTerm bv_mode ->
-          load_lts ~bv_mode filename >>= fun lts ->
+      | PLTSTerm ->
+          lts_reading () >>= fun integers ->
+          load_lts ~integers filename >>= fun lts ->
           Solver.solve_lts ~print:Debug.print (lts, LTS.Problem.Term)
-      | PLTSNTerm bv_mode ->
-          load_lts ~bv_mode filename >>= fun lts ->
+      | PLTSNTerm ->
+          lts_reading () >>= fun integers ->
+          load_lts ~integers filename >>= fun lts ->
           Solver.solve_lts ~print:Debug.print (lts, LTS.Problem.NonTerm)
-      | PLTSBuchi bv_mode ->
-          load_lts ~bv_mode filename >>= fun lts ->
+      | PLTSBuchi ->
+          lts_reading () >>= fun integers ->
+          load_lts ~integers filename >>= fun lts ->
           Solver.solve_lts ~print:Debug.print (lts, LTS.Problem.Buchi)
-      | PLTSExBuchi bv_mode ->
-          load_lts ~bv_mode filename >>= fun lts ->
+      | PLTSExBuchi ->
+          lts_reading () >>= fun integers ->
+          load_lts ~integers filename >>= fun lts ->
           Solver.solve_lts ~print:Debug.print (lts, LTS.Problem.ExBuchi)
-      | PLTSMuCal bv_mode ->
-          load_lts ~bv_mode filename >>= fun lts ->
-          Solver.solve_lts ~print:Debug.print (lts, LTS.Problem.MuCal)
-      | PLTSRel bv_mode ->
-          load_lts ~bv_mode filename >>= fun lts ->
-          Solver.solve_lts ~print:Debug.print (lts, LTS.Problem.Rel)
-      | PLTSTermInter bv_mode ->
-          load_lts ~bv_mode filename >>= fun lts ->
+      | PLTSMuCal -> (
+          integers_only "temporal verification (-p ltsmucal)" >>= fun () ->
+          load_mucal ~print:Debug.print ~division:(Solver.lts_division ())
+            ~route:(Solver.automaton_route ())
+            ~semantics:(Solver.temporal_semantics ())
+            filename
+          >>= function
+          | C.LtsLtl.Muclp muclp -> Solver.solve_muclp muclp
+          | C.LtsLtl.Product { lts; mode; dual } ->
+              (* the Buechi modes' own conversion; the answer is the
+                 specification's, valid or invalid *)
+              let muclp = Solver.muclp_of_lts ~print:Debug.print (lts, mode) in
+              Solver.solve_muclp
+                (if dual then MuCLP.Util.get_dual muclp else muclp)
+          | C.LtsLtl.Parity { lts; priority; top } ->
+              (* a parity automaton product: valid iff every run meets the
+                 parity condition *)
+              Solver.solve_muclp
+                (Solver.muclp_of_parity_lts ~print:Debug.print ~priority ~top
+                   lts))
+      | PLTSRel -> (
+          integers_only "relational verification (-p ltsrel)" >>= fun () ->
+          load_rel ~print:Debug.print
+            ~prophecy:
+              (match frontend.rel_choice with
+              | With_prophecy -> true
+              | Without_prophecy -> false)
+            ~projection:
+              (match frontend.rel_variables with
+              | Observable -> true
+              | All_variables -> false)
+            filename
+          >>= fun clauses ->
+          match cfg with
+          | CoAR.Solver.Config.Printer _ ->
+              (* the generated problem as a .clp file, which -p pcsp reads
+                 back to the problem solved here *)
+              print_string (PCSP.LtsRel.clp_of_clauses ~source:filename clauses);
+              Out_channel.flush stdout;
+              Or_error.return ()
+          | _ ->
+              Solver.solve_pcsp ~filename:(Some filename)
+                (PCSP.LtsRel.problem_of_clauses ~print:Debug.print clauses))
+      | PLTSTermInter ->
+          lts_reading () >>= fun integers ->
+          load_lts ~integers filename >>= fun lts ->
           Solver.solve_lts_interactive ~print:Debug.print lts
       | PPLTSTerm ->
           Common.PhaseTime.with_phase "read-input" (fun () ->
@@ -710,43 +1075,57 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
           load_btor2 filename
           >>= Solver.solve_btor2 ~print:Debug.print
                 ?witness:(Option.map btor2_witness ~f:BTOR2.Witness.target_of_string)
-                ~strict:btor2_witness_strict
-      | PLLVMSafe bv_mode ->
-          load_llvm ~bv_mode ~property:LlvmEntry.Unreach_call
+                ~strict:
+                  (match frontend.btor2_unwitnessed with
+                  | Withheld -> true
+                  | Answered -> false)
+      | PLLVMSafe ->
+          load_llvm ~property:LlvmEntry.Unreach_call
             ~config:llvm_config filename
           >>= llvm_answer ~solve_muclp:Solver.solve_muclp_lts
-      | PLLVMTerm bv_mode ->
-          load_llvm ~bv_mode ~property:LlvmEntry.Termination
+                ~solve_obligations:Solver.solve_muclp_obligations
+      | PLLVMTerm ->
+          load_llvm ~property:LlvmEntry.Termination
             ~config:llvm_config filename
           >>= llvm_answer ~solve_muclp:Solver.solve_muclp_lts
+                ~solve_obligations:Solver.solve_muclp_obligations
+      | PLLVMConc ->
+          load_llvm ~property:LlvmEntry.Thread_obligations
+            ~config:llvm_config filename
+          >>= llvm_answer ~solve_muclp:Solver.solve_muclp_lts
+                ~solve_obligations:Solver.solve_muclp_obligations
       | PCTerm ->
           check_c_input filename >>= fun () ->
-          Solver.solve_c ~print:Debug.print ?signed_overflow
+          Solver.solve_c ~print:Debug.print
             ~data_model:c_data_model
             ~property:Athena.Pipeline.Termination filename
       | PCSafe ->
           check_c_input filename >>= fun () ->
-          Solver.solve_c ~print:Debug.print ?signed_overflow
+          Solver.solve_c ~print:Debug.print
             ~data_model:c_data_model
             ~property:Athena.Pipeline.Unreach_call filename
       | PCMemSafe ->
           check_c_input filename >>= fun () ->
-          Solver.solve_c ~print:Debug.print ?signed_overflow
+          Solver.solve_c ~print:Debug.print
             ~data_model:c_data_model
             ~property:Athena.Pipeline.Memory_safety filename
       | PCNoOverflow ->
           check_c_input filename >>= fun () ->
-          Solver.solve_c ~print:Debug.print ?signed_overflow
+          Solver.solve_c ~print:Debug.print
             ~data_model:c_data_model
             ~property:Athena.Pipeline.No_overflow filename
       | PCMemCleanup ->
           check_c_input filename >>= fun () ->
-          Solver.solve_c ~print:Debug.print ?signed_overflow
+          Solver.solve_c ~print:Debug.print
             ~data_model:c_data_model
             ~property:Athena.Pipeline.Memory_cleanup filename
+      | PCNoDataRace ->
+          check_c_input filename >>= fun () ->
+          Solver.solve_c ~print:Debug.print ~data_model:c_data_model
+            ~property:Athena.Pipeline.No_data_race filename
       | PCTermMemSafe ->
           check_c_input filename >>= fun () ->
-          Solver.solve_c ~print:Debug.print ?signed_overflow
+          Solver.solve_c ~print:Debug.print
             ~data_model:c_data_model
             ~property:Athena.Pipeline.Termination_memory_safe filename
       | PXMLType -> load_xmltype filename >>= Solver.solve_xmltype )
@@ -765,8 +1144,13 @@ let main filename solver problem verbose c_bound_wide_nondets bv_default
    [ProcessExit.exit] runs the OCaml [at_exit] handlers and flushes, then
    ends the process without the C library's exit handlers. *)
 let () =
+  (* before anything else: a run at fixed addresses (see [FixedLayout]) *)
+  Common.FixedLayout.ensure ();
   (* the copy of this executable that Athena's rewriting step starts to run
      Frama-C, which reads its own command line: it never reaches CoAR's *)
   Athena.P2aEntry.run_child_if_asked ();
+  Common.SampleProf.install ();
+  Common.MemProfile.install ();
+  Common.GcPace.install ();
   Command_unix.run ~version:Version.version @@ cmd main;
   Common.ProcessExit.exit 0

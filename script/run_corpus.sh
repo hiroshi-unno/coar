@@ -34,6 +34,16 @@ set -u
 set -o pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 2
+# PolyQEnt's back end runs `python3` and needs `pysmt`, which a system python lacks: a whole run on
+# 2026-11-10 failed every PolyQEnt call with "No module named 'pysmt'" because the virtual environment
+# was not on PATH.  So the repository's `.venv/bin` (beside this script's directory), or else the EC2
+# hosts' `$HOME/coar/.venv/bin`, is put first on PATH when it exists and is not there already.
+for venv_bin in "$script_dir/../.venv/bin" "$HOME/coar/.venv/bin"; do
+	if [ -x "$venv_bin/python3" ] || [ -x "$venv_bin/python" ]; then
+		case ":$PATH:" in *":$venv_bin:"*) ;; *) PATH=$venv_bin:$PATH; export PATH ;; esac
+		break
+	fi
+done
 tables=()
 for t in bench_runs.txt bench_runs_private.txt; do
 	[ -f "$script_dir/$t" ] && tables+=("$script_dir/$t")

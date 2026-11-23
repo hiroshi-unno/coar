@@ -1,0 +1,6 @@
+/* Almost-sure termination under every scheduler: the nondeterministic choice (min) between two
+   decrements.  Every branch lowers x, so a ranking supermartingale exists: x itself, for each
+   selection of the choice.  Expected: valid. */
+forall (x : real). X x >= 1.0 s.t.
+X (x : real) : real =mu if x > 0.0 then min (X (x - 1.0)) (X (x - 2.0)) else Y;
+Y : real =nu Y;

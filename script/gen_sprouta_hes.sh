@@ -3,14 +3,14 @@
 #
 #   script/gen_sprouta_hes.sh --build DIR     build the patched generator in DIR (outside this tree)
 #   script/gen_sprouta_hes.sh [OUT]           generate every Table 1 protocol's instances for the five
-#                                             networks into OUT (default benchmarks/sprouta-generated,
+#                                             networks into OUT (default benchmarks/upstream/sprouta-generated,
 #                                             which is ignored)
 #
 # SOURCE.  Sprout(A) (PLDI 2026 artifact, Zenodo record 19600644, CC-BY-4.0) extends SPROUT (CAV 2025) from
 # peer-to-peer FIFO channels to five network architectures and reduces a symbolic multiparty protocol's
 # implementability under each to muCLP validity.  The record holds the generator's sources (source.zip) and a
 # Docker image; the protocols exist only inside the image, and script/fetch_benchmarks.sh sprouta streams them
-# into the ignored benchmarks/sprouta/ without storing the image.  This tree stores none of their files.
+# into the ignored benchmarks/upstream/sprouta/ without storing the image.  This tree stores none of their files.
 # The generator writes the instances and runs MuVal on each in one program, so
 # script/fetch/sprouta-generate-only.patch adds `--generate-only FILE NETWORK VERSION`, which writes the
 # instances, calls no solver and prints one SPROUT-GEN line, and `--version`.
@@ -40,7 +40,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 2
 ROOT=$(pwd)
-SRC=$ROOT/benchmarks/sprouta/examples/sprout
+SRC=$ROOT/benchmarks/upstream/sprouta/examples/sprout
 PATCH=$ROOT/script/fetch/sprouta-generate-only.patch
 EXPECTED=$ROOT/script/fetch/sprouta.expected
 GEN=${SPROUTA_GEN:-$ROOT/sprouta-gen}
@@ -65,7 +65,7 @@ if [ "${1:-}" = --build ]; then
   exit 0
 fi
 
-OUT=${1:-benchmarks/sprouta-generated}
+OUT=${1:-benchmarks/upstream/sprouta-generated}
 [ -x "$GEN" ] || { echo "no generator at $GEN (run $0 --build DIR and link it as sprouta-gen)" >&2; exit 2; }
 [ -d "$SRC" ] || { echo "no protocols at $SRC (run script/fetch_benchmarks.sh sprouta)" >&2; exit 2; }
 [ -e "$OUT" ] && { echo "refusing: $OUT exists" >&2; exit 2; }

@@ -1,0 +1,7 @@
+// A loop that draws x and answers a positive draw with y := 1, any other with y := 0: every run with x > 0
+// infinitely often has y > 0 infinitely often (the Streett-like G F (x > 0) -> G F (y > 0), whose deterministic
+// parity automaton has three priorities).
+START: 1;
+FROM: 1; x := nondet(); TO: 2;
+FROM: 2; assume(x > 0); y := 1; TO: 1;
+FROM: 2; assume(x <= 0); y := 0; TO: 1;

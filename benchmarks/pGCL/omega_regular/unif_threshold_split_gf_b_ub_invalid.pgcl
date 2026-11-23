@@ -1,0 +1,7 @@
+# One continuous draw x ~ U[0, 1] decides between a loop emitting only a (x <= 0.3) and one emitting only b.
+# By hand: Pr(F G a) = Pr(G F a) = Pr(x <= 0.3) = 0.3, and Pr(F G b) = Pr(G F b) = 0.7.
+# Query Pr(G F b) <= 0.6: below the value 0.7. Expected: invalid.
+real x
+x := unif_c(0, 1)
+if (x <= 0.3) { while (true) { event(a) } } else { while (true) { event(b) } }
+?Omega["G F b"] <= 0.6

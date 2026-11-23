@@ -1,0 +1,11 @@
+[
+    "MuVal",
+    {
+        "output_iteration": false,
+        "output_yes_no": true,
+        "t2_integers": [
+            "Bit_vector",
+            {}
+        ]
+    }
+]

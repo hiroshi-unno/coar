@@ -1,0 +1,35 @@
+# Expected verdicts of Anant's 29 non-linear programs in DynamiTe's C form (benchmarks/C/termination/anant-dynamite,
+# and their T2 translations in benchmarks/LTS/termination/anant-dynamite_llvm2lts), read under termCOMP's C reading.
+# Every program is NO: the directory is DynamiTe's nontermination-anant, and Han and He (ICSE 2023, Table II,
+# doi:10.1109/icse48619.2023.00115) count all 29 as non-terminating.
+# Columns: program <TAB> expected <TAB> CoAR (MuVal -p ltsterm on the T2 file, 60 s, one run, develop 3ad8c75625,
+# 2026-11-12) <TAB> hand argument where CoAR did not answer
+p1.c	NO	NO	-
+p2.c	NO	NO	-
+p3.c	NO	timeout	hand: with z >= 4 and x >= 0, z >= 6 on entry and y in [1,5], so x = z(z - y) >= z > 0 on every iteration while z grows
+p4.c	NO	NO	-
+p5.c	NO	NO	-
+p6.c	NO	NO	-
+p7.c	NO	NO	-
+p8.c	NO	NO	-
+p9.c	NO	NO	-
+p10.c	NO	NO	-
+p11.c	NO	NO	-
+p12.c	NO	NO	-
+p13.c	NO	NO	-
+p14.c	NO	NO	-
+p15.c	NO	NO	-
+p16.c	NO	NO	-
+p17.c	NO	NO	-
+p18.c	NO	NO	-
+p19.c	NO	NO	-
+p20.c	NO	NO	-
+p2a.c	NO	NO	-
+ppower.c	NO	NO	-
+pfactorial.c	NO	NO	-
+pinteger_log.c	NO	NO	-
+plasso_example1.c	NO	NO	-
+plasso_example2.c	NO	NO	-
+plasso_example3.c	NO	NO	-
+pnCr_combination.c	NO	NO	-
+pinteger_log_by_mul.c	NO	NO	-

@@ -167,6 +167,18 @@ module Carry = struct
   }
 
   let capturing = ref false
+
+  (* Capture when the query ends undecided (Z3's budget ran out, or
+     [unknown]), independently of [capturing], which captures after a
+     counterexample.  The lemmas of an interrupted query are each one Spacer
+     had proved when it added it, so they over-approximate the system's
+     derivable facts exactly as a finished query's do; the reader that seeds
+     them must still ask only a strengthening (here: the same system).  A
+     decided query is not touched: reading the covers before the answer is
+     read can change which counterexample Z3 returns.  Off unless a caller
+     turns it on for its own solves. *)
+  let capture_undecided =
+    ref false (* global-ok: a switch its one caller sets around its own solve and restores *)
   let last : t option ref = ref None
   let seed : t option ref = ref None
 
@@ -193,8 +205,39 @@ end
    among [xs], [P(xs)] or [not P(xs)] with [xs] variables (distinct for the
    last two); a conjunct that is [true] is dropped.  The map is not a
    solution: a predicate it leaves out, or one whose conjunct was
-   unreadable, is constrained by nothing read here. *)
-let read_answer phi =
+   unreadable, is constrained by nothing read here.  A body holding a
+   constant of Spacer's own is read as [free_constants] says (see
+   [Config.free_constant_reading]; by default as none). *)
+let close_free_constants ~zero_witness xs body =
+  let try_zero = zero_witness && Formula.is_quantifier_free body in
+  let kept, body =
+    List.fold xs ~init:([], body) ~f:(fun (kept, body) (x, s) ->
+        let zero =
+          if not try_zero then None
+          else
+            match s with
+            | T_int.SInt -> Some (T_int.zero ())
+            | T_real.SReal -> Some (T_real.rzero ())
+            | _ -> None
+        in
+        match zero with
+        | None -> ((x, s) :: kept, body)
+        | Some z -> (
+            let body0 = Formula.subst (Map.Poly.singleton x z) body in
+            (* quantifier-free, so Z3 honours the budget *)
+            match
+              Z3Smt.Z3interface.is_valid ~timeout:(Some 2000) ~id:None
+                (FunEnv.mk_empty ())
+                (Formula.mk_imply body body0)
+            with
+            | true -> (kept, body0)
+            | false -> ((x, s) :: kept, body)
+            | exception exn_ when not (Common.Timer.is_async exn_) ->
+                ((x, s) :: kept, body)))
+  in
+  Formula.exists (List.rev kept) body
+
+let read_answer ?(free_constants = Config.Read_as_none) phi =
   let unreadable = ref [] in
   (* [P(xs)] or [not P(xs)] over distinct variables [xs]: the
      definition of [P] is the constant [b] *)
@@ -272,12 +315,25 @@ let read_answer phi =
                   (strongest) answer, an interpolating caller that accepts it
                   stores frames that grow by one step a round, and one
                   that otherwise interpolated a counterexample bound lost
-                  its answer that way. *)
-               if
-                 not
-                   (Set.is_subset (Formula.term_sort_env_of body)
-                      ~of_:(Set.Poly.of_list params))
-               then failwith "a free constant of Spacer's own";
+                  its answer that way; [free_constants] other than
+                  [Read_as_none] asks for that reading. *)
+               let body =
+                 let extra =
+                   Set.diff (Formula.term_sort_env_of body)
+                     (Set.Poly.of_list params)
+                 in
+                 if Set.is_empty extra then body
+                 else
+                   match free_constants with
+                   | Config.Read_as_none ->
+                       failwith "a free constant of Spacer's own"
+                   | Exists ->
+                       close_free_constants ~zero_witness:false
+                         (Set.to_list extra) body
+                   | Exists_zero_witness ->
+                       close_free_constants ~zero_witness:true
+                         (Set.to_list extra) body
+               in
                Option.return
                  ( Ident.pvar_to_tvar pvar,
                    Logic.ExtTerm.mk_lambda
@@ -443,7 +499,7 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
     let census = Census.on () in
     (* [Carry]: this solve consumes the seed and drops the last capture *)
     let pcsp_in = pcsp in
-    let seed = !Carry.seed in
+    let seed0 = !Carry.seed in
     Carry.seed := None;
     Carry.last := None;
     Carry.last_seeded := 0;
@@ -454,6 +510,15 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
         pcsp
     in
     let t_pre = Common.PhaseTime.now () in
+    (* [Carry] and recursive functions: a seeded query is asked in the
+       seed's context, which already holds the recursive functions (a
+       datatype's size function among them) that the earlier query declared,
+       and Z3 5.x refuses a second declaration of one ("recursive function
+       ... already defined"), so the seeded solve raised instead of solving.
+       A problem with any function of its own is therefore neither seeded
+       nor captured: it is solved exactly as without the carry. *)
+    let carry_ok = Map.Poly.is_empty (PCSP.Problem.fenv_of pcsp) in
+    let seed = if carry_ok then seed0 else None in
     let timeout_ms =
       match (config.timeout_ms, timeout) with
       | None, None -> None
@@ -644,6 +709,10 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
         Z3Smt.Z3interface.with_shared_decoding f
       else f ()
     in
+    (* Under [horn_logic]: every clause, universally closed, as converted
+       for the fixedpoint object (a goal clause as [forall xs. body => false]),
+       to be asserted to the HORN-logic solver instead of added as a rule. *)
+    let horn_clauses = ref [] in
     let qs =
       convert_all @@ fun () ->
       PCSP.Problem.clauses_of pcsp
@@ -716,6 +785,7 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
                     ("adding query: "
                     ^ Formula.str_of (Evaluator.simplify_neg phi'));
                (*print_endline @@ Z3.Expr.to_string c;*)
+               horn_clauses := c :: !horn_clauses;
                Some (Z3.Boolean.mk_not ctx c))
              else
                let phi' =
@@ -729,7 +799,8 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
                @@ lazy
                     ("adding rule: " ^ Formula.str_of (Evaluator.simplify phi'));
                (*print_endline @@ Z3.Expr.to_string c;*)
-               Z3.Fixedpoint.add_rule solver c None;
+               horn_clauses := c :: !horn_clauses;
+               if not config.horn_logic then Z3.Fixedpoint.add_rule solver c None;
                None)
     in
     (if false then
@@ -781,22 +852,23 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
               with Z3.Error _ -> ()));
     let capture () =
       let t0 = Common.PhaseTime.now () in
-      (try
-         let covers =
-           List.concat_map penv ~f:(fun (_, decl) ->
-               let at level =
-                 match Z3.Fixedpoint.get_cover_delta solver level decl with
-                 | Some e when not (Z3.Boolean.is_true e) -> [ (decl, level, e) ]
-                 | _ -> []
-               in
-               at (-1)
-               @ List.concat_map
-                   (List.init (Z3.Fixedpoint.get_num_levels solver decl)
-                      ~f:Fn.id)
-                   ~f:at)
-         in
-         Carry.last := Some { Carry.src = pcsp_in; covers; ctx }
-       with Z3.Error _ -> Carry.last := None);
+      (if carry_ok then
+         try
+           let covers =
+             List.concat_map penv ~f:(fun (_, decl) ->
+                 let at level =
+                   match Z3.Fixedpoint.get_cover_delta solver level decl with
+                   | Some e when not (Z3.Boolean.is_true e) -> [ (decl, level, e) ]
+                   | _ -> []
+                 in
+                 at (-1)
+                 @ List.concat_map
+                     (List.init (Z3.Fixedpoint.get_num_levels solver decl)
+                        ~f:Fn.id)
+                     ~f:at)
+           in
+           Carry.last := Some { Carry.src = pcsp_in; covers; ctx }
+         with Z3.Error _ -> Carry.last := None);
       Carry.last_capture_secs := Common.PhaseTime.now () -. t0
     in
     let t_conv = Common.PhaseTime.now () in
@@ -823,6 +895,66 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
       @@ lazy
            ("Z3 fixedpoint input:\n"
            ^ Z3.Fixedpoint.to_string_q solver (Set.to_list qs));
+      (* [horn_logic_check ()]: the clauses asked of Z3's HORN-logic solver,
+         its answer given in the fixedpoint object's convention (the query
+         derivable is [SATISFIABLE]): a satisfiable clause set is one whose
+         goals are not derivable, so the two answers swap.  Only reached under
+         [verdict_only] ([Config.check_horn_logic]), which reads the verdict
+         and nothing else.
+
+         The clauses are printed as SMT-LIB text and read back by Z3's
+         parser in the same context, and the parsed assertions are what the
+         solver is given: the clauses are the same up to Z3's own printing
+         and parsing, which are meant to be mutually inverse, so the verdict
+         is the clauses' verdict.  Why the round trip: on a strategy check of
+         a game, 15 clauses over 9 relations, the clauses asserted as built
+         were undecided at 100 s in each of 6 runs, the same clauses read
+         back from their printed text were decided in 19-84 s in each of 4
+         runs (a loaded machine), as z3's command line decides that text in
+         12-20 s; what in the built expressions makes the difference was not
+         found.  Parameters: global guidance and its concretizing step as
+         configured, Z3's native projection only when switched off, and the
+         rule transformations only when [xform_options] names some (Z3's
+         default turns all four on); the context carries the budget. *)
+      let horn_logic_check () =
+        let built = Z3.Solver.mk_solver_s ctx "HORN" in
+        Z3.Solver.add built (List.rev !horn_clauses);
+        let text = Z3.Solver.to_string built in
+        let s = Z3.Solver.mk_solver_s ctx "HORN" in
+        let params = Z3.Params.mk_params ctx in
+        Option.iter timeout_ms ~f:(fun ms ->
+            Z3.Params.add_int params (Z3.Symbol.mk_string ctx "timeout") ms);
+        if not config.use_z3_native_mbp then
+          Z3.Params.add_bool params
+            (Z3.Symbol.mk_string ctx "spacer.native_mbp")
+            false;
+        if config.enable_global_guidance then (
+          Z3.Params.add_bool params (Z3.Symbol.mk_string ctx "spacer.global") true;
+          if not config.gg_concretize then
+            Z3.Params.add_bool params
+              (Z3.Symbol.mk_string ctx "spacer.gg.concretize")
+              false);
+        if not (List.is_empty config.xform_options) then
+          List.iter Config.known_xforms ~f:(fun x ->
+              Z3.Params.add_bool params
+                (Z3.Symbol.mk_string ctx ("xform." ^ x))
+                (List.mem config.xform_options x ~equal:String.equal));
+        Z3.Solver.set_parameters s params;
+        Z3.Solver.add s
+          (Z3.AST.ASTVector.to_expr_list
+             (Z3.SMT.parse_smtlib2_string ctx text [] [] [] []));
+        Debug.print @@ lazy ("Z3 HORN-logic input:\n" ^ text);
+        match Z3.Solver.check s [] with
+        | Z3.Solver.SATISFIABLE -> Z3.Solver.UNSATISFIABLE
+        | Z3.Solver.UNSATISFIABLE -> Z3.Solver.SATISFIABLE
+        | Z3.Solver.UNKNOWN ->
+            let reason = Z3.Solver.get_reason_unknown s in
+            Debug.print @@ lazy ("HORN-logic solver: unknown: " ^ reason);
+            (* a budget run out reads as the fixedpoint object's does *)
+            if String.equal reason "canceled" || String.equal reason "timeout"
+            then raise (Z3.Error "canceled")
+            else Z3.Solver.UNKNOWN
+      in
       let solution =
         let rec loop () =
           let res =
@@ -835,6 +967,8 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
                        ~total:(Time_float.diff (Time_float.now ()) started)
                        solver))
               @@ fun () ->
+              if config.horn_logic then horn_logic_check ()
+              else
               match query_rel with
               | Some (_, decl) ->
                   (* the relation query with the runtime lock released, so
@@ -911,7 +1045,9 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
                      [conservative_check] says, and a failed check answers
                      [unknown]: the answer is [sat] only with a solution proved
                      valid. *)
-                  let sol, unreadable = read_answer phi in
+                  let sol, unreadable =
+                    read_answer ~free_constants:config.free_constants phi
+                  in
                   let partial = not (List.is_empty unreadable) in
                   if partial then
                     Debug.print
@@ -1023,7 +1159,9 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
                       PCSP.Problem.Unsat None
                   end
               | None -> PCSP.Problem.Unsat None)
-          | Z3.Solver.UNKNOWN -> PCSP.Problem.Unknown
+          | Z3.Solver.UNKNOWN ->
+              if !Carry.capture_undecided then capture ();
+              PCSP.Problem.Unknown
         in
         loop ()
       in
@@ -1037,7 +1175,14 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
         | _ -> "other");
       if print_sol then print_endline (PCSP.Problem.str_of_solution solution);
       Or_error.return solution
-    with Z3.Error reason ->
+    with
+    | Common.Timer.Timeout as e ->
+        (* The caller's budget: its alarm is taken in OCaml code, so only after
+           Z3, whose own limit is the same budget, has returned from the
+           query; the lemmas are read before the timeout goes on unchanged. *)
+        if !Carry.capture_undecided then capture ();
+        raise e
+    | Z3.Error reason ->
       report ("z3error:" ^ reason);
       (* The -p pcsp dispatch relies on this function to print the verdict
          ([~print_sol:true]) and discards the value it returns, so a verdict
@@ -1046,8 +1191,9 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
          to every sweep that reads the first line.  Print it, the way the
          success path does. *)
       let solution =
-        if String.(reason = "spacer canceled" || reason = "canceled") then
-          PCSP.Problem.Timeout
+        if String.(reason = "spacer canceled" || reason = "canceled") then (
+          if !Carry.capture_undecided then capture ();
+          PCSP.Problem.Timeout)
         else (
           Debug.print @@ lazy (sprintf "Z3 Error: %s" reason);
           PCSP.Problem.Unknown (* Or_error.error_string reason*))

@@ -2569,8 +2569,7 @@ let str_of_disabled_report accel_problem =
 let query_predicate = function
   | Problem.Check query -> Some query.name
   | Problem.DistCheck query -> Some query.name
-  | Problem.ASAT (Some (name, _), _, _) -> Some name
-  | Problem.ASAT (None, _, _) -> None
+  | Problem.Finite query -> Some query.name
 
 let rec accel_rhs_contains_pred name = function
   | Plain term -> term_contains_fvar name term

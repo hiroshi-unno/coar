@@ -21,7 +21,15 @@ The program is rewritten into the form the C frontend reads and the `.t2` transl
   * every variable of `main` becomes a global, so the LTL atoms can name it;
   * `main` begins with `v = __VERIFIER_nondet_int();` for every variable and one
     `__VERIFIER_assume(PRE)`, and a `v = __VERIFIER_nondet_int();` of the source before the first
-    control statement is dropped: the `.t2` translation reads it as `v := v`, the initial value;
+    control statement is dropped: the `.t2` translation reads it as `v := v`, the initial value.
+    So is a `v = - __VERIFIER_nondet_int();` there, when the PRE bounds v by literals inside
+    (-2^31, 2^31) (every PRE of the corpus bounds every variable within [-64, 64]): the values it can
+    give v are those of a fresh draw with the least one negated, the two sets agree inside those
+    bounds, so the PRE-constrained initial value of v is the same either way;
+  * a variable whose name the C frontend's lexer reads as an LTL operator or another keyword of
+    its own (`X`, `U`, `R`, `WU`, `AP`, `assume`) wherever it occurs is renamed, in the program and
+    in the PRE, to the name followed by as many `_` as make it fresh (a renaming of a variable,
+    so the program and the property mean what they meant); the record names the renaming;
   * termination is made an absorbing location: every `return` of `main`, and its end, become
     `__term = 1; while (1) {}`, so at(term) is `AP(__term == 1)` and the variables keep their final
     values forever, as LTL-VerP's terminal location does;
@@ -29,12 +37,16 @@ The program is rewritten into the form the C frontend reads and the `.t2` transl
     translation reads both as blocking guards (a failed assertion ends no run);
   * `typedef enum {false,true} bool;` is dropped and `bool`, `true`, `false` become `int`, 1, 0.
 A nondet branch `if (__VERIFIER_nondet_int() != 0)` is kept: the `.t2` translation reads it as a
-choice, as the C frontend does.  A program is refused (nothing written, the reason recorded) when it
-draws a nondet value after its initial block (the `.t2` translation has no nondet, so its reading
-of such a draw is not a C reading), declares one name twice, names a PRE variable it does not declare, names a variable `X`, `U`,
-`R`, `WU` or `AP` (keywords of the C frontend's LTL lexer, which reads them as operators everywhere), or has a construct
-the rewriting does not handle (`goto`, `exit`, `abort` outside the helpers, a function other than
-main and the SV-COMP helpers).
+choice, as the C frontend does.  A nondet value drawn after the initial block (`if (x >
+__VERIFIER_nondet_int())`, `while (c && __VERIFIER_nondet_int() != 0)`) is also kept, and the C
+frontend reads it as C does: it lifts each call out of its condition or expression into a draw of a
+fresh variable placed just before the statement, so a loop's test draws again at every iteration.
+The `.t2` files contain no nondet value, so for such a program the C input and the `.t2` product do
+not ask the same question; the record says "draws after the initial block" beside x.  A program is
+refused (nothing written, the reason recorded) when it draws in its initial block in any form but
+the two above, declares one name twice, names a PRE variable it does not declare, or has a
+construct the rewriting does not handle (`goto`, `exit`, `abort` outside the helpers, a function
+other than main and the SV-COMP helpers).
 
 Two differences of reading remain and are not refused (they are stated in the record of this
 comparison): the C frontend steps once per statement where the `.t2` translation steps once per
@@ -43,7 +55,7 @@ PRE value before the initial assignments, is not a state of the C run, whose fir
 the initial straight-line block.
 
 Usage: gen_ltlverp_cltl.py T2_ROOT C_ROOTS... OUT_DIR
-  T2_ROOT  the fetched corpus (benchmarks/LTS/ltlverp), read for the program list and PRE lines
+  T2_ROOT  the fetched corpus (benchmarks/LTS/ltl/ltlverp), read for the program list and PRE lines
   C_ROOTS  directories searched for the C sources by file name
   OUT_DIR  receives OUT_DIR/<spec>/<program> and OUT_DIR/STATUS.tsv
            (one line per program and spec: program, spec, written|refused, reason)
@@ -63,6 +75,8 @@ SPECS = {
 TYPE_RE = r"(?:unsigned\s+|signed\s+)?(?:long\s+long(?:\s+int)?|long(?:\s+int)?|int|short|char|bool|unsigned)"
 NONDET_RE = r"__VERIFIER_nondet_\w+\s*\(\s*\)"
 HELPERS = ("reach_error", "assume_abort_if_not", "__VERIFIER_assert", "main")
+# names the C frontend's LTL lexer reads as its own tokens wherever they occur (cLtlLexer.mll)
+LEXER_KEYWORDS = ("X", "U", "R", "WU", "AP", "assume")
 
 
 class Refused(Exception):
@@ -115,7 +129,8 @@ def functions(src):
     return out
 
 
-def rewrite(src, pre, x_formula):
+def rewrite(src, pre, x_formula, renames, notes):
+    """the rewritten program; fills renames (old name -> new) and notes (for the record)"""
     src = strip_comments(src)
     src = re.sub(r"#include[^\n]*\n", "\n", src)
     src = re.sub(r"typedef\s+enum\s*\{\s*false\s*,\s*true\s*\}\s*bool\s*;", "", src)
@@ -173,14 +188,37 @@ def rewrite(src, pre, x_formula):
     cut = first.start() if first else len(body)
     init, rest = body[:cut], body[cut:]
     init = re.sub(r"\b\w+\s*=\s*" + NONDET_RE + r"\s*;", "", init)
-    # a nondet branch, `if (__VERIFIER_nondet_int() != 0)`, is a choice in both readings
+    def negated_draw(m):
+        # exact only where the PRE bounds v by literals inside (-2^31, 2^31): there a fresh draw and its negation
+        # range over the same values
+        v = m.group(1)
+        lo = re.search(r"\b%s\s*>=\s*(-?\d+)" % v, pre)
+        hi = re.search(r"\b%s\s*<=\s*(-?\d+)" % v, pre)
+        if not (lo and hi and -2**31 < int(lo.group(1)) and int(hi.group(1)) < 2**31):
+            raise Refused("'%s = -nondet()' in the initial block, and the PRE does not bound %s" % (v, v))
+        notes.append("%s = -nondet() in the initial block read as the initial value" % v)
+        return ""
+    init = re.sub(r"\b(\w+)\s*=\s*-\s*" + NONDET_RE + r"\s*;", negated_draw, init)
+    if re.search(NONDET_RE, init):
+        raise Refused("a nondet value in the initial block not of the form v = nondet() or v = -nondet()")
+    # a nondet branch, `if (__VERIFIER_nondet_int() != 0)`, is a choice in both readings; any other
+    # draw after the initial block is the C frontend's to read, and is noted
     branch = r"\(\s*" + NONDET_RE + r"\s*(?:!=\s*0\s*)?\)"
-    if re.search(NONDET_RE, re.sub(branch, "(1)", init + rest)):
-        raise Refused("a nondet value after the initial block")
-    # the C frontend's lexer reads these as LTL operators wherever they occur
+    if re.search(NONDET_RE, re.sub(branch, "(1)", rest)):
+        notes.append("draws after the initial block")
+    # the C frontend's lexer reads these as its own tokens wherever they occur: rename
     for v in sorted(declared):
-        if v in ("X", "U", "R", "WU", "AP"):
-            raise Refused("a variable named %s, an LTL keyword of the C frontend's lexer" % v)
+        if v in LEXER_KEYWORDS:
+            w = v + "_"
+            while w in declared or w in LEXER_KEYWORDS:
+                w += "_"
+            renames[v] = w
+    for v, w in renames.items():
+        declared[w] = declared.pop(v)
+        init = re.sub(r"\b%s\b" % re.escape(v), w, init)
+        rest = re.sub(r"\b%s\b" % re.escape(v), w, rest)
+        pre = re.sub(r"\b%s\b" % re.escape(v), w, pre)
+        notes.append("%s renamed %s" % (v, w))
     pre_vars = sorted(set(re.findall(r"\b([A-Za-z_]\w*)\b", pre)))
     for v in pre_vars:
         if v not in declared:
@@ -257,13 +295,15 @@ def main(argv):
                 x = pre_vars[0]
                 with open(sources[p][0]) as f:
                     src = f.read()
-                prog = rewrite(src, pre, x)
+                renames, notes = {}, []
+                prog = rewrite(src, pre, x, renames, notes)
+                x = renames.get(x, x)
                 os.makedirs(os.path.join(out_dir, spec), exist_ok=True)
                 with open(os.path.join(out_dir, spec, p), "w") as f:
                     f.write("//@ ltl invariant %s: %s;\n" % (spec, SPECS[spec].format(x=x)))
                     f.write("// LTL-VerP %s on %s, x = %s, from %s\n" % (spec, p, x, label(sources[p][0])))
                     f.write(prog)
-                status.append((p, spec, "written", "x=" + x))
+                status.append((p, spec, "written", "; ".join(["x=" + x] + notes)))
                 written += 1
             except Refused as e:
                 status.append((p, spec, "refused", str(e)))

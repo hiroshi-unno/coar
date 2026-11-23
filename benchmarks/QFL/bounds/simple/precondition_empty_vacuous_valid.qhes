@@ -1,0 +1,6 @@
+/* A precondition with no instance: the bound holds vacuously, although the
+   negation of the bound also holds vacuously under it and so must not be read
+   as a refutation. */
+forall (x : real). x >= 1.0 /\ x <= 0.0 => X x >= 1.0
+s.t.
+X (x : real) : real =nu if x >= 0.0 then 0.5 * X (x + 1.0) + 0.5 * X (x - 1.0) else 0.0;

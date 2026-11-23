@@ -1,0 +1,39 @@
+# Violation witness: with x == 42 the if-branch is taken and reach_error() is called.
+- entry_type: "violation_sequence"
+  metadata:
+    format_version: "2.1"
+    uuid: "bebf3aaa-6559-41c8-b73d-b0403a4e299d"
+    creation_time: "2026-09-29T12:00:00Z"
+    producer:
+      name: "Handcrafted"
+      version: "1.0"
+    task:
+      input_files:
+      - "unreach-call-false.c"
+      input_file_hashes:
+        "unreach-call-false.c": "b264e6d9ef6fe3c24c45b891ae22dad858d1199b50ca78d622ada9dc61885caf"
+      specification: "G ! call(reach_error())"
+      data_model: "ILP32"
+      language: "C"
+  content:
+  - segment:
+    - waypoint:
+        type: "assumption"
+        action: "follow"
+        constraint:
+          value: "x == 42"
+          format: "c_expression"
+        location:
+          file_name: "unreach-call-false.c"
+          line: 8
+          column: 3
+          function: "main"
+  - segment:
+    - waypoint:
+        type: "target"
+        action: "follow"
+        location:
+          file_name: "unreach-call-false.c"
+          line: 9
+          column: 5
+          function: "main"

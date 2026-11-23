@@ -1,4 +1,18 @@
-ASAT (a : real) (b : real) | -10.0 <= a and a <= 10.0 and -10.0 <= b and b <= 10.0 s.t.
+/* Abate, Giacobbe and Roy, "Stochastic Omega-Regular Verification and Control with Supermartingales",
+   CAV 2024, benchmark Temperature3: the controlled dynamics of Eq. (49),
+     x' = x - 0.01 (x - 280) + (a x + b) + 0.1 (2w - 1),  w ~ Bernoulli(0.5),
+   and the property G(Safe) and (GF Cold -> GF Hot), with the Streett automaton of arXiv 2405.17304v1,
+   Appendix B.9 (Hot priority 2, Cold 3, the absorbing unsafe sink 3, neither 4).
+   The paper's text states neither the thresholds of this benchmark nor its initial state nor the range
+   of the controller; all three are read from the authors' artifact, doi:10.5281/zenodo.11354812,
+   linear_farkas_14_shielded_control.py: Hot is x >= 300, Cold is x <= 280, Safe is x <= 310, the initial
+   state is x0 = xext = 280, and -5 < a, b < 5.  These are not Temperature1's Hot (x > 298) and Cold
+   (x < 292): the controller the paper reports for this benchmark, a = -1/64, b = 9/2, drives the
+   temperature to about 285 and satisfies the property only with the artifact's thresholds.
+   The controller is chosen: the question is whether some (a, b) in range makes the property hold almost
+   surely from x0; the invariant is the checker's to find (the source synthesises it too). */
+exists (a : real) (b : real) s.t. -5.0 < a and a < 5.0 and -5.0 < b and b < 5.0.
+X 280.0 >= 1.0 where
 X2 (x : real) : real =nu
   (1.0 / 2.0) * X (x - 0.01 * (x - 280.0) + a * x + b + 0.1) + (1.0 / 2.0) * X (x - 0.01 * (x - 280.0) + a * x + b - 0.1);
 X3 (x : real) : real =mu
@@ -7,5 +21,4 @@ X3_unsafe : real =mu X3_unsafe;
 X4 (x : real) : real =nu
   (1.0 / 2.0) * X (x - 0.01 * (x - 280.0) + a * x + b + 0.1) + (1.0 / 2.0) * X (x - 0.01 * (x - 280.0) + a * x + b - 0.1);
 X (x : real) : real =nu
-  if x > 310.0 then X3_unsafe else if x >= 295.0 + 3.0 then X2 x else if x <= 295.0 - 3.0 then X3 x else X4 x;
-Y : real =nu Y;
+  if x > 310.0 then X3_unsafe else if x >= 300.0 then X2 x else if x <= 280.0 then X3 x else X4 x;

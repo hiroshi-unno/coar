@@ -1,0 +1,6 @@
+// while (*) { x++; } from the input x: location 0 steps to itself with x + 1 or
+// to the final location 1 with x unchanged (the paper's P2 of CAV 2021's
+// completeness counterexample: (h,x) -> (h,x+1), (h,x) -> (e,x), final (e,.)).
+START: 0;
+FROM: 0; x := x + 1; TO: 0;
+FROM: 0; skip; TO: 1;

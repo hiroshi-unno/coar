@@ -1,0 +1,15 @@
+[
+    "SPACER",
+    {
+        "preprocessor": [
+            "Filename",
+            "./config/pcsat/preprocessor/disable.json"
+        ],
+        "enable_global_guidance": false,
+        "verdict_only": true,
+        "horn_logic": true,
+        "xform_options": [
+            "subsumption_checker"
+        ]
+    }
+]

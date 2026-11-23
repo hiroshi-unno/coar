@@ -48,3 +48,30 @@ let memo (tbl : t) (node : 'k) (c1 : 'a) (c2 : 'b)
       if Ident.fresh_stamp () = stamp then
         Tbl.replace tbl key (o1, o2, Stdlib.Obj.repr v);
       v
+
+(* [create_small ()]: an empty table sized for one substitution, opened and
+   dropped once per call; [create] is for a table that lives through a pass. *)
+let create_small () : t = Tbl.create 16
+
+(* [clear tbl]: forget every entry (the table shrinks to its initial size).
+   Exact at any point no computation of the table's function is in flight: a
+   lookup that would have hit now computes the result again, the same value
+   with the same draws (see [memo]); only the sharing between the results of
+   before and after differs, and nothing the table held is kept alive by it. *)
+let clear (tbl : t) : unit = Tbl.reset tbl
+
+(* [find tbl node c1 c2] and [store tbl node c1 c2 v]: [memo] in two halves,
+   for a caller in continuation-passing style, whose computation of [node]'s
+   result ends in a continuation rather than a return.  [store] must be called
+   only with the result of that computation, and only when it drew no fresh
+   name (the caller compares [Ident.fresh_stamp] before and after); a hit of
+   [find] then stands for that computation exactly as a hit of [memo] does. *)
+let find (tbl : t) (node : 'k) (c1 : 'a) (c2 : 'b) : 'v option =
+  let o1 = Stdlib.Obj.repr c1 and o2 = Stdlib.Obj.repr c2 in
+  match Tbl.find_opt tbl (Stdlib.Obj.repr node) with
+  | Some (e1, e2, v) when e1 == o1 && e2 == o2 -> Some (Stdlib.Obj.obj v)
+  | _ -> None
+
+let store (tbl : t) (node : 'k) (c1 : 'a) (c2 : 'b) (v : 'v) : unit =
+  Tbl.replace tbl (Stdlib.Obj.repr node)
+    (Stdlib.Obj.repr c1, Stdlib.Obj.repr c2, Stdlib.Obj.repr v)

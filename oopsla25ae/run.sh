@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs the tool on every benchmark of the paper's Section 7 (benchmarks/OCaml/oopsla25/*.ml),
+# Runs the tool on every benchmark of the paper's Section 7 (benchmarks/OCaml/temporal/oopsla25/*.ml),
 # one at a time and without a time limit, and prints one CSV row per file,
 # `file,verdict,seconds,iterations`, sorted; each run's full output is kept in
 # oopsla25_logs/NAME.log at the repository root.
@@ -11,9 +11,9 @@
 set -u
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit 2
 shopt -s nullglob
-files=(./benchmarks/OCaml/oopsla25/*.ml)
+files=(./benchmarks/OCaml/temporal/oopsla25/*.ml)
 if (( ${#files[@]} == 0 )); then
-    echo "No OOPSLA benchmarks found in ./benchmarks/OCaml/oopsla25" >&2
+    echo "No OOPSLA benchmarks found in ./benchmarks/OCaml/temporal/oopsla25" >&2
     exit 1
 fi
 export logdir=oopsla25_logs

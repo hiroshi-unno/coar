@@ -1,0 +1,15 @@
+# Source: Feng, Chen, Su, Kaminski, Katoen and Zhan, OOPSLA 2023, https://doi.org/10.1145/3586051, Example 19 (C_bu).
+# Written from the .qhes, not from the paper's text: as feng23_ex19.pgcl (guard n >= 1, post-expectation [0 <= b] *
+# b); the .qhes tests b >= 0 before n >= 1, an equal body. Renders QFL/bounds/pldi2026/feng23_ex19_lb_approx.qhes: the
+# bound 1.0 is below the exact value 2, the approximate bound of the PLDI 2026 paper's Table 2(b).
+real n;
+real b;
+
+n := 1.0;
+b := 0.0;
+
+while (1.0 <= n){
+	{ n := n - 1.0; b := b + 2.0; }[0.5]{ n := n + 1.0; b := b - 2.0; }
+}
+
+?Ex [[0.0 <= b] * b] >= 1

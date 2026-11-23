@@ -1,0 +1,26 @@
+/* Two-room heating system of the PLDI 2027 stochastic Horn paper's introduction (after Abate et al. 2008).
+   State x = (x1, x2), room temperatures.  Each step a command h is applied and x' = f^h(x) + nu, nu1 and nu2
+   independent and uniform on [-1/5, 1/5]:
+     f^h_1 = x1 + e (x2 - x1) + l (6 - x1) + [h = 1] a1,   f^h_2 = x2 + e (x1 - x2) + l (6 - x2) + [h = 2] a2
+   (f^h_2 reads the pre-update x1), with simpler parameters: e = 1/45, l = 1/60, a1 = a2 = 1.
+   Failure is leaving B = [17.5, 22]^2: P = 1 outside B, and P is the least solution, the probability of
+   eventually failing.  Here the controller is angelic: P takes the minimum over h in {0, 1, 2} (no heater, heat room 1, heat room 2).
+   Qualitative question: the supremum of P over the safe set S = B /\ (x1 >= 18.0 \/ x2 >= 18.0) is at most 0,
+   i.e. from S the controller never fails.  It holds (valid): S is closed with probability 1 (see below).
+   Exact value: sup over I of P = 91/360, attained at x0 = (17.6, 17.8) in one step.  Upper bound by an
+   inductive bound checked with Z3 5.1.0: P <= 0 on S_18 = B /\ (x1 >= 18 \/ x2 >= 18) (closed under both the min
+   controller and the heat-the-colder-room rule with probability 1), P <= 91/360 on the corner
+   [17.6, 18) x [17.8, 18) (one step lands in S_18 or fails with at most that probability; 90/360 is refuted),
+   P <= 1 elsewhere.  Lower bound: from (17.6, 17.8) heating room 1 fails w.p. 91/360, heating room 2 w.p. 13/18,
+   heating nothing w.p. 1 - (5/18)(269/360).  Monte Carlo under the rule from (17.6, 17.8) (300 000 runs):
+   0.25266, 99 % interval [0.25061, 0.25470]. */
+Init <= 0.0
+s.t.
+Init : real =mu sup y1. sup y2.
+  if 17.5 <= y1 and y1 <= 22.0 and 17.5 <= y2 and y2 <= 22.0 and (y1 >= 18.0 or y2 >= 18.0) then P y1 y2 else 0.0;
+P (x1 : real) (x2 : real) : real =mu
+  if x1 < 17.5 or x1 > 22.0 or x2 < 17.5 or x2 > 22.0 then 1.0
+  else min (min
+    (rnd n1 in [-0.2, 0.2]. rnd n2 in [-0.2, 0.2]. P (x1 + (1.0 / 45.0) * (x2 - x1) + (1.0 / 60.0) * (6.0 - x1) + n1) (x2 + (1.0 / 45.0) * (x1 - x2) + (1.0 / 60.0) * (6.0 - x2) + n2))
+    (rnd n1 in [-0.2, 0.2]. rnd n2 in [-0.2, 0.2]. P (x1 + (1.0 / 45.0) * (x2 - x1) + (1.0 / 60.0) * (6.0 - x1) + 1.0 + n1) (x2 + (1.0 / 45.0) * (x1 - x2) + (1.0 / 60.0) * (6.0 - x2) + n2)))
+    (rnd n1 in [-0.2, 0.2]. rnd n2 in [-0.2, 0.2]. P (x1 + (1.0 / 45.0) * (x2 - x1) + (1.0 / 60.0) * (6.0 - x1) + n1) (x2 + (1.0 / 45.0) * (x1 - x2) + (1.0 / 60.0) * (6.0 - x2) + 1.0 + n2));

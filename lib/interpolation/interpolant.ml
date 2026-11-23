@@ -80,6 +80,56 @@
      well as the solver.  It answers that no interpolant exists when Bitwuzla
      finds [phi1 /\ not phi2] satisfiable.
 
+   - [Yices_model_itp n]: Craig interpolation by iterated model
+     interpolation over nonlinear (and linear) real and integer arithmetic
+     (Jovanović and Dutertre, "Interpolation and Model Checking for Nonlinear
+     Arithmetic", CAV 2021), with Yices 2 run as a separate process
+     ([./yices-smt2] or [yices-smt2] on the PATH; GPL-3, never linked).
+     With [B = not phi2] and [chi] initially [false], each round takes a
+     model of [phi1 /\ not chi] from Z3, fixes the arguments to its values
+     and asks Yices for a model interpolant [I] of [B] there ([B => I], [I]
+     false at the values); [chi] becomes [chi \/ not I].  [not I] excludes
+     [B] and holds at the model, so every round covers a new point of
+     [phi1]; the loop ends when [phi1 /\ not chi] is unsatisfiable, and the
+     result [chi] is checked by Z3 ([phi1 => chi], [chi => phi2]) before it
+     is returned.  It declines after [n] rounds, when an argument's value is
+     irrational (Yices's [check-sat-assuming-model] takes only constants, and
+     an algebraic number has none), on a sort other than Bool, Int and Real,
+     when the executable is absent, and when Yices answers nothing usable.
+     It answers that no interpolant exists when Yices finds [B] satisfiable
+     at a model of [phi1] and Z3 confirms [phi1 /\ not phi2] satisfiable.
+
+   - [Cvc5_itp ms]: cvc5's own Craig interpolation ([get-interpolant], a
+     syntax-guided search over the symbols the two formulas share), with cvc5
+     run as a separate process ([./cvc5] or [cvc5] on the PATH) under a time
+     limit of [ms] milliseconds and a wall-clock kill after it; any theory
+     cvc5 reads over Bool, Int and Real, nonlinear included.  The answer is
+     read back over [args] and checked by Z3 ([phi1 => I], [I => phi2])
+     before it is returned.  It declines on another sort, when the executable
+     is absent, when cvc5 answers nothing usable or does not finish, and when
+     Z3 does not confirm the answer; when cvc5 reports that it found no
+     interpolant, it answers that none exists only if Z3 finds
+     [phi1 /\ not phi2] satisfiable, and declines otherwise (cvc5's search
+     is not complete).
+
+   - [Mathsat_itp ms]: MathSAT 5's Craig interpolation ([get-interpolant]
+     over interpolation groups, proof-based), with MathSAT run as a separate
+     process ([./mathsat] or [mathsat] on the PATH, else the OptiMathSAT
+     executable, which contains MathSAT 5) and killed after [ms]
+     milliseconds rounded up to seconds; never linked (its licence is
+     research and evaluation only).  It interpolates linear real and integer
+     arithmetic, the latter with divisibility predicates, so it answers
+     integer-only separations such as [z = 2x] against [z = 2y + 1], whose
+     interpolant [z mod 2 = 0] no linear combination yields and which
+     [Farkas_lia] declines; on nonlinear arithmetic MathSAT refuses and the
+     leaf declines.  Over Bool, Int and Real only.  The answer is read back
+     over [args] and checked by Z3 ([phi1 => I], [I => phi2]) before it is
+     returned.  It declines on another sort, when no executable is found,
+     when MathSAT answers nothing usable or does not finish, and when Z3 does
+     not confirm the answer; when MathSAT finds [phi1 /\ not phi2]
+     satisfiable, it answers that no interpolant exists only if Z3 confirms
+     it, and declines otherwise.
+
    An answer can then be passed through post-processing steps, in order;
    each returns an interpolant of the same query whenever it is given one:
 
@@ -133,6 +183,9 @@ type leaf =
   | Farkas_lia
   | Mbp_cover of int
   | Bitwuzla_bv of bitwuzla_options
+  | Yices_model_itp of int
+  | Cvc5_itp of int
+  | Mathsat_itp of int
 [@@deriving yojson]
 
 (* How the blocking loop weakens the numerals of a cube's inequalities.
@@ -201,12 +254,15 @@ type blocking = {
 }
 [@@deriving yojson]
 
-(* How one binary query is searched for an interpolant.  [Leaves]: the leaves
-   in order.  [Spacer_blocking b]: Spacer's blocking loop with plain unsat
-   cores ([SpacerBlocking.interpolate]) first; it declines a query with a
+(* One method of searching a binary query [phi1 => I => phi2] for an
+   interpolant; [binary_first] asks a list of them in order.  [Leaves]: the
+   leaves in order, the steps of [post] applied to their answer.
+   [Spacer_blocking b]: Spacer's blocking loop with plain unsat cores
+   ([SpacerBlocking.interpolate]) alone; it declines a query with a
    function-sorted variable or a term whose value the theory leaves open, and
-   one the loop does not finish, and a declined query goes to the leaves. *)
-type search = Leaves | Spacer_blocking of blocking [@@deriving yojson]
+   one the loop does not finish.  The loop followed by the leaves when it
+   declines is the list [[Spacer_blocking b; Leaves]]. *)
+type binary_method = Leaves | Spacer_blocking of blocking [@@deriving yojson]
 
 (* What one query of the leaf list comes back with.  [Interpolant i]: [i] is
    the answer of the first leaf that gave one.  [No_interpolant]: a leaf
@@ -215,7 +271,9 @@ type search = Leaves | Spacer_blocking of blocking [@@deriving yojson]
 type outcome = Interpolant of Formula.t | No_interpolant | Declined
 
 let is_projection = function
-  | Spacer_chc | Farkas_lra | Farkas_lia | Mbp_cover _ | Bitwuzla_bv _ -> false
+  | Spacer_chc | Farkas_lra | Farkas_lia | Mbp_cover _ | Bitwuzla_bv _
+  | Yices_model_itp _ | Cvc5_itp _ | Mathsat_itp _ ->
+      false
   | Qe_strongest | Qe_weakest -> true
 
 (* A short name of [leaf] for traces and timing lines. *)
@@ -227,6 +285,9 @@ let leaf_name = function
   | Farkas_lia -> "farkas_lia"
   | Mbp_cover n -> Printf.sprintf "mbp_cover_%d" n
   | Bitwuzla_bv _ -> "bitwuzla_bv"
+  | Yices_model_itp n -> Printf.sprintf "yices_model_itp_%d" n
+  | Cvc5_itp ms -> Printf.sprintf "cvc5_itp_%d" ms
+  | Mathsat_itp ms -> Printf.sprintf "mathsat_itp_%d" ms
 
 (* The projection leaves.  [qelim] is the caller's quantifier elimination;
    its result is simplified here and accepted only when it is
@@ -873,6 +934,130 @@ let bitwuzla_bv (o : bitwuzla_options) args phi1 phi2 =
           else Declined
         with exn_ when not (Common.Timer.is_async exn_) -> Declined)
 
+(* The Yices model-interpolation leaf (see the header).
+   Invariant of [loop]: [chi] is a list of formulas over [args], each
+   inconsistent with [not phi2] (Yices's contract [B => I] for [not I]).
+   Each round adds one that holds at a model of [phi1] outside the previous
+   ones, so the covered set grows strictly; [max_rounds] bounds the rounds.
+   On exit [phi1 => \/ chi]; both sides are then checked by Z3, so a defect
+   in the reading of Yices's answer declines rather than returns a wrong
+   interpolant. *)
+let yices_model_itp ~max_rounds args phi1 phi2 =
+  let exception Decline in
+  let sort_ok = function
+    | T_bool.SBool | T_int.SInt | T_real.SReal -> true
+    | _ -> false
+  in
+  if
+    (not (Yices.YicesSmt.available ()))
+    || (not (List.for_all args ~f:(snd >> sort_ok)))
+    || (not (Set.for_all (Formula.term_sort_env_of phi1) ~f:(snd >> sort_ok)))
+    || not (Set.for_all (Formula.term_sort_env_of phi2) ~f:(snd >> sort_ok))
+  then Declined
+  else
+    let senv = Set.Poly.of_list args in
+    let b = Formula.negate phi2 in
+    let check phis =
+      Z3Smt.Z3interface.check_sat ~id:None (FunEnv.mk_empty ()) phis
+    in
+    let valid phi = Z3Smt.Z3interface.is_valid ~id:None (get_fenv ()) phi in
+    let rec loop n chi =
+      match check [ phi1; Formula.negate @@ Formula.or_of chi ] with
+      | `Unsat ->
+          let interp = Evaluator.simplify @@ Formula.or_of chi in
+          if
+            valid (Formula.mk_imply phi1 interp)
+            && valid (Formula.mk_imply interp phi2)
+          then Interpolant interp
+          else raise Decline
+      | `Sat model when n < max_rounds -> (
+          let values = Map.Poly.to_alist (model_of senv model) in
+          match Yices.YicesSmt.model_interpolant ~args ~values b with
+          | `Interpolant i -> loop (n + 1) (Formula.negate i :: chi)
+          | `Sat -> (
+              match check [ phi1; b ] with
+              | `Sat _ -> No_interpolant
+              | _ -> raise Decline)
+          | `Unavailable _ -> raise Decline)
+      | _ -> raise Decline
+    in
+    try loop 0 [] with
+    | Decline -> Declined
+    | exn_ when not (Common.Timer.is_async exn_) -> Declined
+
+(* The cvc5 interpolation leaf (see the header).  Every answer is checked by
+   Z3 before it is returned, so a defect in cvc5 or in reading its answer
+   declines rather than returns a wrong interpolant. *)
+let cvc5_itp ~ms args phi1 phi2 =
+  let sort_ok = function
+    | T_bool.SBool | T_int.SInt | T_real.SReal -> true
+    | _ -> false
+  in
+  if
+    (not (Cvc5.Cvc5Smt.available ()))
+    || (not (List.for_all args ~f:(snd >> sort_ok)))
+    || (not (Set.for_all (Formula.term_sort_env_of phi1) ~f:(snd >> sort_ok)))
+    || not (Set.for_all (Formula.term_sort_env_of phi2) ~f:(snd >> sort_ok))
+  then Declined
+  else
+    let valid phi = Z3Smt.Z3interface.is_valid ~id:None (get_fenv ()) phi in
+    try
+      match Cvc5.Cvc5Smt.interpolant ~ms ~args phi1 phi2 with
+      | `Interpolant i ->
+          let i = Evaluator.simplify i in
+          if valid (Formula.mk_imply phi1 i) && valid (Formula.mk_imply i phi2)
+          then Interpolant i
+          else Declined
+      | `Fail -> (
+          match
+            Z3Smt.Z3interface.check_sat ~id:None (FunEnv.mk_empty ())
+              [ phi1; Formula.negate phi2 ]
+          with
+          | `Sat _ -> No_interpolant
+          | _ -> Declined)
+      | `Unavailable _ -> Declined
+    with exn_ when not (Common.Timer.is_async exn_) -> Declined
+
+(* The MathSAT interpolation leaf (see the header).  Every answer is checked
+   by Z3 before it is returned, so a defect in MathSAT or in reading its
+   answer (the divisibility predicate is read through [mod]) declines rather
+   than returns a wrong interpolant; MathSAT's [sat] is taken as the absence
+   of an interpolant only when Z3 also finds [phi1 /\ not phi2]
+   satisfiable. *)
+let mathsat_itp ~ms args phi1 phi2 =
+  let sort_ok = function
+    | T_bool.SBool | T_int.SInt | T_real.SReal -> true
+    | _ -> false
+  in
+  if
+    (not (MathSAT.MathsatSmt.available ()))
+    || (not (List.for_all args ~f:(snd >> sort_ok)))
+    || (not (Set.for_all (Formula.term_sort_env_of phi1) ~f:(snd >> sort_ok)))
+    || not (Set.for_all (Formula.term_sort_env_of phi2) ~f:(snd >> sort_ok))
+  then Declined
+  else
+    let valid phi = Z3Smt.Z3interface.is_valid ~id:None (get_fenv ()) phi in
+    try
+      match
+        MathSAT.MathsatSmt.interpolant
+          ~wall_s:((max 1 ms + 999) / 1000)
+          ~args phi1 phi2
+      with
+      | `Interpolant i ->
+          let i = Evaluator.simplify i in
+          if valid (Formula.mk_imply phi1 i) && valid (Formula.mk_imply i phi2)
+          then Interpolant i
+          else Declined
+      | `Sat -> (
+          match
+            Z3Smt.Z3interface.check_sat ~id:None (FunEnv.mk_empty ())
+              [ phi1; Formula.negate phi2 ]
+          with
+          | `Sat _ -> No_interpolant
+          | _ -> Declined)
+      | `Unavailable _ -> Declined
+    with exn_ when not (Common.Timer.is_async exn_) -> Declined
+
 (* The [Word_regroup] step.  For each clause [c] of [interp] and each
    argument [v] some literal of [c] extracts bits from, the group [G_v] of
    those literals is replaced first by nothing, then by [u = w] and last by
@@ -972,8 +1157,9 @@ let word_regroup (o : regroup_options) args phi1 phi2 interp =
       if !replaced = 0 then interp else Formula.and_of clauses
     with exn_ when not (Common.Timer.is_async exn_) -> interp
 
-(* [binary ~leaves ~solve_chc ~qelim args phi1 phi2]: the leaves of [leaves]
-   asked in order until one does not decline.
+(* [binary_first ~methods ~leaves ~solve_chc ~qelim args phi1 phi2]: with
+   [methods] [[Leaves]], the leaves of [leaves] asked in order until one does
+   not decline.
    Pre: [phi1] and [phi2] quantifier-free; [args] the shared arguments, the
    interpolant's only free variables.
    Post: [Interpolant i] is the first answer a leaf gave, a projection
@@ -981,8 +1167,9 @@ let word_regroup (o : regroup_options) args phi1 phi2 interp =
    projection leaves (a CHC solver's solution and an exact projection are
    interpolants by their own contracts), was checked by Z3 for the Farkas
    leaves, and for [Mbp_cover] holds by construction on the antecedent side
-   and was checked by Z3 on the consequent side, and for [Bitwuzla_bv] was
-   checked by Z3 on both.  [project] (when given) is the projection the
+   and was checked by Z3 on the consequent side, and for [Bitwuzla_bv],
+   [Yices_model_itp], [Cvc5_itp] and [Mathsat_itp] was checked by Z3 on
+   both.  [project] (when given) is the projection the
    [Mbp_cover] leaf runs at each model; its contract (a cube true at the
    model that implies the existential closure of [phi1] over the eliminated
    variables) is what the leaf's antecedent side rests on.
@@ -990,78 +1177,119 @@ let word_regroup (o : regroup_options) args phi1 phi2 interp =
    every leaf declined, including on an empty list.
    The steps of [post] (none by default) are then applied in order to an
    [Interpolant]; each keeps it an interpolant (Z3-checked per change).
-   With [search] [Spacer_blocking b] (default [Leaves]), the blocking loop
-   is asked first, keeping no state between calls, with [project] (when
-   given) the model-based projection of its non-bit-vector cubes: its
-   [Interpolant i] holds in every model of the theory and its
-   [No_interpolant] is a refutation read off a model (see
-   [SpacerBlocking.blocking_interpolant]); the steps of [post] are applied
-   to the leaves' answers only, and a query the loop declines or does not
-   finish goes to the leaves as above.  With [session] and [at] (used only
-   by [Spacer_blocking], and only when both are given) the loop keeps state
+   [binary_first ~methods] asks the methods of [methods] in order and
+   stops at the first [Interpolant] or [No_interpolant]; a method that
+   declines (the blocking loop also when it does not finish) hands the query
+   on to the next, and [Declined] is the answer when every method declined,
+   including on an empty list.  [Leaves] asks the leaves as above.
+   [Spacer_blocking b] runs the blocking loop, keeping no state between
+   calls, with [project] (when given) the model-based projection of its
+   non-bit-vector cubes: its [Interpolant i] holds in every model of the
+   theory and its [No_interpolant] is a refutation read off a model (see
+   [SpacerBlocking.blocking_interpolant]); the steps of [post] are not
+   applied to its answer.  With [session] and [at] (used only by
+   [Spacer_blocking], and only when both are given) the loop keeps state
    between calls and takes its options from [session], see
-   [SpacerBlocking.interpolate]; [binary] only passes them through.  [print]
-   (silent by default) receives the loop's trace.  [observe] (nothing by
-   default) is called with [`Blocking stats] when the loop answered, and
-   otherwise with [`Leaves] just before the leaves are asked and then with
+   [SpacerBlocking.interpolate]; [binary_first] only passes them through.
+   [print] (silent by default) receives the loop's trace.  [observe]
+   (nothing by default) is called with [`Blocking stats] when the loop
+   answered, with [`Leaves] just before the leaves are asked, and then with
    [`Leaf l] when leaf [l] answered (gave an [Interpolant] or
-   [No_interpolant]; not called when every leaf declined). *)
-let binary ?(search = Leaves) ?session ?at ?project ?(print = fun _ -> ())
-    ?(observe = fun _ -> ()) ~leaves ?(post = []) ~solve_chc ~qelim args phi1
-    phi2 =
-  let blocking =
-    match search with
-    | Leaves -> None
-    | Spacer_blocking b -> (
-        match
-          SpacerBlocking.interpolate ?session ?at ?project ~print
-            ~max_rounds:b.max_rounds ~sum_bounds:b.sum_bounds
-            ~expand_bounds:
-              (match b.expand_bounds with
-              | Keep_numerals -> false
-              | Weaken_numerals _ -> true)
-            ~expand_strict:
-              (match b.expand_bounds with
-              | Keep_numerals -> false
-              | Weaken_numerals { strict } -> strict)
-            ~rem_numeral:b.rem_numeral ~phi1_bounds:b.phi1_bounds args phi1
-            phi2
-        with
-        | `Ran (`Answer (Some i), s) ->
-            observe (`Blocking s);
-            Some (Interpolant i)
-        | `Ran (`Answer None, s) ->
-            observe (`Blocking s);
-            Some No_interpolant
-        | `Ran (`Fallback, _) | `Declined -> None)
+   [No_interpolant]; not called when every leaf declined).
+   [prefer_quantifier_free] ([false] by default) changes which answer of
+   [Leaves] is the first: a leaf's quantified [Interpolant] (the CHC leaf's,
+   e.g. a definition Spacer's answer reader closed existentially) is set
+   aside and the later leaves are asked; the first later answer that is a
+   quantifier-free [Interpolant] or a [No_interpolant] is taken, and the
+   set-aside answer is taken only when no later leaf gave one (a later
+   quantified [Interpolant] is passed over).  It is still an interpolant, the
+   leaf's own, so the Post above holds; only which leaf answers changes. *)
+let binary_first ~methods ?session ?at ?project ?(print = fun _ -> ())
+    ?(observe = fun _ -> ()) ?(prefer_quantifier_free = false) ~leaves
+    ?(post = []) ~solve_chc ~qelim args phi1 phi2 =
+  let spacer_blocking b =
+    match
+      SpacerBlocking.interpolate ?session ?at ?project ~print
+        ~max_rounds:b.max_rounds ~sum_bounds:b.sum_bounds
+        ~expand_bounds:
+          (match b.expand_bounds with
+          | Keep_numerals -> false
+          | Weaken_numerals _ -> true)
+        ~expand_strict:
+          (match b.expand_bounds with
+          | Keep_numerals -> false
+          | Weaken_numerals { strict } -> strict)
+        ~rem_numeral:b.rem_numeral ~phi1_bounds:b.phi1_bounds args phi1 phi2
+    with
+    | `Ran (`Answer (Some i), s) ->
+        observe (`Blocking s);
+        Interpolant i
+    | `Ran (`Answer None, s) ->
+        observe (`Blocking s);
+        No_interpolant
+    | `Ran (`Fallback, _) | `Declined -> Declined
   in
-  match blocking with
-  | Some outcome -> outcome
-  | None ->
-  observe `Leaves;
-  let post_process = function
-    | Interpolant i ->
-        Interpolant
-          (List.fold post ~init:i ~f:(fun i -> function
-             | Word_regroup o -> word_regroup o args phi1 phi2 i))
-    | (No_interpolant | Declined) as outcome -> outcome
+  let leaves_method () =
+    observe `Leaves;
+    let post_process = function
+      | Interpolant i ->
+          Interpolant
+            (List.fold post ~init:i ~f:(fun i -> function
+               | Word_regroup o -> word_regroup o args phi1 phi2 i))
+      | (No_interpolant | Declined) as outcome -> outcome
+    in
+    (* the first quantified answer, under [prefer_quantifier_free] *)
+    let set_aside = ref None in
+    post_process
+    @@ List.fold_until leaves ~init:()
+         ~f:(fun () leaf ->
+           let outcome =
+             match leaf with
+             | Spacer_chc -> spacer_chc ~solve_chc args phi1 phi2
+             | Qe_strongest -> projection ~qelim ~strongest:true args phi1 phi2
+             | Qe_weakest -> projection ~qelim ~strongest:false args phi1 phi2
+             | Farkas_lra -> farkas_leaf ~integer:false args phi1 phi2
+             | Farkas_lia -> farkas_leaf ~integer:true args phi1 phi2
+             | Mbp_cover max_cubes ->
+                 mbp_cover ?project ~max_cubes args phi1 phi2
+             | Bitwuzla_bv o -> bitwuzla_bv o args phi1 phi2
+             | Yices_model_itp max_rounds ->
+                 yices_model_itp ~max_rounds args phi1 phi2
+             | Cvc5_itp ms -> cvc5_itp ~ms args phi1 phi2
+             | Mathsat_itp ms -> mathsat_itp ~ms args phi1 phi2
+           in
+           match outcome with
+           | Declined -> Continue ()
+           | Interpolant i
+             when prefer_quantifier_free && not (Formula.is_quantifier_free i)
+             ->
+               if Option.is_none !set_aside then
+                 set_aside := Some (leaf, outcome);
+               Continue ()
+           | Interpolant _ | No_interpolant ->
+               observe (`Leaf leaf);
+               Stop outcome)
+         ~finish:(fun () ->
+           match !set_aside with
+           | Some (leaf, outcome) ->
+               observe (`Leaf leaf);
+               outcome
+           | None -> Declined)
   in
-  post_process
-  @@ List.fold_until leaves ~init:()
-    ~f:(fun () leaf ->
-      let outcome =
-        match leaf with
-        | Spacer_chc -> spacer_chc ~solve_chc args phi1 phi2
-        | Qe_strongest -> projection ~qelim ~strongest:true args phi1 phi2
-        | Qe_weakest -> projection ~qelim ~strongest:false args phi1 phi2
-        | Farkas_lra -> farkas_leaf ~integer:false args phi1 phi2
-        | Farkas_lia -> farkas_leaf ~integer:true args phi1 phi2
-        | Mbp_cover max_cubes -> mbp_cover ?project ~max_cubes args phi1 phi2
-        | Bitwuzla_bv o -> bitwuzla_bv o args phi1 phi2
-      in
-      match outcome with
+  List.fold_until methods ~init:()
+    ~f:(fun () m ->
+      match
+        match m with
+        | Leaves -> leaves_method ()
+        | Spacer_blocking b -> spacer_blocking b
+      with
       | Declined -> Continue ()
-      | Interpolant _ | No_interpolant ->
-          observe (`Leaf leaf);
-          Stop outcome)
+      | (Interpolant _ | No_interpolant) as outcome -> Stop outcome)
     ~finish:(fun () -> Declined)
+
+(* [binary ~search ...]: [binary_first] with the one method [search]
+   (default [Leaves]). *)
+let binary ?(search = Leaves) ?session ?at ?project ?print ?observe
+    ?prefer_quantifier_free ~leaves ?post ~solve_chc ~qelim args phi1 phi2 =
+  binary_first ~methods:[ search ] ?session ?at ?project ?print ?observe
+    ?prefer_quantifier_free ~leaves ?post ~solve_chc ~qelim args phi1 phi2

@@ -19,6 +19,23 @@ open PCSatCommon
 open Ast
 open Ast.LogicOld
 
+(* The solver's check of a definition, installed by the PCSat solver
+   ([houdini.definition_check_ms]): [check ~ms p] solves [p], a problem with
+   no unknown, through the whole pipeline within [ms] milliseconds and
+   returns [true] only when that solve answered [sat].  [None] outside the
+   solver (the library cannot call the solver itself). *)
+type definition_checker = ms:int -> PCSP.Problem.t -> bool
+
+let definition_check_key : definition_checker option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_definition_check check f =
+  let saved = Domain.DLS.get definition_check_key in
+  Domain.DLS.set definition_check_key check;
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set definition_check_key saved)
+
+let current_definition_check () = Domain.DLS.get definition_check_key
+
 (* the validator's side of the pre-pass *)
 module type ValidatorChecks = sig
   val window : Window.t
@@ -121,11 +138,18 @@ struct
      The fixed point is inductive for the clauses with an unknown in the head;
      it is a solution only if the goal clauses hold as well, and that is not
      assumed: this function returns the fixed point unchecked, and
-     [houdini_outcome] reports it as a solution only after
-     [find_all_counterexamples] has checked it against every clause, exactly as
-     a synthesized candidate is checked.  So the pre-pass cannot make an answer
-     wrong; what it can do is answer early, hand the check's counterexamples on
-     as ordinary examples, or cost the questions above and change nothing.
+     [houdini_outcome] reports it as a solution only after its final check.
+     That check asks every clause, or, under [houdini.final_check.goals_only]
+     (the default), only the clauses with no unknown in the head: the others
+     were proved for every atom held in the last pass, which changed nothing,
+     unless that pass kept an undecided atom, and then every clause is asked.
+     So the pre-pass cannot make an answer wrong as long as every proof the
+     last pass relied on is a proof -- which is why a question proved valid
+     is trusted only past the guards [check_sat] applies to its [unsat] --
+     while a refutation, which only drops an atom, can cost an answer and
+     never make one wrong.  What the pre-pass can do is answer early, hand the
+     check's counterexamples on as ordinary examples, or cost the questions
+     above and change nothing.
      [None] means there is nothing to try.
 
      Each question is the validator's own [check_clause_nonparam], with its
@@ -140,7 +164,7 @@ struct
     Option.is_some config.houdini_extracted_qualifiers
     || config.houdini.candidates.defined_body_atoms > 0
     || config.houdini.candidates.rec_fun_apps > 0
-    || Atomic.get PCSatCommon.RecFunReconstruct.qual_limit > 0
+    || PCSatCommon.RecFunReconstruct.current_qual_limit () > 0
     || config.houdini.candidates.frame_equations > 0
     || config.houdini.candidates.contract_memberships > 0
     || config.houdini.candidates.oriented_inequalities > 0
@@ -148,18 +172,22 @@ struct
     || config.houdini.candidates.relation_inclusions > 0
     || config.houdini.candidates.guarded_inclusions > 0
     || config.houdini.candidates.exists_memberships > 0
+    || config.houdini.candidates.exists_membership_pointwise > 0
     || config.houdini.candidates.guarded_frame_equations > 0
     || config.houdini.candidates.empty_guarded_frames > 0
     || config.houdini.candidates.length_sums > 0
     || config.houdini.candidates.last_element_equations > 0
     || config.houdini.candidates.affine_elements > 0
     || config.houdini.candidates.prefix_elements > 0
+    || config.houdini.candidates.prefix_difference_elements > 0
     || config.houdini.candidates.three_term_equations > 0
     || config.houdini.candidates.guarded_orders > 0
     || config.houdini.candidates.shifted_elements > 0
     || config.houdini.candidates.affix_elements > 0
     || config.houdini.candidates.concat_equations > 0
+    || config.houdini.candidates.goal_witnesses > 0
     || config.houdini.candidates.constructor_cases > 0
+    || config.houdini.candidates.clause_conjuncts > 0
 
   (* The atoms the pre-pass generates for each unknown, over [x1 ... xn] (the
      names every qualifier of an unknown is written over), before
@@ -193,6 +221,13 @@ struct
   (* [Some (with_inclusions, m)]: the atoms generated, and whether [m] holds
      the inclusion family or has it empty *)
   let houdini_generated_cache = ref None
+
+  (* [houdini.clause_conjuncts_run_second_pass]: whether the clause-conjunct
+     run being made is its second pass, the one offered the reached-history
+     atoms; and whether the generation found any such atom for an unknown
+     whose own pointwise family is empty (so a second pass would differ) *)
+  let houdini_cc_second_pass = ref false (* global-ok: set and reset around one run *)
+  let houdini_cc_reached_available = ref false (* global-ok: one generation's finding, read by the raced copy that made it *)
 
   let houdini_inclusion_family ~stop args =
     HoudiniCandidates.inclusions ~stop ~limit:config.houdini.candidates.relation_inclusions
@@ -254,6 +289,11 @@ struct
            (sprintf "[houdini] %s: frame parameters %s" (Ident.name_of_tvar key)
               (String.concat_map_list ~sep:"," frame ~f:(fst >> Ident.name_of_tvar)));
       frame
+
+  (* the family of pointwise existential memberships generated for the
+     clause-conjunct restricted run alone
+     ([houdini.clause_conjuncts_run_pointwise]) *)
+  let cc_run_pointwise_family = "cc-run-pointwise"
 
   let houdini_generated_atoms ~stop =
     let want = !houdini_with_inclusions in
@@ -360,6 +400,15 @@ struct
              Set.to_list (PCSP.Problem.old_formulas_of APCSP.problem);
            ]
        in
+       (* the existentials of the input's assertions, then the problem's
+          clauses (a preprocessing step may have rewritten a clause's
+          existential, and the clauses may carry one the input wrote inside
+          a definition) *)
+       let witness_sources =
+         lazy
+           (HoudiniCandidates.input_existential_group ()
+           @ Set.to_list (PCSP.Problem.old_formulas_of APCSP.problem))
+       in
        (* the element sorts of the sequences the problem's clauses build by
           concatenation, read once *)
        let concatenated_sorts =
@@ -375,6 +424,8 @@ struct
              (if config.houdini.candidates.quantified_facts <= 0 then ([], [])
               else
                 quantified_facts_split ~stop
+                  ~alpha_dedup:
+                    config.houdini.candidates.quantified_facts_alpha_dedup
                   ~closed_beside:
                     config.houdini.candidates.quantified_facts_closed_beside
                   ~limit:config.houdini.candidates.quantified_facts
@@ -415,6 +466,56 @@ struct
                  exists_memberships ~stop
                    ~array_pairs:config.houdini.candidates.array_pair_memberships
                    ~limit:config.houdini.candidates.exists_memberships args );
+             ( "exists-membership-pointwise",
+               fun () ->
+                 exists_memberships ~stop ~pointwise_only:true
+                   ~array_pairs:config.houdini.candidates.array_pair_memberships
+                   ~limit:config.houdini.candidates.exists_membership_pointwise
+                   args );
+             (* the same facts at [houdini.clause_conjuncts_run_pointwise]'s
+                limit, offered to the clause-conjunct restricted run alone
+                ([houdini_candidates] removes the family everywhere else);
+                empty with the switch off *)
+             ( cc_run_pointwise_family,
+               fun () ->
+                 if
+                   config.houdini.clause_conjuncts_run_frame_families
+                   && config.houdini.clause_conjuncts_run_pointwise > 0
+                 then (
+                   let gen reached_history =
+                     exists_memberships ~stop ~pointwise_only:true
+                       ~reached_history
+                       ~array_pairs:
+                         config.houdini.candidates.array_pair_memberships
+                       ~limit:config.houdini.clause_conjuncts_run_pointwise args
+                   in
+                   let atoms = gen false in
+                   (* [houdini.clause_conjuncts_run_reached_history]: only
+                      for an unknown the family gives nothing, so an unknown
+                      it already serves is offered exactly what it was; with
+                      [houdini.clause_conjuncts_run_second_pass] only in the
+                      run's second pass, the first noting whether there is
+                      any such atom *)
+                   if
+                     List.is_empty atoms
+                     && config.houdini.clause_conjuncts_run_reached_history
+                   then
+                     if
+                       config.houdini.clause_conjuncts_run_second_pass
+                       && not !houdini_cc_second_pass
+                     then (
+                       if not (List.is_empty (gen true)) then
+                         houdini_cc_reached_available := true;
+                       [])
+                     else
+                       let atoms = gen true in
+                       (* an instrument for the firing census *)
+                       if not (List.is_empty atoms) then
+                         Common.PhaseTime.event_here
+                           "houdini-cc-run-reached-history-fired";
+                       atoms
+                   else atoms)
+                 else [] );
              ( "guarded-frame",
                fun () ->
                  guarded_frame_equations ~stop
@@ -442,6 +543,14 @@ struct
                      ~consts:
                        (input_int_literals ~n:4)
                      args );
+             ( "prefix-difference-element",
+               fun () ->
+                 if config.houdini.candidates.prefix_difference_elements <= 0
+                 then []
+                 else
+                   prefix_difference_elements ~stop
+                     ~limit:config.houdini.candidates.prefix_difference_elements
+                     ~consts:(input_int_literals ~n:4) args );
              ( "three_term",
                fun () ->
                  three_term_equations ~stop
@@ -472,6 +581,15 @@ struct
                    concat_equations ~stop
                      ~limit:config.houdini.candidates.concat_equations
                      ~elem_sorts:(Lazy.force concatenated_sorts) args );
+             (* the conjuncts of the existentials the input and the
+                clauses state, at the unknown's reached terms *)
+             ( "goal-witness",
+               fun () ->
+                 if config.houdini.candidates.goal_witnesses <= 0 then []
+                 else
+                   goal_witnesses ~stop
+                     ~limit:config.houdini.candidates.goal_witnesses
+                     ~sources:(Lazy.force witness_sources) args );
              (* inside the cases of a multi-constructor datatype, which the
                 families above do not reach: the same scalar families over
                 each opened view, at their own limits *)
@@ -511,6 +629,33 @@ struct
                        "houdini-constructor-cases-would-offer";
                    [])
                  else atoms );
+             (* the quantified facts a clause states whole, at the clause's
+                own application of the unknown where it has one *)
+             ( "clause-conjunct",
+               fun () ->
+                 if config.houdini.candidates.clause_conjuncts <= 0 then []
+                 else
+                   match PCSP.Problem.clauses_of_opt APCSP.problem with
+                   | None -> []
+                   | Some clauses ->
+                       clause_conjuncts ~stop
+                         ~quantifier_free:config.houdini.clause_conjuncts_first
+                         ~limit:config.houdini.candidates.clause_conjuncts
+                         ~exi_senv:senv ~clauses:(Set.to_list clauses) key args
+                       @
+                       (* [candidates.head_premises]: the quantifier-free
+                          premises of the clauses that derive the unknown *)
+                       let hp =
+                         head_premises ~stop
+                           ~limit:config.houdini.candidates.head_premises
+                           ~exi_senv:senv ~clauses:(Set.to_list clauses) key args
+                       in
+                       if not (List.is_empty hp) then
+                         Common.PhaseTime.event_here
+                           (sprintf "houdini-head-premises/offered-%d"
+                              (List.length hp));
+                       hp
+             );
              ( "rec_fun_app",
                fun () ->
                  Template.PredicateArrays.rec_fun_app_quals
@@ -529,7 +674,8 @@ struct
                  else
                    Template.PredicateArrays.rec_fun_app_quals
                      ~bool_equalities:true
-                     ~limit:(Atomic.get PCSatCommon.RecFunReconstruct.qual_limit)
+                     ~limit:
+                       (PCSatCommon.RecFunReconstruct.current_qual_limit ())
                      ~fenv:
                        (Map.Poly.filter_keys (LogicOld.get_fenv ())
                           ~f:(Set.mem names))
@@ -618,16 +764,25 @@ struct
   (* With COAR_HOUDINI_FAMILY_LOG set in the environment, the pre-pass says
      on stderr, per candidate atom, which generating family offered it and
      how it left the fixed point (or that it stayed), one line each:
-       houdini-family: <event> <unknown> <family> pass=<i> clause=<j> rank=<k>
+       houdini-family: <event> <unknown> <family> pass=<i> clause=<j> rank=<k> pid=<p>
      where <event> is [offered], [model-drop] (a countermodel of a
      conjunction question judged it false; <k> is that countermodel's rank
-     among those of the same unknown and clause in the pass, 1 the first),
+     among those of the same unknown and clause in the pass, 1 the first;
+     <p> is the process, which tells a raced copy's run from another's),
      [atom-refuted], [atom-undecided], [unasked] (budget spent or clause
      stalled) or [kept].  An instrument: it decides nothing.  The family is
      looked up by the atom's printed form after the renaming onto the
-     declared parameters; an atom the merge rewrote is [unknown]. *)
+     declared parameters; an atom the merge rewrote is [unknown].  With the
+     variable set to [atoms], each line also ends with [atom=<printed
+     atom>], and in the first pass each clause is introduced by one line
+       houdini-clause: clause=<j> head=<unknowns> body=<unknowns>
+     naming the unknowns of its head and of its body, so that the clause an
+     atom was refuted at can be read off. *)
   let houdini_family_log =
     Stdlib.(Sys.getenv_opt "COAR_HOUDINI_FAMILY_LOG" <> None)
+
+  let houdini_family_log_atoms =
+    Stdlib.(Sys.getenv_opt "COAR_HOUDINI_FAMILY_LOG" = Some "atoms")
 
   let houdini_family_of : (string, string) Hashtbl.t = Hashtbl.create (module String)
 
@@ -640,13 +795,121 @@ struct
           (Hashtbl.find houdini_family_of (houdini_family_key p a))
       in
       Out_channel.output_string stderr
-        (sprintf "houdini-family: %s %s %s pass=%d clause=%d rank=%d\n" event
-           (Ident.name_of_tvar p) fam pass clause rank);
+        (sprintf "houdini-family: %s %s %s pass=%d clause=%d rank=%d pid=%d%s\n"
+           event (Ident.name_of_tvar p) fam pass clause rank
+           (Common.ForkGuard.self_pid ())
+           (if houdini_family_log_atoms then " atom=" ^ Formula.str_of a
+            else ""));
       Out_channel.flush stderr)
 
   (* set while the pre-pass runs over the declared atoms alone
      ([houdini.declared_first]) *)
   let houdini_declared_only = ref false
+
+  (* set while the pre-pass runs over the declared atoms and the
+     clause-conjunct family alone ([houdini.clause_conjuncts_first]) *)
+  let houdini_clause_conjuncts_only = ref false (* global-ok: one validator instance's, reset after its run *)
+
+  (* set while the pre-pass runs over the goal-witness instances and the
+     declared atoms alone ([houdini.goal_witnesses_first]) *)
+  let houdini_goal_witness_only = ref false (* global-ok: one validator instance's, reset after its run *)
+
+  (* set while the pre-pass runs over the declared atoms and the frame,
+     membership and pointwise-membership families alone
+     ([houdini.loop_history_first]) *)
+  let houdini_loop_history_only = ref false (* global-ok: one validator instance's, reset after its run *)
+
+  (* with [houdini.loop_history_one_at_a_time]: the position of the one
+     pointwise atom a loop-history run keeps, and the largest number of such
+     atoms an unknown had in the last run (how many runs there are to make) *)
+  let houdini_pointwise_index : int option ref = ref None (* global-ok: one validator instance's, reset after its runs *)
+  let houdini_pointwise_count = ref 0 (* global-ok: one validator instance's, reset before its runs *)
+
+  (* set by the per-atom loop, for the atom question being asked, when
+     [houdini.restricted_keep_undecided_forall_exists] would keep that atom
+     undecided: the goal-witness restricted run is going on and the atom has
+     an existential under a universal *)
+  let houdini_keep_atom_undecided = ref false (* global-ok: one validator instance's, set and reset around each atom question *)
+
+  (* set by an atom question that [houdini_keep_atom_undecided] kept
+     although it was undecided, and read right after it *)
+  let houdini_kept_undecided_last = ref false (* global-ok: one validator instance's, reset before each atom question *)
+
+  (* the atoms the current fixed point computation kept undecided through
+     [houdini.restricted_keep_undecided_forall_exists], by physical identity
+     (an atom stays the same value from pass to pass); and, when the fixed
+     point holds some of them, that fixed point without them, which the
+     definition check tries first *)
+  let houdini_kept_undecided_atoms : (Ident.tvar * Formula.t) list ref = ref [] (* global-ok: one validator instance's, reset at each fixed point computation *)
+
+  let houdini_reduced_candidate : CandSol.t option ref = ref None (* global-ok: one validator instance's, reset at each fixed point computation *)
+
+  (* set when a question of the current pass of the fixed point was left
+     undecided and answered "holds" all the same, because the run keeps
+     undecided atoms ([houdini.restricted_keep_undecided] in the
+     clause-conjunct run, [restricted_keep_undecided_forall_exists] /
+     [_exists] in the goal-witness run); reset at the start of every pass,
+     so after the fixed point it says whether the pass that changed nothing
+     held an atom it never proved.  [houdini.final_check.goals_only] is sound
+     only when it is false: the goals-only final check skips every clause
+     with an unknown in its head on the ground that the last pass proved each
+     of its head questions *)
+  let houdini_pass_kept_undecided = ref false (* global-ok: one validator instance's, reset at each pass of a fixed point computation *)
+
+  (* [houdini.final_check.redo_dropping_kept]: set while a round computes its
+     fixed point again after the kept one failed its checks; no atom is then
+     kept undecided (plain Houdini), and the clause-conjunct run's questions
+     are not capped by [clause_conjuncts_question_ms], whose refutation-only
+     window serves only a run that keeps what it cannot refute *)
+  let houdini_redo_dropping = ref false (* global-ok: one validator instance's, set and reset around one fixed point computation *)
+
+  (* the number of existentially bound variables under a universal in
+     [phi], read through negations without flipping them: a shape, not a
+     polarity-aware count *)
+  let exists_under_forall phi =
+    let rec go under phi =
+      match phi with
+      | Formula.Bind (Formula.Forall, _, body, _) -> go true body
+      | Formula.Bind (Formula.Exists, bs, body, _) ->
+          (if under then List.length bs else 0) + go under body
+      | Formula.Bind (_, _, body, _) -> go under body
+      | Formula.UnaryOp (_, phi, _) -> go under phi
+      | Formula.BinaryOp (_, p1, p2, _) -> go under p1 + go under p2
+      | Formula.LetFormula (_, _, _, phi, _) -> go under phi
+      | _ -> 0
+    in
+    go false phi
+
+  (* whether [phi] binds a variable existentially anywhere, read through
+     negations without flipping them: a shape, as [exists_under_forall] *)
+  let has_exists phi =
+    let rec go phi =
+      match phi with
+      | Formula.Bind (Formula.Exists, _, _, _) -> true
+      | Formula.Bind (_, _, body, _) -> go body
+      | Formula.UnaryOp (_, phi, _) -> go phi
+      | Formula.BinaryOp (_, p1, p2, _) -> go p1 || go p2
+      | Formula.LetFormula (_, _, _, phi, _) -> go phi
+      | _ -> false
+    in
+    go phi
+
+  (* whether a restricted run (goal witnesses, clause conjuncts or the loop
+     history) is going on *)
+  let houdini_restricted () =
+    !houdini_goal_witness_only || !houdini_clause_conjuncts_only
+    || !houdini_loop_history_only
+
+  (* which run of the pre-pass this process is in: [cc] the clause-conjunct
+     run ([cc2] its second pass), [gw] the goal-witness run, [lh] the
+     loop-history run, [full] the pre-pass proper; for instruments, since
+     the raced runs are forked copies whose lines share one stream *)
+  let houdini_run_label () =
+    if !houdini_clause_conjuncts_only then
+      if !houdini_cc_second_pass then "cc2" else "cc"
+    else if !houdini_goal_witness_only then "gw"
+    else if !houdini_loop_history_only then "lh"
+    else "full"
 
   let houdini_candidates ?(stop = fun () -> false) senv params =
     let generates = houdini_generates () && not !houdini_declared_only in
@@ -675,9 +938,83 @@ struct
                 (y, Term.mk_var x s))
           in
           let generated =
+            if !houdini_clause_conjuncts_only then (
+              (* [houdini.clause_conjuncts_run_frame_families]: the frame
+                 atoms and one pointwise family are admitted beside the
+                 clause conjuncts, as a declared atom of the same text would
+                 be *)
+              let cc = config.houdini.clause_conjuncts_run_frame_families in
+              let pointwise =
+                if config.houdini.clause_conjuncts_run_pointwise > 0 then
+                  cc_run_pointwise_family
+                else "exists-membership-pointwise"
+              in
+              let generated =
+                List.filter generated ~f:(fun (name, _) ->
+                    String.equal name "clause-conjunct"
+                    || cc
+                       && (String.equal name "frame"
+                          || String.equal name pointwise))
+              in
+              (if cc then
+                 let n =
+                   List.sum (module Int) generated ~f:(fun (name, atoms) ->
+                       if String.equal name "clause-conjunct" then 0
+                       else List.length atoms)
+                 in
+                 (* an instrument: with the switch on, the run says whether
+                    it took any such atom, so that a run cut before this
+                    point is told from one where the switch had nothing to
+                    offer *)
+                 Common.PhaseTime.event_here
+                   (if n > 0 then "houdini-cc-run-frame-families-offered"
+                    else "houdini-cc-run-frame-families-none"));
+              generated)
+            else
+              (* the run's own pointwise family is offered nowhere else *)
+              let generated =
+                List.filter generated
+                  ~f:(fst >> String.equal cc_run_pointwise_family >> not)
+              in
+              if config.houdini.clause_conjuncts_restricted_only then
+                (* [houdini.clause_conjuncts_restricted_only]: outside the
+                   restricted run the family offers nothing *)
+                List.filter generated
+                  ~f:(fst >> String.equal "clause-conjunct" >> not)
+              else generated
+          in
+          let generated =
             Common.PhaseTime.with_phase "rename" @@ fun () ->
             List.map generated ~f:(fun (name, atoms) ->
                 (name, List.map atoms ~f:(Formula.subst sub)))
+          in
+          let generated =
+            if !houdini_goal_witness_only then
+              List.filter generated ~f:(fun (name, _) ->
+                  String.equal name "goal-witness"
+                  || config.houdini.goal_witness_run_frame_families
+                     && List.mem
+                          [ "frame"; "membership"; "exists-membership";
+                            "exists-membership-pointwise" ]
+                          name ~equal:String.equal)
+            else if !houdini_loop_history_only then
+              List.filter_map generated ~f:(fun (name, atoms) ->
+                  match !houdini_pointwise_index with
+                  | Some i when String.equal name "exists-membership-pointwise" ->
+                      houdini_pointwise_count :=
+                        Int.max !houdini_pointwise_count (List.length atoms);
+                      Some (name, Option.to_list (List.nth atoms i))
+                  | Some _
+                    when List.mem [ "frame"; "membership"; "goal-witness" ] name
+                           ~equal:String.equal ->
+                      Some (name, atoms)
+                  | None
+                    when List.mem
+                           [ "frame"; "membership"; "exists-membership-pointwise" ]
+                           name ~equal:String.equal ->
+                      Some (name, atoms)
+                  | _ -> None)
+            else generated
           in
           let atoms =
             Common.PhaseTime.with_phase "merge" @@ fun () ->
@@ -713,6 +1050,14 @@ struct
               List.partition_tf generated'
                 ~f:(fst >> String.equal "concat-equation")
             in
+            let goal_wits, generated' =
+              List.partition_tf generated'
+                ~f:(fst >> String.equal "goal-witness")
+            in
+            let prefix_diff_elems, generated' =
+              List.partition_tf generated'
+                ~f:(fst >> String.equal "prefix-difference-element")
+            in
             let constructor_cases, generated' =
               List.partition_tf generated'
                 ~f:(fst >> String.equal "constructor-case")
@@ -724,6 +1069,10 @@ struct
             let closed_quantified, generated' =
               List.partition_tf generated'
                 ~f:(fst >> String.equal "quantified-closed")
+            in
+            let clause_conjs, generated' =
+              List.partition_tf generated'
+                ~f:(fst >> String.equal "clause-conjunct")
             in
             let own_memberships, generated' =
               if config.houdini.quotas.membership > 0 then
@@ -781,6 +1130,10 @@ struct
                     config.houdini.candidates.affix_elements );
                   ( List.concat_map concat_eqs ~f:snd,
                     config.houdini.candidates.concat_equations );
+                  ( List.concat_map goal_wits ~f:snd,
+                    config.houdini.candidates.goal_witnesses );
+                  ( List.concat_map prefix_diff_elems ~f:snd,
+                    config.houdini.candidates.prefix_difference_elements );
                   (* every one of them, last: they are the atoms the
                      quantified family's limit and quota would have kept or
                      cut in their place, so the list holds every atom it
@@ -791,6 +1144,10 @@ struct
                      reaches, which mention a parameter *)
                   ( List.concat_map closed_quantified ~f:snd,
                     Int.max_value );
+                  (* after every other family, so that each atom they keep
+                     is kept with this one off *)
+                  ( List.concat_map clause_conjs ~f:snd,
+                    config.houdini.candidates.clause_conjuncts );
                 ]
               ~affine_quota:config.houdini.quotas.affine
               ~affine:(List.concat_map affine ~f:snd)
@@ -902,6 +1259,58 @@ struct
      copy under [houdini.schedule.budget]) must not fall back to the
      sequential default here -- doing so cut that copy at 30 s while it
      reported itself unbounded. *)
+  (* [houdini.restricted_question_ms]: inside the restricted run of
+     [houdini.goal_witnesses_first], [f ()] -- one question of the fixed
+     point -- with the pre-pass's deadline narrowed to at most this many
+     milliseconds from now and restored afterwards (on a raise too), so
+     every solver call on the question's routes (the weakened question, the
+     killed copy, the sequence-axiom fallback) is given at most what is left
+     of that window, as each is given what is left of the pre-pass's budget.
+     A question cut short is undecided and its atom dropped, as one that ran
+     out of the budget is; the fixed point is still checked before it is
+     reported, so the narrowing can lose an answer and never make one wrong.
+     Without a deadline (none set for the pre-pass) [f ()] as it is. *)
+  let within_restricted_question_ms f =
+    match (config.houdini.restricted_question_ms, !houdini_deadline) with
+    | Some ms, Some saved when !houdini_goal_witness_only ->
+        let mine =
+          Time_ns.add (Common.Clock.now_ns ()) (Time_ns.Span.of_int_ms ms)
+        in
+        houdini_deadline :=
+          Some (if Time_ns.( < ) saved mine then saved else mine);
+        Exn.protect ~f ~finally:(fun () -> houdini_deadline := Some saved)
+    | _ -> (
+        (* [houdini.clause_conjuncts_question_ms]: in the clause-conjunct run
+           that keeps undecided atoms, the question's deadline narrowed to the
+           cap (set for it when the run has none), and the window told that
+           only a refutation is read ([Window.refutation_only]); both
+           restored after the question *)
+        match config.houdini.clause_conjuncts_question_ms with
+        | Some ms
+          when !houdini_clause_conjuncts_only
+               && config.houdini.restricted_keep_undecided
+               && not !houdini_redo_dropping ->
+            let saved = !houdini_deadline in
+            let saved_only = !(window.refutation_only) in
+            let mine =
+              Time_ns.add (Common.Clock.now_ns ()) (Time_ns.Span.of_int_ms ms)
+            in
+            houdini_deadline :=
+              Some
+                (match saved with
+                | Some d when Time_ns.( < ) d mine -> d
+                | _ -> mine);
+            window.refutation_only := true;
+            Common.PhaseTime.event_here
+              (sprintf "houdini-cc-question-capped/%s"
+                 (if !(window.in_atom_question) then "atom"
+                  else if !(window.in_conjunction_question) then "conjunction"
+                  else "other"));
+            Exn.protect ~f ~finally:(fun () ->
+                houdini_deadline := saved;
+                window.refutation_only := saved_only)
+        | _ -> f ())
+
   let houdini_fixed_point ?(budget_ms = config.houdini.budget_ms) fenv clauses
       : CandSol.t option =
     with_houdini_deadline ~budget_ms @@ fun () ->
@@ -917,6 +1326,9 @@ struct
       if houdini_budget_spent () then spent := true;
       !spent
     in
+    houdini_kept_undecided_atoms := [];
+    houdini_pass_kept_undecided := false;
+    houdini_reduced_candidate := None;
     houdini_last_questions := 0;
     houdini_last_spent := false;
     houdini_last_windowed := Option.is_some !houdini_deadline;
@@ -987,11 +1399,48 @@ struct
       (* [houdini.questions.atom_countermodel_drops]: the judge of the atoms still to be
          asked, set by the per-atom loop for the next question only *)
       let atom_judge_next : (model -> int list) option ref = ref None in
+      (* the same judge for a model certified only on its background part
+         ([houdini.questions.shared_body_definitions]): it judges no atom
+         whose instance mentions a defined symbol *)
+      let atom_judge_background_next : (model -> int list) option ref =
+        ref None
+      in
       (* [houdini.questions.shared_body_session]: one solver of a context of this fixed
          point's own, holding the body of one clause at a time; [base_owner]
          names the clause and atom position whose body it holds *)
       let body_session =
-        lazy (Z3Smt.Z3interface.base_session_create ~id ())
+        lazy
+          (Z3Smt.Z3interface.base_session_create
+             ~definitions:config.houdini.questions.shared_body_definitions ~id
+             ())
+      in
+      (* whether [body_session]'s answers are certified on [fenv] and its
+         models are background models ([Z3interface.session_certifies]) *)
+      let session_certifies =
+        config.houdini.questions.shared_body_definitions
+        && not (Map.Poly.is_empty fenv)
+      in
+      (* whether a certifying session asks [phi] (a conjunct of the body it
+         would hold, or a head's negation): only a quantifier-free formula
+         that applies no recursive function of [fenv]; any other goes to the
+         ordinary route, which asks it as it would with this switch off.
+         Decided from the formula alone, before any solver call, and it
+         decides only where a question is asked, never how an answer is
+         read.  Why: such a question is answered in the session by Z3's
+         incremental core after the body was asserted, while the ordinary
+         route asks it as a question of its own (or its weakened part, set
+         aside conjuncts checked under the model); on inputs whose clause
+         bodies are quantified, every session question was quantified, the
+         session's checks took about 0.45 s each where the ordinary route's
+         took about 0.17 s, and a fixed point answered within 80 s took
+         130-145 s.  A recursive definition applied in a question is a
+         universal axiom Z3 instantiates lazily, so such a question counts
+         as quantified, as it does for the question's budget.  A session
+         with an empty [fenv] does not certify and is not gated here. *)
+      let session_asks phi =
+        (not session_certifies)
+        || Formula.is_quantifier_free phi
+           && not (Z3Smt.Z3interface.applies_recursive_function fenv phi)
       in
       let base_owner = ref (-1) and base_owners = ref 0 in
       houdini_skip_weakened_once := false;
@@ -1093,20 +1542,25 @@ struct
           SeqInstantiation.instr_line
             (sprintf "asked\tseq_exists=%b\tsize=%d"
                (binds_sequence_existentially phi) (Formula.ast_size phi)));
-        (* each question gets at most what is left of the budget *)
-        let timeout = cap_timeout (timeout_for phi) in
-        last_model := None;
-        houdini_judged_drops := None;
-        houdini_pending_judge :=
-          Option.map !atom_judge_next ~f:(fun judge -> (phi, judge));
-        let res =
+        let qlog_started = Common.Clock.now_s () in
+        (* one question [q] asked of the solver, with the judge of the atoms
+           still to be asked bound to [q] itself *)
+        let ask q =
+          (* each question gets at most what is left of the budget *)
+          let timeout = cap_timeout (timeout_for q) in
+          last_model := None;
+          houdini_judged_drops := None;
+          houdini_pending_judge :=
+            Option.map !atom_judge_next ~f:(fun judge -> (q, judge));
           match
             Exn.protect
               ~f:(fun () ->
                 Common.PhaseTime.with_phase "check" (fun () ->
-                    check_clause_nonparam ~timeout
-                      ~verdict_only:config.houdini.questions.fixed_point_verdict_only fenv
-                      phi))
+                    within_restricted_question_ms (fun () ->
+                        check_clause_nonparam ~timeout
+                          ~verdict_only:
+                            config.houdini.questions.fixed_point_verdict_only
+                          fenv q)))
               ~finally:(fun () -> houdini_pending_judge := None)
           with
           | `Unsat -> `Valid
@@ -1118,17 +1572,153 @@ struct
           | exception exn_ when not (Common.Timer.is_async exn_) ->
               `Undecided (Exn.to_string exn_)
         in
+        (* [houdini.questions.index_pin]: an atom's own question whose
+           counterexample question carries, as a top-level conjunct, the law
+           pinning an index relation [r] to a function [f] is equivalent to
+           its pinned form, every [r(a, b)] read as [b = f(a)]
+           ([Houdini.IndexPin.pinned], which states when it applies): its
+           proof is a proof and its countermodel, which says nothing of [r],
+           extends to one of the question with [r] the pinned relation, so
+           its judge reads an atom mentioning [r] as undecided.  Why: such a
+           question over a free index relation is a model search over nested
+           arrays the solver often did not finish within its budget, where
+           the pinned form mostly decided in under a second *)
+        let pinned_question () =
+          if not !in_houdini_atom_question then None
+          else
+            Common.PhaseTime.with_phase "index-pin" (fun () ->
+                let implies b g =
+                  try
+                    Z3Smt.Z3interface.is_valid ~id ~timeout:(Some 2000) fenv
+                      (Formula.mk_imply b g)
+                  with exn_ when not (Common.Timer.is_async exn_) -> false
+                in
+                match IndexPin.pinned ~implies (negation_asked phi) with
+                | Some (n', _) -> Some (Formula.mk_neg n')
+                | None ->
+                    Common.PhaseTime.event_here "houdini-index-pin/no-pin";
+                    None)
+        in
+        let ask_pinned q =
+          Common.PhaseTime.event_here "houdini-index-pin/asked";
+          let r = ask q in
+          Common.PhaseTime.event_here
+            (match r with
+            | `Valid -> "houdini-index-pin/proved"
+            | `Refuted -> "houdini-index-pin/refuted"
+            | `Undecided _ -> "houdini-index-pin/undecided");
+          r
+        in
+        let res =
+          match config.houdini.questions.index_pin with
+          | HoudiniConfig.No_index_pin -> ask phi
+          | HoudiniConfig.Pin_first -> (
+              match pinned_question () with
+              | Some q -> ask_pinned q
+              | None -> ask phi)
+          | HoudiniConfig.Pin_after_undecided -> (
+              match ask phi with
+              | `Undecided _ as r -> (
+                  match pinned_question () with
+                  | Some q -> (
+                      match ask_pinned q with
+                      | `Undecided _ -> r
+                      | r' -> r')
+                  | None -> r)
+              | r -> r)
+        in
+        (* [houdini.restricted_cvc5_retry_ms]: in a restricted run, an
+           undecided atom question asked of cvc5; only a proof is read *)
+        let res =
+          match (res, config.houdini.restricted_cvc5_retry_ms) with
+          | `Undecided _, Some ms when ms > 0 && houdini_restricted () ->
+              Common.PhaseTime.event_here "houdini-restricted-cvc5/asked";
+              if
+                (try
+                   PCSatCommon.ValidityAsk.proved_by_cvc5
+                     {
+                       ms = cap_ms ms;
+                       rlimit = None;
+                       site = "houdini";
+                       phase = "restricted-cvc5";
+                     }
+                     ~id fenv phi
+                 with exn_ when not (Common.Timer.is_async exn_) -> false)
+              then (
+                Common.PhaseTime.event_here "houdini-restricted-cvc5/proved";
+                Debug.print
+                @@ lazy "[houdini] undecided natively; proved valid by cvc5";
+                `Valid)
+              else res
+          | _ -> res
+        in
         (match res with
         | `Valid -> ()
         | `Refuted -> Debug.print @@ lazy "[houdini] refuted"
         | `Undecided r -> Debug.print @@ lazy ("[houdini] undecided: " ^ r));
+        (* With COAR_HOUDINI_QLOG=<file>: one line per question asked of a
+           solver, after its answer: the process, the run, the pass and
+           clause, the answer, its seconds, the question's size and a digest
+           of its text (equal digests: the same question asked again); an
+           instrument, nothing read from it *)
+        (match Sys.getenv "COAR_HOUDINI_QLOG" with
+        | None | Some "" -> ()
+        | Some file -> (
+            try
+              Out_channel.with_file file ~append:true ~f:(fun oc ->
+                  Out_channel.output_string oc
+                    (sprintf "%d\t%s\tp%d\tc%d\t%s\t%.3f\t%d\t%s\n"
+                       (Common.ForkGuard.self_pid ())
+                       (houdini_run_label ()) !houdini_instr_pass
+                       !houdini_instr_clause
+                       (match res with
+                       | `Valid -> "valid"
+                       | `Refuted -> "refuted"
+                       | `Undecided r ->
+                           "undecided:"
+                           ^ String.prefix
+                               (String.map r ~f:(function
+                                 | '\t' | '\n' -> ' '
+                                 | c -> c))
+                               40)
+                       (Common.Clock.now_s () -. qlog_started)
+                       (Formula.ast_size phi)
+                       (Stdlib.Digest.to_hex
+                          (Stdlib.Digest.string (Formula.str_of phi)))))
+            with exn_ when not (Common.Timer.is_async exn_) -> ()));
         last_timed_out := Stdlib.(res = `Undecided "timeout");
         Option.iter raw_key ~f:(fun key ->
             match res with
             | `Valid -> Hashtbl.set raw_memo ~key ~data:`Valid
             | `Refuted -> Hashtbl.set raw_memo ~key ~data:(`Refuted !last_model)
             | `Undecided _ -> ());
-        Stdlib.(res = `Valid)
+        (* [houdini.restricted_keep_undecided]: in the clause-conjunct
+           restricted run an undecided atom stays, provisionally; the fixed
+           point is reported only through the final check or the definition
+           check.  Not in the goal-witness restricted run: kept there, the
+           undecided atoms cost a goal-witness answer at 300 s that the run
+           gives without them *)
+        (* [houdini.restricted_keep_undecided_forall_exists]: in the
+           goal-witness restricted run, an undecided atom with an existential
+           under a universal stays, provisionally, as above *)
+        let keep_undecided =
+          (not !houdini_redo_dropping)
+          && (config.houdini.restricted_keep_undecided
+              && !houdini_clause_conjuncts_only
+             || !houdini_keep_atom_undecided)
+        in
+        (match res with
+        | `Undecided _ when keep_undecided ->
+            Common.PhaseTime.event_here "houdini-restricted-kept-undecided";
+            if !houdini_keep_atom_undecided then (
+              Common.PhaseTime.event_here "houdini-gw-kept-undecided-forall-exists";
+              houdini_kept_undecided_last := true)
+        | _ -> ());
+        let kept =
+          keep_undecided && match res with `Undecided _ -> true | _ -> false
+        in
+        if kept then houdini_pass_kept_undecided := true;
+        Stdlib.(res = `Valid) || kept
       in
       let valid uni_senv term =
         valid_old
@@ -1149,6 +1739,7 @@ struct
       let fam_pass = ref 0 and fam_clause = ref 0 in
       let rec fix cur =
         Int.incr fam_pass;
+        houdini_pass_kept_undecided := false;
         fam_clause := 0;
         houdini_instr_pass := !fam_pass;
         let sub =
@@ -1167,11 +1758,32 @@ struct
               let stalled = ref false in
               Int.incr fam_clause;
               houdini_instr_clause := !fam_clause;
+              if houdini_family_log_atoms && !fam_pass = 1 then (
+                let names atoms =
+                  String.concat ~sep:","
+                  @@ List.map (Set.to_list atoms) ~f:(fun a ->
+                         try Ident.name_of_tvar (Logic.Term.pvar_of_atom a)
+                         with exn_ when not (Common.Timer.is_async exn_) ->
+                           "?")
+                in
+                Out_channel.output_string stderr
+                  (sprintf "houdini-clause: clause=%d head=%s body=%s pid=%d\n"
+                     !fam_clause (names ps) (names ns)
+                     (Common.ForkGuard.self_pid ()));
+                Out_channel.flush stderr);
               Set.fold ps ~init:cur ~f:(fun cur papp ->
                   let p = Logic.Term.pvar_of_atom papp in
                   match Map.Poly.find cur p with
                   | None | Some [] -> cur
                   | Some atoms ->
+                      (* [houdini.questions.existentials_first] *)
+                      let atoms =
+                        if not config.houdini.questions.existentials_first then
+                          atoms
+                        else
+                          let ex, other = List.partition_tf atoms ~f:has_exists in
+                          ex @ other
+                      in
                       let rest =
                         Set.to_list (Set.remove ps papp)
                         @ List.map (Set.to_list ns) ~f:Logic.BoolTerm.neg_of
@@ -1258,7 +1870,15 @@ struct
                          are unsatisfiable; [`Refuted] with a model of them
                          that every conjunct set aside holds under
                          ([WeakenedQuery.model_extends]), which is then a
-                         countermodel of the whole question; [`Ask]
+                         countermodel of the whole question.  Under a
+                         nonempty [fenv] the session answers only past
+                         [check_sat]'s certificate, and its model is the
+                         background one (no value for a defined symbol),
+                         which is what the set-aside check and the atom judge
+                         read: values the solver gave to the definitions it
+                         was told are not a solution of all of [fenv], so an
+                         atom judged on them would be dropped on a model of
+                         part of the definitions only.  [`Ask]
                          otherwise, when the question is asked as before --
                          and, when the solver found such a model that does
                          not extend, without the weakened question in front
@@ -1277,6 +1897,10 @@ struct
                           negation_asked (head_old head)
                         in
                         if Z3Smt.Z3interface.may_not_return neg_head then `Ask
+                        else if not (session_asks neg_head) then (
+                          Common.PhaseTime.event_here
+                            "shared-body-quantified-head";
+                          `Ask)
                         else
                           let session = Lazy.force body_session in
                           if !base_owner <> owner then (
@@ -1296,6 +1920,10 @@ struct
                                 base :=
                                   if
                                     (not (List.is_empty rest))
+                                    && (List.for_all rest ~f:session_asks
+                                       || (Common.PhaseTime.event_here
+                                             "shared-body-quantified-base";
+                                           false))
                                     && Z3Smt.Z3interface.base_session_set ~id
                                          session fenv rest
                                   then rest
@@ -1334,8 +1962,11 @@ struct
                                 last_model := Some model;
                                 last_timed_out := false;
                                 houdini_judged_drops :=
-                                  Option.map !atom_judge_next ~f:(fun judge ->
-                                      judge model);
+                                  Option.map
+                                    (if session_certifies then
+                                       !atom_judge_background_next
+                                     else !atom_judge_next)
+                                    ~f:(fun judge -> judge model);
                                 `Refuted
                             | `Sat _ ->
                                 houdini_skip_weakened_once := true;
@@ -1534,12 +2165,22 @@ struct
                                        (Map.Poly.singleton p (lam p [ a ]))
                                        papp)))
                       in
-                      let judge_after i model =
+                      (* [~background:true]: [model] is certified on its
+                         background part only, so an instance mentioning a
+                         defined symbol is not judged -- the model says
+                         nothing about the defined symbols' values in the
+                         countermodel it extends to *)
+                      let judge_after ?(background = false) i model =
                         let insts = Lazy.force instances in
                         List.filter
                           (List.range (i + 1) (Array.length insts))
                           ~f:(fun j ->
                             (not (Hash_set.mem model_dropped j))
+                            && (not
+                                  (background
+                                  && Z3Smt.Z3interface
+                                     .query_uses_known_functions fenv
+                                       [ insts.(j) ]))
                             && Stdlib.(
                                  HoudiniByModel.judge model insts.(j) = `False))
                       in
@@ -1590,15 +2231,93 @@ struct
                             in
                             if config.houdini.questions.atom_countermodel_drops then (
                               ignore (Lazy.force instances : Formula.t array);
-                              atom_judge_next := Some (judge_after i));
+                              atom_judge_next := Some (judge_after i);
+                              atom_judge_background_next :=
+                                Some (judge_after ~background:true i));
                             let r =
                               in_houdini_atom_question := true;
+                              houdini_keep_atom_undecided :=
+                                !houdini_goal_witness_only
+                                && (config.houdini.restricted_keep_undecided_forall_exists
+                                    && exists_under_forall a > 0
+                                   || config.houdini.restricted_keep_undecided_exists
+                                      && has_exists a);
+                              houdini_kept_undecided_last := false;
                               Exn.protect
                                 ~f:(fun () -> ask head)
                                 ~finally:(fun () ->
                                   in_houdini_atom_question := false;
-                                  atom_judge_next := None)
+                                  houdini_keep_atom_undecided := false;
+                                  atom_judge_next := None;
+                                  atom_judge_background_next := None)
                             in
+                            (* [houdini.questions.retry_existential_alone]:
+                               an undecided existential atom asked once more
+                               with the other existential atoms out of the
+                               body (single-head clauses only, where the body
+                               is negative, so the weaker body makes a
+                               stronger question and its proof is a proof of
+                               the original); anything but a proof leaves the
+                               outcome of the first question, with no
+                               countermodel *)
+                            let r =
+                              if
+                                r
+                                || (not
+                                      config.houdini.questions
+                                        .retry_existential_alone)
+                                || Option.is_some !last_model
+                                || (not (has_exists a))
+                                || Set.length ps <> 1
+                                || out_of_budget ()
+                              then r
+                              else
+                                let others_out =
+                                  Map.Poly.map cur ~f:(fun atoms ->
+                                      List.filter atoms ~f:(fun b ->
+                                          phys_equal b a || not (has_exists b)))
+                                in
+                                if
+                                  Map.Poly.for_alli cur ~f:(fun ~key ~data ->
+                                      List.length data
+                                      = List.length
+                                          (Map.Poly.find_exn others_out key))
+                                then r
+                                else (
+                                  Common.PhaseTime.event_here
+                                    "houdini-exists-alone-retry";
+                                  let timed_out = !last_timed_out in
+                                  let sub' =
+                                    CandSol.to_subst
+                                      (CandSol.make (cand_map others_out))
+                                  in
+                                  let r' =
+                                    valid uni_senv
+                                      (Logic.Term.subst_rename_on_capture sub'
+                                         (Logic.BoolTerm.or_of
+                                            (phi :: head :: rest)))
+                                  in
+                                  if r' then (
+                                    Common.PhaseTime.event_here
+                                      "houdini-exists-alone-proved";
+                                    true)
+                                  else (
+                                    last_model := None;
+                                    last_timed_out := timed_out;
+                                    houdini_judged_drops := None;
+                                    false))
+                            in
+                            if
+                              !houdini_kept_undecided_last
+                              && not
+                                   (List.exists !houdini_kept_undecided_atoms
+                                      ~f:(fun (p', a') ->
+                                        Ident.tvar_equal p p'
+                                        && phys_equal a a'))
+                            then
+                              houdini_kept_undecided_atoms :=
+                                (p, a) :: !houdini_kept_undecided_atoms;
+                            houdini_kept_undecided_last := false;
                             (* only a refutation's countermodel is read *)
                             (if
                                config.houdini.questions.atom_countermodel_drops
@@ -1666,6 +2385,17 @@ struct
                  ~f:(fun (p, atoms) ->
                    sprintf "%s: %s" (Ident.name_of_tvar p)
                      (Formula.str_of (Formula.and_of atoms)))));
+      if houdini_family_log then (
+        Out_channel.output_string stderr
+          (sprintf
+             "houdini-fixpoint: pid=%d run=%s restricted=%b gw=%b spent=%b \
+              questions=%d atoms=%d\n"
+             (Common.ForkGuard.self_pid ()) (houdini_run_label ())
+             (houdini_restricted ())
+             !houdini_goal_witness_only !spent !questions
+             (Map.Poly.fold cur ~init:0 ~f:(fun ~key:_ ~data acc ->
+                  acc + List.length data)));
+        Out_channel.flush stderr);
       if !spent then (
         (* every atom the spent budget left unconfirmed was dropped, so there
            is nothing left to try *)
@@ -1673,7 +2403,25 @@ struct
         @@ lazy
              (sprintf "[houdini] budget spent after %d questions" !questions);
         None)
-      else Some (CandSol.make (cand_map cur))
+      else (
+        (* [houdini.restricted_keep_undecided_forall_exists]: the fixed
+           point without the atoms kept undecided, for the definition check *)
+        if not (List.is_empty !houdini_kept_undecided_atoms) then (
+          let reduced =
+            Map.Poly.mapi cur ~f:(fun ~key ~data ->
+                List.filter data ~f:(fun a ->
+                    not
+                      (List.exists !houdini_kept_undecided_atoms
+                         ~f:(fun (p', a') ->
+                           Ident.tvar_equal key p' && phys_equal a a'))))
+          in
+          if
+            not
+              (Map.Poly.equal
+                 (fun a b -> List.length a = List.length b)
+                 reduced cur)
+          then houdini_reduced_candidate := Some (CandSol.make (cand_map reduced)));
+        Some (CandSol.make (cand_map cur)))
 
   (* One round of the pre-pass, and its outcome: [`Solution] when its fixed
      point passes the ordinary check against every clause,
@@ -1746,6 +2494,24 @@ struct
     Z3Smt.Z3interface.dump_native_question ~id fenv p;
     check_clause_nonparam ~timeout fenv p
 
+  (* [houdini.final_check.cvc5_arrays_exp_ms]: a piece the native question
+     left undecided, asked of cvc5 with [--arrays-exp]; [true] only on cvc5's
+     [unsat] of its negation, so it can only turn an undecided piece into a
+     proved one (events [houdini-final-cvc5-arrays/proved|not-proved]) *)
+  let piece_proved_by_cvc5_arrays fenv p =
+    match config.houdini.final_check.cvc5_arrays_exp_ms with
+    | Some ms when ms > 0 ->
+        let proved =
+          Common.PhaseTime.with_phase "final-cvc5-arrays" (fun () ->
+              PCSatCommon.Cvc5Proof.valid_within ~site:"houdini-final"
+                ~extra_options:[ "--arrays-exp" ] ~ms:(cap_ms ms) ~id fenv p)
+        in
+        Common.PhaseTime.event_here
+          (if proved then "houdini-final-cvc5-arrays/proved"
+           else "houdini-final-cvc5-arrays/not-proved");
+        proved
+    | _ -> false
+
   let houdini_final_by_pieces fenv phi res =
     match res with
     | (`Timeout | `Unknown _) when config.houdini.final_check.by_pieces -> (
@@ -1765,9 +2531,17 @@ struct
               | p :: rest -> (
                   if houdini_budget_spent () then res
                   else
+                    let cvc5_first =
+                      config.houdini.final_check.cvc5_arrays_exp_first
+                    in
+                    if cvc5_first && piece_proved_by_cvc5_arrays fenv p then
+                      go (k + 1) rest
+                    else
                     match check_piece_dumped ~timeout:(timeout_for p) fenv p
                     with
                     | `Unsat -> go (k + 1) rest
+                    | _ when (not cvc5_first) && piece_proved_by_cvc5_arrays fenv p ->
+                        go (k + 1) rest
                     | _ ->
                         Debug.print
                         @@ lazy
@@ -1780,7 +2554,72 @@ struct
             go 1 ps)
     | _ -> res
 
+  (* [houdini.final_check.seq_head_witnesses]: the instances of [phi] at
+     sequence witnesses, in the order to be asked, at most [limit]
+     ([SeqHeadInstances.of_clause], whose contract is that each instance
+     implies [phi]) *)
+  let seq_head_instances ?limit phi = SeqHeadInstances.of_clause ?limit phi
+
+  (* with COAR_DUMP_SEQ_HEAD=<file>: one record per final-check clause
+     left undecided, written to [<file>.<pid>] (one file per process, since
+     the raced copies run at once), headed by the run and the answer; an
+     instrument *)
+  let dump_seq_head tag phi =
+    match Sys.getenv "COAR_DUMP_SEQ_HEAD" with
+    | None | Some "" -> ()
+    | Some file ->
+        Out_channel.with_file
+          (sprintf "%s.%d" file (Common.ForkGuard.self_pid ()))
+          ~append:true
+          ~f:(fun oc ->
+            Out_channel.output_string oc
+              (sprintf "%s\trun=%s\tpid=%d\t%s\n" tag (houdini_run_label ())
+                 (Common.ForkGuard.self_pid ()) (Formula.str_of phi)))
+
+  let houdini_final_seq_head fenv phi res =
+    (match res with
+    | `Timeout | `Unknown _ ->
+        dump_seq_head
+          (match res with `Timeout -> "UNDECIDED-timeout" | _ -> "UNDECIDED-unknown")
+          phi
+    | _ -> ());
+    (* only a clause the solver gave up on ([`Unknown], an incomplete
+       instantiation, the case the instances supply a witness for); a clause
+       whose question ran out of time is not instantiated: each instance is
+       a question of about the same size, and on a file where such a clause
+       was instantiated two instances took the remaining 150 s of the run
+       without a proof, while the copy answered without them *)
+    match res with
+    | `Unknown _ when config.houdini.final_check.seq_head_witnesses -> (
+        match seq_head_instances phi with
+        | [] -> res
+        | insts ->
+            Common.PhaseTime.event_here
+              ("houdini-final-seq-head-asked/" ^ houdini_run_label ());
+            (* the instances one at a time, each a question of its own (one
+               question holding the disjunction of them all was left
+               undecided), each also by its pieces; the first proof ends it,
+               and the pre-pass's budget bounds the whole *)
+            let rec ask = function
+              | [] -> res
+              | _ when houdini_budget_spent () -> res
+              | inst :: rest -> (
+                  dump_seq_head "INSTANCE" inst;
+                  let r =
+                    check_clause_nonparam ~timeout:(timeout_for inst) fenv inst
+                  in
+                  match houdini_final_by_pieces fenv inst r with
+                  | `Unsat ->
+                      Common.PhaseTime.event_here
+                        ("houdini-final-seq-head-proved/" ^ houdini_run_label ());
+                      `Unsat
+                  | _ -> ask rest)
+            in
+            ask insts)
+    | _ -> res
+
   let houdini_final_retry fenv phi res =
+    let res = houdini_final_seq_head fenv phi res in
     let res = houdini_final_by_pieces fenv phi res in
     match (config.houdini.final_check.retry_ms, res) with
     | Some ms, `Timeout -> (
@@ -1819,9 +2658,17 @@ struct
       Exn.protect ~f ~finally:(fun () -> in_houdini_seq_instantiation := saved))
     @@ fun () ->
     with_houdini_deadline ~budget_ms @@ fun () ->
+    (* [attempt] runs once, or twice under
+       [houdini.final_check.redo_dropping_kept]: the second time with
+       [houdini_redo_dropping] set, inside the round's deadline (a nested
+       [with_houdini_deadline] keeps the earlier deadline) *)
+    let rec attempt () =
     match houdini_fixed_point ~budget_ms fenv clauses with
     | None -> `Not_applicable
     | Some cand ->
+        (* whether the pass that changed nothing kept an atom it never proved:
+           read before the final check, which asks no fixed point question *)
+        let kept_last = !houdini_pass_kept_undecided in
         let recorded = ref [] in
         let cexs =
           Common.PhaseTime.with_phase "final" @@ fun () ->
@@ -1829,20 +2676,130 @@ struct
           Exn.protect
             ~finally:(fun () -> houdini_in_final := false)
             ~f:(fun () ->
+              (* with COAR_HOUDINI_FAMILY_LOG set: a final check that ends
+                 by an exception says so, since a raced copy swallows it;
+                 the exception goes on unchanged *)
+              (fun f ->
+                try f ()
+                with e ->
+                  if houdini_family_log then (
+                    Out_channel.output_string stderr
+                      (sprintf
+                         "houdini-final-raised: pid=%d run=%s exn=%s bt=%s\n"
+                         (Common.ForkGuard.self_pid ()) (houdini_run_label ())
+                         (String.prefix (Exn.to_string e) 300)
+                         (String.prefix
+                            (String.tr ~target:'\n' ~replacement:'|'
+                               (Printexc.get_backtrace ()))
+                            1500));
+                    Out_channel.flush stderr);
+                  raise e)
+              @@ fun () ->
               find_all_counterexamples
                 ~record:(fun ex sub -> recorded := (ex, sub) :: !recorded)
                 ~stop:houdini_budget_spent
                 ~retry_undecided:(houdini_final_retry fenv)
-                (if config.houdini.final_check.goals_only then
+                (* the goals only when the last pass proved every head
+                   question; a pass that kept an undecided atom proved
+                   nothing about the clauses whose heads hold it, so they
+                   are checked here like the goals (a goals-only check after
+                   such a pass reported a fixed point whose kept atoms were
+                   not inductive, and so answered an unsatisfiable problem
+                   [sat]) *)
+                (if
+                   config.houdini.final_check.goals_only
+                   && not !houdini_pass_kept_undecided
+                 then
                    Set.filter clauses ~f:(fun ((_, ps, _, _) : Clause.t) ->
                        Set.is_empty ps)
-                 else clauses)
+                 else (
+                   if config.houdini.final_check.goals_only then
+                     Common.PhaseTime.event_here
+                       "houdini-final-all-clauses-after-kept-undecided";
+                   clauses))
                 fenv cand)
         in
         let cut_short = houdini_budget_nearly_spent () in
+        (* with COAR_HOUDINI_FAMILY_LOG set: one line per final check, naming
+           the process, the run (restricted or not), the fixed point's size
+           and how many counterexamples the check left; an instrument *)
+        if houdini_family_log then (
+          Out_channel.output_string stderr
+            (sprintf
+               "houdini-final: pid=%d run=%s restricted=%b gw=%b cexs=%d \
+                cut_short=%b\n"
+               (Common.ForkGuard.self_pid ()) (houdini_run_label ())
+               (houdini_restricted ())
+               !houdini_goal_witness_only (Set.length cexs) cut_short);
+          Out_channel.flush stderr);
+        (* [houdini.definition_check_ms]: in the restricted run, a final
+           check that refuted nothing but left a clause undecided (each of its
+           counterexamples the validator's vacuous one, sourced at the dummy
+           vertex) hands the fixed point to the solver's check of a
+           definition; only its proof is read *)
+        let vacuous_only =
+          (not (Set.is_empty cexs))
+          && Set.for_all cexs ~f:(fun (_, srcs) ->
+                 Set.exists srcs ~f:(function
+                   | ClauseGraph.Dummy, _ -> true
+                   | _ -> false))
+        in
+        let definition_proved cand =
+          match
+            (config.houdini.definition_check_ms, current_definition_check ())
+          with
+          | Some ms, Some check
+            when houdini_restricted () && vacuous_only ->
+              let sub = CandSol.to_subst cand in
+              let p = PCSP.Problem.subst sub APCSP.problem in
+              if not (Map.Poly.is_empty (PCSP.Problem.senv_of p)) then false
+              else (
+                Common.PhaseTime.event "houdini-definition-check/asked";
+                let proved =
+                  Common.PhaseTime.with_phase "houdini-definition-check"
+                  @@ fun () ->
+                  try check ~ms p
+                  with exn_ when not (Common.Timer.is_async exn_) -> false
+                in
+                if proved then
+                  Common.PhaseTime.event "houdini-definition-check/proved";
+                proved)
+          | _ -> false
+        in
+        (* [houdini.restricted_keep_undecided_forall_exists]: the fixed point
+           without the atoms it kept undecided is checked first.  Either
+           candidate answers only through the check's proof, so trying the
+           smaller one first changes which solution is reported, never
+           whether a reported one is a solution.  Why first: atoms kept
+           undecided are conjuncts the solver could not decide, and a
+           definition holding them can be beyond the check where the same
+           definition without them is proved in seconds *)
+        let reduced_proved () =
+          match !houdini_reduced_candidate with
+          | Some reduced ->
+              Common.PhaseTime.event "houdini-definition-check/reduced";
+              if definition_proved reduced then Some reduced else None
+          | _ -> None
+        in
         if Set.is_empty cexs then (
           Debug.print
           @@ lazy "[houdini] the fixed point satisfies every clause";
+          `Solution cand)
+        else
+          match reduced_proved () with
+          | Some reduced ->
+              Debug.print
+              @@ lazy
+                   "[houdini] the fixed point without its atoms kept \
+                    undecided, substituted and solved as a definition, is a \
+                    solution";
+              `Solution reduced
+          | None ->
+        if definition_proved cand then (
+          Debug.print
+          @@ lazy
+               "[houdini] the fixed point, substituted and solved as a \
+                definition, is a solution";
           `Solution cand)
         else if cut_short then (
           Debug.print
@@ -1850,6 +2807,28 @@ struct
                "[houdini] budget spent in the final check of the fixed point; \
                 nothing is reported";
           `Not_applicable)
+        else if
+          kept_last && config.houdini.final_check.redo_dropping_kept
+          && not !houdini_redo_dropping
+        then (
+          (* the kept fixed point's counterexamples are not recorded: the
+             round's outcome is the second fixed point's *)
+          Debug.print
+          @@ lazy
+               "[houdini] the fixed point kept undecided atoms and is not a \
+                solution; computing it again with them dropped";
+          Common.PhaseTime.event_here "houdini-final-redo-dropping-kept";
+          houdini_redo_dropping := true;
+          let outcome =
+            Exn.protect ~f:attempt ~finally:(fun () ->
+                houdini_redo_dropping := false)
+          in
+          (match outcome with
+          | `Solution _ ->
+              Common.PhaseTime.event_here
+                "houdini-final-redo-dropping-kept/solution"
+          | _ -> ());
+          outcome)
         else (
           List.iter (List.rev !recorded) ~f:(fun (ex, sub) -> record ex sub);
           Debug.print
@@ -1859,6 +2838,8 @@ struct
                    counterexamples); going on"
                   (Set.length cexs));
           `Counterexamples cexs)
+    in
+    attempt ()
 
   (* One round, or two under [houdini.candidates.inclusions.second_round]
      ([HoudiniCandidates.rounds] states which run): round 1 generates no
@@ -1913,25 +2894,164 @@ struct
                    else record)
                 ~budget_ms fenv clauses))
 
+  (* The pre-pass, preceded by up to two runs over a restricted candidate
+     set ([houdini.declared_first]: the declared atoms alone;
+     [houdini.goal_witnesses_first]: the goal-witness instances with the
+     declared atoms), each answering only with a fixed point that passed the
+     ordinary final check.  A restricted run that does not answer leaves
+     nothing behind (no counterexample is recorded from it), so the run
+     after it is the one it would have been without the switch. *)
   let houdini_outcome ?(record = fun _ _ -> ()) ?(unbounded = false)
       ?(budget_ms = config.houdini.budget_ms) fenv clauses =
-    if config.houdini.declared_first && houdini_generates () then
+    let restricted flag phase found next =
       let first =
-        houdini_declared_only := true;
+        flag := true;
         Exn.protect
-          ~finally:(fun () -> houdini_declared_only := false)
+          ~finally:(fun () -> flag := false)
           ~f:(fun () ->
-            Common.PhaseTime.with_phase "houdini-declared-first" @@ fun () ->
+            Common.PhaseTime.with_phase phase @@ fun () ->
             houdini_outcome_once ~unbounded ~budget_ms fenv clauses)
       in
       match first with
       | `Solution _ as sol ->
-          Debug.print
-          @@ lazy "[houdini] the declared atoms alone are a solution";
+          Debug.print @@ lazy ("[houdini] " ^ found);
           sol
-      | `Counterexamples _ | `Not_applicable ->
-          houdini_outcome_once ~record ~unbounded ~budget_ms fenv clauses
-    else houdini_outcome_once ~record ~unbounded ~budget_ms fenv clauses
+      | `Counterexamples _ | `Not_applicable -> next ()
+    in
+    let full () =
+      houdini_outcome_once ~record ~unbounded ~budget_ms fenv clauses
+    in
+    let restricted_first () =
+      restricted houdini_goal_witness_only "houdini-goal-witnesses-first"
+        "the goal-witness instances with the declared atoms are a solution"
+        full
+    in
+    (* [houdini.goal_witnesses_race]: the restricted run raced in a forked
+       copy ([PCSatCommon.ParallelRace]) against the full pre-pass, which this
+       process runs at once.  Exactly one of them answers: a solution of the
+       copy is handed the run (the copy returns it here and goes on as this
+       process would have); this process's solution kills the copy; when the
+       full pre-pass gives none, the copy is waited for until it has said
+       what it found, so its solution is still taken, and the full pre-pass's
+       outcome is returned only after it found none.  A copy that cannot be
+       started (memory, a domain) leaves the sequential order.  A copy whose
+       run raised is no solution either, but is reported, not read as a run
+       that found none ([race-copy-raised/houdini-goal-witnesses-race]); the
+       process skips nothing for it, the full pre-pass offering the
+       goal-witness atoms too. *)
+    let raced () =
+      match
+        PCSatCommon.ParallelRace.start ~site:"houdini-goal-witnesses-race"
+          ~final:(function `Solution _ -> true | _ -> false)
+          (fun () ->
+            houdini_goal_witness_only := true;
+            Common.PhaseTime.with_phase "houdini-goal-witnesses-race"
+            @@ fun () ->
+            match houdini_outcome_once ~unbounded ~budget_ms fenv clauses with
+            | `Solution _ as sol ->
+                Debug.print
+                @@ lazy
+                     "[houdini] the goal-witness instances with the declared \
+                      atoms are a solution (raced copy)";
+                Some sol
+            | `Counterexamples _ | `Not_applicable -> None)
+      with
+      | `Won sol -> sol
+      | `Not_started -> restricted_first ()
+      | `Racing t -> (
+          match full () with
+          | `Solution _ as sol ->
+              PCSatCommon.ParallelRace.finish t;
+              sol
+          | other ->
+              PCSatCommon.ParallelRace.wait_settled t ~ms:(1 lsl 30);
+              PCSatCommon.ParallelRace.finish t;
+              other
+          | exception e ->
+              PCSatCommon.ParallelRace.finish t;
+              raise e)
+    in
+    let after_declared () =
+      if
+        config.houdini.goal_witnesses_first
+        && config.houdini.candidates.goal_witnesses > 0
+        && houdini_generates ()
+      then
+        if config.houdini.goal_witnesses_race then
+          (* under [houdini.schedule = Parallel _] this runs inside the
+             pre-pass's own raced copy, and a race started in a copy cannot
+             hand its winner on (the inherited race's watcher thread does not
+             survive the fork); the coordinator races the restricted run
+             there as a sibling copy instead ([houdini_restricted_prepass]) *)
+          if
+            HoudiniConfig.Switch.in_parallel config.houdini
+            && HoudiniConfig.Switch.before_synthesis config.houdini
+          then full ()
+          else raced ()
+        else restricted_first ()
+      else full ()
+    in
+    let declared () =
+      if config.houdini.declared_first && houdini_generates () then
+        restricted houdini_declared_only "houdini-declared-first"
+          "the declared atoms alone are a solution" after_declared
+      else after_declared ()
+    in
+    (* [houdini.clause_conjuncts_first] (with the clause-conjunct family on):
+       a run over the declared atoms and that family's atoms alone, before
+       everything above; contract as the other restricted runs *)
+    let found = "the clause conjuncts with the declared atoms are a solution" in
+    let rest () =
+    if
+      config.houdini.clause_conjuncts_first
+      && config.houdini.candidates.clause_conjuncts > 0
+      && not
+           (config.houdini.clause_conjuncts_raced
+           && HoudiniConfig.Switch.in_parallel config.houdini
+           && HoudiniConfig.Switch.before_synthesis config.houdini)
+    then
+      if not config.houdini.clause_conjuncts_last then
+        restricted houdini_clause_conjuncts_only
+          "houdini-clause-conjuncts-first" found declared
+      else
+        (* [houdini.clause_conjuncts_last]: the same run after everything
+           above, only when that did not answer; its outcome replaces the
+           earlier one only when it is a solution *)
+        match declared () with
+        | `Solution _ as sol -> sol
+        | other ->
+            restricted houdini_clause_conjuncts_only
+              "houdini-clause-conjuncts-last" found (fun () -> other)
+    else declared ()
+    in
+    (* [houdini.loop_history_first]: before everything above, a run over the
+       declared atoms and the frame, membership and pointwise-membership
+       families alone; contract as the other restricted runs *)
+    if config.houdini.loop_history_first && houdini_generates () then
+      if config.houdini.loop_history_one_at_a_time then (
+        (* [houdini.loop_history_one_at_a_time]: one run per pointwise atom;
+           the count is learnt from the first run's generation *)
+        houdini_pointwise_count := 0;
+        let rec one i =
+          houdini_pointwise_index := Some i;
+          Exn.protect
+            ~finally:(fun () -> houdini_pointwise_index := None)
+            ~f:(fun () ->
+              restricted houdini_loop_history_only
+                (sprintf "houdini-loop-history-one-%d" i)
+                (sprintf "pointwise atom %d with the frame, the memberships and the goal witnesses is a solution" i)
+                (fun () -> `Not_applicable))
+          |> function
+          | `Solution _ as sol -> sol
+          | _ when i + 1 < !houdini_pointwise_count -> one (i + 1)
+          | _ -> rest ()
+        in
+        one 0)
+      else
+      restricted houdini_loop_history_only "houdini-loop-history-first"
+        "the frame, the memberships and the pointwise histories are a solution"
+        rest
+    else rest ()
 
   let houdini_candidate fenv clauses : CandSol.t option =
     match houdini_outcome fenv clauses with
@@ -2016,7 +3136,7 @@ struct
      the copy that goes on with it runs what the sequential mode runs.  A
      late failed fixed point gives [None]: taking over then would discard the
      loop's progress for examples the sequential mode would not have had. *)
-  let houdini_parallel_prepass (e : State.u) : State.u option =
+  let parallel_prepass ~in_process (e : State.u) : State.u option =
     if !houdini_done then None
     else (
       houdini_done := true;
@@ -2027,17 +3147,30 @@ struct
             @@ Set.Poly.of_list
             @@ Hash_set.to_list vs.learned_clauses
           in
-          let budget_ms =
-            if (HoudiniConfig.Switch.parallel_unbounded config.houdini) then None
-            else
-              match (HoudiniConfig.Switch.parallel_budget_ms config.houdini) with
-              | Some _ as b -> b
-              | None -> config.houdini.budget_ms
+          let in_process_ms =
+            if in_process then config.houdini.in_process_budget_ms else None
           in
+          let unbounded =
+            Option.is_none in_process_ms
+            && HoudiniConfig.Switch.parallel_unbounded config.houdini
+          in
+          let budget_ms =
+            match in_process_ms with
+            | Some _ as b -> b
+            | None -> (
+                if unbounded then None
+                else
+                  match HoudiniConfig.Switch.parallel_budget_ms config.houdini with
+                  | Some _ as b -> b
+                  | None -> config.houdini.budget_ms)
+          in
+          if in_process then
+            Common.PhaseTime.event
+              (if Option.is_some in_process_ms then "houdini-in-process/budgeted"
+               else "houdini-in-process/copy-budget");
           let started = Common.Clock.now_ns () in
           let outcome =
-            houdini_outcome ~record:(record_in vs)
-              ~unbounded:(HoudiniConfig.Switch.parallel_unbounded config.houdini) ~budget_ms vs.fenv
+            houdini_outcome ~record:(record_in vs) ~unbounded ~budget_ms vs.fenv
               clauses
           in
           let in_sequential_budget =
@@ -2067,6 +3200,132 @@ struct
             | `Counterexamples _ | `Not_applicable -> None)
       | _ -> None)
 
+  let houdini_parallel_prepass e = parallel_prepass ~in_process:false e
+
+  (* the same pre-pass run in the process because its copy was not started:
+     under [houdini.in_process_budget_ms] when that is set, otherwise exactly
+     [houdini_parallel_prepass] *)
+  let houdini_parallel_prepass_in_process e =
+    parallel_prepass ~in_process:true e
+
+  (* [houdini.goal_witnesses_race] under [houdini.schedule = Parallel _]:
+     whether the coordinator races the restricted run in a copy of its own,
+     beside the pre-pass's copy *)
+  let houdini_restricted_race =
+    houdini_in_parallel && config.houdini.goal_witnesses_first
+    && config.houdini.goal_witnesses_race
+    && config.houdini.candidates.goal_witnesses > 0
+
+  (* Run in that copy (the process never calls it).  Contract: [Some (Sat
+     sol)] only for a fixed point of the restricted run (the goal-witness
+     instances with the declared atoms) that passed the ordinary final check
+     or [houdini.definition_check_ms]'s solve as a definition -- the solutions
+     the pre-pass itself reports -- and [None] otherwise; no counterexample
+     is fed back. *)
+  let houdini_restricted_prepass (e : State.u) : State.u option =
+    match e with
+    | State.Continue (vs, ()) -> (
+        let clauses =
+          Set.union (PCSP.Problem.clauses_of APCSP.problem)
+          @@ Set.Poly.of_list
+          @@ Hash_set.to_list vs.learned_clauses
+        in
+        let budget_ms =
+          if HoudiniConfig.Switch.parallel_unbounded config.houdini then None
+          else
+            match HoudiniConfig.Switch.parallel_budget_ms config.houdini with
+            | Some _ as b -> b
+            | None -> config.houdini.budget_ms
+        in
+        houdini_done := true;
+        houdini_goal_witness_only := true;
+        match
+          Common.PhaseTime.with_phase "houdini-goal-witnesses-race" @@ fun () ->
+          houdini_outcome_once
+            ~unbounded:(HoudiniConfig.Switch.parallel_unbounded config.houdini)
+            ~budget_ms vs.fenv clauses
+        with
+        | `Solution sol ->
+            Debug.print
+            @@ lazy
+                 "*** a genuine solution is found (houdini, goal-witness \
+                  instances, raced): ";
+            Debug.print @@ lazy (CandSol.str_of sol);
+            Some (State.Sat sol)
+        | `Counterexamples _ | `Not_applicable -> None)
+    | _ -> None
+  (* [houdini.clause_conjuncts_raced] (with [clause_conjuncts_first], the
+     clause-conjunct family on and the [Parallel] schedule): the restricted
+     run over the declared atoms and the clause conjuncts, as the coordinator
+     races it in a forked copy of its own beside the pre-pass copy.  [Some
+     (Sat sol)] only for a fixed point that passed the final check (or the
+     definition check); [None] otherwise, so the copy then ends without
+     touching the loop.  [None] (no such copy) when not configured.  The
+     copy's pre-pass is unbounded as the pre-pass copy's is under
+     [Parallel Unbounded], and bounded by that schedule's budget otherwise. *)
+  let houdini_restricted_raced_prepass : (State.u -> State.u option) option =
+    if
+      config.houdini.clause_conjuncts_raced
+      && config.houdini.clause_conjuncts_first
+      && config.houdini.candidates.clause_conjuncts > 0
+      && houdini_in_parallel
+    then
+      Some
+        (fun (e : State.u) ->
+          match e with
+          | State.Continue (vs, ()) -> (
+              let clauses =
+                Set.union (PCSP.Problem.clauses_of APCSP.problem)
+                @@ Set.Poly.of_list
+                @@ Hash_set.to_list vs.learned_clauses
+              in
+              let budget_ms =
+                if HoudiniConfig.Switch.parallel_unbounded config.houdini then
+                  None
+                else
+                  match HoudiniConfig.Switch.parallel_budget_ms config.houdini with
+                  | Some _ as b -> b
+                  | None -> config.houdini.budget_ms
+              in
+              let run () =
+                houdini_clause_conjuncts_only := true;
+                Exn.protect
+                  ~finally:(fun () -> houdini_clause_conjuncts_only := false)
+                  ~f:(fun () ->
+                    Common.PhaseTime.with_phase "houdini-clause-conjuncts-raced"
+                    @@ fun () ->
+                    houdini_outcome_once
+                      ~unbounded:
+                        (HoudiniConfig.Switch.parallel_unbounded config.houdini)
+                      ~budget_ms vs.fenv clauses)
+              in
+              let solved = function
+                | `Solution sol ->
+                    Common.PhaseTime.event_here
+                      "houdini-clause-conjuncts-raced-solution";
+                    Some (State.Sat sol)
+                | `Counterexamples _ | `Not_applicable -> None
+              in
+              match solved (run ()) with
+              | Some _ as sol -> sol
+              | None
+                when config.houdini.clause_conjuncts_run_second_pass
+                     && config.houdini.clause_conjuncts_run_reached_history
+                     && !houdini_cc_reached_available ->
+                  (* [houdini.clause_conjuncts_run_second_pass]: the run
+                     failed without the reached-history atoms, and some
+                     unknown has some; the generation is redone with them
+                     and the run made once more, in this copy *)
+                  Common.PhaseTime.event_here "houdini-cc-run-second-pass";
+                  houdini_cc_second_pass := true;
+                  houdini_generated_cache := None;
+                  Exn.protect
+                    ~finally:(fun () -> houdini_cc_second_pass := false)
+                    ~f:(fun () -> solved (run ()))
+              | None -> None)
+          | _ -> None)
+    else None
+
   (* The eager form: before the first round, unless the pre-pass is lazy. *)
   let houdini_before_synthesis (e : State.u) : State.u option =
     if houdini_in_parallel then None
@@ -2090,6 +3349,14 @@ struct
                 elapsed_s);
         run_houdini_prepass e
     | _ -> None
+
+  (* whether the clause-conjunct family is offered only in the restricted run
+     ([houdini.clause_conjuncts_restricted_only]): with
+     [houdini_restricted_raced_prepass], the copy that runs it is then the
+     only place the family is searched *)
+  let houdini_restricted_only =
+    config.houdini.clause_conjuncts_restricted_only
+    && Option.is_some houdini_restricted_raced_prepass
 
   let houdini_seq_instantiation = config.houdini.questions.seq_instantiation
 end

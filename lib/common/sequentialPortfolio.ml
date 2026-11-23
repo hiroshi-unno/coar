@@ -247,3 +247,40 @@ let run ~print (stages : (string * float option) list) : int =
                 | _ -> go (i + 1) fallback rest)))
   in
   go 0 None stages
+
+(* [run_in_copy ~limit f]: runs [f] in a forked copy of this process and
+   returns what the copy wrote to standard output, [f]'s result included (the
+   copy prints it, then ends with status 0); [None] when this process was
+   sent a termination signal meanwhile.  The copy is stopped as a stage is
+   when [limit] seconds pass ([grace_s] after SIGTERM, then SIGKILL), and
+   whatever it wrote by then is returned, so a caller recognises a finished
+   answer by its own marker in the output.  Assumes, like [run], that no
+   domain has been spawned and that the caller may ignore anything the copy
+   writes to standard error.  Changes nothing in this process beyond reaping
+   the copy. *)
+let run_in_copy ~limit (f : unit -> string) : string option =
+  flush stdout;
+  flush stderr;
+  let rd, wr = Unix.pipe ~cloexec:true () in
+  match ForkGuard.fork () with
+  | `In_the_child ->
+      Sys.set_signal Sys.sigterm Sys.Signal_default;
+      Sys.set_signal Sys.sigint Sys.Signal_default;
+      Unix.close rd;
+      Unix.dup2 ~cloexec:false wr Unix.stdout;
+      Unix.close wr;
+      let out =
+        try f ()
+        with e (* catch-all-ok: the copy must end here whatever [f] raises,
+                  a timeout included; the parent reads no answer from it *) ->
+          "run_in_copy: exception " ^ Printexc.to_string e
+      in
+      print_string out;
+      print_newline ();
+      ProcessExit.exit 0
+  | `In_the_parent pid -> (
+      let pid = Core.Pid.to_int pid in
+      Unix.close wr;
+      let out, _st, why = collect ~pid ~rd ~limit in
+      Unix.close rd;
+      match why with `Signalled -> None | `Exited | `Time_limit -> Some out)

@@ -1,0 +1,24 @@
+/* Source: A. Abate, M. Giacobbe, D. Roy, "Quantitative Supermartingale Certificates", CAV 2025
+   (arXiv:2504.05065v1); artifact doi:10.5281/zenodo.15315525, MIT licence, (c) 2024 Diptarko Sur Roy
+   (see README.md in this directory).
+   Chain: RepeatedCoin (control) (App. I.9, eqs. (173)-(174); Table 2, row RepeatedCoin).
+     x := 1; x := 0 if x = 0, x := W * (x + 1) if 1 <= x < 20 (W = 1 w.p. kappa, 0 w.p. 1 - kappa),
+   x unchanged if x >= 20; kappa = 126373/131072 ~ 0.9641495
+   Specification: GF(x >= 20).
+   Reduction: x >= 20 and x = 0 are absorbing, so GF(x >= 20) holds exactly on the runs that reach 20: the
+   probability of [x >= 20] after while (0 < x < 20) { x := x + 1 [kappa] x := 0 }.
+   kappa synthesised by the authors' artifact: set4/repeatedCoinControlSynth.py, run unchanged (z3-solver 4.15.4, sympy 1.10.1,
+   2026-11-24); its model gives deltaControlParameter = 60837/131072126373/131072, so kappa =  (the script's success probability is 1/2 + delta), for the target [0.499, 0.501].  The paper prints no value.
+   Exact value kappa^19 = (126373/131072)^19 ~ 0.4997387: from 1 the run must win 19 consecutive
+   draws.  The loop terminates surely within 19 iterations (x increases or drops to 0).
+   Certificates (derived by hand): the value from x is kappa^(20 - x), the pure exponential
+   kappa^20 * (1/kappa)^x; c * t^x is a pre-fixed point iff t <= 1/kappa and c t^20 >= 1.
+
+   This file: start 1, value ~ 0.4997387; asked: the paper's lower 0.499 (Table 2 target) as a lower bound, >= 0.499.
+   Expected: valid. */
+P 1.0 >= 0.499
+s.t.
+P (x : real) : real =mu
+  if x >= 20.0 then 1.0
+  else if x <= 0.0 then 0.0
+  else (126373.0 / 131072.0) * P (x + 1.0) + (4699.0 / 131072.0) * P 0.0;

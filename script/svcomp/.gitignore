@@ -1,0 +1,7 @@
+termcomp_bench_results/
+*.sif
+*.zip
+# the spreader's credentials and its saved default spreadsheet (spreader/README.md): never committed
+service_account.json
+key.json
+.spreader_config.json

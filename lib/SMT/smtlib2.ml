@@ -22,6 +22,15 @@ let index_numeral ~what s =
       failwith
         (sprintf "%s: %s is not a numeral that fits a native integer" what s)
 
+(* [(_ FloatingPoint eb sb)] and the format indices of [to_fp]: SMT-LIB requires
+   both above 1 *)
+let fp_fmt_of_indices ~what eb sb =
+  let f =
+    { IeeeFloat.eb = index_numeral ~what eb; sb = index_numeral ~what sb }
+  in
+  if IeeeFloat.valid_fmt f then f
+  else failwith (sprintf "%s: both indices must be greater than 1" what)
+
 let str_of_sort = function
   | T_int.SInt -> "Int"
   | T_real.SReal -> "Real"
@@ -88,8 +97,15 @@ let str_of_psym = function
   | T_int.Gt | T_real.RGt -> ">"
   | _ -> failwith "[str_of_psym] unsupported predicate symbol"
 
+(* [str_of_term], [str_of_atom] and [str_of_formula] are mutually recursive
+   for the two symbols that put a formula inside a term: a Boolean term
+   ([T_bool.Formula], e.g. the constant [true] of [b = true]) and [ite],
+   both printed as SMT-LIB writes them *)
 let rec str_of_term = function
   | Term.Var (x, _, _) -> Ident.name_of_tvar x
+  | Term.FunApp (T_bool.Formula phi, [], _) -> str_of_formula phi
+  | Term.FunApp (T_bool.IfThenElse, [ c; t; e ], _) ->
+      sprintf "(ite %s %s %s)" (str_of_term c) (str_of_term t) (str_of_term e)
   | Term.FunApp (fsym, args, _) ->
       if List.is_empty args then str_of_fsym fsym
       else
@@ -97,7 +113,7 @@ let rec str_of_term = function
           (String.concat_map_list ~sep:" " args ~f:str_of_term)
   | Term.LetTerm (_x, _, _t1, _t2, _) -> failwith "unsupported"
 
-let str_of_atom = function
+and str_of_atom = function
   | Atom.True _info -> "true"
   | Atom.False _info -> "false"
   | Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _info) ->
@@ -118,8 +134,8 @@ let str_of_atom = function
       failwith
       @@ sprintf "[SMT printing] not a theory atom: %s" (Atom.str_of atom)
 
-let str_of_formula =
-  Formula.fold
+and str_of_formula phi =
+  Formula.fold phi
     ~f:
       (object
          method fatom = str_of_atom
@@ -140,17 +156,22 @@ let str_of_formula =
    datatype declaration.  Reported at most once per name, and only in verbose mode. *)
 let undeclared_sorts = Atomic.make Set.Poly.empty
 
-let warn_undeclared_sort ~print name =
+let rec mark_undeclared_sort name =
   let seen = Atomic.get undeclared_sorts in
-  if not (Set.mem seen name) then (
-    Atomic.set undeclared_sorts (Set.add seen name);
+  if Set.mem seen name then false
+  else if Atomic.compare_and_set undeclared_sorts seen (Set.add seen name) then
+    true
+  else mark_undeclared_sort name
+
+let warn_undeclared_sort ~print name =
+  if mark_undeclared_sort name then
     print
     @@ lazy
          (sprintf
             "[warning] undeclared sort \"%s\" is defaulted to a sort variable; \
              if it is meant to be a datatype, its declaration must precede \
              this use"
-            name))
+            name)
 
 (* Sort aliases belong to one input. A domain-local, dynamically scoped table
    also keeps a nested reader from overwriting its caller's definitions. *)
@@ -170,7 +191,10 @@ let with_sort_alias_scope f =
 (* One declaration contract for aliases and both datatype syntaxes.
    These names are the theory sort constructors reserved by this reader. *)
 let theory_sort_names =
-  [ "Int"; "Real"; "Bool"; "String"; "Array"; "Seq"; "RegEx"; "BitVec" ]
+  [
+    "Int"; "Real"; "Bool"; "String"; "Array"; "Seq"; "RegEx"; "BitVec";
+    "FloatingPoint"; "Float16"; "Float32"; "Float64"; "Float128"; "RoundingMode";
+  ]
 
 let sort_parameters_of_sexp ~what params =
   let ps =
@@ -231,6 +255,21 @@ let rec sort_of_sexp ~print uni_sort dtenv params = function
                (List.length ps) (List.length args))
   | Sexp.List [ Sexp.Atom "_"; Sexp.Atom "BitVec"; Sexp.Atom size ] ->
       T_bv.SBV (Some (index_numeral ~what:"(_ BitVec n)" size))
+  | Sexp.List [ Sexp.Atom "_"; Sexp.Atom "FloatingPoint"; Sexp.Atom eb; Sexp.Atom sb ]
+    ->
+      T_fp.SFP (fp_fmt_of_indices ~what:"(_ FloatingPoint eb sb)" eb sb)
+  | Sexp.Atom "Float16" -> T_fp.SFP { IeeeFloat.eb = 5; sb = 11 }
+  | Sexp.Atom "Float32" -> T_fp.SFP IeeeFloat.binary32
+  | Sexp.Atom "Float64" -> T_fp.SFP IeeeFloat.binary64
+  | Sexp.Atom "Float128" -> T_fp.SFP { IeeeFloat.eb = 15; sb = 113 }
+  (* a rounding mode is part of each operation symbol, never a term: an input
+     that declares a RoundingMode-sorted symbol rounds by a mode chosen at run
+     time, which the term language does not represent *)
+  | Sexp.Atom "RoundingMode" ->
+      failwith
+        "[sort_of_sexp] RoundingMode-sorted symbols are not supported (a \
+         rounding mode is read only as one of the five constants, in an \
+         operation's first argument)"
   | Sexp.List [ Sexp.Atom "Array"; s1; s2 ] ->
       T_array.mk_array_sort
         (sort_of_sexp ~print uni_sort dtenv params s1)
@@ -962,7 +1001,9 @@ let is_constructor_app = function
    formals -- is never substituted into again. *)
 let inline_with_reads_folded ~map_term ~names_of ~subst sub body =
   if
-    (not !fold_inlined_selector_reads)
+    (not
+       (Common.ReaderPolicy.value ~legacy:!fold_inlined_selector_reads
+          (fun p -> p.fold_inlined_selector_reads)))
     || not (Map.Poly.exists sub ~f:is_constructor_app)
   then subst sub body
   else
@@ -1090,6 +1131,25 @@ let with_lifted_args (envs : Problem.envs) name (fargs : sort_env_list) args =
     when List.length args + List.length extra = List.length fargs ->
       args @ List.map extra ~f:(Tuple2.uncurry Term.mk_var)
   | _ -> args
+
+(* Refuses an application of the recursive definition [name] that does not supply exactly the
+   parameters the definition was written with ([fargs] minus the universals [lift_universals]
+   appended).  Why: [with_lifted_args] completes only an application of the written arity and
+   leaves any other unchanged, so an application written with the converted arity -- the
+   written arguments followed by one more per lifted universal -- would otherwise be accepted,
+   with the extra arguments silently taking the place of the universals; and one with fewer
+   arguments failed only an internal assertion.  Both are ill-formed input. *)
+let check_rec_arity (envs : Problem.envs) name (fargs : sort_env_list) args =
+  let lifted =
+    match Map.Poly.find envs.lifted_universals (Ident.Tvar name) with
+    | Some extra -> List.length extra
+    | None -> 0
+  in
+  let written = List.length fargs - lifted in
+  if List.length args <> written then
+    Common.Refusal.refuse
+      "%s is applied to %d argument(s) but its definition takes %d" name
+      (List.length args) written
 
 (* Closure conversion of a group of recursive definitions [(name, params, sort, body)], each
    body read with every name of the group bound to its written parameters.  Returns the group
@@ -1542,14 +1602,36 @@ let is_term_symbol_bound (envs : Problem.envs) name =
    [inline]); a recursive definition applied to no written argument takes its
    lifted universals.  The innermost binding wins: variables before
    declarations before definitions.  [None] when no such binding exists;
-   raises on a definition that takes arguments. *)
+   raises on a definition that takes arguments.
+
+   A Boolean unknown with a non-empty dependency set and no declared
+   argument (a nullary [declare-dep-exists-fun], or a nullary [declare-fun]
+   read for synthesis after a Boolean universal) is the predicate applied to
+   its dependency arguments, which are implicit at every occurrence: it is
+   read here as that atom under [T_bool.Formula], exactly the atom the
+   formula reader builds for the same symbol.  Read as a bare variable, it
+   had the arrow sort of the dependency arguments in a Boolean position, so
+   every such input failed type inference; and a substitution of a
+   definition for the unknown replaces atoms and Boolean-sorted variables
+   only, so the occurrence would have survived the unknown's removal from
+   the signature. *)
 let bound_symbol_term ~inline (envs : Problem.envs) name =
   let v = Ident.Tvar name in
   match Map.Poly.find envs.uni_senv v with
   | Some sort -> Some (Term.mk_var v sort)
   | None -> (
       match Map.Poly.find envs.exi_senv v with
-      | Some sort -> Some (Term.mk_var v sort)
+      | Some sort -> (
+          let sargs, sret = Sort.args_ret_of sort in
+          match Map.Poly.find envs.dep_map v with
+          | Some (_ :: _ as deps)
+            when Term.is_bool_sort sret
+                 && List.length deps = List.length sargs ->
+              Some
+                (T_bool.of_atom
+                @@ Atom.mk_pvar_app (Ident.Pvar name) sargs
+                     (List.map ~f:(Tuple2.uncurry Term.mk_var) deps))
+          | _ -> Some (Term.mk_var v sort))
       | None -> (
           match Map.Poly.find envs.fenv v with
           | Some ([], sret, t, false, _) ->
@@ -1564,6 +1646,146 @@ let bound_symbol_term ~inline (envs : Problem.envs) name =
               failwith
               @@ sprintf "[term] %s takes arguments and is applied to none" name
           | None -> None))
+
+(* The FloatingPoint theory.  A rounding mode is read only as one of its five
+   constants in an operation's first argument and becomes part of the
+   operation's symbol; the format of an operation is its first floating-point
+   operand's.  The comparisons are [:chainable] in the theory, read as the
+   conjunction of the adjacent pairs. *)
+let fp_rm_of_sexp ~what = function
+  | Sexp.Atom a -> (
+      match IeeeFloat.rm_of_string a with
+      | Some rm -> rm
+      | None ->
+          failwith
+            (sprintf
+               "[%s] %s is not a rounding-mode constant (a rounding mode is \
+                read only as RNE, RNA, RTP, RTN, RTZ or their long names)"
+               what a))
+  | sexp ->
+      failwith
+        (sprintf "[%s] not a rounding-mode constant: %s" what
+           (Sexp.to_string sexp))
+
+let fp_fmt_of_term ~what t =
+  match Term.sort_of t with
+  | T_fp.SFP f -> f
+  | s ->
+      failwith
+        (sprintf "[%s] the operand is not of a floating-point sort: %s" what
+           (Term.str_of_sort s))
+
+let fp_ops_with_rm =
+  [
+    ("fp.add", fun rm -> IeeeFloat.Add rm);
+    ("fp.sub", fun rm -> IeeeFloat.Sub rm);
+    ("fp.mul", fun rm -> IeeeFloat.Mul rm);
+    ("fp.div", fun rm -> IeeeFloat.Div rm);
+    ("fp.fma", fun rm -> IeeeFloat.Fma rm);
+    ("fp.sqrt", fun rm -> IeeeFloat.Sqrt rm);
+    ("fp.roundToIntegral", fun rm -> IeeeFloat.RoundToIntegral rm);
+  ]
+
+let fp_ops_exact =
+  [
+    ("fp.abs", IeeeFloat.Abs);
+    ("fp.neg", IeeeFloat.Neg);
+    ("fp.rem", IeeeFloat.Rem);
+    ("fp.min", IeeeFloat.Min);
+    ("fp.max", IeeeFloat.Max);
+  ]
+
+let fp_cmps =
+  [
+    ("fp.leq", IeeeFloat.Leq);
+    ("fp.lt", IeeeFloat.Lt);
+    ("fp.geq", IeeeFloat.Geq);
+    ("fp.gt", IeeeFloat.Gt);
+    ("fp.eq", IeeeFloat.Eq);
+  ]
+
+let fp_cls_of_name name =
+  match String.chop_prefix name ~prefix:"fp." with
+  | Some c -> IeeeFloat.cls_of_string c
+  | None -> None
+
+let is_fp_op name =
+  List.Assoc.mem fp_ops_with_rm name ~equal:String.equal
+  || List.Assoc.mem fp_ops_exact name ~equal:String.equal
+
+let is_fp_pred name =
+  List.Assoc.mem fp_cmps name ~equal:String.equal
+  || Option.is_some (fp_cls_of_name name)
+
+(* [mk_fp_op name rm args]: the operation [name] over its parsed operands;
+   [rm] is the rounding-mode sexp of an operation that rounds *)
+let mk_fp_op name rm args =
+  let op =
+    match List.Assoc.find fp_ops_with_rm name ~equal:String.equal with
+    | Some mk -> (
+        match rm with
+        | Some rm -> mk (fp_rm_of_sexp ~what:name rm)
+        | None -> failwith (sprintf "[%s] a rounding mode is required" name))
+    | None -> List.Assoc.find_exn fp_ops_exact name ~equal:String.equal
+  in
+  if List.length args <> IeeeFloat.arity_of_op op then
+    failwith
+      (sprintf "[%s] takes %d floating-point operand(s), got %d" name
+         (IeeeFloat.arity_of_op op) (List.length args));
+  let f = fp_fmt_of_term ~what:name (List.hd_exn args) in
+  List.iter args ~f:(fun t ->
+      if not (IeeeFloat.equal_fmt f (fp_fmt_of_term ~what:name t)) then
+        failwith (sprintf "[%s] operands of different formats" name));
+  T_fp.mk_fpop op f args
+
+(* [(fp s e m)]: three bit-vector literals, the sign, the biased exponent and
+   the trailing significand; the format is read off their widths *)
+let mk_fp_literal s e m =
+  match (s, e, m) with
+  | ( Term.FunApp (T_bv.BVNum (Some 1, sbit), [], _),
+      Term.FunApp (T_bv.BVNum (Some ew, ebits), [], _),
+      Term.FunApp (T_bv.BVNum (Some mw, mbits), [], _) ) ->
+      let f = { IeeeFloat.eb = ew; sb = mw + 1 } in
+      if not (IeeeFloat.valid_fmt f) then
+        failwith "[fp] the exponent and significand must be wider than 1 bit";
+      T_fp.mk_fpnum f
+        (Z.logor
+           (Z.shift_left sbit (ew + mw))
+           (Z.logor (Z.shift_left ebits mw) mbits))
+  | _ ->
+      failwith
+        "[fp] the arguments of (fp s e m) must be bit-vector literals of \
+         widths 1, eb and sb - 1"
+
+let mk_fp_special name eb sb =
+  let f = fp_fmt_of_indices ~what:(sprintf "(_ %s eb sb)" name) eb sb in
+  T_fp.mk_fpnum f
+    (match name with
+    | "+zero" -> IeeeFloat.zero f ~neg:false
+    | "-zero" -> IeeeFloat.zero f ~neg:true
+    | "+oo" -> IeeeFloat.infinity f ~neg:false
+    | "-oo" -> IeeeFloat.infinity f ~neg:true
+    | _ -> IeeeFloat.canonical_nan f)
+
+(* [((_ to_fp eb sb) rm t)]: by the sort of [t] -- another format, a real
+   (a numeral whose sort is still open is a real here, as the theory has it),
+   or a signed bit-vector.  [((_ to_fp eb sb) b)] with one bit-vector
+   argument reinterprets its bits. *)
+let mk_to_fp ~rm f t =
+  match (rm, Term.sort_of t) with
+  | None, T_bv.SBV (Some w) when w = IeeeFloat.width f ->
+      T_fp.mk_fpconv (IeeeFloat.OfBits f) t
+  | None, s ->
+      failwith
+        (sprintf "[to_fp] one argument must be a bit-vector of width %d: %s"
+           (IeeeFloat.width f) (Term.str_of_sort s))
+  | Some rm, T_fp.SFP f1 -> T_fp.mk_fpconv (IeeeFloat.ToFP (f1, f, rm)) t
+  | Some rm, T_bv.SBV (Some w) -> T_fp.mk_fpconv (IeeeFloat.OfSBV (w, f, rm)) t
+  | Some rm, (T_real.SReal | Sort.SVar _) ->
+      T_fp.mk_fpconv (IeeeFloat.OfReal (f, rm)) t
+  | Some _, s ->
+      failwith
+        (sprintf "[to_fp] cannot convert a term of sort %s" (Term.str_of_sort s))
 
 let rec of_formula ~print ~inline (envs : Problem.envs) phi =
   with_source_numeric_scope ~print envs
@@ -1774,6 +1996,21 @@ and of_formula_raw ~print ~inline (envs : Problem.envs) phi =
       in
       if T_bool.is_sbool t then Formula.eq t @@ T_bool.mk_true ()
       else assert false
+  (* floating-point comparisons (chainable) and classifications *)
+  | Sexp.List (Sexp.Atom op :: (_ :: _ :: _ as args))
+    when List.Assoc.mem fp_cmps op ~equal:String.equal ->
+      let c = List.Assoc.find_exn fp_cmps op ~equal:String.equal in
+      let ts = List.map args ~f:(of_term ~print ~inline envs) in
+      let f = fp_fmt_of_term ~what:op (List.hd_exn ts) in
+      let rec pairs = function
+        | t1 :: (t2 :: _ as rest) -> mk_atom (T_fp.mk_fpcmp c f t1 t2) :: pairs rest
+        | _ -> []
+      in
+      and_of (pairs ts)
+  | Sexp.List [ Sexp.Atom op; t ] when Option.is_some (fp_cls_of_name op) ->
+      let c = Option.value_exn (fp_cls_of_name op) in
+      let t = of_term ~print ~inline envs t in
+      mk_atom (T_fp.mk_fpclass c (fp_fmt_of_term ~what:op t) t)
   (* unary predicate symbol application *)
   | Sexp.List [ Sexp.Atom op; t ] when is_pred_sym1 op ->
       mk_atom @@ of_pred_sym1 op @@ of_term ~print ~inline envs t
@@ -1879,6 +2116,7 @@ and of_formula_raw ~print ~inline (envs : Problem.envs) phi =
                     @@ Term.mk_fvar_app (Ident.Tvar name)
                          (List.map ~f:snd fargs) T_bool.SBool args
               | Some (fargs, T_bool.SBool, _, true, _) ->
+                  check_rec_arity envs name fargs args;
                   let args = with_lifted_args envs name fargs args in
                   assert (List.length args = List.length fargs);
                   Formula.of_bool_term
@@ -2253,6 +2491,77 @@ and of_term_raw ~print ~inline envs =
           failwith
           @@ sprintf "[seq.empty] not a sequence sort: %s" (Term.str_of_sort s))
   | Sexp.List (Sexp.Atom "!" :: t :: _attrs) -> of_term ~print ~inline envs t
+  (* floating-point literals, operations and conversions *)
+  | Sexp.List [ Sexp.Atom "fp"; s; e; m ] ->
+      mk_fp_literal
+        (of_term ~print ~inline envs s)
+        (of_term ~print ~inline envs e)
+        (of_term ~print ~inline envs m)
+  | Sexp.List
+      [
+        Sexp.Atom "_";
+        Sexp.Atom (("+zero" | "-zero" | "+oo" | "-oo" | "NaN") as name);
+        Sexp.Atom eb;
+        Sexp.Atom sb;
+      ] ->
+      mk_fp_special name eb sb
+  | Sexp.List (Sexp.Atom op :: rm :: args)
+    when List.Assoc.mem fp_ops_with_rm op ~equal:String.equal ->
+      mk_fp_op op (Some rm) (List.map args ~f:(of_term ~print ~inline envs))
+  | Sexp.List (Sexp.Atom op :: args)
+    when List.Assoc.mem fp_ops_exact op ~equal:String.equal ->
+      mk_fp_op op None (List.map args ~f:(of_term ~print ~inline envs))
+  | Sexp.List [ Sexp.Atom "fp.to_real"; t ] ->
+      let t = of_term ~print ~inline envs t in
+      T_fp.mk_fpconv (IeeeFloat.ToReal (fp_fmt_of_term ~what:"fp.to_real" t)) t
+  | Sexp.List
+      [ Sexp.List [ Sexp.Atom "_"; Sexp.Atom "to_fp"; Sexp.Atom eb; Sexp.Atom sb ]; t ]
+    ->
+      mk_to_fp ~rm:None
+        (fp_fmt_of_indices ~what:"(_ to_fp eb sb)" eb sb)
+        (of_term ~print ~inline envs t)
+  | Sexp.List
+      [
+        Sexp.List [ Sexp.Atom "_"; Sexp.Atom "to_fp"; Sexp.Atom eb; Sexp.Atom sb ];
+        rm;
+        t;
+      ] ->
+      mk_to_fp
+        ~rm:(Some (fp_rm_of_sexp ~what:"to_fp" rm))
+        (fp_fmt_of_indices ~what:"(_ to_fp eb sb)" eb sb)
+        (of_term ~print ~inline envs t)
+  | Sexp.List
+      [
+        Sexp.List
+          [ Sexp.Atom "_"; Sexp.Atom "to_fp_unsigned"; Sexp.Atom eb; Sexp.Atom sb ];
+        rm;
+        t;
+      ] -> (
+      let f = fp_fmt_of_indices ~what:"(_ to_fp_unsigned eb sb)" eb sb in
+      let t = of_term ~print ~inline envs t in
+      match Term.sort_of t with
+      | T_bv.SBV (Some w) ->
+          T_fp.mk_fpconv
+            (IeeeFloat.OfUBV (w, f, fp_rm_of_sexp ~what:"to_fp_unsigned" rm))
+            t
+      | s ->
+          failwith
+            (sprintf "[to_fp_unsigned] not a bit-vector: %s" (Term.str_of_sort s)))
+  | Sexp.List
+      [
+        Sexp.List
+          [ Sexp.Atom "_"; Sexp.Atom (("fp.to_ubv" | "fp.to_sbv") as name); Sexp.Atom m ];
+        rm;
+        t;
+      ] ->
+      let w = index_numeral ~what:(sprintf "(_ %s m)" name) m in
+      let rm = fp_rm_of_sexp ~what:name rm in
+      let t = of_term ~print ~inline envs t in
+      let f = fp_fmt_of_term ~what:name t in
+      T_fp.mk_fpconv
+        (if String.equal name "fp.to_ubv" then IeeeFloat.ToUBV (f, w, rm)
+         else IeeeFloat.ToSBV (f, w, rm))
+        t
   (* indexed bit-vector literal (_ bvN w) *)
   | Sexp.List [ Sexp.Atom "_"; Sexp.Atom bv; Sexp.Atom width ]
     when String.length bv > 2
@@ -2405,6 +2714,7 @@ and of_term_raw ~print ~inline envs =
             Term.mk_fvar_app (Ident.Tvar name) (List.map ~f:snd fargs) sret
             @@ List.map args ~f:(of_term ~print ~inline envs)
       | Some (fargs, sret, _, true, _) ->
+          check_rec_arity envs name fargs args;
           Term.mk_fvar_app (Ident.Tvar name) (List.map ~f:snd fargs) sret
           @@ with_lifted_args envs name fargs
           @@ List.map args ~f:(of_term ~print ~inline envs)
@@ -2620,10 +2930,6 @@ let logic_reading = function
   | "SAT" -> Interpreted
   | name -> (
       match smtlib_logic_groups name with
-      | Some groups when List.mem groups "FP" ~equal:String.equal ->
-          Refused
-            "it includes the floating-point theory (FP), which this reader \
-             does not implement"
       | Some _ -> Interpreted
       | None ->
           Refused
@@ -3097,7 +3403,11 @@ let fresh_premise ~premise phi =
    command is not an assertion, or every conjunct is already assumed) *)
 let insert_premise ~premise sexp =
   let imply premise phi =
-    if not !law_dedup_premises then
+    if
+      not
+        (Common.ReaderPolicy.value ~legacy:!law_dedup_premises
+           (fun p -> p.law_dedup_premises))
+    then
       (Sexp.List [ Sexp.Atom "=>"; premise; phi ], Some premise)
     else
       match fresh_premise ~premise phi with
@@ -3163,6 +3473,266 @@ let assert_with_premises laws es =
                       add_sexp_atoms atoms p);
                   sexp)
         | e -> e)
+
+(* Whether a universal relation that a [:law] pins to a universal function is replaced by that
+   function before the input is read ([pin_indexed_relations]).  Process-wide, off by default, and
+   only ever read while a file is being read, which happens before any solver domain exists. *)
+let law_pin_indexed_relations = ref false (* global-ok: a reader switch set once before any reading, like its siblings *)
+
+(* The relations [pin_indexed_relations] has replaced while reading this process's input, each with
+   the function that replaced it, newest first and without repetitions: what a later re-reading of
+   the same input's s-expressions (the goal-derived probes) must apply to a candidate written over
+   the input's own names, so that the candidate is over the same symbols as the problem read. *)
+let pinned_relations : (string * string) list ref = ref [] (* global-ok: direct-reader fallback; problem readings use inherited domain-local state *)
+
+let pinned_relations_key : (string * string) list option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let pinned_relations_here () =
+  Option.value (Domain.DLS.get pinned_relations_key) ~default:!pinned_relations
+
+let reset_pinned_relations () = Domain.DLS.set pinned_relations_key (Some [])
+
+let add_pinned_relation pair =
+  let pins = pinned_relations_here () in
+  if
+    not
+      (List.mem pins pair ~equal:(fun (r1, f1) (r2, f2) ->
+           String.equal r1 r2 && String.equal f1 f2))
+  then
+    Domain.DLS.set pinned_relations_key (Some (pair :: pins))
+
+(* every name a binder in [sexp] binds, into [set]: the parameters of [forall], [exists],
+   [lambda], the names of [let] bindings, every atom of a [match] pattern, and every atom of a
+   definition's parameter list *)
+let rec add_bound_names set = function
+  | Sexp.Atom _ -> ()
+  | Sexp.List
+      [
+        Sexp.Atom ("forall" | "exists" | "lambda" | "let" | "random");
+        Sexp.List ps;
+        body;
+      ] ->
+      List.iter ps ~f:(function
+        | Sexp.List (Sexp.Atom x :: _) -> Hash_set.add set x
+        | _ -> ());
+      List.iter ps ~f:(add_bound_names set);
+      add_bound_names set body
+  | Sexp.List [ Sexp.Atom "match"; scrut; Sexp.List cases ] ->
+      add_bound_names set scrut;
+      List.iter cases ~f:(function
+        | Sexp.List [ pattern; body ] ->
+            add_sexp_atoms set pattern;
+            add_bound_names set body
+        | c -> add_bound_names set c)
+  | Sexp.List
+      [ Sexp.Atom ("define-fun" | "define-fun-rec"); _; Sexp.List ps; _; body ]
+    ->
+      List.iter ps ~f:(add_sexp_atoms set);
+      add_bound_names set body
+  | Sexp.List [ Sexp.Atom "define-funs-rec"; Sexp.List decls; Sexp.List bodies ]
+    ->
+      List.iter decls ~f:(add_sexp_atoms set);
+      List.iter bodies ~f:(add_bound_names set)
+  | Sexp.List es -> List.iter es ~f:(add_bound_names set)
+
+(* [pin_of_conjunct c] is [Some (r, f)] when [c] is a closed universal
+   [(forall ((x S)) B)] whose body's conjuncts ([sexp_conjuncts], [and]s flattened) include
+   [(r x (f x))] and [(forall ((i Int)) (=> (r x i) (= i (f x))))] (the equation either way
+   round): then [r(x, i)] holds exactly when [i = f(x)], for every [x] and [i], in every model of
+   [c] *)
+let pin_of_conjunct = function
+  | Sexp.List
+      [ Sexp.Atom "forall"; Sexp.List [ Sexp.List [ Sexp.Atom x; _ ] ]; body ] ->
+      let cs = sexp_conjuncts body in
+      List.find_map cs ~f:(function
+        | Sexp.List
+            [ Sexp.Atom r; Sexp.Atom x1; Sexp.List [ Sexp.Atom f; Sexp.Atom x2 ] ]
+          when String.(x1 = x && x2 = x && r <> f && r <> x && f <> x) ->
+            let fx = Sexp.List [ Sexp.Atom f; Sexp.Atom x ] in
+            let only = function
+              | Sexp.List
+                  [
+                    Sexp.Atom "forall";
+                    Sexp.List [ Sexp.List [ Sexp.Atom i; Sexp.Atom "Int" ] ];
+                    Sexp.List
+                      [
+                        Sexp.Atom "=>";
+                        Sexp.List [ Sexp.Atom r'; Sexp.Atom x'; Sexp.Atom i' ];
+                        Sexp.List [ Sexp.Atom "="; a; b ];
+                      ];
+                  ] ->
+                  String.(r' = r && x' = x && i' = i && i <> x && i <> r && i <> f)
+                  && (Sexp.equal a (Sexp.Atom i) && Sexp.equal b fx
+                     || Sexp.equal b (Sexp.Atom i) && Sexp.equal a fx)
+              | _ -> false
+            in
+            if List.exists cs ~f:only then Some (r, f) else None
+        | _ -> None)
+  | _ -> None
+
+(* [pin_indexed_relations ~synthesize ~run ~plain es] is [(plain', es')]: [plain] (the plain
+   declarations of a run of [declare-forall-fun] commands [run], their [:law]s already inserted
+   into [es], the commands after the run) and [es] with each universal relation [r] that its own
+   law pins to a universal function [f] removed: every application [(r a b)] in [es] becomes
+   [(= b (f a))], [r] leaves every [declare-dep-exists-fun] list and its declaration leaves
+   [plain].
+
+   A relation [r] is replaced only when all of these hold: [r]'s [:law] has a conjunct
+   [pin_of_conjunct] reads as [(r, f)]; [r] is declared in the run over [(S Int)] to [Bool] and
+   [f] over [(S)] to [Int], [S] the same sort; neither name is bound anywhere in [es] or in the
+   run's laws (so [(f a)] means the function wherever it is written); every
+   [declare-dep-exists-fun] that lists [r] also lists [f]; no plain [declare-fun] of [Bool]
+   result is among [es] under the synthesis reading (whose dependency sets are every Bool
+   universal, which would lose [r] without gaining [f]); and after the rewrite [r] occurs nowhere
+   in [es'].  Otherwise [r] is left as it was.
+
+   Equivalent: each assertion that mentions [r], reaches it through a definition or applies an
+   unknown depending on it carries [r]'s law, pin included, as a premise (the expansion before
+   this), and every model of the pin interprets [r] as [lambda x i. i = f(x)] (arrays are
+   extensional), so for every interpretation the clause demands something, it demands it of
+   that one, written with [f]; since every occurrence of [r] is a full application, the
+   rewritten clause is the clause at [r = lambda x i. i = f(x)], and the pin itself becomes
+   [forall x. ... f(x) = f(x) ...], a premise that still says what the law's other conjuncts say
+   of [f].  An unknown that depended on [r] depended on [f] as well, and [r] is a function of [f]
+   in every lawful interpretation (and [f] of [r]: the unique index), so a solution of either
+   problem is one of the other with [r] dropped from or put back into its arguments. *)
+let pin_indexed_relations ~synthesize ~run ~plain es =
+  let sig_of name =
+    List.find_map plain ~f:(function
+      | Sexp.List
+          [ Sexp.Atom "declare-forall-fun"; Sexp.Atom n; Sexp.List args; ret ]
+        when String.(n = name) ->
+          Some (args, ret)
+      | _ -> None)
+  in
+  let laws =
+    List.filter_map run ~f:(function
+      | Sexp.List
+          [
+            Sexp.Atom "declare-forall-fun"; Sexp.Atom name; _; _;
+            Sexp.Atom ":law"; law;
+          ] ->
+          Some (name, law)
+      | _ -> None)
+  in
+  let bound = Hash_set.create (module String) in
+  List.iter es ~f:(add_bound_names bound);
+  List.iter laws ~f:(fun (_, law) -> add_bound_names bound law);
+  let synth_blocked =
+    synthesize
+    && List.exists es ~f:(function
+         | Sexp.List [ Sexp.Atom "declare-fun"; _; _; Sexp.Atom "Bool" ] -> true
+         | _ -> false)
+  in
+  let deps_ok r f =
+    List.for_all es ~f:(function
+      | Sexp.List
+          [ Sexp.Atom "declare-dep-exists-fun"; _; Sexp.List deps; _; _ ] ->
+          let has n =
+            List.exists deps ~f:(function
+              | Sexp.Atom d -> String.(d = n)
+              | _ -> false)
+          in
+          (not (has r)) || has f
+      | _ -> true)
+  in
+  let pins =
+    if synth_blocked then []
+    else
+      List.filter_map laws ~f:(fun (owner, law) ->
+          List.find_map (sexp_conjuncts law) ~f:(fun c ->
+              match pin_of_conjunct c with
+              | Some (r, f) when String.(r = owner) -> Some (r, f)
+              | _ -> None)
+          |> Option.bind ~f:(fun (r, f) ->
+                 match (sig_of r, sig_of f) with
+                 | ( Some ([ s; Sexp.Atom "Int" ], Sexp.Atom "Bool"),
+                     Some ([ s' ], Sexp.Atom "Int") )
+                   when Sexp.equal s s'
+                        && (not (Hash_set.mem bound r))
+                        && (not (Hash_set.mem bound f))
+                        && deps_ok r f ->
+                     Some (r, f)
+                 | _ -> None))
+      |> List.dedup_and_sort ~compare:Stdlib.compare
+      (* a function pinned in its turn is not a target of another pin *)
+      |> fun pins ->
+      List.filter pins ~f:(fun (_, f) ->
+          not (List.exists pins ~f:(fun (r', _) -> String.(r' = f))))
+  in
+  List.fold pins ~init:(plain, es) ~f:(fun (plain, es) (r, f) ->
+      let rec subst = function
+        | Sexp.List
+            [ (Sexp.Atom "declare-dep-exists-fun" as d); p; Sexp.List deps; args; ret ]
+          ->
+            Sexp.List
+              [
+                d; p;
+                Sexp.List
+                  (List.filter deps ~f:(function
+                    | Sexp.Atom n -> String.(n <> r)
+                    | _ -> true));
+                args; ret;
+              ]
+        | Sexp.List [ Sexp.Atom r'; a; b ] when String.(r' = r) ->
+            Sexp.List
+              [ Sexp.Atom "="; subst b; Sexp.List [ Sexp.Atom f; subst a ] ]
+        | Sexp.List xs -> Sexp.List (List.map xs ~f:subst)
+        | a -> a
+      in
+      let es' = List.map es ~f:subst in
+      if List.exists es' ~f:(sexp_mentions [ r ]) then (plain, es)
+      else (
+        (* the firing trace: one line per relation replaced, on stderr *)
+        Common.PhaseTime.event "law-pinned-relation";
+        eprintf "law-pin-indexed-relation: %s -> %s\n%!" r f;
+        add_pinned_relation (r, f);
+        ( List.filter plain ~f:(function
+            | Sexp.List (Sexp.Atom "declare-forall-fun" :: Sexp.Atom n :: _) ->
+                String.(n <> r)
+            | _ -> true),
+          es' )))
+
+(* The relations a law pins to a function, read off every run of [declare-forall-fun] commands
+   whether or not [law_pin_indexed_relations] rewrites them: each [(r, f)] such that [r]'s own
+   [:law] has a conjunct [pin_of_conjunct] reads as [(r, f)], [r] is declared in the run over
+   [(S Int)] to [Bool] and [f] over [(S)] to [Int], [S] the same sort.  Newest first, without
+   repetitions.  Nothing else of the input is checked.  Read by the zero-unknown verdict
+   ([zero_unknown.pins.law_relations]) only as the sign that the input has such a law: it pairs
+   relations with functions by sort, since the clauses it reads have their universals renamed,
+   and reads only refutations of the instances, which are sound whatever is paired. *)
+let law_pin_candidates : (string * string) list ref = ref [] (* global-ok: written only while reading, which precedes every solver domain; the same input gives the same pairs *)
+
+let record_law_pin_candidates ~run ~plain =
+  let sig_of name =
+    List.find_map plain ~f:(function
+      | Sexp.List
+          [ Sexp.Atom "declare-forall-fun"; Sexp.Atom n; Sexp.List args; ret ]
+        when String.(n = name) ->
+          Some (args, ret)
+      | _ -> None)
+  in
+  List.iter run ~f:(function
+    | Sexp.List
+        [
+          Sexp.Atom "declare-forall-fun"; Sexp.Atom owner; _; _;
+          Sexp.Atom ":law"; law;
+        ] ->
+        List.iter (sexp_conjuncts law) ~f:(fun c ->
+            match pin_of_conjunct c with
+            | Some (r, f) when String.(r = owner) -> (
+                match (sig_of r, sig_of f) with
+                | ( Some ([ s; Sexp.Atom "Int" ], Sexp.Atom "Bool"),
+                    Some ([ s' ], Sexp.Atom "Int") )
+                  when Sexp.equal s s'
+                       && not
+                            (List.mem !law_pin_candidates (r, f)
+                               ~equal:Stdlib.( = )) ->
+                    law_pin_candidates := (r, f) :: !law_pin_candidates
+                | _ -> ())
+            | _ -> ())
+    | _ -> ())
 
 let kind_of_synthesis_target ~fun_sort ~args_sort sret =
   if Term.is_bool_sort sret then Kind.Ord
@@ -3247,6 +3817,7 @@ let simple_kind_of_command = function
   | "declare-admcp" -> Some (Kind.Adm Kind.Adm_conditional)
   | "declare-admpp" -> Some (Kind.Adm Kind.Adm_probability)
   | "declare-admlp" -> Some (Kind.Adm Kind.Adm_liberal)
+  | "declare-admfp" -> Some (Kind.Adm Kind.Adm_finite)
   | _ -> None
 
 let halve_truncation i = if i mod 2 = 0 then i / 2 else (i + 1) / 2
@@ -3637,17 +4208,22 @@ let count_checks sexps =
    keeps only the answer. *)
 let several_checks_warned : string list Atomic.t = Atomic.make []
 
+let rec mark_several_checks_warned filename =
+  let warned = Atomic.get several_checks_warned in
+  if List.mem warned filename ~equal:String.equal then false
+  else if
+    Atomic.compare_and_set several_checks_warned warned (filename :: warned)
+  then true
+  else mark_several_checks_warned filename
+
 let warn_if_several_checks ~filename sexps =
   let n = count_checks sexps in
-  let warned = Atomic.get several_checks_warned in
-  if n > 1 && not (List.mem warned filename ~equal:String.equal) then
-    if Atomic.compare_and_set several_checks_warned warned (filename :: warned)
-    then
-      eprintf
-        "[warning] %s has %d checks; only the last one is answered (one answer \
-         per check is -p smt's)\n\
-         %!"
-        filename n
+  if n > 1 && mark_several_checks_warned filename then
+    eprintf
+      "[warning] %s has %d checks; only the last one is answered (one answer \
+       per check is -p smt's)\n\
+       %!"
+      filename n
 
 (* [(! t :named n)] names [t]: SMT-LIB 2.6 (section 3.6.5) gives it the effect
    of [(define-fun n () s t)] for the sort [s] of [t], and requires [t] to be
@@ -3937,6 +4513,28 @@ let premise_witness_disjuncts_of
   in
   let phi' = top phi in
   (phi', !added)
+
+(* Whether the options after the goal of a Z3 fixedpoint [(query goal :k v
+   ...)] only say what Z3 prints with its answer.  Z3's query command reads
+   [print_answer], [print_certificate] and [print_statistics] (written with
+   '-' or '_') only to decide what to print after the verdict
+   (src/muz/fp/dl_cmds.cpp, dl_query_cmd), so a query carrying only those asks
+   what the bare query asks.  Every other option (an engine or a
+   transformation setting) is left to the caller to refuse.  Assumes [opts]
+   is the list after the goal; true exactly when it is non-empty, made of
+   keyword-value pairs, and every keyword is one of the three. *)
+let query_options_are_output_only opts =
+  let rec go = function
+    | [] -> true
+    | Sexp.Atom kw :: Sexp.Atom _ :: rest ->
+        let k = String.tr ~target:'_' ~replacement:'-' kw in
+        List.mem ~equal:String.equal
+          [ ":print-answer"; ":print-certificate"; ":print-statistics" ]
+          k
+        && go rest
+    | _ -> false
+  in
+  (not (List.is_empty opts)) && go opts
 
 let rec toplevel ~print ~inline acc (envs : Problem.envs) = function
   | [] ->
@@ -4734,7 +5332,10 @@ let rec toplevel ~print ~inline acc (envs : Problem.envs) = function
                   names_reaching
                     (name
                     ::
-                    (if !law_reaches_dependents then
+                    (if
+                       Common.ReaderPolicy.value ~legacy:!law_reaches_dependents
+                         (fun p -> p.law_reaches_dependents)
+                     then
                        dependents_of
                          ~bool_valued:
                            (match ret with Sexp.Atom "Bool" -> true | _ -> false)
@@ -4756,10 +5357,28 @@ let rec toplevel ~print ~inline acc (envs : Problem.envs) = function
                   ((names, law) :: laws) later)
       in
       let plain, laws = expand [] [] run in
-      toplevel ~print ~inline acc envs
-        (plain
-        @ Common.PhaseTime.with_phase "law-premise" (fun () ->
-              assert_with_premises laws rest))
+      (* before any rewrite of the run, so that the pairs are over the input's own names *)
+      record_law_pin_candidates ~run ~plain;
+      let rest =
+        Common.PhaseTime.with_phase "law-premise" (fun () ->
+            assert_with_premises laws rest)
+      in
+      (* [law_pin_indexed_relations]: a relation its own law pins to a function is replaced by
+         it, after the premises are in place, which is what makes the replacement exact *)
+      let plain, rest =
+        if
+          Common.ReaderPolicy.value ~legacy:!law_pin_indexed_relations
+            (fun p -> p.law_pin_indexed_relations)
+        then
+          pin_indexed_relations
+            ~synthesize:
+              (match envs.decl_reading with
+              | Problem.Synthesize -> true
+              | Problem.Uninterpreted -> false)
+            ~run ~plain rest
+        else (plain, rest)
+      in
+      toplevel ~print ~inline acc envs (plain @ rest)
   | Sexp.List
       [ Sexp.Atom "declare-forall-fun"; Sexp.Atom name; Sexp.List args; ret ]
     :: es ->
@@ -4884,7 +5503,11 @@ let rec toplevel ~print ~inline acc (envs : Problem.envs) = function
       toplevel ~print ~inline acc { envs with fenv = fenv'; lifted_universals } es
   | Sexp.List [ Sexp.Atom "assert"; phi ] :: es ->
       let phi =
-        if not !premise_witness_disjuncts then phi
+        if
+          not
+            (Common.ReaderPolicy.value ~legacy:!premise_witness_disjuncts
+               (fun p -> p.premise_witness_disjuncts))
+        then phi
         else
           let phi', n =
             premise_witness_disjuncts_of
@@ -4956,6 +5579,14 @@ let rec toplevel ~print ~inline acc (envs : Problem.envs) = function
       toplevel ~print ~inline acc
         { envs with exi_senv = exi_senv'; kind_map = kind_map' }
         es
+  | Sexp.List (Sexp.Atom "query" :: phi :: opts) :: es
+    when query_options_are_output_only opts ->
+      (* Z3's fixedpoint [query] takes output options after the goal
+         ([:print-certificate true], [:print-answer true], ...).  They say
+         what Z3 prints with its answer and not what is asked, so dropping
+         them leaves the same question. *)
+      toplevel ~print ~inline acc envs
+        (Sexp.List [ Sexp.Atom "query"; phi ] :: es)
   | Sexp.List [ Sexp.Atom (("rule" | "query") as cmd); phi ] :: es ->
       (* Z3 Datalog syntax: [rule phi] asserts phi; [query phi] asserts that
          phi is unreachable, i.e. the goal clause [phi => false].  Both are

@@ -1,0 +1,9 @@
+[
+    "MuVal",
+    {
+        "pcsp_solver_primal": [
+            "Filename",
+            "./config/solver/pcsat_muval_per_position_kq_unseen_class_rows.json"
+        ]
+    }
+]

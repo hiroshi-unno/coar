@@ -1,0 +1,11 @@
+# A moment query on a program with a nondeterministic choice is refused: resolving the choice separately in each
+# moment gives a bound on the moments that need not be attained by any resolution (Kura, Urabe and Hasuo, TACAS 2019,
+# Example 3.8: 37.5 where the largest second moment is 36), so neither verdict would be about the moment asked.
+nat x;
+
+while (x = 0) {
+	tick(1);
+	{ {x := 1}[1/2]{skip} } [] { {x := 1}[1/4]{skip} }
+}
+
+?Moment [2][0] <= 100

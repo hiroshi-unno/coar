@@ -1,0 +1,20 @@
+# NOT AN EXACT RENDERING of QFL/bounds/pldi2026/ert_random_walk_2nd_lb.qhes (the second moment of the runtime of
+# ert_random_walk_lb.pgcl's walk, the PLDI 2026 lower-bound paper's Example 2.16).  pGCL has no second-moment
+# query, so the moment is paid as ticks: the k-th tick (k from 0) costs 2k + 1, and the ticks of a run of T steps sum
+# to T^2, so ?Ert [0] is E[T^2].  The QFL this generates is one equation over (x, k), whose solution at k is
+# X2(x) + 2k * X1(x) in the source's terms (X1 the expected runtime, X2 the second moment); at the query point k = 0
+# it is the source's X2 1.0 = 33, but the equation is not the source's two-equation system.
+# k is a nat (a tick cost must be seen to be non-negative). Guard as the source writes it (x > 0); its twin tests x >= 1 (ert_random_walk_2nd_ub.pgcl).
+real x;
+nat k;
+
+x := 1.0;
+k := 0;
+
+while (0.0 < x) {
+	tick(2 * k + 1);
+	k := k + 1;
+	{ x := x - 1.0; }[2/3]{ x := x + 1.0; }
+}
+
+?Ert [0] >= 33

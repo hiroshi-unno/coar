@@ -1,0 +1,10 @@
+/* The shape the direct LLVM translation gives, in Int mode, to
+     unsigned n = nondet_uint(); int i = 0;
+     while (i < 100) i++;            -- the loop at line 5, column 3
+     if (i != 100) reach_error();
+   S_main_1 is the loop head: x1 holds i (signed 32), x2 holds n (unsigned
+   32), x3 is a temporary no C variable holds.  Valid. */
+S_main_0
+s.t.
+S_main_1 (x1: int) (x2: int) (x3: int): bool =nu (x1 < 100 => S_main_1 (x1 + 1) x2 (x3 + x1)) /\ (x1 >= 100 => x1 = 100);
+S_main_0 : bool =nu forall (n1: int). (0 <= n1 /\ n1 < 4294967296) => S_main_1 0 n1 0;

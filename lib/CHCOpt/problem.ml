@@ -89,9 +89,6 @@ let direction_of_tvar tvar =
 
 let direction_of_tvar_exn = function Some d -> d | None -> assert false
 
-let extract_tvar tvar =
-  if tvar_is_up tvar || tvar_is_down tvar then tvar else tvar
-
 let str_of_fronts fronts =
   Map.Poly.to_alist fronts
   |> String.concat_map_list ~sep:"\n" ~f:(fun (p, term) ->

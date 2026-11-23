@@ -1,0 +1,17 @@
+/* After Wang, Sun, Fu, Chatterjee and Goharshady, Quantitative Analysis of Assertion Violations in Probabilistic
+   Programs, PLDI 2021, https://doi.org/10.1145/3453483.3454102.
+   M1DWalk: a walk from 20 to 100 stepping +1 with probability 3/4, the hardware failing each step with p = 1e-4.
+   Translated by script/gen_wang21_qhes.py from PLDI21/Benchmarks/m1dwalk_3.txt of the paper's replication package
+   (https://doi.org/10.1145/3410310; MIT licence, Copyright (c) 2021 Jinyi Wang).
+   Asked: an upper bound on the probability of a hardware failure (reaching t).
+   The paper's figure: Table 3, M1DWalk, p = 1e-4, lower bound 0.984126 on success, read as an upper bound 1 - L on failure.
+   Exact value at the start: 1.58711e-2, by 1 - phi^(100 - x0), phi the generating function at 1-p of the first passage one level up
+   (80-digit decimals; the value is irrational).
+   This file asks the paper's bound, c = 1.58740e-2, at least the exact value: valid
+   (decided by the exact value, not by the paper). */
+L_init 20.0 <= 7937.0 / 500000.0
+s.t.
+L_init (x : real) : real =mu
+    if x <= 99.0 then (29997.0 / 40000.0) * L_init (x + 1.0) + (9999.0 / 40000.0) * L_init (x - 1.0) + (1.0 / 10000.0) * 1.0
+    else if x >= 100.0 then 0.0
+    else 0.0;

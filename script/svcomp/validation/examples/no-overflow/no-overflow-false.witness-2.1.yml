@@ -1,0 +1,44 @@
+# Violation witness: take the if-branch with x == 1; then x + 2147483647 exceeds INT_MAX
+# (signed overflow).
+# The target's column is 9, the start of the overflowing addition `x + 2147483647`, not 5, the
+# start of the statement. The guide's rule reads as the statement (the addition is not a full
+# expression), but UAutomizer svcomp26 accepts this witness only at column 9 and rejects it
+# (answers TRUE) at column 5.
+- entry_type: "violation_sequence"
+  metadata:
+    format_version: "2.1"
+    uuid: "cc3104c9-1e2f-44e3-a514-ec34a2c8565d"
+    creation_time: "2026-09-29T12:00:00Z"
+    producer:
+      name: "Handcrafted"
+      version: "1.0"
+    task:
+      input_files:
+      - "no-overflow-false.c"
+      input_file_hashes:
+        "no-overflow-false.c": "3c7a156b435bfd181c86a168993746675138d1949687560a661d0938e0a8c87f"
+      specification: "G ! overflow"
+      data_model: "ILP32"
+      language: "C"
+  content:
+  - segment:
+    - waypoint:
+        type: "assumption"
+        action: "follow"
+        constraint:
+          value: "x == 1"
+          format: "c_expression"
+        location:
+          file_name: "no-overflow-false.c"
+          line: 5
+          column: 3
+          function: "main"
+  - segment:
+    - waypoint:
+        type: "target"
+        action: "follow"
+        location:
+          file_name: "no-overflow-false.c"
+          line: 6
+          column: 9
+          function: "main"

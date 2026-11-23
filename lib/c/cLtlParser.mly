@@ -42,6 +42,55 @@
         | _ -> T_int.SInt)
     | _ -> Term.sort_of term
 
+  (* C's usual arithmetic conversions (C11 6.3.1.8) where this frontend's two arithmetic sorts meet:
+     a float or double is a real here and every integer type an int, so when one operand of an
+     arithmetic operator or a comparison is real and the other int, the int operand is converted to
+     real and the operation is the real one.  Without this, `a > 10` over a float `a` applied the
+     real comparison to an int literal and the file died with a sort unification failure, and
+     `a / 2` was read as integer division of a real.  An integer literal becomes the real literal of
+     the same value; any other int term is wrapped in the int-to-real conversion, which is exact
+     here because C's float and double are read as unbounded reals.
+     Ensures: when one of [t1], [t2] has sort real and the other sort int, both terms returned have
+     sort real and denote the same values as the inputs; otherwise they are the inputs. *)
+  let int_to_real t =
+    if T_int.is_int t then T_real.mk_real (Q.of_bigint (T_int.let_int t)) ~info:Dummy
+    else T_irb.mk_int_to_real t ~info:Dummy
+
+  let usual_arith_conv t1 t2 =
+    match sort_of_c t1, sort_of_c t2 with
+    | T_real.SReal, T_int.SInt -> t1, int_to_real t2
+    | T_int.SInt, T_real.SReal -> int_to_real t1, t2
+    | _ -> t1, t2
+
+  (* Assignment conversion (C11 6.5.16.1): an int value assigned to a float or double variable is
+     converted to real, so `a = 3;` over a float `a` assigns the real 3.  A call that is the whole
+     right-hand side is left alone: a nondeterministic draw is translated by its own type, and the
+     result of a declared function is assigned by the pass that inlines it, which a conversion
+     wrapped round the call would turn into a call inside an expression, bound to an int.  So is a
+     value assigned to anything but a variable [senv] knows to be real.  The
+     converse, a real assigned to an int variable (C truncates toward zero), is not converted.
+     Ensures: the term returned denotes the value of [term] and has sort real when [varname] is
+     real in [senv] and [term] has sort int. *)
+  let real_of_int_value term =
+    match term with
+    | Term.FunApp (FunCall _, _, _) -> term
+    | _ -> (match sort_of_c term with T_int.SInt -> int_to_real term | _ -> term)
+
+  let convert_for_assign senv varname term =
+    match Map.Poly.find senv varname with
+    | Some T_real.SReal -> real_of_int_value term
+    | _ -> term
+
+  (* a term used as a condition is compared with zero of its own sort: `while (a)` over a float
+     `a` is `a != 0.0`.  A call is left as an int, the sort [sort_of_c] gives it. *)
+  let formula_of_c_term t =
+    match t with
+    | Term.FunApp (FunCall _, _, _) -> formula_of_term t
+    | _ ->
+      (match Term.sort_of t with
+       | T_real.SReal -> Formula.neq t (T_real.rzero ())
+       | _ -> formula_of_term t)
+
   (* `if ((fd = f()))` -- an assignment used as a condition, whose condition is
      the assigned variable compared with zero.  The rule needs that variable and
      its sort, and asking the assignment's right-hand side for a sort is what
@@ -55,9 +104,12 @@
   let assign_of_c varname term =
     match type_of_nondet term with
     | Some (T_int.SInt, bits, signed) ->
-      Statement.mk_compound
-        (Statement.mk_nondet_int_assign varname)
-        (Statement.mk_assume (nondet_range varname bits signed))
+      (match nondet_range_assume varname bits signed with
+       | None -> Statement.mk_nondet_int_assign varname
+       | Some phi ->
+         Statement.mk_compound
+           (Statement.mk_nondet_int_assign varname)
+           (Statement.mk_assume phi))
     | Some (T_real.SReal, _(*32*), _(*true*)) ->
       Statement.mk_nondet_real_assign varname (*ToDo*)
     | Some (s, _, _) -> failwith (sprintf "%s not supported in assign" (Term.str_of_sort s))
@@ -148,7 +200,8 @@ toplevel:
       let property_locals =
         Variables.to_list (Ltl.get_fv phi)
         |> List.filter_map ~f:(fun (name, _) ->
-            if Map.Poly.mem senv name then None
+            if String.equal name terminated_var then None
+            else if Map.Poly.mem senv name then None
             else if List.Assoc.mem main_locals name ~equal:String.equal then Some name
             else
               raise (SemanticError
@@ -184,38 +237,39 @@ Decls:
   }
 
 Decl:
+  /* Each ignored external declaration below written with () also accepts (void) (NoParameters). */
   /* ignore: extern void __VERIFIER_error(); */
-  | EXTERN VOID ERROR LPAREN RPAREN Attributes SEMI
+  | EXTERN VOID ERROR LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern void __VERIFIER_assume(); and its prototype form extern void __VERIFIER_assume(int);
      (the SV-COMP declaration, with or without a parameter name).  The declaration is ignored either way:
      a call of __VERIFIER_assume is recognised by its name, so the parameter list carries nothing. */
   | EXTERN VOID ASSUME LPAREN AssumeParameter RPAREN Attributes SEMI
   /* ignore: extern int __VERIFIER_nondet_bool(); */
-  | EXTERN INT NONDET_BOOL LPAREN RPAREN Attributes SEMI
+  | EXTERN INT NONDET_BOOL LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern char __VERIFIER_nondet_char(); */
-  | EXTERN CHAR NONDET_CHAR LPAREN RPAREN Attributes SEMI
+  | EXTERN CHAR NONDET_CHAR LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern unsigned char __VERIFIER_nondet_uchar(); */
-  | EXTERN UNSIGNED CHAR NONDET_UCHAR LPAREN RPAREN Attributes SEMI
+  | EXTERN UNSIGNED CHAR NONDET_UCHAR LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern short __VERIFIER_nondet_short(); */
-  | EXTERN SHORT NONDET_SHORT LPAREN RPAREN Attributes SEMI
+  | EXTERN SHORT NONDET_SHORT LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern unsigned short __VERIFIER_nondet_ushort(); */
-  | EXTERN UNSIGNED SHORT NONDET_USHORT LPAREN RPAREN Attributes SEMI
+  | EXTERN UNSIGNED SHORT NONDET_USHORT LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern int __VERIFIER_nondet_int(); */
-  | EXTERN INT NONDET_INT LPAREN RPAREN Attributes SEMI
+  | EXTERN INT NONDET_INT LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern unsigned int __VERIFIER_nondet_uint(); */
-  | EXTERN UNSIGNED INT NONDET_UINT LPAREN RPAREN Attributes SEMI
+  | EXTERN UNSIGNED INT NONDET_UINT LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern long __VERIFIER_nondet_long(); */
-  | EXTERN LONG NONDET_LONG LPAREN RPAREN Attributes SEMI
+  | EXTERN LONG NONDET_LONG LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern unsigned long __VERIFIER_nondet_ulong(); */
-  | EXTERN UNSIGNED LONG NONDET_ULONG LPAREN RPAREN Attributes SEMI
+  | EXTERN UNSIGNED LONG NONDET_ULONG LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern float __VERIFIER_nondet_float(); */
-  | EXTERN FLOAT NONDET_FLOAT LPAREN RPAREN Attributes SEMI
+  | EXTERN FLOAT NONDET_FLOAT LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern double __VERIFIER_nondet_double(); */
-  | EXTERN DOUBLE NONDET_DOUBLE LPAREN RPAREN Attributes SEMI
+  | EXTERN DOUBLE NONDET_DOUBLE LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern void abort(); */
-  | EXTERN VOID ABORT LPAREN RPAREN Attributes SEMI
+  | EXTERN VOID ABORT LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern int abort(); */
-  | EXTERN INT ABORT LPAREN RPAREN Attributes SEMI
+  | EXTERN INT ABORT LPAREN NoParameters RPAREN Attributes SEMI
   /* ignore: extern void __assert_fail(const char *, const char *, unsigned int, const char *); */
   | EXTERN VOID ASSERT_FAIL LPAREN CONST CHAR ASTERISK COMMA CONST CHAR ASTERISK COMMA UNSIGNED INT COMMA CONST CHAR ASTERISK RPAREN Attributes SEMI { fun senv -> senv, (None, [], [], None, [], []) }
   /* //@ ltl invariant <name>: <>[]AP(x==1); */
@@ -311,10 +365,18 @@ VarDeclIntType:
   | STATIC VOLATILE Int
   | STATIC VOID { () }
 
-/* The parameter list of an ignored __VERIFIER_assume declaration: empty, int, or int with a name. */
+/* The parameter list of an ignored __VERIFIER_assume declaration: empty, void, int, or int with a name. */
 AssumeParameter:
   | { () }
+  | VOID { () }
   | INT ID? { () }
+
+/* The parameter list of an ignored parameterless external declaration: the empty list of an
+   old-style declaration, or C's prototype form (void), which says the same thing and is what the
+   SV-COMP headers write (extern float __VERIFIER_nondet_float(void);). */
+NoParameters:
+  | { () }
+  | VOID { () }
 
 Attributes:
   | { () }
@@ -326,6 +388,8 @@ Attributes:
 /* int a, int* b */
 Parameters:
   | { [] }
+  /* int f(void): the prototype form of an empty parameter list */
+  | VOID { [] }
   | params=ParametersOneOrMore { params }
 
 ParametersOneOrMore:
@@ -407,12 +471,15 @@ InitOne:
       (* the initialiser's value is bounded by the width of the C type, like an
          assignment's (this rule had been left out) *)
       List.concat_map varnames ~f:(fun v ->
-        [Init.mk_nondet_int_assign v; Init.mk_assume (nondet_range v bits signed)])
+        Init.mk_nondet_int_assign v
+        :: Option.to_list
+             (Option.map (nondet_range_assume v bits signed) ~f:Init.mk_assume))
     | Some (T_real.SReal, _(*32*), _(*true*)) ->
       assert (List.length varnames <= 1);
       List.map varnames ~f:Init.mk_nondet_real_assign
     | Some (s, _, _) -> failwith (sprintf "%s not supported in init" (Term.str_of_sort s))
-    | None -> List.map varnames ~f:(Fn.flip Init.mk_assign term)
+    | None ->
+      List.map varnames ~f:(fun v -> Init.mk_assign v (convert_for_assign senv v term))
   }
   /* | ASSUME LPAREN fml=Formula RPAREN SEMI inits=Init { Init.mk_assume fml :: inits } */
 
@@ -602,7 +669,9 @@ IntVarDeclOne:
       (* a declaration initialised by a nondet call: the value is bounded by the
          width of the C type, like an assignment's (this rule used to emit
          nothing for every type but bool) *)
-      varname, Some (Statement.mk_assume (nondet_range varname bits signed)), false
+      varname,
+      Option.map (nondet_range_assume varname bits signed) ~f:Statement.mk_assume,
+      false
     | Some (s, _, _) -> failwith (sprintf "%s not supported in int var decl" (Term.str_of_sort s))
     | None -> varname, Some (Statement.mk_assign varname term), false
   }
@@ -627,7 +696,10 @@ RealVarDeclOne:
     match type_of_nondet term with
     | Some (T_real.SReal, _(*32*), _(*true*)) -> varname, None (*ToDo*), false
     | Some (s, _, _) -> failwith (sprintf "%s not supported in real var decl" (Term.str_of_sort s))
-    | None -> varname, Some (Statement.mk_assign varname term), false
+    | None ->
+      (* float a = 3; converts the int initialiser, as an assignment does *)
+      let term = real_of_int_value term in
+      varname, Some (Statement.mk_assign varname term), false
   }
 
 RealVarDecls:
@@ -644,20 +716,21 @@ RealVarDecls:
 
 StatementGeneral:
   | varname=ID EQUAL term=Term SEMI { fun senv ->
-    senv, assign_of_c varname (term senv)
+    senv, assign_of_c varname (convert_for_assign senv varname (term senv))
   }
   /* x = y = term; is x = (y = term);: term is evaluated once, assigned to y,
      and x receives the value y then holds.  Assigning term to each variable in
      turn evaluated it twice, after x had already changed (x = y = x + 1 left y
      one ahead of x) and, for a call, drew two different values. */
   | varname1=ID EQUAL varname2=ID EQUAL term=Term SEMI { fun senv ->
-    let term = term senv in
+    let term = convert_for_assign senv varname2 (term senv) in
     let sort2 = Option.value (Map.Poly.find senv varname2) ~default:T_int.SInt in
     senv,
     Statement.mk_compound
       (assign_of_c varname2 term)
       (Statement.mk_assign varname1
-         (Term.mk_var (Ident.Tvar varname2) sort2 ~info:Dummy)) }
+         (convert_for_assign senv varname1
+            (Term.mk_var (Ident.Tvar varname2) sort2 ~info:Dummy))) }
   | LPAREN ASTERISK varname=ID RPAREN EQUAL term=Term SEMI { fun senv ->
     senv,
     Statement.mk_unref_assign varname (term senv) }
@@ -742,12 +815,14 @@ StatementGeneral:
   | ASSUME LPAREN fml=Formula RPAREN SEMI { fun senv -> senv, Statement.mk_assume (fml senv) }
   /* abort(), __VERIFIER_error() and __assert_fail(...) do not return: the run
      ends there, as it does at a return from main (an exit, after which the
-     final state repeats forever).  Reading them as a no-op let the statements
-     after them run and decide the property.  An exit inside a function body
+     final state repeats forever by default), or, under the configuration's
+     temporal_semantics.abort_exit = Abort_no_run, the path is cut there and is
+     no run (mk_abort_stmt).  Reading them as a no-op let the statements after
+     them run and decide the property.  An exit inside a function body
      survives inlining, where only returns are rewritten. */
-  | ERROR LPAREN RPAREN SEMI { fun senv -> senv, Statement.mk_exit () }
-  | ABORT LPAREN RPAREN SEMI { fun senv -> senv, Statement.mk_exit () }
-  | ASSERT_FAIL LPAREN args=Arguements RPAREN SEMI { fun senv -> ignore args; senv, Statement.mk_exit () }
+  | ERROR LPAREN RPAREN SEMI { fun senv -> senv, mk_abort_stmt () }
+  | ABORT LPAREN RPAREN SEMI { fun senv -> senv, mk_abort_stmt () }
+  | ASSERT_FAIL LPAREN args=Arguements RPAREN SEMI { fun senv -> ignore args; senv, mk_abort_stmt () }
   /* nops */
   | t=Term SEMI { fun senv ->
     let t = t senv in
@@ -793,7 +868,7 @@ FormulaNeg:
 
 FormulaNegOperand:
   | fml=FormulaNegParen { fml }
-  | term=T_intUnary { fun senv -> formula_of_term (term senv) }
+  | term=T_intUnary { fun senv -> formula_of_c_term (term senv) }
 
 FormulaNegParen:
   | NOT fml=FormulaNegParen { fun senv ->
@@ -803,7 +878,7 @@ FormulaNegParen:
 FormulaAtom:
   | atom=Atom { fun senv -> Formula.mk_atom (atom senv) ~info:Dummy }
   | LPAREN fml=Formula RPAREN { fml }
-  | term=T_intAtom { fun senv -> formula_of_term (term senv) }
+  | term=T_intAtom { fun senv -> formula_of_c_term (term senv) }
   /* | n=INTL { T_int.from_int n ~info:Dummy |> formula_of_term }
   | varname=ID { Term.mk_var (Ident.Tvar varname) T_int.SInt ~info:Dummy |> formula_of_term } */
 
@@ -825,6 +900,7 @@ T_intAddSub:
   | t1=T_intAddSub ADD t2=T_intMulDivMod { fun senv ->
     let t1 = t1 senv in
     let t2 = t2 senv in
+    let t1, t2 = usual_arith_conv t1 t2 in
     match sort_of_c t1, sort_of_c t2 with
     | (T_int.SInt, _) | (_, T_int.SInt) -> T_int.mk_add t1 t2 ~info:Dummy
     | (T_real.SReal, _) | (_, T_real.SReal) -> T_real.mk_radd t1 t2 ~info:Dummy
@@ -832,6 +908,7 @@ T_intAddSub:
   | t1=T_intAddSub MINUS t2=T_intMulDivMod { fun senv ->
     let t1 = t1 senv in
     let t2 = t2 senv in
+    let t1, t2 = usual_arith_conv t1 t2 in
     match sort_of_c t1, sort_of_c t2 with
     | (T_int.SInt, _) | (_, T_int.SInt) -> T_int.mk_sub t1 t2 ~info:Dummy
     | (T_real.SReal, _) | (_, T_real.SReal) -> T_real.mk_rsub t1 t2 ~info:Dummy
@@ -842,6 +919,7 @@ T_intMulDivMod:
   | t1=T_intMulDivMod ASTERISK t2=T_intUnary { fun senv ->
     let t1 = t1 senv in
     let t2 = t2 senv in
+    let t1, t2 = usual_arith_conv t1 t2 in
     match sort_of_c t1, sort_of_c t2 with
     | (T_int.SInt, _) | (_, T_int.SInt) -> T_int.mk_mul t1 t2 ~info:Dummy
     | (T_real.SReal, _) | (_, T_real.SReal) -> T_real.mk_rmul t1 t2 ~info:Dummy
@@ -849,6 +927,7 @@ T_intMulDivMod:
   | t1=T_intMulDivMod DIV t2=T_intUnary { fun senv ->
     let t1 = t1 senv in
     let t2 = t2 senv in
+    let t1, t2 = usual_arith_conv t1 t2 in
     match sort_of_c t1, sort_of_c t2 with
     | (T_int.SInt, _) | (_, T_int.SInt) -> T_int.mk_div Value.Truncated t1 t2 ~info:Dummy
     | (T_real.SReal, _) | (_, T_real.SReal) -> T_real.mk_rdiv t1 t2 ~info:Dummy
@@ -856,9 +935,11 @@ T_intMulDivMod:
   | t1=T_intMulDivMod MOD t2=T_intUnary { fun senv ->
     let t1 = t1 senv in
     let t2 = t2 senv in
+    let t1, t2 = usual_arith_conv t1 t2 in
     match sort_of_c t1, sort_of_c t2 with
     | (T_int.SInt, _) | (_, T_int.SInt) -> T_int.mk_rem Value.Truncated  t1 t2 ~info:Dummy
-    | (T_real.SReal, _) | (_, T_real.SReal) -> assert false
+    | (T_real.SReal, _) | (_, T_real.SReal) ->
+      raise (SemanticError "the operands of % must have integer type")
     | _ -> T_num.mk_nrem Value.Truncated t1 t2 ~info:Dummy }
 
 T_intUnary:
@@ -905,6 +986,7 @@ T_intAtom:
   | funname=ID LPAREN t1=T_int op=PREDSYM t2=T_int RPAREN { fun senv -> (* ToDo *)
     let t1 = t1 senv in
     let t2 = t2 senv in
+    let t1, t2 = usual_arith_conv t1 t2 in
     let cond = Formula.mk_atom @@ Atom.mk_psym_app (op (sort_of_c t1)) [t1; t2] ~info:Dummy in
     Term.mk_fsym_app (FunCall funname) [T_bool.ifte cond (T_int.one ()) (T_int.zero ()) ~info:Dummy] ~info:Dummy
   }
@@ -966,4 +1048,5 @@ T_bool:
   | t1=T_int op=PREDSYM t2=T_int { fun senv ->
     let t1 = t1 senv in
     let t2 = t2 senv in
+    let t1, t2 = usual_arith_conv t1 t2 in
     Atom.mk_psym_app (op (sort_of_c t1)) [t1; t2] ~info:Dummy }

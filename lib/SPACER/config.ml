@@ -21,7 +21,28 @@ open Core
 open Common.Util
 open Preprocessing
 
+(* How [Solver.read_answer] reads a definition in Spacer's answer whose body
+   holds a constant Spacer made itself (an [aux!N_0] grounding a variable
+   that occurs only in a rule's constraint), which stands for that rule's
+   existential witness.
+   - [Read_as_none]: the definition is read as none (the caller completes the
+     answer with [true] and checks it).
+   - [Exists]: the body closed existentially over those constants, Spacer's
+     exact (strongest) answer.  An interpolating caller that keeps such a
+     body in its frames can see them grow by one step a round.
+   - [Exists_zero_witness]: as [Exists], but first each constant [x] for
+     which Z3 proves [body => body[0/x]] within two seconds (asked only of a
+     quantifier-free [body] over an integer or real [x]) is replaced by [0]:
+     [0] is then a witness whenever any is, so the result is equivalent to
+     [Exists]'s and has fewer quantifiers. *)
+type free_constant_reading = Read_as_none | Exists | Exists_zero_witness
+[@@deriving yojson]
+
 type t = {
+  frontend : Common.FrontendConfig.t; [@default Common.FrontendConfig.default]
+      (** how the input is read before this backend solves it (T2 blocks,
+          C nondeterministic values, the [?Omega], [ltsrel], BTOR2 witness
+          and LLVM IR frontends); the driver reads it, the solver does not *)
   preprocessor : Preprocessor.Config.t ext_file; [@default Common.Util.ExtFile.Filename "./config/pcsat/preprocessor/disable.json"]
   timeout_ms : int option; [@default None]
       (** a budget in milliseconds for each query, given to Z3; [None] leaves
@@ -50,6 +71,23 @@ type t = {
   cex_needed : bool; [@default false]
   xform_options : string list; [@default []]
   verdict_only : bool; [@default false]
+  horn_logic : bool; [@default false]
+      (** Pose the clauses to Z3's solver for the logic [HORN] (what z3 runs
+          on an SMT-LIB file that sets [(set-logic HORN)]: its Horn tactic,
+          which normalises the asserted clauses into rules and hands them to
+          the fixedpoint engine) instead of to a fixedpoint object rule by
+          rule, and give it the clauses as Z3 reads them back from their own
+          printed text.  The clauses and the engine (Spacer) are the same;
+          the front end and the expressions' construction differ, and nothing
+          is read back but the verdict, so the field is accepted only together
+          with [verdict_only] and without [query_as_relation].  Why: on a
+          strategy check of a game, 15 clauses over 9 relations, z3 5.1.0's
+          command line decided the HORN file in 12-20 s with the rule
+          transformations on (6 runs) and not within 100 s with them off, the
+          same rules as fixedpoint rules were not decided within 100 s either
+          way, and in this process only the read-back clauses were decided
+          (4 of 4 runs against 0 of 6 asserted as built).  Off, as before the
+          field existed. *)
   flat_and_or : bool; [@default false]
       (** Hand each rule's constraint to Z3 with every nest of conjunctions
           (disjunctions) as one n-ary [and] ([or]) over its operands, left to
@@ -107,6 +145,10 @@ type t = {
           query predicate's arguments can make a reachability check of that
           predicate far dearer; on other queries the nullary form is the
           slower one, so neither dominates. *)
+  free_constants : free_constant_reading; [@default Read_as_none]
+      (** how a definition holding a constant of Spacer's own is read (see
+          [free_constant_reading]); [Read_as_none], as before the field
+          existed *)
   verbose : bool; [@default false]
 }
 [@@deriving yojson]
@@ -140,9 +182,22 @@ let check_xforms cfg =
            solution or counterexample"
       else Ok ()
 
+(* The HORN-logic front end reads nothing back but the verdict, and has no
+   relation to name as the query. *)
+let check_horn_logic cfg =
+  if cfg.horn_logic && not (cfg.verdict_only && (not cfg.solution_needed) && not cfg.cex_needed)
+  then
+    Or_error.error_string
+      "SPACER: horn_logic requires verdict_only, with solution_needed and \
+       cex_needed false"
+  else if cfg.horn_logic && cfg.query_as_relation then
+    Or_error.error_string "SPACER: horn_logic excludes query_as_relation"
+  else Ok ()
+
 let instantiate_ext_files cfg =
   let open Or_error in
   check_xforms cfg >>= fun () ->
+  check_horn_logic cfg >>= fun () ->
   Preprocessor.Config.load_ext_file cfg.preprocessor >>= fun preprocessor ->
   Ok { cfg with preprocessor }
 

@@ -138,20 +138,32 @@ let uses_native (str : structure) =
   it.structure it str;
   !found
 
-(* Set by [desugar] while it rewrites a file with [open Effect]
-   ([effect_opened]) or [open Effect.Deep] ([deep_opened]) at its top level:
+(* Installed by [desugar] while it rewrites a file with [open Effect] or
+   [open Effect.Deep] at its top level:
    the unqualified names those opens bring into scope are read as the
    qualified ones.  The unqualified type [t] is read as [Effect.t] only when
-   the file declares no type [t] of its own. *)
-let effect_opened = ref false
-let deep_opened = ref false
+   the file declares no type [t] of its own.  Concurrent rewrites own separate
+   states. *)
+type open_state = { effect_opened : bool; deep_opened : bool }
+
+let open_state_key : open_state Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> { effect_opened = false; deep_opened = false })
+
+let with_open_modules ~effect_opened ~deep_opened f =
+  let saved = Domain.DLS.get open_state_key in
+  Domain.DLS.set open_state_key { effect_opened; deep_opened };
+  Common.Timer.protect
+    ~finally:(fun () -> Domain.DLS.set open_state_key saved)
+    f
 
 (* the declared counterpart of a native value name, or a refusal *)
 let value_name loc lid =
   let lid =
     match lid with
-    | Longident.Lident (("discontinue" | "discontinue_with_backtrace") as x)
-      when !deep_opened ->
+    | Longident.Lident
+        (( "continue" | "match_with" | "try_with" | "discontinue"
+         | "discontinue_with_backtrace" ) as x)
+      when (Domain.DLS.get open_state_key).deep_opened ->
         Longident.Ldot
           ( Location.mknoloc
               (Longident.Ldot
@@ -182,7 +194,7 @@ let value_name loc lid =
 let type_name loc lid =
   match path_of lid with
   | [ "Effect"; "t" ] -> Some "eff"
-  | [ "t" ] when !effect_opened -> Some "eff"
+  | [ "t" ] when (Domain.DLS.get open_state_key).effect_opened -> Some "eff"
   | [ "Effect"; "Deep"; (("continuation" | "handler" | "effect_handler") as x) ]
     ->
       Some x
@@ -568,7 +580,7 @@ let is_effect_extension si =
   | Pstr_typext te -> (
       match path_of te.ptyext_path.txt with
       | [ "Effect"; "t" ] -> true
-      | [ "t" ] when !effect_opened -> true
+      | [ "t" ] when (Domain.DLS.get open_state_key).effect_opened -> true
       | "Effect" :: _ -> fail te.ptyext_loc "only Effect.t can be extended"
       | _ -> false)
   | _ -> false
@@ -603,11 +615,9 @@ let desugar ?(print = fun (_ : string Lazy.t) -> ()) (str : structure) =
           | _ -> false)
         str
     in
-    effect_opened := opens [ "Effect" ] && not declares_t;
-    deep_opened := opens [ "Effect"; "Deep" ];
-    Fun.protect ~finally:(fun () ->
-        effect_opened := false;
-        deep_opened := false)
+    with_open_modules
+      ~effect_opened:(opens [ "Effect" ] && not declares_t)
+      ~deep_opened:(opens [ "Effect"; "Deep" ])
     @@ fun () ->
     (match List.find_opt declares_interface str with
     | Some si ->

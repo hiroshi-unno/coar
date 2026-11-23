@@ -1,0 +1,9 @@
+X 1.0 1.0 <= [0.9; 0.8; 0.729]
+s.t.
+X (x : real) (y : real) : real =mu
+  if x > 0.0 then (1.0/10.0) * 0.0 + (9.0/10.0) * Inv x y else 1.0;
+Inv (x : real) (y : real) : real =mu
+  if x > 0.0 and x <= y then
+    max ( Inv 2.0 y ) ( (1.0/2.0) * Inv (x - 1.0) y + (1.0/2.0) * Inv (x + 1.0) y )
+  else Post x y;
+Post (x : real) (y : real) : real =mu X x (y + 1.0);

@@ -1,0 +1,7 @@
+[
+    "RCaml",
+    {
+        "verbose": false,
+        "expectation_unfolding_refutation": false
+    }
+]

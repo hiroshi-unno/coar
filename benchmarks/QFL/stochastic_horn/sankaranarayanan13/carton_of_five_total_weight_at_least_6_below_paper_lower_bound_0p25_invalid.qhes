@@ -1,0 +1,31 @@
+/* After Sankaranarayanan, Chakarov and Gulwani, Static Analysis for Probabilistic Programs: Inferring Whole Program
+   Properties from Finitely Many Paths, PLDI 2013, https://doi.org/10.1145/2491956.2462179, benchmark PACK ("a robot
+   that packs objects of uncertain weights in a carton"), Table 6, query totalWeight >= 6.
+   Program: example-carton-5.imp of the authors' benchmark set, as copied into github.com/eth-sri/psi,
+   test/colorado/probabilistic-program-benchmarks/ (read at 622f00e63b; encoded here by hand, no text copied).
+   Each round draws an item weight w uniformly from [0.8, 1.2] and adds it to totalWeight, whether or not the item
+   is packed; a medium item (0.9 <= w <= 1.1) is always packed, a heavy one (w >= 1.1) only while nHeavy <= nLight,
+   a light one (w <= 0.9) only while nLight <= nHeavy; the loop runs until nPacked = 5 (unbounded: rejected items
+   repeat the round).  Asked: an upper bound on the probability that totalWeight >= 6 when the loop exits.
+   Encoding: P n d t is that probability from nPacked = n, d = nHeavy - nLight and totalWeight = t at the loop head
+   (count and nMedium do not affect the event and are dropped; d stays in {-1, 0, 1}).  The two boundary weights
+   0.9 and 1.1, where the source packs a medium item and may then pack it again as light or heavy, have probability
+   0 and are given to the light and heavy classes; the probability is unchanged.  The loop exits almost surely
+   (each round packs with probability at least 1/2).
+   The paper's sound bounds (Table 6, which include the uncovered paths' mass): [0.25223, 0.3420]; its Monte Carlo
+   estimate 0.27269 counts the covered paths only (it gives count >= 5, which always holds, 0.95051, the coverage),
+   so it is below the value.  Simulation of the source program here (4 * 10^6 runs, seed 20261113, pure Python):
+   estimate 0.322434, 99 % interval [0.321832, 0.323036].
+   The same simulation gives count >= 6 at 0.453603 and count >= 7 at 0.191421, matching the exact 29/64 and
+   49/256 of the count chain (count depends on w only through its class, of probabilities 1/4, 1/2, 1/4),
+   and lie in the paper's [0.40364, 0.45312] and [0.14192, 0.19140].
+   Asked 0.25, below the paper's lower bound 0.25223 and the estimate: invalid.  The sibling
+   carton_of_five_total_weight_at_least_6_above_paper_upper_bound_0p35_valid.qhes asks 0.35. */
+P 0.0 0.0 0.0 <= 0.25
+s.t.
+P (n : real) (d : real) (t : real) : real =mu
+  if n >= 5.0 then (if t >= 6.0 then 1.0 else 0.0)
+  else (rnd w in [0.8, 1.2].
+          if w <= 0.9 then (if d >= 0.0 then P (n + 1.0) (d - 1.0) (t + w) else P n d (t + w))
+          else if w >= 1.1 then (if d <= 0.0 then P (n + 1.0) (d + 1.0) (t + w) else P n d (t + w))
+          else P (n + 1.0) d (t + w));

@@ -79,20 +79,32 @@ let unfolding_body_substitution_names body =
   let scope = scalar_substitution_scope_of body in
   (scope.bound_names, scope.function_heads)
 
-let scalar_substitution_is_safe_in_scope scope sub =
+(* The two binder conjuncts hold vacuously when no substituted variable is a
+   bound name: every variable of [term_binders] and of [predicate_binders] is
+   added to [bound_names] in the same step of [scalar_substitution_scope_of]
+   (and of [LetOnce.add_let_binder]).  The membership test replaces a walk over
+   every binder of the body, which along a chain of n [let]s cost n^2. *)
+(* [scalar_substitution_is_safe_in_scope_keys scope sub keys] with [keys]
+   [Map.key_set sub] is [scalar_substitution_is_safe_in_scope scope sub], for
+   a caller that asks it of one substitution and many scopes *)
+let scalar_substitution_is_safe_in_scope_keys scope sub keys =
   try
-    Set.are_disjoint scope.function_heads (Map.key_set sub)
-    && Set.for_all scope.term_binders ~f:(fun (var, sort) ->
-         match Map.Poly.find sub var with
-         | None -> true
-         | Some value -> Stdlib.( = ) (Term.sort_of value) sort)
-    && Set.for_all scope.predicate_binders ~f:(fun var ->
-         match Map.Poly.find sub var with
-         | None -> true
-         | Some value -> not (Term.is_bool_sort (Term.sort_of value)))
+    Set.are_disjoint scope.function_heads keys
+    && (Set.are_disjoint scope.bound_names keys
+       || Set.for_all scope.term_binders ~f:(fun (var, sort) ->
+              match Map.Poly.find sub var with
+              | None -> true
+              | Some value -> Stdlib.( = ) (Term.sort_of value) sort)
+          && Set.for_all scope.predicate_binders ~f:(fun var ->
+                 match Map.Poly.find sub var with
+                 | None -> true
+                 | Some value -> not (Term.is_bool_sort (Term.sort_of value))))
     && (Set.is_empty scope.bound_names
         || Set.are_disjoint scope.bound_names (Lazy.force (Term.range_fvs sub)))
   with exn when not (Common.Timer.is_async exn) -> false
+
+let scalar_substitution_is_safe_in_scope scope sub =
+  scalar_substitution_is_safe_in_scope_keys scope sub (Map.key_set sub)
 
 let scalar_substitution_is_safe sub phi =
   try
@@ -141,6 +153,33 @@ let elim_case = true
    predicate eliminator and the zero-unknown verdict's piece splitting depend
    on a formula's shape) is decided by measuring answers, not assumed. *)
 let simplify_skip_simplified = Atomic.make false
+
+type simplifier_policy = {
+  normal_forms : bool;
+  abstract_oor_reads_under_binders : bool;
+  skip_simplified : bool;
+  let_inline_by_expanded_size : bool;
+  binders_outer_first : bool;
+  evaluate_sequences : bool;
+  skip_settled_bv_eval : bool;
+}
+
+let simplifier_policy_key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_simplifier_policy policy f =
+  let previous = Domain.DLS.get simplifier_policy_key in
+  Domain.DLS.set simplifier_policy_key (Some policy);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set simplifier_policy_key previous)
+
+let policy_or legacy select =
+  match Domain.DLS.get simplifier_policy_key with
+  | Some policy -> select policy
+  | None -> Atomic.get legacy
+
+let skip_simplified_on () =
+  policy_or simplify_skip_simplified (fun p -> p.skip_simplified)
 
 (* Whether a conditional is lifted out of a binary application only when the
    lift multiplies nothing.  [simplify_term] and [simplify_atom] lift a
@@ -225,6 +264,7 @@ let lift_multiplies other branches =
    changes the simplifier's output on those shapes, and consumers that depend
    on a formula's shape are judged by measuring answers. *)
 let simplify_normal_forms = Atomic.make false
+let normal_forms_on () = policy_or simplify_normal_forms (fun p -> p.normal_forms)
 
 (* The order of a merged quantifier block.  [simplify] merges a binder whose
    simplified body is a binder of the same quantifier into one block.  Off
@@ -252,6 +292,9 @@ let simplify_normal_forms = Atomic.make false
    solver domain exists. *)
 let merge_binders_outer_first = Atomic.make false
 
+let binders_outer_first_on () =
+  policy_or merge_binders_outer_first (fun p -> p.binders_outer_first)
+
 (* A memo for [simplify] and [simplify_neg] that lives for one scope of
    [with_shared_simplify], keyed by node address.
 
@@ -276,6 +319,20 @@ let merge_binders_outer_first = Atomic.make false
    each clause got its own copy of every shared part. *)
 let share_simplify = Atomic.make false
 
+let sharing_policy_key : (bool * bool) option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_sharing_policy ~formulas ~terms f =
+  let previous = Domain.DLS.get sharing_policy_key in
+  Domain.DLS.set sharing_policy_key (Some (formulas, terms));
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set sharing_policy_key previous)
+
+let sharing_formulas () =
+  match Domain.DLS.get sharing_policy_key with
+  | Some (enabled, _) -> enabled
+  | None -> Atomic.get share_simplify
+
 module PhysFml = Stdlib.Hashtbl.Make (struct
   type t = Formula.t
 
@@ -290,21 +347,120 @@ module PhysTerm = Stdlib.Hashtbl.Make (struct
   let hash = Common.Ext.Hashtbl.phys_hash
 end)
 
-type simplify_tables = { pos : Formula.t PhysFml.t; neg : Formula.t PhysFml.t }
+type simplify_tables = {
+  pos : Formula.t PhysFml.t;
+  neg : Formula.t PhysFml.t;
+  terms : Term.t PhysTerm.t;
+      (* used only under [share_simplify_terms]; see [simplify_term] *)
+}
+
+(* With [share_simplify_terms] set (off by default), a scope of
+   [with_shared_simplify] (or [simplify_in_memo]) also remembers
+   [simplify_term] of every term node with children, under the same
+   discipline as the formula tables: keyed by physical identity, stored only
+   when computing it drew no fresh name, and never while a nest of lets is
+   being inlined in one pass ([LetOnce] active), where the result of a
+   variable depends on the definitions around it.  Exact for the same reason
+   as the formula memo -- the simplification of a term node is a function of
+   the node and of state no simplification changes -- so every result and
+   every draw is the one without it; only sharing differs.  Why: a term whose
+   operands are shared physically (a frontend that inlines a helper places the
+   same argument at every use, so a hash computation is a DAG whose tree
+   doubles with each step) was simplified once per occurrence, and the result
+   was a tree; the formula memo did not help, because the sharing is below the
+   atoms.  Process-wide once set. *)
+let share_simplify_terms = Atomic.make false (* global-ok: direct-helper fallback; configured preprocessing overrides it in inherited DLS *)
+
+let sharing_terms () =
+  match Domain.DLS.get sharing_policy_key with
+  | Some (_, enabled) -> enabled
+  | None -> Atomic.get share_simplify_terms
+
+(* [equal_terms t1 t2] is [Stdlib.(t1 = t2)].  With [share_simplify_terms]
+   set it answers [true] at once for two physically equal nodes, at the root
+   and at every pair of children it compares, and compares the rest field by
+   field as [Stdlib.( = )] does; otherwise it is [Stdlib.( = )] itself.  The
+   two agree on every term without a functional value or a NaN float in it
+   (none is built by the term constructors).  Why: [Stdlib.( = )] never
+   short-circuits on physical equality, so comparing two operands that share
+   a subterm (the simplifier's rule [t - t = 0] on a hash expression whose
+   operands are one physical value) walked the shared part once per path to
+   it, exponentially often on a DAG. *)
+let equal_terms_shared (t1 : Term.t) (t2 : Term.t) =
+  (* the answer for each pair of nodes with arguments compared, by physical
+     identity of both ([PhysMemo], one entry per left node): a pair met
+     again on another path is not compared again, so two structurally equal
+     operands that are physically distinct DAGs are compared in time linear
+     in their distinct nodes rather than in their size as trees.  The answer
+     is a function of the two nodes, so a remembered one is the one a
+     comparison gives.  Made at the first such pair: most calls compare two
+     small terms. *)
+  let tbl = lazy (PhysMemo.create_small ()) in
+  let rec eq (t1 : Term.t) (t2 : Term.t) =
+    phys_equal t1 t2
+    ||
+    match (t1, t2) with
+    | FunApp (_, [], _), _ | _, FunApp (_, [], _) -> Stdlib.(t1 = t2)
+    | FunApp (f1, ts1, i1), FunApp (f2, ts2, i2) -> (
+        let tbl = Lazy.force tbl in
+        match PhysMemo.find tbl t1 t2 () with
+        | Some b -> b
+        | None ->
+            let b =
+              Stdlib.(f1 = f2) && List.equal eq ts1 ts2 && Stdlib.(i1 = i2)
+            in
+            PhysMemo.store tbl t1 t2 () b;
+            b)
+    | LetTerm (x1, s1, d1, b1, i1), LetTerm (x2, s2, d2, b2, i2) ->
+        Stdlib.(x1 = x2)
+        && Stdlib.(s1 = s2)
+        && eq d1 d2 && eq b1 b2
+        && Stdlib.(i1 = i2)
+    | _ -> Stdlib.(t1 = t2)
+  in
+  eq t1 t2
+
+let equal_terms t1 t2 =
+  if sharing_terms () then equal_terms_shared t1 t2
+  else Stdlib.(t1 = t2)
 
 let simplify_scope : simplify_tables option Stdlib.Domain.DLS.key =
   Stdlib.Domain.DLS.new_key (fun () -> None)
 
+(* [with_shared_simplify_scope f]: [with_shared_simplify f] whatever
+   [share_simplify] says -- for a caller whose own configuration asks for the
+   scope; the same contract *)
+let with_shared_simplify_scope f =
+  match Stdlib.Domain.DLS.get simplify_scope with
+  | Some _ -> f ()
+  | None ->
+      Stdlib.Domain.DLS.set simplify_scope
+        (Some
+           {
+             pos = PhysFml.create 1024;
+             neg = PhysFml.create 1024;
+             terms = PhysTerm.create 1024;
+           });
+      Exn.protect ~f ~finally:(fun () ->
+          Stdlib.Domain.DLS.set simplify_scope None)
+
 let with_shared_simplify f =
-  if not (Atomic.get share_simplify) then f ()
-  else
-    match Stdlib.Domain.DLS.get simplify_scope with
-    | Some _ -> f ()
-    | None ->
-        Stdlib.Domain.DLS.set simplify_scope
-          (Some { pos = PhysFml.create 1024; neg = PhysFml.create 1024 });
-        Exn.protect ~f ~finally:(fun () ->
-            Stdlib.Domain.DLS.set simplify_scope None)
+  if not (sharing_formulas ()) then f () else with_shared_simplify_scope f
+
+(* [clear_shared_simplify_tables ()]: empty the tables of this domain's scope
+   of [with_shared_simplify] (nothing when no scope is open), the scope staying
+   open.  Exact between two calls: a node met again is simplified again, to
+   the same value with the same draws (the scope's contract); only the
+   sharing between results from before and after differs.  Why: the tables
+   keep every node simplified in the scope, and its result, alive until the
+   scope closes, so a scope spanning several passes holds each pass's input. *)
+let clear_shared_simplify_tables () =
+  match Stdlib.Domain.DLS.get simplify_scope with
+  | None -> ()
+  | Some t ->
+      PhysFml.reset t.pos;
+      PhysFml.reset t.neg;
+      PhysTerm.reset t.terms
 
 (* [without_shared_simplify f] runs [f] with this domain's scope of
    [with_shared_simplify] closed, so [simplify] and [simplify_neg] remember
@@ -334,6 +490,9 @@ let without_shared_simplify f =
    with its equation).  Process-wide once on. *)
 let inline_by_expanded_size = Atomic.make false
 
+let inline_by_expanded_size_on () =
+  policy_or inline_by_expanded_size (fun p -> p.let_inline_by_expanded_size)
+
 (* Whether the simplifier inlines the [let]s of a nest in one pass, outermost
    first, substituting an inlined definition at the variable's leaves while it
    simplifies the body (see [LetOnce]), instead of simplifying the body,
@@ -343,8 +502,13 @@ let inline_by_expanded_size = Atomic.make false
    written rather than in the simplified body and the definition's size after
    the outer inlinings; both results are equivalent to the input in every
    model, and the outputs can differ in shape and in the fresh names they
-   carry.  Off by default.  Process-wide once on. *)
-let simplify_inline_lets_once = Atomic.make false
+   carry.  On by default, for every engine that simplifies: a meaning-preserving
+   rewrite of the shared simplifier, so it is the code default here rather than
+   a field of each engine's configuration; MuCyc's and the Printer's
+   [simplify_inline_lets_once] fields (default [true]) set it from their value
+   when their solver is built, so a configuration of theirs can turn it off for
+   the process. *)
+let simplify_inline_lets_once = Atomic.make true (* global-ok: a process-wide configuration switch, set once before any solver domain exists *)
 
 (* Whether the simplifier skips its attempt to evaluate a bit-vector
    application one of whose simplified arguments is a variable or a
@@ -356,8 +520,25 @@ let simplify_inline_lets_once = Atomic.make false
    Process-wide once on. *)
 let simplify_skip_settled_bv_eval = Atomic.make false
 
+let skip_settled_bv_eval_key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let skip_settled_bv_eval_on () =
+  match Domain.DLS.get skip_settled_bv_eval_key with
+  | Some enabled -> enabled
+  | None ->
+      policy_or simplify_skip_settled_bv_eval (fun p -> p.skip_settled_bv_eval)
+
+let with_skip_settled_bv_eval enabled f =
+  let previous = Domain.DLS.get skip_settled_bv_eval_key in
+  Domain.DLS.set skip_settled_bv_eval_key (Some enabled);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set skip_settled_bv_eval_key previous)
+
+(* Read at module initialisation, not on first use: a [lazy] forced for the
+   first time by two solver domains at once raises [Lazy.Undefined] in one. *)
 let check_bv_eval_skip =
-  lazy
+  Lazy.from_val
     (match Sys.getenv "COAR_CHECK_BV_EVAL_SKIP" with
     | Some ("1" | "true" | "yes") -> true
     | _ -> false)
@@ -365,6 +546,7 @@ let check_bv_eval_skip =
 (* [| skipped attempts; of which evaluated to a value |], see
    [settled_bv_eval_skipped] *)
 let bv_eval_skip_counts = Array.init 2 ~f:(fun _ -> Atomic.make 0)
+let bv_eval_skip_event_sent = Atomic.make false (* global-ok: a once-per-process trace flag, read only to print one census event *)
 let bv_eval_skip_report_registered = Atomic.make false
 
 (* The tree size a term or formula has once every [let] in it is inlined,
@@ -680,7 +862,7 @@ module LetOnce = struct
           else formula exp ex body
     in
     try
-      term (Atomic.get inline_by_expanded_size) Map.Poly.empty def;
+      term (inline_by_expanded_size_on ()) Map.Poly.empty def;
       !n
     with Over -> size_bound + 1
 
@@ -760,6 +942,14 @@ module LetOnce = struct
   (* the simplification of a [let] node met in state [Outside]: [walk] is the
      node for [scan], [pass] simplifies it with the environment, [default] by
      the default rule, [fvs] gives a result's free variables *)
+  (* the firing event of [simplify_inline_lets_once], once per process: a
+     nest's result was taken from the one-pass rule *)
+  let fired = Atomic.make false (* global-ok: a once-per-process trace flag *)
+
+  let fire () =
+    if not (Atomic.exchange fired true) then
+      Common.PhaseTime.event "let-once-fire"
+
   let region st walk ~pass ~default ~fvs =
     match scan walk with
     | None ->
@@ -776,13 +966,17 @@ module LetOnce = struct
           }
         in
         let out = with_state st (Active a) (fun () -> pass a) in
-        if Set.is_empty a.inlined then out
+        if Set.is_empty a.inlined then (
+          fire ();
+          out)
         else
           let fv = fvs out in
           if Set.exists a.inlined ~f:(Set.mem fv) then (
             Common.PhaseTime.event_here ~in_copy:false "let-once-left-free";
             with_state st Default default)
-          else out
+          else (
+            fire ();
+            out)
 end
 
 (* A measurement instrument for the premise above: with this on (and the switch
@@ -790,6 +984,7 @@ end
    the parts that do not come back structurally equal.  It costs a second
    simplification of every part, and a probe inside a probe is not taken. *)
 let skip_simplified_probe = Atomic.make false
+let skip_simplified_fired = Atomic.make false (* global-ok: a once-per-process trace flag *)
 let probe_parts_checked = Atomic.make 0
 let probe_parts_changed = Atomic.make 0
 
@@ -1548,6 +1743,202 @@ let subst_seq_projection_definitions phi =
   let phi' = go (Formula.nnf_of phi) in
   if !changed then phi' else phi
 
+(* EQUATION INSTANCES of a datatype-sorted quantifier: [exists v. B] becomes
+   [B[c1/v] \/ .. \/ B[cn/v] \/ exists v. B], and dually [forall v. B] becomes
+   [B[c1/v] /\ .. /\ B[cn/v] /\ forall v. B], where each [ci] is a term that
+   [B] equates [v] with somewhere: an atom [v = ci] or [ci = v] reached from
+   [B]'s root through connectives and quantifiers (not through a [let], a
+   fixpoint definition or a term-level binder).
+
+   Contract.  Assumes nothing of [phi].  Guarantees: the result is equivalent
+   to [phi] in every model, and has the same free variables.  For each
+   instance, [ci] mentions no variable of the quantifier's block and none bound
+   between the quantifier and the atom, so [ci] denotes one value at the
+   quantifier, and [B[ci/v]] (the capture-avoiding [Formula.subst]) is the body
+   at that value: it implies [exists v. B] and is implied by [forall v. B].
+   Adding an implied disjunct, or an implied conjunct, changes no truth value.
+   Equal instance terms are offered once, and [phi] itself is returned when
+   no quantifier gets an instance.
+
+   Which quantifiers: those of a datatype or tuple sort that a solver
+   refuting the negation must instantiate -- a positive existential or a
+   negative universal of a validity question (polarity read through [not] and
+   the premise of [=>]; nothing below an [<=>] or [xor] is touched) -- at most
+   [equation_instance_limit] instances each.  Why: a goal [exists last. ...]
+   whose witness is a nested tuple (an iterator state of [take] applied k
+   times, a tuple nested k + 1 deep) was proved by Z3 5.1.0 only after it
+   found that witness itself, adding about 2^(k+1) datatype axioms on the way
+   (4 s per question at k = 16, against 0.01 s at k = 8); with the instance
+   stated, the same question is unsat in 0.01 s with 511 axioms, whether or
+   not the quantifier is kept beside it.
+
+   Size.  The instances are taken of the body as written, not of the body
+   with its own inner blocks already rewritten: a block of [n] variables adds
+   at most [equation_instance_limit * n] copies of its own body, so the result
+   is at most [1 + equation_instance_limit * n * d] times [phi]'s size for
+   blocks of at most [n] variables nested at most [d] deep.  The rewritten
+   body stays in the kept quantifier, so every inner instance is still stated
+   once.  Why: taking the instances of the rewritten body copied every inner
+   block's instances into every outer instance, a product over the nesting;
+   a goal-derived candidate [forall Y. not R] read in a premise, with 44
+   datatype-sorted variables in [Y] and quantified conjuncts in [R], passed
+   6 GB within 40 s.  Each instance is still [B[ci/v]] for the body [B] of the
+   input quantifier, so the equivalence argument above is unchanged: [B] and
+   its rewritten form are equivalent (induction on the nesting), so an
+   instance of either is implied by [forall v. B] and implies
+   [exists v. B].  The terms offered are those [B] itself equates [v] with;
+   the former construction could also offer a term that an inner instance's
+   substitution had put into an equation with [v].  Either set is sound, the
+   question changes, the verdict cannot.
+
+   [~nested_instances:true] (instrument only): the former construction, the
+   instances taken of the rewritten body, kept so that one binary can be
+   compared with itself.  [~on_nested] (instrument only) is called once for
+   each quantifier where the two constructions differ: one that gets
+   instances under either construction and holds an inner block that got
+   instances, so that the source of its instances is not its rewritten body.
+   It is decided from the walk, without building the former construction,
+   whose size is what this guards against. *)
+let equation_instance_limit = 4
+
+let equation_instance_disjuncts ?(nested_instances = false)
+    ?(on_nested = fun () -> ()) phi =
+  let is_dt_sort = function
+    | T_dt.SDT _ | T_tuple.STuple _ -> true
+    | _ -> false
+  in
+  let var_set senv = Set.Poly.of_list (List.map senv ~f:fst) in
+  let changed = ref false (* global-ok: local to one call *) in
+  (* quantifiers given instances so far, to tell whether a block holds an
+     inner block that got some *)
+  let rewrites = ref 0 (* global-ok: local to one call *) in
+  (* the terms [body] equates [v] with, whose variables avoid [avoid] and the
+     binders crossed on the way to the atom *)
+  let instances_of ~avoid v body =
+    let found = ref [] in
+    let add c =
+      if
+        List.length !found < equation_instance_limit
+        (* by printed form: a term can carry a datatype sort, whose
+           structural comparison is not safe *)
+        && not
+             (List.exists !found ~f:(fun d ->
+                  String.equal (Term.str_of d) (Term.str_of c)))
+      then found := !found @ [ c ]
+    in
+    let rec walk avoid phi =
+      match phi with
+      | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _) ->
+          let try_side x c =
+            match x with
+            | Term.Var (y, _, _)
+              when Stdlib.(y = v)
+                   && Set.is_empty (Set.inter (Term.fvs_of c) avoid) ->
+                add c
+            | _ -> ()
+          in
+          try_side t1 t2;
+          try_side t2 t1
+      | Formula.Atom _ -> ()
+      | Formula.UnaryOp (_, phi1, _) -> walk avoid phi1
+      | Formula.BinaryOp (_, phi1, phi2, _) ->
+          walk avoid phi1;
+          walk avoid phi2
+      | Formula.Bind (_, senv, phi1, _) ->
+          (* an inner binder of [v] itself shadows it: nothing below is about
+             this [v] *)
+          if not (List.exists senv ~f:(fun (x, _) -> Stdlib.(x = v))) then
+            walk (Set.union avoid (var_set senv)) phi1
+      | Formula.LetRec _ | Formula.LetFormula _ -> ()
+    in
+    walk avoid body;
+    !found
+  in
+  let rec go pos phi =
+    match phi with
+    | Formula.Atom _ -> phi
+    | Formula.UnaryOp (Formula.Not, phi1, info) ->
+        Formula.mk_unop ~info Formula.Not (go (not pos) phi1)
+    | Formula.BinaryOp (((Formula.And | Formula.Or) as op), phi1, phi2, info)
+      ->
+        Formula.mk_binop ~info op (go pos phi1) (go pos phi2)
+    | Formula.BinaryOp (Formula.Imply, phi1, phi2, info) ->
+        Formula.mk_binop ~info Formula.Imply (go (not pos) phi1) (go pos phi2)
+    | Formula.BinaryOp ((Formula.Iff | Formula.Xor), _, _, _) -> phi
+    | Formula.Bind (((Formula.Exists | Formula.Forall) as b), senv, phi1, info)
+      -> (
+        let rewrites_before = !rewrites in
+        let body = go pos phi1 in
+        let inner_rewritten = !rewrites > rewrites_before in
+        let kept = Formula.mk_bind ~info b senv body in
+        let wanted =
+          match b with
+          | Formula.Exists -> pos
+          | Formula.Forall -> not pos
+          | Formula.Random _ -> false
+        in
+        if not wanted then kept
+        else
+          let block = var_set senv in
+          let insts =
+            List.concat_map senv ~f:(fun (v, s) ->
+                if is_dt_sort s then
+                  let src = if nested_instances then body else phi1 in
+                  List.map (instances_of ~avoid:block v src) ~f:(fun c ->
+                      Formula.mk_bind_if_bounded b
+                        (List.filter senv ~f:(fun (x, _) ->
+                             not (Stdlib.(x = v))))
+                        (Formula.subst (Map.Poly.singleton v c) src))
+                else [])
+          in
+          (if inner_rewritten then
+             let other = if nested_instances then phi1 else body in
+             if
+               (not (List.is_empty insts))
+               || List.exists senv ~f:(fun (v, s) ->
+                   is_dt_sort s
+                   && not (List.is_empty (instances_of ~avoid:block v other)))
+             then on_nested ());
+          if not (List.is_empty insts) then incr rewrites;
+          match (insts, b) with
+          | [], _ -> kept
+          | _, Formula.Exists ->
+              changed := true;
+              Formula.or_of (insts @ [ kept ])
+          | _, _ ->
+              changed := true;
+              Formula.and_of (insts @ [ kept ]))
+    | Formula.Bind _ | Formula.LetRec _ | Formula.LetFormula _ -> phi
+  in
+  let phi' = go true phi in
+  if !changed then phi' else phi
+
+(* [COAR_EQ_INSTANCE_CENSUS] set (instrument only): each call prints one
+   stderr line saying whether the former construction would differ from this
+   one ([~on_nested] above), so a census counts where the size bound changes a
+   question; nothing else changes.  [COAR_EQ_INSTANCE_NESTED] set (instrument
+   only): every call builds the former construction, so one binary can be
+   compared with itself *)
+let equation_instance_disjuncts =
+  let census =
+    Option.is_some (Stdlib.Sys.getenv_opt "COAR_EQ_INSTANCE_CENSUS")
+  in
+  let nested_default =
+    Option.is_some (Stdlib.Sys.getenv_opt "COAR_EQ_INSTANCE_NESTED")
+  in
+  fun ?(nested_instances = nested_default) phi ->
+    if census then (
+      let nested = ref false in
+      let phi' =
+        equation_instance_disjuncts ~nested_instances
+          ~on_nested:(fun () -> nested := true)
+          phi
+      in
+      eprintf "[eq-instance-census] %s\n%!"
+        (if !nested then "differs" else "same");
+      phi')
+    else equation_instance_disjuncts ~nested_instances phi
+
 (* The two rewrites above, for a formula that is about to be asked for
    VALIDITY: the definitions first, so that a read of a defined variable becomes
    a read of the constructor, then every read of a concatenation split by index.
@@ -1784,40 +2175,99 @@ let isolate_through_ite = ref false
    contain; the shape proof keeps the binders whole. *)
 let keep_single_cons_binders = ref false
 
-let isolate_target ~is_target ~occurs lhs rhs =
-  let rec go lhs rhs =
+(* A term annotated with whether the target occurs in it, children given for
+   the symbols [isolate_target] descends through (the spine) and for no
+   other. *)
+type occurrence_tree = Occ of bool * occurrence_tree list
+
+let occ_hit (Occ (hit, _)) = hit
+
+(* [isolate_target ~is_target ~occurs lhs rhs]: [Some s] when the equation
+   [lhs = rhs] is [target = s] by the rule above, [None] otherwise.
+
+   Assumes of [occurs] that it distributes over the spine: on an application
+   of [+], [-], unary [-] (integer or real) or [ite] it is the disjunction of
+   its arguments' answers.  Every caller's [occurs] is membership in the free
+   variables (or the free variables and the nullary predicate aliases) of the
+   term, and the free variables of such an application are the union of its
+   arguments'.  Under that assumption the answers are computed once, bottom-up
+   over the spine, and [occurs] is applied only to the maximal subterms that
+   are not spine applications: linear in the size of the equation.  Asking
+   [occurs] of each argument at each step of the descent instead was quadratic
+   in the depth of a sum, and on problems with hundreds of binders and
+   literals the one-point search did not end in 300 s.
+
+   [preset] is [(occurs lhs, occurs rhs)] when the caller already knows it:
+   only the side the target occurs in is then annotated, and nothing at all
+   when it occurs in neither side or in both.
+
+   Inside the descent the side being built never contains the target: it
+   starts as the side the target does not occur in, and each step combines it
+   only with an argument the target does not occur in.  So the conditional
+   rule's "and not in the other side" test always holds there and is not
+   asked again. *)
+let isolate_target ?preset ~is_target ~occurs lhs rhs =
+  let is_spine = function
+    | Term.FunApp
+        ((T_int.Add | T_int.Sub | T_real.RAdd | T_real.RSub), [ _; _ ], _)
+    | Term.FunApp ((T_int.Neg | T_real.RNeg), [ _ ], _)
+    | Term.FunApp (T_bool.IfThenElse, [ _; _; _ ], _) ->
+        true
+    | _ -> false
+  in
+  let rec annotate t =
+    match t with
+    | Term.FunApp (_, args, _) when is_spine t ->
+        let kids = List.map args ~f:annotate in
+        Occ (List.exists kids ~f:occ_hit, kids)
+    | _ -> Occ (occurs t, [])
+  in
+  let rec go lhs (Occ (_, kids)) rhs =
     if is_target lhs then Some rhs
     else
-      match lhs with
-      | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], _)
-        when !isolate_through_ite && (not (occurs c)) && occurs a && occurs b
-             && not (occurs rhs) ->
-          Option.map2 (go a rhs) (go b rhs) ~f:(fun sa sb ->
+      match (lhs, kids) with
+      | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], _), [ kc; ka; kb ]
+        when !isolate_through_ite && (not (occ_hit kc)) && occ_hit ka
+             && occ_hit kb ->
+          Option.map2 (go a ka rhs) (go b kb rhs) ~f:(fun sa sb ->
               T_bool.mk_if_then_else c sa sb)
-      | Term.FunApp (T_int.Add, [ a; b ], _) ->
-          if occurs a && not (occurs b) then go a (T_int.mk_sub rhs b)
-          else if occurs b && not (occurs a) then go b (T_int.mk_sub rhs a)
+      | Term.FunApp (T_int.Add, [ a; b ], _), [ ka; kb ] ->
+          if occ_hit ka && not (occ_hit kb) then go a ka (T_int.mk_sub rhs b)
+          else if occ_hit kb && not (occ_hit ka) then
+            go b kb (T_int.mk_sub rhs a)
           else None
-      | Term.FunApp (T_int.Sub, [ a; b ], _) ->
-          if occurs a && not (occurs b) then go a (T_int.mk_add rhs b)
-          else if occurs b && not (occurs a) then go b (T_int.mk_sub a rhs)
+      | Term.FunApp (T_int.Sub, [ a; b ], _), [ ka; kb ] ->
+          if occ_hit ka && not (occ_hit kb) then go a ka (T_int.mk_add rhs b)
+          else if occ_hit kb && not (occ_hit ka) then
+            go b kb (T_int.mk_sub a rhs)
           else None
-      | Term.FunApp (T_int.Neg, [ a ], _) -> go a (T_int.mk_neg rhs)
-      | Term.FunApp (T_real.RAdd, [ a; b ], _) ->
-          if occurs a && not (occurs b) then go a (T_real.mk_rsub rhs b)
-          else if occurs b && not (occurs a) then go b (T_real.mk_rsub rhs a)
+      | Term.FunApp (T_int.Neg, [ a ], _), [ ka ] -> go a ka (T_int.mk_neg rhs)
+      | Term.FunApp (T_real.RAdd, [ a; b ], _), [ ka; kb ] ->
+          if occ_hit ka && not (occ_hit kb) then
+            go a ka (T_real.mk_rsub rhs b)
+          else if occ_hit kb && not (occ_hit ka) then
+            go b kb (T_real.mk_rsub rhs a)
           else None
-      | Term.FunApp (T_real.RSub, [ a; b ], _) ->
-          if occurs a && not (occurs b) then go a (T_real.mk_radd rhs b)
-          else if occurs b && not (occurs a) then go b (T_real.mk_rsub a rhs)
+      | Term.FunApp (T_real.RSub, [ a; b ], _), [ ka; kb ] ->
+          if occ_hit ka && not (occ_hit kb) then
+            go a ka (T_real.mk_radd rhs b)
+          else if occ_hit kb && not (occ_hit ka) then
+            go b kb (T_real.mk_rsub a rhs)
           else None
-      | Term.FunApp (T_real.RNeg, [ a ], _) -> go a (T_real.mk_rneg rhs)
+      | Term.FunApp (T_real.RNeg, [ a ], _), [ ka ] ->
+          go a ka (T_real.mk_rneg rhs)
       | _ -> None
   in
-  match (occurs lhs, occurs rhs) with
-  | true, false -> go lhs rhs
-  | false, true -> go rhs lhs
-  | _ -> None
+  match preset with
+  | Some (true, false) -> go lhs (annotate lhs) rhs
+  | Some (false, true) -> go rhs (annotate rhs) lhs
+  | Some _ -> None
+  | None -> (
+      let al = annotate lhs and ar = annotate rhs in
+      match (occ_hit al, occ_hit ar) with
+      | true, false -> go lhs al rhs
+      | false, true -> go rhs ar lhs
+      | _ -> None)
 
 (* the two sides of the equation a literal states when read under [binder]:
    an equality under an existential, a disequality under a universal *)
@@ -1843,27 +2293,71 @@ let equation_of_literal binder lit =
 (* the top-level literals of a binder's body: its conjuncts under an
    existential, its disjuncts under a universal (where the premise of an
    implication contributes its conjuncts negated) *)
+(* Does [spine_literals] open a negated conjunction on a universal's spine
+   ([not (A /\ B)] read as [not A \/ not B]) and a negated disjunction on an
+   existential's ([not (A \/ B)] read as [not A /\ not B])?  Switched per
+   process by the caller (the opaque-definitions probe's [onepoint] reading),
+   off unless set.  De Morgan is an equivalence, and the one-point step
+   rebuilds the body from the literals it returns, so either way the result
+   is equivalent to the input in every model; on, an equation inside such a
+   negation, [forall k. not (P /\ k = t) \/ Q], is found as a one-point
+   literal. *)
+let spine_opens_negations = ref false (* global-ok: a rule switch like the others of this pass, set only around one reading and restored; a concurrent reader sees an equivalent rewrite either way *)
+
 let spine_literals binder body =
+  let opened = function
+    | Formula.UnaryOp (Formula.Not, p, _) when !spine_opens_negations -> (
+        match binder with
+        | Formula.Exists -> (
+            match Formula.disjuncts_list_of p with
+            | _ :: _ :: _ as ds -> Some (List.map ds ~f:Formula.mk_neg)
+            | _ -> None)
+        | _ -> (
+            match Formula.conjuncts_list_of p with
+            | _ :: _ :: _ as cs -> Some (List.map cs ~f:Formula.mk_neg)
+            | _ -> None))
+    | _ -> None
+  in
   match binder with
-  | Formula.Exists -> Formula.conjuncts_list_of body
+  | Formula.Exists ->
+      let rec conj p =
+        match opened p with
+        | Some ls -> List.concat_map ls ~f:conj
+        | None -> (
+            match p with
+            | Formula.BinaryOp (Formula.And, p1, p2, _) -> conj p1 @ conj p2
+            | p -> [ p ])
+      in
+      if !spine_opens_negations then conj body
+      else Formula.conjuncts_list_of body
   | _ ->
-      let rec disj = function
-        | Formula.BinaryOp (Formula.Or, p1, p2, _) -> disj p1 @ disj p2
-        | Formula.BinaryOp (Formula.Imply, p1, p2, _) ->
-            List.map (Formula.conjuncts_list_of p1) ~f:Formula.mk_neg @ disj p2
-        | p -> [ p ]
+      let rec disj p =
+        match opened p with
+        | Some ls -> List.concat_map ls ~f:disj
+        | None -> (
+            match p with
+            | Formula.BinaryOp (Formula.Or, p1, p2, _) -> disj p1 @ disj p2
+            | Formula.BinaryOp (Formula.Imply, p1, p2, _) ->
+                List.map (Formula.conjuncts_list_of p1) ~f:Formula.mk_neg
+                @ disj p2
+            | p -> [ p ])
       in
       disj body
 
 (* [x] as a one-point variable of [lit]: the term the equation defines it as *)
-let point_of_literal binder x lit =
+(* [sides], when given, is the pair of [scalar_occurrences_of_term] of the
+   two sides of [lit]'s equation, computed once for every binder tried *)
+let point_of_literal ?sides binder x lit =
   Option.bind (equation_of_literal binder lit) ~f:(fun (t1, t2) ->
       let occurs t = Set.mem (scalar_occurrences_of_term t) x in
       let is_target = function
         | Term.Var (y, _, _) -> Ident.tvar_equal x y
         | _ -> false
       in
-      isolate_target ~is_target ~occurs t1 t2)
+      let preset =
+        Option.map sides ~f:(fun (o1, o2) -> (Set.mem o1 x, Set.mem o2 x))
+      in
+      isolate_target ?preset ~is_target ~occurs t1 t2)
 
 (* the largest length the sequence-length split writes out as units *)
 let max_seq_length_split = 4
@@ -2019,7 +2513,20 @@ let rec split_single_cons_binders ?(selected_only = false) changed senv body
    result is still equivalent to the input. *)
 let split_single_cons_free_vars ?(selected_only = false) (senv : sort_env_map)
     phi =
-  if not (Formula.is_let_free phi) then (senv, phi, 0)
+  (* no variable of [senv] has a splittable sort: no candidate whatever [phi]
+     is, so the result is the input, decided without walking [phi] (the walks
+     below read a formula whose parts are shared as a tree, most of the
+     preprocessing of an SV-COMP memory-model task; a sort whose test raises
+     is left to the walks) *)
+  if
+    not
+      (Map.Poly.exists senv ~f:(fun sort ->
+           match splittable_sort sort with
+           | Some _ -> true
+           | None -> false
+           | exception e when not (Common.Timer.is_async e) -> true))
+  then (senv, phi, 0)
+  else if not (Formula.is_let_free phi) then (senv, phi, 0)
   else
     let fvs = Formula.tvs_of phi in
     let selected = if selected_only then selected_vars phi else fvs in
@@ -2157,6 +2664,269 @@ let rejoin_single_cons_fields_in (senv : sort_env_map) phi =
         ~f:(fun x -> not (Map.Poly.mem senv x))
     in
     (Map.force_merge kept added, phi', n)
+
+(* ---- Rejoined binders and narrowed scopes for a question asked of a solver ----
+
+   [rejoin_single_cons_binders phi] is the inverse of the single-constructor
+   split applied to QUANTIFIED variables, followed by miniscoping.
+
+   Rejoin.  At a binder [Q xs. body] (Q = forall or exists), a group of bound
+   variables [y1 .. yn] of [xs], pairwise distinct, that occurs in [body] as the
+   fields of one constructor application [c(p1 .. pk)] -- [c] the only
+   constructor of an inductive datatype none of whose fields has its own sort,
+   each [pi] a variable of the group, a term that mentions no variable of
+   [xs] (a closed field), or again such an application, each variable once
+   and at least one variable in all -- is replaced by one fresh
+   bound variable [z] of that datatype: every occurrence of the application
+   becomes [z], and every other occurrence of a [yi] becomes the chain of
+   selectors that reads its field out of [z]; a closed field [c] read by the
+   chain [r] adds [r = c], as a premise under [forall] ([r <> c \/ ..]) and
+   as a conjunct under [exists].  A variable is put in at most
+   one group; a group sharing a variable with another distinct application is
+   left alone.
+
+   Miniscoping.  [forall xs. A /\ B] becomes [(forall xs. A) /\ (forall xs. B)]
+   (dually [exists] over [\/]); in [forall xs. D1 \/ .. \/ Dm] (dually [exists]
+   over [/\]) a bound variable that occurs in exactly one [Di] moves into it;
+   a bound variable that occurs nowhere is dropped.
+
+   Contract: the result is EQUIVALENT to [phi] in every model of the theory,
+   with the same free variables, so a solver's model of either is a model of
+   the other and a proof of either is a proof of the other.  Rejoin: [c] is a
+   bijection from the tuples of field values onto the datatype's values (every
+   value is [c] applied to its selectors, and the datatype is free), so [z]
+   ranging over the datatype is [y1 .. yn] ranging over the fields, and
+   [sel (c .. yi ..) = yi].  Miniscoping: the quantifier laws of first-order
+   logic over non-empty domains.  The second component counts the groups
+   folded and the scopes narrowed; 0 means [phi] came back untouched
+   (physically).
+   Requires: no [let]; binders are renamed apart first
+   ([Formula.aconv_tvar]), so a variable's name names one binder.
+   Left alone: a [let] or [letrec] anywhere (the whole formula), an
+   implication or equivalence (scopes are not narrowed through them), a
+   codatatype, a datatype with several constructors.
+
+   Why: a premise such as [forall i d. not (A i d) \/ B i d] over a tuple [d]
+   is instantiated by an E-matching solver at the ground [A t u] the question
+   contains; its split form [forall i f1 .. fn. not (A i (c f1 .. fn)) \/ ..]
+   needs a ground term written as [c(..)], which a question over a variable
+   [u] does not contain, and a premise whose bound variables do not all occur
+   in one trigger is not instantiated by matching at all.  On a Rust-derived
+   input, a validation question whose clause holds no unknown went undecided
+   at 30 s under Z3 5.1.0, every round; after this rewrite it was unsat in
+   0.07 s. *)
+let rejoin_single_cons_binders (phi : Formula.t) : Formula.t * int =
+  let count = ref 0 in
+  let occupied = ref Set.Poly.empty in
+  let rec fresh () =
+    let v = Ident.mk_fresh_tvar () in
+    if Set.mem !occupied v then fresh ()
+    else (
+      occupied := Set.add !occupied v;
+      v)
+  in
+  let closed bound t = Set.is_empty (Set.inter (Term.tvs_of t) bound) in
+  (* the variables of a constructor pattern over [bound], or [None]; below the
+     top, a field that mentions no variable of [bound] is allowed and becomes
+     a guard ([guards]) *)
+  let rec pattern_vars ?(top = true) bound t =
+    match t with
+    | Term.Var (y, _, _) when Set.mem bound y -> Some [ y ]
+    | _ when (not top) && closed bound t -> Some []
+    | Term.FunApp (T_dt.DTCons (_, _, dt), (_ :: _ as args), _) -> (
+        match splittable_sort (T_dt.SDT dt) with
+        | None -> None
+        | Some _ -> (
+            match
+              List.fold args ~init:(Some []) ~f:(fun acc a ->
+                  match (acc, pattern_vars ~top:false bound a) with
+                  | Some acc, Some vs -> Some (acc @ vs)
+                  | _ -> None)
+            with
+            | Some [] -> None
+            | r -> r))
+    | _ -> None
+  in
+  let is_cons = function
+    | Term.FunApp (T_dt.DTCons _, _ :: _, _) -> true
+    | _ -> false
+  in
+  (* the selector chain reading each pattern variable out of [z]
+     ([`Var]), and each closed field with the chain that must equal it
+     ([`Guard]) *)
+  let rec paths bound z t =
+    match t with
+    | Term.Var (y, _, _) when Set.mem bound y -> [ `Var (y, z) ]
+    | _ when closed bound t -> [ `Guard (z, t) ]
+    | Term.FunApp (T_dt.DTCons (name, _, dt), args, _) -> (
+        match Datatype.look_up_cons dt name with
+        | None -> []
+        | Some cons ->
+            let sels = Datatype.sels_of_cons cons in
+            if List.length sels <> List.length args then []
+            else
+              List.concat
+              @@ List.map2_exn sels args ~f:(fun sel a ->
+                  paths bound (T_dt.mk_sel dt (Datatype.name_of_sel sel) z) a))
+    | _ -> []
+  in
+  let key t = Term.str_of t in
+  let rejoin_at binder senv body =
+    let bound = Set.Poly.of_list (List.map senv ~f:fst) in
+    let found = Hashtbl.Poly.create () in
+    ignore
+    @@ Formula.map_term body ~f:(fun t ->
+        (if is_cons t then
+           match pattern_vars bound t with
+           | Some vs
+             when not (List.contains_dup ~compare:Ident.tvar_compare vs) ->
+               Hashtbl.Poly.set found ~key:(key t) ~data:(t, vs)
+           | _ -> ());
+        t);
+    let cands = Hashtbl.Poly.data found in
+    (* only the outermost: a pattern whose variables are strictly fewer than
+       another's is part of it (or a separate read that becomes a selector
+       chain once the other is folded) *)
+    let cands =
+      List.filter cands ~f:(fun (_, vs) ->
+          let s = Set.Poly.of_list vs in
+          not
+            (List.exists cands ~f:(fun (_, vs') ->
+                 let s' = Set.Poly.of_list vs' in
+                 Set.is_subset s ~of_:s' && Set.length s < Set.length s')))
+    in
+    let uses = Hashtbl.Poly.create () in
+    List.iter cands ~f:(fun (_, vs) ->
+        List.iter vs ~f:(fun v -> Hashtbl.Poly.incr uses v));
+    let groups =
+      List.filter cands ~f:(fun (_, vs) ->
+          List.for_all vs ~f:(fun v -> Hashtbl.Poly.find_exn uses v = 1))
+    in
+    if List.is_empty groups then (senv, body)
+    else
+      let groups =
+        List.map groups ~f:(fun (t, vs) ->
+            let z = fresh () in
+            let zs = Term.sort_of t in
+            (key t, t, vs, z, zs))
+      in
+      let table = Hashtbl.Poly.create () in
+      List.iter groups ~f:(fun (k, _, _, z, zs) ->
+          Hashtbl.Poly.set table ~key:k ~data:(Term.mk_var z zs));
+      let body =
+        Formula.map_term body ~f:(fun t ->
+            if is_cons t then
+              match Hashtbl.Poly.find table (key t) with
+              | Some zt -> zt
+              | None -> t
+            else t)
+      in
+      let reads =
+        List.concat_map groups ~f:(fun (_, t, _, z, zs) ->
+            paths bound (Term.mk_var z zs) t)
+      in
+      let sub =
+        Map.Poly.of_alist_exn
+        @@ List.filter_map reads ~f:(function
+          | `Var (y, t) -> Some (y, t)
+          | `Guard _ -> None)
+      in
+      let guards =
+        List.filter_map reads ~f:(function
+          | `Guard (r, c) -> Some (Formula.eq r c)
+          | `Var _ -> None)
+      in
+      let body = Formula.subst sub body in
+      (* a closed field [c] of the folded application becomes [sel z = c]:
+         a premise under [forall], a conjunct under [exists] *)
+      let body =
+        if List.is_empty guards then body
+        else
+          match binder with
+          | Formula.Forall ->
+              Formula.or_of (List.map guards ~f:Formula.mk_neg @ [ body ])
+          | _ -> Formula.and_of (guards @ [ body ])
+      in
+      let gone =
+        Set.Poly.of_list (List.concat_map groups ~f:(fun (_, _, vs, _, _) -> vs))
+      in
+      count := !count + List.length groups;
+      ( List.filter senv ~f:(fun (x, _) -> not (Set.mem gone x))
+        @ List.map groups ~f:(fun (_, _, _, z, zs) -> (z, zs)),
+        body )
+  in
+  let rec ors = function
+    | Formula.BinaryOp (Formula.Or, a, b, _) -> ors a @ ors b
+    | f -> [ f ]
+  in
+  let rec ands = function
+    | Formula.BinaryOp (Formula.And, a, b, _) -> ands a @ ands b
+    | f -> [ f ]
+  in
+  let rec mk binder senv body =
+    let used = Formula.tvs_of body in
+    let senv' = List.filter senv ~f:(fun (x, _) -> Set.mem used x) in
+    if List.length senv' < List.length senv then incr count;
+    if List.is_empty senv' then body
+    else
+      let senv = senv' in
+      let same, dual =
+        match binder with
+        | Formula.Forall -> (ands, ors)
+        | Formula.Exists -> (ors, ands)
+        | _ -> ((fun f -> [ f ]), fun f -> [ f ])
+      in
+      let join_same, join_dual =
+        match binder with
+        | Formula.Forall -> (Formula.and_of, Formula.or_of)
+        | _ -> (Formula.or_of, Formula.and_of)
+      in
+      match binder with
+      | Formula.Random _ -> Formula.mk_bind binder senv body
+      | _ -> (
+          match same body with
+          | _ :: _ :: _ as parts ->
+              incr count;
+              join_same (List.map parts ~f:(mk binder senv))
+          | _ -> (
+              match dual body with
+              | _ :: _ :: _ as parts ->
+                  let fvs = List.map parts ~f:Formula.tvs_of in
+                  let keep, moved =
+                    List.partition_tf senv ~f:(fun (x, _) ->
+                        List.count fvs ~f:(fun s -> Set.mem s x) <> 1)
+                  in
+                  if List.is_empty moved then Formula.mk_bind binder senv body
+                  else (
+                    incr count;
+                    let parts =
+                      List.map2_exn parts fvs ~f:(fun p s ->
+                          let mine =
+                            List.filter moved ~f:(fun (x, _) -> Set.mem s x)
+                          in
+                          if List.is_empty mine then p else mk binder mine p)
+                    in
+                    let inner = join_dual parts in
+                    if List.is_empty keep then inner
+                    else Formula.mk_bind binder keep inner)
+              | _ -> Formula.mk_bind binder senv body))
+  in
+  let rec go phi =
+    match phi with
+    | Formula.Bind (((Formula.Forall | Formula.Exists) as b), senv, body, _) ->
+        let senv, body = rejoin_at b senv (go body) in
+        mk b senv body
+    | Formula.BinaryOp (Formula.And, a, b, _) -> Formula.mk_and (go a) (go b)
+    | Formula.BinaryOp (Formula.Or, a, b, _) -> Formula.mk_or (go a) (go b)
+    | Formula.UnaryOp (Formula.Not, a, _) -> Formula.mk_neg (go a)
+    | _ -> phi
+  in
+  if not (Formula.is_let_free phi) then (phi, 0)
+  else
+    let phi0 = Formula.aconv_tvar phi in
+    occupied := Formula.names_spelled_in phi0;
+    let phi' = go phi0 in
+    if !count = 0 then (phi, 0) else (phi', !count)
 
 (* ---- Tester-guarded selector reads ----
 
@@ -2560,10 +3330,35 @@ let dedup_ac_operands phi =
     let phi' = go phi in
     (phi', !count)
 
+type onepoint_policy = {
+  split_constructor_equations : bool;
+  onepoint_array_reads : bool;
+  contextual_ite : bool;
+  surjective_pairing : bool;
+  surjective_pairing_nested : bool;
+  lift_spine_blocks : bool;
+}
+
+let onepoint_policy_key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let configured_onepoint_policy () = Domain.DLS.get onepoint_policy_key
+let set_onepoint_policy policy = Domain.DLS.set onepoint_policy_key (Some policy)
+
+let with_onepoint_policy policy f =
+  let previous = Domain.DLS.get onepoint_policy_key in
+  Domain.DLS.set onepoint_policy_key (Some policy);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set onepoint_policy_key previous)
+
+let onepoint_choice fallback select =
+  Option.value_map (configured_onepoint_policy ()) ~default:!fallback ~f:select
+
 (* Is an equation between two applications of one constructor split into
    the equations of their fields, inside [elim_onepoint_and_split_binders]?
    Switched per process by the caller, off unless set. *)
-let split_constructor_equations = ref false
+let split_constructor_equations =
+  (* global-ok: fallback for direct helper callers outside a ladder policy *)
+  ref false
 
 (* Constructor injectivity: [C(a1..an) = C(b1..bn)] holds exactly when every
    [ai = bi] does, and [C(a1..an) != C(b1..bn)] exactly when some [ai != bi],
@@ -3053,7 +3848,8 @@ let pairing_of_literal binder senv lit =
                       (not (Set.mem fv_u x))
                       && List.exists senv ~f:(fun (y, _) -> Ident.tvar_equal x y)
                   | a ->
-                      !surjective_pairing_nested
+                      onepoint_choice surjective_pairing_nested (fun p ->
+                          p.surjective_pairing_nested)
                       && Set.exists (Term.tvs_of a) ~f:(fun x ->
                              (not (Set.mem fv_u x))
                              && List.exists senv ~f:(fun (y, _) ->
@@ -3327,7 +4123,7 @@ let guarded_definition binder x sort lit =
         let same_term =
           let (t0, _, _, _, _), _ = List.hd_exn cases in
           List.for_all cases ~f:(fun ((t, _, _, _, _), _) ->
-              try Stdlib.( = ) t t0 with _ -> false)
+              try Stdlib.( = ) t t0 with Invalid_argument _ -> false)
         in
         let labels = List.map cases ~f:(fun ((_, n, _, _, _), _) -> n) in
         let complementary =
@@ -3394,10 +4190,28 @@ let rec onepoint_binders ?(singleton = false) ~outer changed binder senv body =
     | Pairing _ -> true
   in
   let admit step = if admissible_step step then Some step else None in
+  (* the literals whose equation mentions each variable on either side, in
+     the literals' order, computed once per block: the search below asks
+     every binder of the block of every literal, and [point_of_literal]
+     answers [None] for a literal whose equation does not mention the binder,
+     so only these literals are asked, each with its sides' variables already
+     known.  Asking all of them, each time recomputing the variables of
+     both sides, was quadratic in the block (hundreds of binders over
+     literals of thousands of nodes did not end in 300 s). *)
+  let mentioning = Hashtbl.Poly.create () in
+  if not (List.is_empty senv) then
+    List.iteri lits ~f:(fun i lit ->
+        Option.iter (equation_of_literal binder lit) ~f:(fun (t1, t2) ->
+            let sides =
+              (scalar_occurrences_of_term t1, scalar_occurrences_of_term t2)
+            in
+            Set.iter (Set.union (fst sides) (snd sides)) ~f:(fun v ->
+                Hashtbl.add_multi mentioning ~key:v ~data:(i, lit, sides))));
   let point =
     List.find_map senv ~f:(fun (x, _) ->
-        List.find_mapi lits ~f:(fun i lit ->
-            Option.bind (point_of_literal binder x lit) ~f:(fun t ->
+        List.find_map (List.rev (Hashtbl.find_multi mentioning x))
+          ~f:(fun (i, lit, sides) ->
+            Option.bind (point_of_literal ~sides binder x lit) ~f:(fun t ->
                 admit (Point (x, t, List.filteri lits ~f:(fun j _ -> j <> i))))))
   in
   let point =
@@ -3413,7 +4227,9 @@ let rec onepoint_binders ?(singleton = false) ~outer changed binder senv body =
   in
   let point =
     match point with
-    | None when !surjective_pairing ->
+    | None
+      when onepoint_choice surjective_pairing (fun p -> p.surjective_pairing)
+      ->
         List.find_mapi lits ~f:(fun i lit ->
             Option.map (pairing_of_literal binder senv lit) ~f:(fun ls ->
                 Pairing
@@ -3493,7 +4309,9 @@ let rec onepoint_binders ?(singleton = false) ~outer changed binder senv body =
   let step =
     match step with
     | Some _ -> step
-    | None when !onepoint_array_reads ->
+    | None
+      when onepoint_choice onepoint_array_reads (fun p -> p.onepoint_array_reads)
+      ->
         (* tried before the single-read rule, whose [store] would leave the
            pointwise literal reading a [store] of [s] rather than [s], which
            this rule does not recognise; the single reads are taken after,
@@ -3531,7 +4349,9 @@ let rec onepoint_binders ?(singleton = false) ~outer changed binder senv body =
   let step =
     match step with
     | Some _ -> step
-    | None when !onepoint_array_reads ->
+    | None
+      when onepoint_choice onepoint_array_reads (fun p -> p.onepoint_array_reads)
+      ->
         List.find_map senv ~f:(fun (s, sort) ->
             match sort with
             | T_array.SArray (si, se) ->
@@ -3681,7 +4501,10 @@ let rec onepoint_split_pass ?(singleton = false) ?(outer = Set.Poly.empty) chang
          at the inner block as a definition of [p] in terms of [w], leaving
          [w] under a conditional where no equation isolates it *)
       let senv, body =
-        if !merge_guarded_definitions && !lift_spine_blocks then
+        if
+          !merge_guarded_definitions
+          && onepoint_choice lift_spine_blocks (fun p -> p.lift_spine_blocks)
+        then
           let rec lift k senv body =
             let c = ref false in
             let senv', body' = lift_spine_blocks_of c binder senv body in
@@ -3713,7 +4536,8 @@ let rec onepoint_split_pass ?(singleton = false) ?(outer = Set.Poly.empty) chang
         | _ -> (senv, body)
       in
       let senv, body =
-        if !lift_spine_blocks then lift_spine_blocks_of changed binder senv body
+        if onepoint_choice lift_spine_blocks (fun p -> p.lift_spine_blocks) then
+          lift_spine_blocks_of changed binder senv body
         else (senv, body)
       in
       let senv, body =
@@ -3721,7 +4545,10 @@ let rec onepoint_split_pass ?(singleton = false) ?(outer = Set.Poly.empty) chang
         else split_single_cons_binders changed senv body 0
       in
       let body =
-        if !split_constructor_equations then split_cons_equations changed body
+        if
+          onepoint_choice split_constructor_equations (fun p ->
+              p.split_constructor_equations)
+        then split_cons_equations changed body
         else body
       in
       let senv, body = onepoint_binders ~singleton ~outer changed binder senv body in
@@ -3801,7 +4628,8 @@ let ctx_lin_lit phi =
   in
   let dec (m, c) = (m, Q.sub c Q.one) in
   let is_int t =
-    try Stdlib.( = ) (Term.sort_of t) T_int.SInt with _ -> false
+    try Stdlib.( = ) (Term.sort_of t) T_int.SInt
+    with exn_ when not (Common.Timer.is_async exn_) -> false
   in
   let of_psym neg psym t1 t2 =
     match (neg, psym) with
@@ -3896,7 +4724,8 @@ let ctx_ge_facts ctx =
 
 let rec ctx_entails ctx ges g =
   let structural =
-    List.exists ctx ~f:(fun l -> try Stdlib.( = ) l g with _ -> false)
+    List.exists ctx ~f:(fun l ->
+        try Stdlib.( = ) l g with Invalid_argument _ -> false)
   in
   structural
   || Formula.is_true g
@@ -4074,7 +4903,9 @@ let elim_onepoint_and_split_binders_with ?(singleton = false) ~contextual phi =
   loop phi 0
 
 let elim_onepoint_and_split_binders phi =
-  elim_onepoint_and_split_binders_with ~contextual:!contextual_ite phi
+  elim_onepoint_and_split_binders_with
+    ~contextual:(onepoint_choice contextual_ite (fun p -> p.contextual_ite))
+    phi
 
 (* every [ite] whose guard its context decides replaced by the branch it
    selects (the contextual rule above, exact in every model), whatever the
@@ -4084,13 +4915,398 @@ let decide_contextual_ites phi = ctx_formula (ref false) [] phi
 let elim_onepoint_and_split_binders_contextual phi =
   elim_onepoint_and_split_binders_with ~contextual:true phi
 
+(* ---- A free relation's opaque index fields, projected away ----
+
+   [project_opaque_fields senv phi]: a clause [phi] whose variables of
+   [senv] are implicitly universal, with every free array variable [R] whose
+   reads have this shape rewritten to a fresh array variable [R'] over fewer
+   index fields.
+
+   SHAPE.  [R] is a free variable of array sort whose innermost element sort
+   is [Bool], and every occurrence of [R] in [phi] (in negation normal form,
+   with single-constructor binders split into their fields and every binder
+   renamed apart) is the array of a full read chain
+   [R[i_1]..[i_n]] that is one side of an atom [b = chain] or [b != chain]
+   with [b] a Boolean constant.  At one level [k] the index is an
+   application [c(a_1 .. a_m)] of the only constructor of a datatype, and in
+   EVERY occurrence the same field [a_j] is a variable [y] that
+     - is bound by the quantifier block nearest the atom (no other
+       quantifier between them),
+     - occurs nowhere else in that block's body, and
+     - is bound existentially where the atom says [R] holds there and
+       universally where it says [R] fails;
+   and the field's sort reaches a sequence or an array (the sorts a solver's
+   quantifier over which this tool does not ask about at all, so that the
+   field is what keeps the question from being asked).
+
+   REWRITE.  Each such chain becomes [R'[i_1]..[i_(k-1)][a_1]..(no a_j)..
+   [a_m][i_(k+1)]..[i_n]], the [y]s leave their binders, and [R'] (fresh)
+   replaces [R] in [senv]; repeated while a field is projected.
+
+   Contract: [phi] is valid (its universal closure holds in every model of
+   the theory) iff the result is.  Let [R'_R] be the relation
+   [R'(.., rest, ..) := exists y. R(.., c(.. y ..), ..)].  (1) For every [R],
+   [phi(R)] is equivalent to [phi'(R'_R)]: a block [exists ys y. psi] whose
+   body is built by conjunction and disjunction from the one atom
+   [R(.. y ..)] (positive) and formulas without [y] equals
+   [exists ys. psi[exists y. R(.. y ..)]] (the existential distributes over a
+   disjunction and moves past a conjunct without [y]), and dually
+   [forall ys y. psi] with the atom negative equals [forall ys. psi[not exists
+   y. R(.. y ..)]].  (2) Every [R'] is some [R'_R]: take
+   [R(.., c(.. y ..), ..) := R'(.., rest, ..)], since the field's sort is
+   not empty.  So [forall R. phi(R)] iff [forall R'. phi'(R')].  The same
+   relation gives a countermodel of either from one of the other.  The
+   integer count is the number of fields projected; 0 means [senv] and [phi]
+   came back untouched (physically).
+   Left alone: a [let], an implication, equivalence or exclusive or left by
+   the normal form, an array met anywhere but at the head of such a chain
+   (passed whole, stored, compared, or read partially), and a field whose
+   variable is used outside the read.
+
+   Why: the deref relation of a Rust-derived clause relates a value to a
+   tuple whose second field is a sequence the property never reads.  Split
+   into fields, every quantifier over the tuple binds a sequence, so the
+   clause's questions are refused or left open, while the same clause over a
+   tuple of two integers is proved at once. *)
+let project_opaque_fields (senv : sort_env_map) (phi : Formula.t) =
+  let reaches_collection s =
+    let bad s =
+      T_array.is_sarray s || match s with T_seq.SSeq _ -> true | _ -> false
+    in
+    bad s || Set.exists (Term.sorts_of_sort s) ~f:bad
+  in
+  (* the read chain of a term: the array variable and its indices, outermost
+     read last, with each read's index and element sorts *)
+  let rec chain acc = function
+    | Term.FunApp (T_array.ASelect (si, se), [ a; i ], _) ->
+        chain ((si, se, i) :: acc) a
+    | Term.Var (r, _, _) -> Some (r, acc)
+    | _ -> None
+  in
+  let bool_const t =
+    if T_bool.is_true t then Some true
+    else if T_bool.is_false t then Some false
+    else None
+  in
+  (* the chain side of an atom [b = chain] or [b != chain]: the chain and
+     whether the atom says the read holds *)
+  let chain_atom = function
+    | Atom.App (Predicate.Psym ((T_bool.Eq | T_bool.Neq) as p), [ t1; t2 ], _)
+      -> (
+        let side c t =
+          match (bool_const c, chain [] t) with
+          | Some b, Some (r, levels) when not (List.is_empty levels) ->
+              let eq = match p with T_bool.Eq -> true | _ -> false in
+              Some (r, levels, Bool.equal b eq)
+          | _ -> None
+        in
+        match side t1 t2 with Some x -> Some x | None -> side t2 t1)
+    | _ -> None
+  in
+  let count_var y phi =
+    let n = ref 0 in
+    ignore
+    @@ Formula.map_term phi ~f:(fun t ->
+        (match t with
+        | Term.Var (z, _, _) when Ident.tvar_equal y z -> incr n
+        | _ -> ());
+        t);
+    !n
+  in
+  (* whether every formula-level binder of [phi] binds names bound by no
+     other such binder and not free in [phi] (binders inside terms are not
+     looked at: the shape test reads none) *)
+  let binders_apart phi =
+    let seen = Hash_set.Poly.create () in
+    let free = Formula.tvs_of phi in
+    let ok = ref true in
+    let rec go = function
+      | Formula.Atom _ -> ()
+      | Formula.UnaryOp (_, p, _) -> go p
+      | Formula.BinaryOp (_, p, q, _) ->
+          go p;
+          go q
+      | Formula.Bind (_, bs, body, _) ->
+          List.iter bs ~f:(fun (x, _) ->
+              if Hash_set.mem seen x || Set.mem free x then ok := false
+              else Hash_set.add seen x);
+          go body
+      | _ -> ok := false
+    in
+    go phi;
+    !ok
+  in
+  (* one projection round over [phi] (negation normal form, binders renamed
+     apart, single-constructor binders split): [Some (r, r', sort', phi')] for
+     the first array that has an opaque field *)
+  let round ?(quick = false) senv phi =
+    let arrays =
+      Map.Poly.filteri senv ~f:(fun ~key:_ ~data -> T_array.is_sarray data)
+    in
+    if Map.Poly.is_empty arrays then None
+    else
+      let bad = Hash_set.Poly.create () in
+      (* per array, the candidate (level, field) pairs every occurrence so
+         far allows; [None] until its first occurrence *)
+      let cands = Hashtbl.Poly.create () in
+      let mark_terms_bad ts =
+        List.iter ts ~f:(fun t ->
+            Set.iter (Term.tvs_of t) ~f:(fun x ->
+                if Map.Poly.mem arrays x then Hash_set.add bad x))
+      in
+      let rec walk direct phi =
+        match phi with
+        | Formula.Atom (a, _) -> atom direct true a
+        | Formula.UnaryOp (Formula.Not, Formula.Atom (a, _), _) ->
+            atom direct false a
+        | Formula.UnaryOp (_, p, _) ->
+            mark_terms_bad (Set.to_list (Formula.terms_of p))
+        | Formula.BinaryOp ((Formula.And | Formula.Or), p, q, _) ->
+            walk direct p;
+            walk direct q
+        | Formula.BinaryOp (_, p, q, _) ->
+            mark_terms_bad (Set.to_list (Formula.terms_of p));
+            mark_terms_bad (Set.to_list (Formula.terms_of q))
+        | Formula.Bind (((Formula.Forall | Formula.Exists) as b), bs, body, _)
+          ->
+            walk (Some (b, bs, body)) body
+        | Formula.Bind (_, _, body, _) ->
+            mark_terms_bad (Set.to_list (Formula.terms_of body))
+        | _ -> mark_terms_bad (Set.to_list (Formula.terms_of phi))
+      and atom direct positive a =
+        match chain_atom a with
+        | Some (r, levels, holds) when Map.Poly.mem arrays r ->
+            let holds = Bool.equal holds positive in
+            (* the indices may mention no array of [arrays] *)
+            mark_terms_bad (List.map levels ~f:(fun (_, _, i) -> i));
+            let here =
+              List.concat_mapi levels ~f:(fun k (_, _, i) ->
+                  match (i, direct) with
+                  | ( Term.FunApp (T_dt.DTCons (_, _, dt), args, _),
+                      Some (b, bs, body) )
+                    when Option.is_some (splittable_sort (T_dt.SDT dt)) ->
+                      List.filter_mapi args ~f:(fun j a ->
+                          match a with
+                          | Term.Var (y, s, _)
+                            when reaches_collection s
+                                 && List.exists bs ~f:(fst >> Ident.tvar_equal y)
+                                 && (match b with
+                                    | Formula.Exists -> holds
+                                    | _ -> not holds)
+                                 && count_var y body = 1 ->
+                              Some (k, j)
+                          | _ -> None)
+                  (* [quick]: the clause before the split, where the index is
+                     still a bound variable [z] of the datatype; field [j] is a
+                     candidate when every other occurrence of [z] in the block
+                     reads another field through its selector *)
+                  | ( Term.Var (z, T_dt.SDT dt, _), Some (b, bs, body) )
+                    when quick
+                         && List.exists bs ~f:(fst >> Ident.tvar_equal z)
+                         && (match b with
+                            | Formula.Exists -> holds
+                            | _ -> not holds) -> (
+                      match splittable_sort (T_dt.SDT dt) with
+                      | Some (dt, cons, fields) ->
+                          let sels =
+                            List.map (Datatype.sels_of_cons cons)
+                              ~f:Datatype.name_of_sel
+                          in
+                          let total = count_var z body in
+                          let sel_count sel =
+                            let n = ref 0 in
+                            ignore
+                            @@ Formula.map_term body ~f:(fun t ->
+                                (match t with
+                                | Term.FunApp
+                                    (T_dt.DTSel (s', _, _), [ Term.Var (z', _, _) ], _)
+                                  when String.equal s' sel && Ident.tvar_equal z z' ->
+                                    incr n
+                                | _ -> ());
+                                t);
+                            !n
+                          in
+                          ignore dt;
+                          if List.length sels <> List.length fields then []
+                          else
+                            List.filter_mapi fields ~f:(fun j s ->
+                                if not (reaches_collection s) then None
+                                else
+                                  let others =
+                                    List.filteri sels ~f:(fun i _ -> i <> j)
+                                  in
+                                  let read_others =
+                                    List.sum (module Int) others ~f:sel_count
+                                  in
+                                  if
+                                    sel_count (List.nth_exn sels j) = 0
+                                    && total = 1 + read_others
+                                  then Some (k, j)
+                                  else None)
+                      | None -> [])
+                  | _ -> [])
+            in
+            let final_bool =
+              match List.last levels with
+              | Some (_, se, _) -> Term.is_bool_sort se
+              | None -> false
+            in
+            if not final_bool then Hash_set.add bad r
+            else
+              Hashtbl.update cands r ~f:(function
+                | None -> here
+                | Some prev ->
+                    List.filter prev ~f:(fun p ->
+                        List.mem here p ~equal:Stdlib.( = )))
+        | _ -> (
+            match a with
+            | Atom.App (_, ts, _) -> mark_terms_bad ts
+            | _ -> ())
+      in
+      walk None phi;
+      (* an array met outside a chain atom is [bad]; one the walk missed is
+         caught by the free-variable test after the rewrite *)
+      let chosen =
+        Hashtbl.to_alist cands
+        |> List.sort ~compare:(fun (a, _) (b, _) -> Ident.tvar_compare a b)
+        |> List.find_map ~f:(fun (r, ps) ->
+            if Hash_set.mem bad r then None
+            else match ps with p :: _ -> Some (r, p) | [] -> None)
+      in
+      match chosen with
+      | None -> None
+      | Some _ when quick -> Some (senv, phi)
+      | Some (r, (k, j)) ->
+          let sort = Map.Poly.find_exn senv r in
+          (* the index sorts and the innermost element sort of [r] *)
+          let rec levels_of = function
+            | T_array.SArray (si, se) ->
+                let is, last = levels_of se in
+                (si :: is, last)
+            | s -> ([], s)
+          in
+          let idx_sorts, last = levels_of sort in
+          let field_sorts =
+            match List.nth idx_sorts k with
+            | Some (T_dt.SDT dt) -> (
+                match splittable_sort (T_dt.SDT dt) with
+                | Some (_, _, fields) -> fields
+                | None -> [])
+            | _ -> []
+          in
+          if List.is_empty field_sorts then None
+          else
+            let keep l = List.filteri l ~f:(fun i _ -> i <> j) in
+            let idx_sorts' =
+              List.concat_mapi idx_sorts ~f:(fun i s ->
+                  if i = k then keep field_sorts else [ s ])
+            in
+            let sort' =
+              List.fold_right idx_sorts' ~init:last ~f:T_array.mk_array_sort
+            in
+            let r' = Ident.mk_fresh_tvar () in
+            let removed = ref Set.Poly.empty in
+            let rebuild levels =
+              let idx =
+                List.concat_mapi levels ~f:(fun i (_, _, t) ->
+                    if i = k then
+                      match t with
+                      | Term.FunApp (_, args, _) ->
+                          (match List.nth args j with
+                          | Some (Term.Var (y, _, _)) ->
+                              removed := Set.add !removed y
+                          | _ -> ());
+                          keep args
+                      | _ -> [ t ]
+                    else [ t ])
+              in
+              let rec build arr sorts idx =
+                match (sorts, idx) with
+                | si :: rest, i :: is ->
+                    let se =
+                      List.fold_right rest ~init:last ~f:T_array.mk_array_sort
+                    in
+                    build (T_array.mk_select si se arr i) rest is
+                | _ -> arr
+              in
+              build (Term.mk_var r' sort') idx_sorts' idx
+            in
+            let rw_term t =
+              match chain [] t with
+              | Some (x, levels) when Ident.tvar_equal x r -> rebuild levels
+              | _ -> t
+            in
+            let rw_atom = function
+              | Atom.App (pred, [ t1; t2 ], info) as a -> (
+                  match chain_atom a with
+                  | Some (x, _, _) when Ident.tvar_equal x r ->
+                      Atom.mk_app ~info pred [ rw_term t1; rw_term t2 ]
+                  | _ -> a)
+              | a -> a
+            in
+            let rec rw = function
+              | Formula.Atom (a, info) -> Formula.mk_atom ~info (rw_atom a)
+              | Formula.UnaryOp (op, p, _) -> Formula.mk_unop op (rw p)
+              | Formula.BinaryOp (op, p, q, _) -> Formula.mk_binop op (rw p) (rw q)
+              | Formula.Bind (b, bs, body, info) ->
+                  let body = rw body in
+                  let bs =
+                    List.filter bs ~f:(fun (x, _) -> not (Set.mem !removed x))
+                  in
+                  Formula.mk_bind_if_bounded ~info b bs body
+              | p -> p
+            in
+            (* the chains are rewritten first, so [removed] is complete
+               before the binders above them are rebuilt: [rw] rebuilds a
+               binder after its body *)
+            let phi' = rw phi in
+            let senv' = Map.Poly.add_exn (Map.Poly.remove senv r) ~key:r' ~data:sort' in
+            let free' = Formula.tvs_of phi' in
+            if Set.mem free' r || not (Set.is_empty (Set.inter free' !removed))
+            then None
+            else Some (senv', phi')
+  in
+  if not (Formula.is_let_free phi) then (senv, phi, 0)
+  else
+    let prepared =
+      lazy
+        (Formula.aconv_tvar
+           (Formula.nnf_of (elim_onepoint_and_split_binders phi)))
+    in
+    let rec loop senv phi n =
+      if n >= 8 then (senv, phi, n)
+      else
+        match round senv phi with
+        | Some (senv', phi') -> loop senv' phi' (n + 1)
+        | None -> (senv, phi, n)
+    in
+    (* cheap tests first, so that a clause without the shape draws no fresh
+       name (the renamed-apart copy does) *)
+    if
+      not
+        (Map.Poly.existsi senv ~f:(fun ~key ~data ->
+             T_array.is_sarray data && Set.mem (Formula.tvs_of phi) key)
+        && Set.exists (Formula.quantified_sort_env_of phi) ~f:(fun (_, s) ->
+               reaches_collection s))
+    then (senv, phi, 0)
+    else if
+      (* the shape test on the clause as it is, which draws no name: when its
+         bound names are distinct and apart from its free ones, and no field
+         passes it, nothing would be projected *)
+      binders_apart phi && Option.is_none (round ~quick:true senv (Formula.nnf_of phi))
+    then (senv, phi, 0)
+    else
+      let senv', phi', n = loop senv (Lazy.force prepared) 0 in
+      if n = 0 then (senv, phi, 0) else (senv', phi', n)
+
 (* [elim_onepoint_and_split_binders] with, besides, an integer bound variable
    that its binder's constant bounds confine to one value replaced by that
    value (the singleton-range rule of [singleton_range_hook]); equivalent to
    [phi] in every model *)
 let elim_onepoint_singleton_and_split_binders phi =
   elim_onepoint_and_split_binders_with ~singleton:true
-    ~contextual:!contextual_ite phi
+    ~contextual:(onepoint_choice contextual_ite (fun p -> p.contextual_ite))
+    phi
 
 let head_str_of_term = function
   | Term.Var (tvar, _, _) -> Ident.name_of_tvar tvar
@@ -4107,6 +5323,9 @@ let head_str_of_term = function
    switch reads it at each call, so a solver that turns it on at the start of a
    run affects everything evaluated after that point in the process. *)
 let evaluate_sequences = Atomic.make false
+
+let evaluate_sequences_on () =
+  policy_or evaluate_sequences (fun p -> p.evaluate_sequences)
 
 (* The value of a sequence term, or a raise where the theory does not fix one.
    The operators and their meaning are SMT-LIB's (Z3's sequence theory):
@@ -4131,6 +5350,57 @@ let head_str_of_atom = function
   | Atom.True _ -> "true"
   | False _ -> "false"
   | App (pred, _, _) -> Predicate.str_of pred
+
+(* Constant folding of the FloatingPoint theory: an operation, a conversion, a
+   comparison or a classification whose arguments are all literals becomes its
+   literal value, exactly ([IeeeFloat.fold_*]: binary32, binary64 and x86's
+   extended format only, an
+   operation that rounds only under RNE, and never a value SMT-LIB leaves
+   open).  [None] means "not folded", and the term is left as it is.  Kept
+   apart from [eval_term]: [Value] has no floating-point value, so a float
+   never reaches the evaluator's own arithmetic, whose rules (for instance
+   [x = x]) do not hold of it. *)
+let fold_fp_app fsym ts =
+  let fp_lit = function
+    | Term.FunApp (T_fp.FPNum (_, b), [], _) -> Some b
+    | _ -> None
+  in
+  let lit = function
+    | Term.FunApp (T_fp.FPNum (_, b), [], _) -> Some (`FP b)
+    | Term.FunApp (T_real.Real q, [], _) -> Some (`Real q)
+    | Term.FunApp (T_bv.BVNum (_, b), [], _) -> Some (`BV b)
+    | _ -> None
+  in
+  match (fsym, ts) with
+  | T_fp.FPOp (op, f), _ -> (
+      match Option.all (List.map ts ~f:fp_lit) with
+      | Some bs -> Option.map (IeeeFloat.fold_op op f bs) ~f:(T_fp.mk_fpnum f)
+      | None -> None)
+  | T_fp.FPConv c, [ t ] -> (
+      match Option.bind (lit t) ~f:(IeeeFloat.fold_conv c) with
+      | Some (`FP b) -> (
+          match IeeeFloat.conv_sides c with
+          | _, `FP f -> Some (T_fp.mk_fpnum f b)
+          | _ -> None)
+      | Some (`Real q) -> Some (T_real.mk_real q)
+      | Some (`BV b) -> (
+          match IeeeFloat.conv_sides c with
+          | _, `BV w -> Some (T_bv.mk_bvnum ~size:(Some w) b)
+          | _ -> None)
+      | None -> None)
+  | _ -> None
+
+(* the truth value of a floating-point comparison or classification of
+   literals, under the same restrictions as [fold_fp_app] *)
+let fold_fp_atom psym ts =
+  let fp_lit = function
+    | Term.FunApp (T_fp.FPNum (_, b), [], _) -> Some b
+    | _ -> None
+  in
+  match (psym, List.map ts ~f:fp_lit) with
+  | T_fp.FPCmp (c, f), [ Some a; Some b ] -> IeeeFloat.fold_cmp c f a b
+  | T_fp.FPClass (c, f), [ Some b ] -> IeeeFloat.fold_cls c f b
+  | _ -> None
 
 let rec eval_term ?(env = Map.Poly.empty) =
   let open Term in
@@ -4222,6 +5492,15 @@ let rec eval_term ?(env = Map.Poly.empty) =
       if List.length ts' <> List.length sorts then
         failwith "Tuple constructor: number of terms does not match sorts";
       Value.TupleCons ts'
+  (* a tuple's projection, 0-based as [T_tuple.TupleSel]'s index is
+     everywhere (its sort is [List.nth sorts i]); a total operation.  Without
+     this case every ground formula reading a tuple stored in an array, as a
+     C program's heap of records, failed to evaluate and was decided by two
+     solver calls instead *)
+  | FunApp (T_tuple.TupleSel (_, i), [ t1 ], _) -> (
+      match eval_term ~env t1 with
+      | Value.TupleCons vs when i >= 0 && i < List.length vs -> List.nth_exn vs i
+      | _ -> failwith @@ "Tuple selector: not a tuple value: " ^ head_str_of_term t1)
   | FunApp (T_dt.DTSel (sel_name, dt, _), [ t1 ], _) -> (
       match eval_term ~env t1 with
       | Value.DTCons (cons_name, _pvs, vs) -> (
@@ -4554,19 +5833,19 @@ let rec eval_term ?(env = Map.Poly.empty) =
         @@ eval_term ~env def
       in
       eval_term ~env @@ Term.subst subst body
-  | FunApp (T_seq.SqEmpty se, [], _) when Atomic.get evaluate_sequences ->
+  | FunApp (T_seq.SqEmpty se, [], _) when evaluate_sequences_on () ->
       Value.Seq (eval_term ~env @@ Term.mk_dummy se, [])
-  | FunApp (T_seq.SqUnit se, [ t ], _) when Atomic.get evaluate_sequences ->
+  | FunApp (T_seq.SqUnit se, [ t ], _) when evaluate_sequences_on () ->
       Value.Seq (eval_term ~env @@ Term.mk_dummy se, [ eval_term ~env t ])
-  | FunApp (T_seq.SqConcat _, [ t1; t2 ], _) when Atomic.get evaluate_sequences
+  | FunApp (T_seq.SqConcat _, [ t1; t2 ], _) when evaluate_sequences_on ()
     ->
       let dummy, vs1 = seq_values_of @@ eval_term ~env t1 in
       let _, vs2 = seq_values_of @@ eval_term ~env t2 in
       Value.Seq (dummy, vs1 @ vs2)
-  | FunApp (T_seq.SqLen _, [ t ], _) when Atomic.get evaluate_sequences ->
+  | FunApp (T_seq.SqLen _, [ t ], _) when evaluate_sequences_on () ->
       Value.Int
         (Z.of_int @@ List.length @@ snd @@ seq_values_of @@ eval_term ~env t)
-  | FunApp (T_seq.SqNth _, [ t; i ], _) when Atomic.get evaluate_sequences -> (
+  | FunApp (T_seq.SqNth _, [ t; i ], _) when evaluate_sequences_on () -> (
       let _, vs = seq_values_of @@ eval_term ~env t in
       let k = seq_index_of @@ eval_term ~env i in
       match
@@ -4580,7 +5859,7 @@ let rec eval_term ?(env = Map.Poly.empty) =
             "[eval_term] seq.nth outside the sequence: the theory leaves this \
              read open")
   | FunApp (T_seq.SqExtract _, [ t; i; n ], _)
-    when Atomic.get evaluate_sequences ->
+    when evaluate_sequences_on () ->
       let dummy, vs = seq_values_of @@ eval_term ~env t in
       let i = seq_index_of @@ eval_term ~env i in
       let n = seq_index_of @@ eval_term ~env n in
@@ -4591,7 +5870,7 @@ let rec eval_term ?(env = Map.Poly.empty) =
         let stop = Z.min Z.(i + n) len in
         Value.Seq
           (dummy, List.sub vs ~pos:(Z.to_int i) ~len:(Z.to_int Z.(stop - i)))
-  | FunApp (T_seq.SqStore _, [ t; i; e ], _) when Atomic.get evaluate_sequences
+  | FunApp (T_seq.SqStore _, [ t; i; e ], _) when evaluate_sequences_on ()
     ->
       let dummy, vs = seq_values_of @@ eval_term ~env t in
       let k = seq_index_of @@ eval_term ~env i in
@@ -4725,7 +6004,7 @@ and prod_threshold = 16
 (* the size [inline_let] reads of a [let]'s simplified definition: with the
    switch on, its expanded size; off, [Term.ast_size] as before *)
 and let_def_size def =
-  if Atomic.get inline_by_expanded_size then expanded_size_of_term def
+  if inline_by_expanded_size_on () then expanded_size_of_term def
   else Term.ast_size def (*ToDo*)
 
 and inline_let ~size ~count =
@@ -4735,7 +6014,7 @@ and inline_let ~size ~count =
   count <= count_threshold
   || sat_mul size count <= prod_threshold
   || size <= size_threshold
-     && ((not (Atomic.get inline_by_expanded_size))
+     && ((not (inline_by_expanded_size_on ()))
         || size <= 1
         || sat_mul (size - 1) (count - 1) <= prod_threshold
         || (Common.PhaseTime.event_here ~in_copy:false
@@ -4930,6 +6209,10 @@ and settled_bv_arg = function
    skips and such values are counted and printed to stderr at exit; a nonzero
    second count refutes the argument at [settled_bv_arg] *)
 and settled_bv_eval_skipped fsym ts' info =
+  (* counted once per process: this is a hot path, and a firing census only
+     asks whether the skip happened at all *)
+  if not (Atomic.exchange bv_eval_skip_event_sent true) then
+    Common.PhaseTime.event "simplify/bv-eval-skipped";
   if not (Lazy.force check_bv_eval_skip) then failwith "settled bit-vector"
   else (
     if not (Atomic.exchange bv_eval_skip_report_registered true) then
@@ -4944,7 +6227,33 @@ and settled_bv_eval_skipped fsym ts' info =
     Atomic.incr bv_eval_skip_counts.(1);
     v)
 
-and simplify_term = function
+(* [simplify_term t]: with [share_simplify_terms] set, inside a scope of
+   [with_shared_simplify] and outside a one-pass let nest, a node with
+   children met again, physically the same, gets the result computed the
+   first time, provided that computation drew no fresh name (see
+   [share_simplify_terms]); otherwise [simplify_term_node t] *)
+and simplify_term t =
+  match t with
+  | Term.Var _ | FunApp (_, [], _) -> simplify_term_node t
+  | _ -> (
+      match Stdlib.Domain.DLS.get simplify_scope with
+      | Some tbls
+        when sharing_terms ()
+             && (match !(Stdlib.Domain.DLS.get LetOnce.state) with
+                | LetOnce.Active _ -> false
+                | Outside | Default -> true) -> (
+          match PhysTerm.find_opt tbls.terms t with
+          | Some r ->
+              Atomic.incr shared_memo_hits;
+              r
+          | None ->
+              let stamp = Ident.fresh_stamp () in
+              let r = simplify_term_node t in
+              if Ident.fresh_stamp () = stamp then PhysTerm.replace tbls.terms t r;
+              r)
+      | _ -> simplify_term_node t)
+
+and simplify_term_node = function
   | Term.Var (_, sort, _) when Datatype.is_unit_sort sort -> Datatype.mk_unit ()
   | Var (tvar, sort, info) -> (
       let var () = Term.mk_var ~info tvar sort in
@@ -5035,7 +6344,7 @@ and simplify_ite_parts t1' t2' t3' info =
        (a negated quantifier pushed inward), as the next pass would; as a
        whole, since negating a conditional negates its branches, which are
        then no longer simplified parts *)
-    if Atomic.get simplify_normal_forms then simplify_term (T_bool.negate t1')
+    if normal_forms_on () then simplify_term (T_bool.negate t1')
     else T_bool.negate t1'
   else Term.mk_fsym_app ~info T_bool.IfThenElse [ t1'; t2'; t3' ]
 
@@ -5058,7 +6367,7 @@ and simplify_case_parts n t1' branches' info =
    equals [t] in every model; with the switch on it is what [simplify_term t]
    gives, without simplifying the arguments again. *)
 and nf_app t =
-  if not (Atomic.get simplify_normal_forms) then t
+  if not (normal_forms_on ()) then t
   else
     match t with
     | Term.FunApp (T_bool.IfThenElse, [ t1; t2; t3 ], info) ->
@@ -5073,9 +6382,12 @@ and nf_app t =
    of parts [simplify_known] takes as already simplified, and only an embedded
    formula ([T_bool.Formula]) uses it. *)
 and simplify_app ?known fsym ts' info =
+  match fold_fp_app fsym ts' with
+  | Some folded -> folded
+  | None ->
       try
         if
-          Atomic.get simplify_skip_settled_bv_eval
+          skip_settled_bv_eval_on ()
           && T_bv.is_bv_fsym fsym
           && List.exists ts' ~f:settled_bv_arg
         then settled_bv_eval_skipped fsym ts' info
@@ -5211,7 +6523,7 @@ and simplify_app ?known fsym ts' info =
         | T_int.Sub, [ t1; t2 ] -> (
             if T_int.is_zero t2 then t1
             else if T_int.is_zero t1 then nf_app (T_int.mk_neg t2)
-            else if Stdlib.(t1 = t2) then T_int.zero ()
+            else if equal_terms t1 t2 then T_int.zero ()
             else
               match (t1, t2) with
               | FunApp (T_int.Int n1, [], _), FunApp (T_int.Int n2, [], _) ->
@@ -5312,7 +6624,7 @@ and simplify_app ?known fsym ts' info =
         | T_real.RSub, [ t1; t2 ] -> (
             if T_real.is_rzero t2 then t1
             else if T_real.is_rzero t1 then nf_app (T_real.mk_rneg t2)
-            else if Stdlib.(t1 = t2) then T_real.rzero ()
+            else if equal_terms t1 t2 then T_real.rzero ()
             else
               match (t1, t2) with
               | FunApp (T_real.Real r1, [], _), FunApp (T_real.Real r2, [], _)
@@ -5366,7 +6678,7 @@ and simplify_app ?known fsym ts' info =
         | T_bv.BVSub size, [ t1; t2 ] ->
             if T_bv.is_bvzero t2 then t1
             else if T_bv.is_bvzero t1 then T_bv.mk_bvneg ~size t2
-            else if Stdlib.(t1 = t2) then T_bv.bvzero ~size ()
+            else if equal_terms t1 t2 then T_bv.bvzero ~size ()
             else Term.mk_fsym_app ~info fsym [ t1; t2 ]
         | T_bv.BVMul size, [ t1; t2 ] ->
             if T_bv.is_bvzero t1 || T_bv.is_bvzero t2 then T_bv.bvzero ~size ()
@@ -5426,10 +6738,10 @@ and simplify_app ?known fsym ts' info =
               (simplify_term @@ T_regex.mk_complement t1)
               (simplify_term @@ T_regex.mk_complement t2)
         | T_regex.RegUnion, [ t1; FunApp (T_regex.RegComplement, [ t2 ], _) ]
-          when Stdlib.(t1 = t2) ->
+          when equal_terms t1 t2 ->
             T_regex.mk_full ()
         | T_regex.RegUnion, [ FunApp (T_regex.RegComplement, [ t1 ], _); t2 ]
-          when Stdlib.(t1 = t2) ->
+          when equal_terms t1 t2 ->
             T_regex.mk_full ()
         | T_regex.RegUnion, [ FunApp (T_regex.RegEmpty, [], _); t1 ]
         | T_regex.RegUnion, [ t1; FunApp (T_regex.RegEmpty, [], _) ] ->
@@ -5438,10 +6750,10 @@ and simplify_app ?known fsym ts' info =
         | T_regex.RegUnion, [ _; FunApp (T_regex.RegFull, [], _) ] ->
             T_regex.mk_full ()
         | T_regex.RegInter, [ t1; FunApp (T_regex.RegComplement, [ t2 ], _) ]
-          when Stdlib.(t1 = t2) ->
+          when equal_terms t1 t2 ->
             T_regex.mk_empty ()
         | T_regex.RegInter, [ FunApp (T_regex.RegComplement, [ t1 ], _); t2 ]
-          when Stdlib.(t1 = t2) ->
+          when equal_terms t1 t2 ->
             T_regex.mk_empty ()
         | T_regex.RegInter, [ FunApp (T_regex.RegEmpty, [], _); _ ]
         | T_regex.RegInter, [ _; FunApp (T_regex.RegEmpty, [], _) ] ->
@@ -5457,11 +6769,11 @@ and simplify_app ?known fsym ts' info =
             t1
         | ( T_array.AStore _,
             [ (FunApp (T_array.AConst _, [ t1 ], _) as t); _; t2 ] )
-          when Stdlib.(t1 = t2) ->
+          when equal_terms t1 t2 ->
             t
         | ( T_array.AStore _,
             [ FunApp (T_array.AStore (s1, s2), [ t1; t2; _ ], _); t3; t4 ] )
-          when Stdlib.(t2 = t3) ->
+          when equal_terms t2 t3 ->
             T_array.mk_store s1 s2 t1 t3 t4
         | ( T_array.AStore (s1, s2),
             [
@@ -5580,10 +6892,10 @@ and simplify_app ?known fsym ts' info =
           when Option.is_some (push_literal_store se sq k e) ->
             Option.value_exn (push_literal_store se sq k e)
         | T_seq.SqStore se, [ FunApp (T_seq.SqStore _, [ sq; i1; _ ], _); i2; e ]
-          when Stdlib.(i1 = i2) ->
+          when equal_terms i1 i2 ->
             T_seq.mk_store se sq i2 e
         | T_seq.SqStore _, [ sq; i; FunApp (T_seq.SqNth _, [ sq'; i' ], _) ]
-          when Stdlib.(sq = sq') && Stdlib.(i = i') ->
+          when equal_terms sq sq' && equal_terms i i' ->
             sq
         | ( T_seq.SqStore se,
             [
@@ -5688,6 +7000,10 @@ and single_valued_cons t =
    simplified *)
 and simplify_atom_app pred' ts' info =
       match (pred', ts') with
+      | Predicate.Psym psym, _
+        when Option.is_some (fold_fp_atom psym ts') ->
+          if Option.value_exn (fold_fp_atom psym ts') then Formula.mk_true ()
+          else Formula.mk_false ()
       | Predicate.Psym T_bool.Eq, [ t1; t2 ] when alpha_equiv t1 t2 ->
           Formula.mk_true ()
       | Predicate.Psym T_bool.Neq, [ t1; t2 ] when alpha_equiv t1 t2 ->
@@ -6030,7 +7346,7 @@ and simplify_atom_app pred' ts' info =
           Formula.mk_bool @@ String.(name1 = name)
       | Predicate.Psym (T_dt.IsCons (name, dt)), [ t ]
         when Datatype.is_base dt name ->
-          if Atomic.get simplify_normal_forms then
+          if normal_forms_on () then
             simplify_atom_app (Predicate.Psym T_bool.Eq)
               [ t; simplify_term (T_dt.mk_cons dt name []) ]
               info
@@ -6040,7 +7356,7 @@ and simplify_atom_app pred' ts' info =
           Formula.mk_bool @@ String.(name1 <> name)
       | Predicate.Psym (T_dt.NotIsCons (name, dt)), [ t ]
         when Datatype.is_base dt name ->
-          if Atomic.get simplify_normal_forms then
+          if normal_forms_on () then
             simplify_atom_app (Predicate.Psym T_bool.Neq)
               [ t; simplify_term (T_dt.mk_cons dt name []) ]
               info
@@ -6069,7 +7385,7 @@ and simplify_atom_app pred' ts' info =
    [simplify_normal_forms] on, the atom simplified and the conjunction grouped
    as a conjunction is on the next pass.  Equal in every model either way. *)
 and abs_bounds_nf ~atom_first phi pred ts info =
-  if Atomic.get simplify_normal_forms then
+  if normal_forms_on () then
     simplify_and
     @@ Set.union (Formula.conjuncts_of phi)
          (Formula.conjuncts_of (simplify_atom_app pred ts info))
@@ -6082,7 +7398,12 @@ and abs_bounds_nf ~atom_first phi pred ts info =
    [simplify_term t] itself; with it on, the parts are taken as they are and
    only the nodes around them are simplified. *)
 and resimplify ~parts t =
-  if Atomic.get simplify_skip_simplified then simplify_known ~parts t
+  if skip_simplified_on () then (
+    (* the firing event of [simplify_skip_simplified], once per process: a
+       lift took its parts as they were *)
+    if not (Atomic.exchange skip_simplified_fired true) then
+      Common.PhaseTime.event "skip-simplified-fire";
+    simplify_known ~parts t)
   else (
     if Atomic.get skip_simplified_probe then probe_parts parts;
     simplify_term t)
@@ -6229,7 +7550,7 @@ and flip_for_grouping psym t1 t2 =
   Stdlib.(t1 > t2)
   && Predicate.is_flippable_psym psym
   && not
-       (Atomic.get simplify_normal_forms
+       (normal_forms_on ()
        && Stdlib.(psym = T_bool.Eq || psym = T_bool.Neq)
        &&
        match t2 with
@@ -6244,7 +7565,7 @@ and flip_for_grouping psym t1 t2 =
    pass as [true = t], which the atom rules turn back on the pass after.  The
    same equation read the other way round. *)
 and orient_nf phi =
-  if not (Atomic.get simplify_normal_forms) then phi
+  if not (normal_forms_on ()) then phi
   else
     match phi with
     | Formula.Atom (Atom.App (Predicate.Psym psym, [ t1; t2 ], info), _)
@@ -6388,13 +7709,13 @@ and simplify_or phis =
    the unfolded form. *)
 and iff_nf ~info phi1 phi2 =
   match bool_const_of phi1, bool_const_of phi2 with
-  | Some b1, Some b2 when Atomic.get simplify_normal_forms ->
+  | Some b1, Some b2 when normal_forms_on () ->
       Formula.mk_bool (Bool.equal b1 b2)
   | _ -> Formula.mk_iff phi1 phi2 ~info
 
 and xor_nf ~info phi1 phi2 =
   match bool_const_of phi1, bool_const_of phi2 with
-  | Some b1, Some b2 when Atomic.get simplify_normal_forms ->
+  | Some b1, Some b2 when normal_forms_on () ->
       Formula.mk_bool (not (Bool.equal b1 b2))
   | _ -> Formula.mk_xor phi1 phi2 ~info
 
@@ -6416,7 +7737,9 @@ and simplify ?(next = Fn.id) phi =
   | None -> simplify_node phi ~next
   | Some tbls -> (
       match PhysFml.find_opt tbls.pos phi with
-      | Some r -> next r
+      | Some r ->
+          Atomic.incr shared_memo_hits;
+          next r
       | None ->
           let stamp = Ident.fresh_stamp () in
           simplify_node phi ~next:(fun r ->
@@ -6455,7 +7778,7 @@ and simplify_node ~next = function
       simplify phi ~next:(function
         | Bind (binder', bounds', phi'', _) when Stdlib.(binder' = binder) ->
             let block =
-              if Atomic.get merge_binders_outer_first then bounds @ bounds'
+              if binders_outer_first_on () then bounds @ bounds'
               else bounds' @ bounds
             in
             next @@ Formula.mk_bind ~info binder block phi''
@@ -6534,7 +7857,9 @@ and simplify_neg ?(next = Fn.id) phi =
   | None -> simplify_neg_node phi ~next
   | Some tbls -> (
       match PhysFml.find_opt tbls.neg phi with
-      | Some r -> next r
+      | Some r ->
+          Atomic.incr shared_memo_hits;
+          next r
       | None ->
           let stamp = Ident.fresh_stamp () in
           simplify_neg_node phi ~next:(fun r ->
@@ -6749,7 +8074,7 @@ let () = simplify_hook := fun phi -> simplify phi
    shared parts and its own head; without a memo every question simplified
    the shared parts again. *)
 let simplify_memo_create () =
-  { pos = PhysFml.create 256; neg = PhysFml.create 64 }
+  { pos = PhysFml.create 256; neg = PhysFml.create 64; terms = PhysTerm.create 64 }
 
 let simplify_in_memo memo phi =
   match Stdlib.Domain.DLS.get simplify_scope with
@@ -7215,6 +8540,58 @@ let eliminate_guarded_length_only_sequences ~valid phi =
                      Formula.geq (Term.mk_var nv T_int.SInt) (T_int.zero ()))))
              body'
 
+(* [read_singleton_elements phi]: [phi] with every read [nth s i] of a
+   sequence whose element sort is a datatype of exactly one constructor
+   without fields replaced by that constructor, and the number of reads so
+   replaced.  Exact in every model: such a sort has one value, so every term
+   of it -- in range or not -- denotes the constructor.  Why: a stateless
+   closure's state sequence ([Seq] of a unit tuple) is read at index 0 and at
+   its length, which keeps it out of the pointwise elimination below; with
+   the reads replaced it is read through its length alone. *)
+let read_singleton_elements phi =
+  let count = ref 0 in
+  let singleton = function
+    | T_dt.SDT dt -> (
+        match Datatype.conses_of dt with
+        | [ c ] when List.is_empty (Datatype.sels_of_cons c) ->
+            Some (T_dt.mk_cons dt (Datatype.name_of_cons c) [])
+        | _ -> None)
+    | _ -> None
+  in
+  let r =
+    Formula.map_term phi ~f:(function
+      | Term.FunApp (T_seq.SqNth se, [ _; _ ], _) as t -> (
+          match singleton se with
+          | Some c ->
+              incr count;
+              c
+          | None -> t)
+      | t -> t)
+  in
+  if !count = 0 then (phi, 0) else (r, !count)
+
+(* Move existential binders on the and/or spine to the front. Fresh names
+   must avoid every input name and all earlier choices, so a witness moved
+   across a sibling cannot capture that sibling's free occurrences. All
+   sorts are nonempty; these moves preserve meaning under every assignment. *)
+let rec lift_spine_existentials ~fresh phi =
+  match phi with
+  | Formula.BinaryOp (((Formula.And | Formula.Or) as op), q, r, info) ->
+      let vq, q = lift_spine_existentials ~fresh q in
+      let vr, r = lift_spine_existentials ~fresh r in
+      (vq @ vr, Formula.mk_binop ~info op q r)
+  | Formula.Bind (Formula.Exists, vs, q, _) ->
+      let ren =
+        List.map vs ~f:(fun (v, s) -> (v, fresh (Ident.name_of_tvar v), s))
+      in
+      let sub =
+        List.fold ren ~init:Map.Poly.empty ~f:(fun m (v, v', s) ->
+            Map.Poly.set m ~key:v ~data:(Term.mk_var v' s))
+      in
+      let vq, q = lift_spine_existentials ~fresh (Formula.subst sub q) in
+      (List.map ren ~f:(fun (_, v', s) -> (v', s)) @ vq, q)
+  | _ -> ([], phi)
+
 (* [eliminate_pointwise_defined_sequences ~valid phi]: [phi] with every
    existential over a sequence that is defined pointwise replaced by an
    existential over its length, and the number of sequences so eliminated;
@@ -7262,13 +8639,34 @@ let eliminate_guarded_length_only_sequences ~valid phi =
    Free variables of the result are those of [phi].  The fresh [n] and [e]
    avoid every name spelled in [phi].
 
+   With [merge_universals] (default [false]), existential witnesses on the
+   body's and/or spine are first lifted into a common scope under fresh
+   names. Several such universals over [s] are accepted when each is reached
+   from the body's root through [and]
+   and existential binders alone: they are merged into one,
+   [forall q. D_1(q) /\ .. /\ D_k(q)] (a conjunction of universals over one
+   variable is the universal of the conjunction), and the side condition is
+   asked under the quantifier-free spine conjuncts that read no element and
+   no unknown, [A => ((0 <= q < n) \/ D)]: those conjuncts hold wherever the
+   body does (the spine is [and] and existentials alone), which is all the
+   (<=) direction needs of the side condition.  Why: an iterator adapter's
+   [produces] reads its inner sequence through the inner iterator's own
+   pointwise definition and through its own per-position condition, two
+   universals, and only the clause's [len s = len visited] makes the second
+   one's guard the sequence's range.  Also with [merge_universals], before
+   the shape is checked, reads of a concatenation whose leftmost leaf is [s]
+   are split by position ([split_concat_reads] below, exact in every model),
+   so a sequence read only through [s ++ t] may qualify.
+
    Why: a loop exit whose postcondition says "some produced sequence has
    length [c] and its [i]-th item is [start + i]" needs the witness
    [[start, ..., start + c - 1]], which no term of the clause denotes and the
    theory has no constructor for; neither the instantiation of sequence
    binders nor Z3 finds it (Z3 did not answer the obligation in 20 s and
    proved its rewritten form in 0.06 s). *)
-let eliminate_pointwise_defined_sequences ~valid phi =
+let eliminate_pointwise_defined_sequences ?(merge_universals = false)
+    ?(declined = fun (_ : string) (_ : Formula.t) -> ())
+    ?(on_concat_split = fun () -> ()) ~valid phi =
   let taken = ref (Formula.names_spelled_in phi) in
   let fresh prefix =
     let v = Ident.mk_fresh_tvar_avoiding ~prefix ~taken:(Set.mem !taken) () in
@@ -7366,12 +8764,205 @@ let eliminate_pointwise_defined_sequences ~valid phi =
       @ List.map with_e ~f:(fun b ->
             elim_onepoint_and_split_binders (Formula.exists [ (e, se) ] b)))
   in
+  (* [merge_universals] only: reads of a concatenation whose leftmost leaf is
+     [x] (a chain [((x ++ t_1) ++ ..) ++ t_k]) split by position, so that [x]
+     is read as [nth x q] and [len x] alone.
+
+     (1) Every [len c] of such a chain [c] becomes the sum of its parts'
+     lengths ([len (a ++ b) = len a + len b], [len (unit e) = 1]): an identity
+     of the theory, with no range condition.
+     (2) A universal [forall q:Int. D] of the body's spine (reached through
+     [and], [or] and existentials that do not rebind [x]), [D]
+     quantifier-free and let-free, whose reads of such chains at the bound
+     [q] all read one chain [c], becomes the conjunction over the positions'
+     cases [k] of [forall q. (0 <= q < len c /\ G_k(q)) => D[r_k(q)]],
+     where [G_k] places [q] in the [k]-th part (inside [a] of [a ++ b] when
+     [q < len a], inside [b] at [q - len a] otherwise) and [r_k] is that
+     part's element there (the element of a unit, [nth t j] of any other
+     part), provided [valid] proves [(0 <= q < len c) \/ D[v]] with [v]
+     fresh: outside the chain [D] holds whatever is read.
+     Exact in every model: in range, [nth c q] equals [r_k(q)] for the one
+     case whose [G_k] holds (the theory's [nth] of a concatenation and of a
+     unit, every part's read inside that part's range), so [D(nth c q)] and
+     the conjunction agree there; out of range [D] holds by the proved
+     condition and every case holds by its range premise.  Free variables
+     are unchanged; [v] is fresh and appears only in the asked condition.
+     Why: an iterator's preservation obligation reads its produced prefix
+     [s] only through [s ++ [e1] ++ [e2]] and the inner iterator's pointwise
+     definition of that whole sequence, so [s] had no element reader of its
+     own and survived as a sequence-valued Skolem function no template family
+     covers.  [x] at a non-zero offset is read at [q - len a] and is left to
+     the checks below, which decline it. *)
+  let split_concat_reads x se body =
+    let rec leftmost_is_x = function
+      | Term.FunApp (T_seq.SqConcat _, [ a; _ ], _) -> leftmost_is_x a
+      | t -> is_x x t
+    in
+    let is_chain = function
+      | Term.FunApp (T_seq.SqConcat _, [ a; _ ], _) -> leftmost_is_x a
+      | _ -> false
+    in
+    let rec len_of = function
+      | Term.FunApp (T_seq.SqConcat _, [ a; b ], _) ->
+          T_int.mk_add (len_of a) (len_of b)
+      | Term.FunApp (T_seq.SqUnit _, [ _ ], _) -> T_int.mk_int Z.one
+      | Term.FunApp (T_seq.SqEmpty _, [], _) -> T_int.zero ()
+      | t -> T_seq.mk_len se t
+    in
+    let rec cases c j =
+      match c with
+      | Term.FunApp (T_seq.SqConcat _, [ a; b ], _) ->
+          let la = len_of a in
+          List.map (cases a j) ~f:(fun (g, r) -> (Formula.lt j la :: g, r))
+          @ List.map
+              (cases b (T_int.mk_sub j la))
+              ~f:(fun (g, r) -> (Formula.leq la j :: g, r))
+      | Term.FunApp (T_seq.SqUnit _, [ e ], _) -> [ ([], e) ]
+      | _ -> [ ([], T_seq.mk_nth se c j) ]
+    in
+    let body =
+      Formula.map_term body ~f:(function
+        | Term.FunApp (T_seq.SqLen _, [ c ], _) when is_chain c -> len_of c
+        | t -> t)
+    in
+    let on_universal phi =
+      match phi with
+      | Formula.Bind (Formula.Forall, [ (q, T_int.SInt) ], d, _)
+        when Formula.is_quantifier_free d && Formula.is_let_free d -> (
+          let chains = ref [] in
+          let read_at_q = function
+            | Term.FunApp (T_seq.SqNth _, [ c; Term.Var (v, _, _) ], _)
+              when Ident.tvar_equal v q && is_chain c ->
+                Some c
+            | _ -> None
+          in
+          ignore
+            (Formula.map_term d ~f:(fun t ->
+                 Option.iter (read_at_q t) ~f:(fun c ->
+                     chains := c :: !chains);
+                 t)
+              : Formula.t);
+          match !chains with
+          | [] -> phi
+          | c :: rest
+            when List.for_all rest ~f:(fun c' ->
+                     (* one chain read several times: the same term, told by
+                        its printed form (a term carries no set, map or
+                        closure, and printing cannot raise) *)
+                     String.equal (Term.str_of c) (Term.str_of c')) ->
+              let v = fresh "#seqread" in
+              let dv =
+                Formula.map_term d ~f:(fun t ->
+                    match read_at_q t with
+                    | Some _ -> Term.mk_var v se
+                    | None -> t)
+              in
+              let qt = Term.mk_var q T_int.SInt in
+              let in_range =
+                Formula.and_of
+                  [ Formula.leq (T_int.zero ()) qt; Formula.lt qt (len_of c) ]
+              in
+              if not (valid (Formula.or_of [ in_range; dv ])) then (
+                declined "concatenation read: out-of-range condition not proved"
+                  body;
+                phi)
+              else (
+                on_concat_split ();
+                Formula.and_of
+                  (List.map (cases c qt) ~f:(fun (g, r) ->
+                       Formula.forall
+                         [ (q, T_int.SInt) ]
+                         (Formula.mk_imply
+                            (Formula.and_of (in_range :: g))
+                            (Formula.subst (Map.Poly.singleton v r) dv)))))
+          | _ -> phi)
+      | _ -> phi
+    in
+    let rec spine phi =
+      match phi with
+      | Formula.BinaryOp (((Formula.And | Formula.Or) as op), p, r, info) ->
+          Formula.mk_binop ~info op (spine p) (spine r)
+      | Formula.Bind (Formula.Exists, vs, p, info) when not (rebinds x vs) ->
+          Formula.mk_bind ~info Formula.Exists vs (spine p)
+      | Formula.Bind (Formula.Forall, _, _, _) -> on_universal phi
+      | _ -> phi
+    in
+    spine body
+  in
   let try_one (x, sort) body =
     match sort with
     | T_seq.SSeq se -> (
-        match element_readers x [] body with
-        | [ (Formula.Bind (Formula.Forall, [ (q, T_int.SInt) ], d, _) as u) ]
-          when Formula.is_quantifier_free d && Formula.is_let_free d ->
+        (* A merged reader is installed at one location. Move every witness
+           on the spine into the common scope before combining readers. *)
+        let lifted, body =
+          if merge_universals then lift_spine_existentials ~fresh body
+          else ([], body)
+        in
+        let body =
+          if merge_universals then split_concat_reads x se body else body
+        in
+        (* [readers]: the universals reading an element of [x], and the
+           quantifier-free spine conjuncts usable as hypotheses of the side
+           condition; with [merge_universals] several universals are
+           accepted when every one is reached through [and] and existential
+           binders alone, and are merged into one *)
+        let readers = element_readers x [] body in
+        let and_spine =
+          (* the leaves of the spine reached through [and] and existential
+             binders alone; [None] when a reader sits under an [or] *)
+          let rec go acc phi =
+            match phi with
+            | Formula.BinaryOp (Formula.And, p, q, _) -> go (go acc p) q
+            | Formula.Bind (Formula.Exists, vs, p, _) when not (rebinds x vs)
+              ->
+                go acc p
+            | _ -> phi :: acc
+          in
+          go [] body
+        in
+        let merged =
+          match readers with
+          | [ Formula.Bind (Formula.Forall, [ (q, T_int.SInt) ], d, _) ] ->
+              Some (q, d, [])
+          | _ :: _ :: _
+            when merge_universals
+                 && List.for_all readers ~f:(fun r ->
+                        List.exists and_spine ~f:(phys_equal r)
+                        &&
+                        match r with
+                        | Formula.Bind (Formula.Forall, [ (_, T_int.SInt) ], d, _)
+                          ->
+                            Formula.is_quantifier_free d && Formula.is_let_free d
+                        | _ -> false) ->
+              let q = fresh "#seqidx" in
+              let qt = Term.mk_var q T_int.SInt in
+              let ds =
+                List.map readers ~f:(function
+                  | Formula.Bind (_, [ (q', _) ], d, _) ->
+                      Formula.subst (Map.Poly.singleton q' qt) d
+                  | _ -> assert false)
+              in
+              Some (q, Formula.and_of ds, readers)
+          | _ -> None
+        in
+        match merged with
+        | None ->
+            declined
+              (sprintf "readers=%d (not one universal%s)" (List.length readers)
+                 (if merge_universals then
+                    " nor universals on an and-spine" else ""))
+              body;
+            None
+        | Some (q, d, merged_readers) ->
+          let u =
+            match merged_readers with
+            | [] -> List.hd_exn readers
+            | r :: _ -> r
+          in
+          if not (Formula.is_quantifier_free d && Formula.is_let_free d) then (
+            declined "condition not quantifier-free" body;
+            None)
+          else
             let nv = fresh "#seqlen" in
             let n = Term.mk_var nv T_int.SInt in
             let e = fresh "#seqelem" in
@@ -7380,8 +8971,28 @@ let eliminate_pointwise_defined_sequences ~valid phi =
               on_formula ~x ~n ~read:(Some (q, Term.mk_var e se)) bad d
             in
             let qt = Term.mk_var q T_int.SInt in
+            (* [merge_universals]: the quantifier-free spine conjuncts that
+               read no element, no unknown and nothing but [len x] of [x],
+               assumed in the side condition (they hold wherever the body
+               does, the spine being [and] and existentials alone) *)
+            let hyps =
+              if List.is_empty merged_readers then []
+              else
+                List.filter_map and_spine ~f:(fun c ->
+                    if
+                      List.exists readers ~f:(phys_equal c)
+                      || (not (Formula.is_quantifier_free c))
+                      || (not (Formula.is_let_free c))
+                      || not (Set.is_empty (Formula.pvs_of c))
+                    then None
+                    else
+                      let b' = ref false in
+                      let c' = on_formula ~x ~n ~read:None b' c in
+                      if !b' then None else Some c')
+            in
             let side =
-              Formula.or_of
+              Formula.mk_imply (Formula.and_of hyps)
+              @@ Formula.or_of
                 [
                   Formula.and_of
                     [ Formula.leq (T_int.zero ()) qt; Formula.lt qt n ];
@@ -7394,6 +9005,8 @@ let eliminate_pointwise_defined_sequences ~valid phi =
             in
             let rec spine phi =
               if phys_equal phi u then u' ()
+              else if List.exists merged_readers ~f:(phys_equal phi) then
+                Formula.mk_true ()
               else
                 match phi with
                 | Formula.BinaryOp (((Formula.And | Formula.Or) as op), p, r, info)
@@ -7404,11 +9017,18 @@ let eliminate_pointwise_defined_sequences ~valid phi =
                     Formula.mk_bind ~info Formula.Exists vs (spine p)
                 | _ -> on_formula ~x ~n ~read:None bad phi
             in
-            if !bad || Set.mem (Formula.tvs_of d') x then None
+            if !bad || Set.mem (Formula.tvs_of d') x then (
+              declined "other read in the condition" body;
+              None)
             else
               let body' = spine body in
-              if !bad || Set.mem (Formula.tvs_of body') x then None
-              else if not (valid side) then None
+              if !bad || Set.mem (Formula.tvs_of body') x then (
+                declined "other occurrence outside the condition" body;
+                None)
+              else if not (valid side) then (
+                declined ("side condition not proved: " ^ Formula.str_of side)
+                  body;
+                None)
               else
                 (* the binder of [n] goes inside the chain of existentials
                    the body starts with (they commute), so that an equation
@@ -7421,8 +9041,7 @@ let eliminate_pointwise_defined_sequences ~valid phi =
                       Formula.mk_exists [ (nv, T_int.SInt) ]
                         (Formula.and_of [ Formula.leq (T_int.zero ()) n; p ])
                 in
-                Some (push_in body')
-        | _ -> None)
+                Some (Formula.mk_exists lifted (push_in body')))
     | _ -> None
   in
   let flip = function `Pos -> `Neg | `Neg -> `Pos in
@@ -7617,25 +9236,7 @@ let merge_concatenated_sequence_existentials phi =
     on_formula phi;
     List.rev !acc
   in
-  (* the existentials of [phi]'s spine moved to the front under fresh names *)
-  let rec lift phi =
-    match phi with
-    | Formula.BinaryOp (((Formula.And | Formula.Or) as op), q, r, info) ->
-        let vq, q = lift q in
-        let vr, r = lift r in
-        (vq @ vr, Formula.mk_binop ~info op q r)
-    | Formula.Bind (Formula.Exists, vs, q, _) ->
-        let ren =
-          List.map vs ~f:(fun (v, s) -> (v, fresh (Ident.name_of_tvar v), s))
-        in
-        let sub =
-          List.fold ren ~init:Map.Poly.empty ~f:(fun m (v, v', s) ->
-              Map.Poly.set m ~key:v ~data:(Term.mk_var v' s))
-        in
-        let vq, q = lift (Formula.subst sub q) in
-        (List.map ren ~f:(fun (_, v', s) -> (v', s)) @ vq, q)
-    | _ -> ([], phi)
-  in
+  let lift = lift_spine_existentials ~fresh in
   let bound_seq vs v =
     List.exists vs ~f:(fun (w, s) ->
         Ident.tvar_equal v w && match s with T_seq.SSeq _ -> true | _ -> false)
@@ -7746,8 +9347,12 @@ let merge_concatenated_sequence_existentials phi =
    and the rewritten question at k = 15215 is answered in under 0.1 s. *)
 let abstract_out_of_range_reads_under_binders = Atomic.make false
 
-let abstract_out_of_range_reads_guarded phi =
-  if not (Atomic.get abstract_out_of_range_reads_under_binders) then phi
+let abstract_oor_reads_under_binders_on () =
+  policy_or abstract_out_of_range_reads_under_binders (fun p ->
+      p.abstract_oor_reads_under_binders)
+
+let abstract_out_of_range_reads_guarded_body phi =
+  if not (abstract_oor_reads_under_binders_on ()) then phi
   else
     let has_nth = ref false in
     let has_lambda =
@@ -7965,6 +9570,16 @@ let abstract_out_of_range_reads_guarded phi =
                       (T_int.zero ()))))
             (with_instances replaced)
 
+(* the rewrite above, with its firing event: [oor-guarded-fire], once per
+   process, the first time it changed a question *)
+let oor_guarded_fired = Atomic.make false (* global-ok: a once-per-process trace flag *)
+
+let abstract_out_of_range_reads_guarded phi =
+  let phi' = abstract_out_of_range_reads_guarded_body phi in
+  if (not (phys_equal phi' phi)) && not (Atomic.exchange oor_guarded_fired true)
+  then Common.PhaseTime.event "oor-guarded-fire";
+  phi'
+
 let is_valid_aux is_valid phi =
   let phi = Formula.nnf_of phi in
   match with_valid_check_records (fun tbl -> Hashtbl.Poly.find tbl phi) with
@@ -8012,7 +9627,7 @@ let count_fallback ~seq ~solver =
            seq_solver_calls=%d evaluate_sequences=%b\n\
            %!"
           (get 0) (get 1) (get 2) (get 3)
-          (Atomic.get evaluate_sequences));
+          (evaluate_sequences_on ()));
   let base = if solver then 2 else 0 in
   Atomic.incr fallback_counts.(base);
   if seq then Atomic.incr fallback_counts.(base + 1)
@@ -8075,6 +9690,32 @@ let with_check_simplify_memo f =
       Exn.protect ~f ~finally:(fun () ->
           Stdlib.Domain.DLS.set check_simplify_scope None)
 
+(* For a paired measurement that gives each arm a memo of its own:
+   [new_check_simplify_memo ()] is an empty memo, [current_check_simplify_memo
+   ()] the scope's memo if one is open, and [with_check_simplify_memo_as m f]
+   runs [f ()] with [m] as this domain's memo, restoring the previous one *)
+let new_check_simplify_memo () =
+  { table = Hashtbl.PolyDeep.create (); memo_fenv = get_fenv (); memo_dtenv = get_dtenv () }
+
+let current_check_simplify_memo () = Stdlib.Domain.DLS.get check_simplify_scope
+
+let with_check_simplify_memo_as m f =
+  let saved = Stdlib.Domain.DLS.get check_simplify_scope in
+  Stdlib.Domain.DLS.set check_simplify_scope (Some m);
+  Exn.protect ~f ~finally:(fun () -> Stdlib.Domain.DLS.set check_simplify_scope saved)
+
+(* [without_check_simplify_memo f]: [f ()] with this domain's scope of
+   [with_check_simplify_memo] closed and reopened afterwards with its table as
+   it was; for a measurement that must not let one computation answer from
+   another's memo.  The same values: the memo only shortcuts *)
+let without_check_simplify_memo f =
+  match Stdlib.Domain.DLS.get check_simplify_scope with
+  | None -> f ()
+  | Some _ as scope ->
+      Stdlib.Domain.DLS.set check_simplify_scope None;
+      Exn.protect ~f ~finally:(fun () ->
+          Stdlib.Domain.DLS.set check_simplify_scope scope)
+
 (* A CHECK, NOT A PASS: with [COAR_CHECK_SIMPLIFY_MEMO=1] every memo hit is
    also recomputed and compared with the remembered value, and the counts
    ([hits], [mismatches], [misses], [unstored] for a computation that drew a
@@ -8135,12 +9776,85 @@ let simplify_in_check_scope psi =
           if not drew then Hashtbl.set m.table ~key:psi ~data:r;
           r)
 
+(* A CHECK, NOT A PASS: with [COAR_CHECK_SHARED_SIMPLIFY=1], every
+   simplification [check] makes while a scope of [with_shared_simplify] is
+   open is made again with the scope closed ([without_shared_simplify]) and
+   the two values compared; the counts ([same], [DIFFERENT], [drew] for a
+   pair where either computation drew a fresh name, so names differ by
+   construction and nothing is compared, [unscoped] for a call with no scope
+   open) are printed to stderr at exit and at the phase-time report.  A
+   [DIFFERENT] would mean the scope changed a value [check] decides from.
+   Without the variable nothing is recomputed. *)
+let check_shared_simplify_verify =
+  Lazy.from_val
+    (match Sys.getenv "COAR_CHECK_SHARED_SIMPLIFY" with
+    | Some ("1" | "true" | "yes") -> true
+    | _ -> false)
+
+(* [| same; different; drew; unscoped |] *)
+let check_shared_simplify_counts = Array.init 4 ~f:(fun _ -> Atomic.make 0)
+let check_shared_simplify_registered = Atomic.make false (* global-ok: a diagnostic of COAR_CHECK_SHARED_SIMPLIFY only, process-wide by design *)
+
+(* microseconds spent in the scoped and in the unscoped computation of the
+   compared pairs: the scope's saving on exactly the same calls *)
+let check_shared_simplify_us = Array.init 2 ~f:(fun _ -> Atomic.make 0)
+
+let check_shared_simplify_count i =
+  if not (Atomic.exchange check_shared_simplify_registered true) then (
+    let report () =
+      let g i = Atomic.get check_shared_simplify_counts.(i) in
+      Stdlib.Printf.eprintf
+        "[check-shared-simplify] same=%d DIFFERENT=%d drew=%d unscoped=%d \
+         scoped_s=%.3f unscoped_s=%.3f\n%!"
+        (g 0) (g 1) (g 2) (g 3)
+        (Float.of_int (Atomic.get check_shared_simplify_us.(0)) /. 1e6)
+        (Float.of_int (Atomic.get check_shared_simplify_us.(1)) /. 1e6)
+    in
+    Stdlib.at_exit report;
+    Common.PhaseTime.at_report report);
+  Atomic.incr check_shared_simplify_counts.(i)
+
+let simplify_in_check_scope_verified psi =
+  if not (Lazy.force check_shared_simplify_verify) then
+    simplify_in_check_scope psi
+  else
+    match Stdlib.Domain.DLS.get simplify_scope with
+    | None ->
+        check_shared_simplify_count 3;
+        simplify_in_check_scope psi
+    | Some _ ->
+        let us t0 =
+          Int.of_float
+            (Time_float.Span.to_us
+               (Time_float.diff (Common.Clock.now_float ()) t0))
+        in
+        let s0 = Ident.fresh_stamp () in
+        (* timed first and apart from [r], which [check]'s own memo may
+           answer: [psi] is a node built for this call, so what the scope can
+           answer is its shared parts only *)
+        let t0 = Common.Clock.now_float () in
+        let rt = simplify psi in
+        let d0 = us t0 in
+        let r = simplify_in_check_scope psi in
+        let s1 = Ident.fresh_stamp () in
+        let t1 = Common.Clock.now_float () in
+        let r' = without_shared_simplify (fun () -> simplify psi) in
+        let d1 = us t1 in
+        let s2 = Ident.fresh_stamp () in
+        ignore (Atomic.fetch_and_add check_shared_simplify_us.(0) d0 : int);
+        ignore (Atomic.fetch_and_add check_shared_simplify_us.(1) d1 : int);
+        if s0 <> s1 || s1 <> s2 then check_shared_simplify_count 2
+        else if Stdlib.compare r r' = 0 && Stdlib.compare rt r' = 0 then
+          check_shared_simplify_count 0
+        else check_shared_simplify_count 1;
+        r
+
 (* return
    Some true if cond => phi is valid
    Some false if cond => not phi is valid
    None otherwise *)
 let check ?(cond = Formula.mk_true ()) is_valid_fun phi =
-  let simplify = simplify_in_check_scope in
+  let simplify = simplify_in_check_scope_verified in
   let is_valid phi =
     try eval phi
     with exn_ when not (Common.Timer.is_async exn_) ->
@@ -8280,7 +9994,59 @@ exception Unfold_stop_at_guard of Term.t
    [Error (Stop_at_guard c)] when the first undecided guard met over an
    application was [c] (after unfolding and simplification).  The first such
    guard is reported; the traversal stops there. *)
-let unfold_rec_apps_why ?(fuel = 4096) ?fenv phi =
+(* [decide_guard_over_elements ~elements c]: the guard [c] (a Boolean term)
+   rewritten by two facts that hold in the structure a known-function
+   certificate reads, so that [simplify_term] may decide it where it could
+   not: (1) the listed [elements] (a model's universe elements of an
+   uninterpreted sort, constants no binder rebinds) are pairwise distinct, so
+   a read [select (store a i v) j] at two different listed elements [i], [j]
+   is [select a j], and a read of a constant array is its value; (2) the
+   length of a sequence is at least 0, so [seq.len s >= 0] and
+   [0 <= seq.len s] are [true].  Contract: the result is equivalent to [c] in
+   every model of the theory in which the listed elements are pairwise
+   distinct. *)
+let decide_guard_over_elements ~elements c =
+  let element_of = function
+    | Term.Var (x, _, _)
+      when List.exists elements ~f:(fun (y, _) -> Ident.tvar_equal x y) ->
+        Some x
+    | _ -> None
+  in
+  let exception Not_a_read in
+  let rec read arr j =
+    match arr with
+    | Term.FunApp (T_array.AStore _, [ a; i; v ], _) -> (
+        match (element_of i, element_of j) with
+        | Some x, Some y -> if Ident.tvar_equal x y then v else read a j
+        | _ -> raise Not_a_read)
+    | Term.FunApp (T_array.AConst _, [ v ], _) -> v
+    | _ -> raise Not_a_read
+  in
+  let term =
+    Term.map_term true ~f:(function
+      | Term.FunApp (T_array.ASelect _, [ arr; j ], _) as t -> (
+          try read arr j with Not_a_read -> t)
+      | t -> t)
+  in
+  let is_len = function
+    | Term.FunApp (T_seq.SqLen _, [ _ ], _) -> true
+    | _ -> false
+  in
+  let atom = function
+    | Atom.App (Predicate.Psym T_int.Geq, [ l; z ], _)
+      when is_len l && T_int.is_zero z ->
+        Formula.mk_true ()
+    | Atom.App (Predicate.Psym T_int.Leq, [ z; l ], _)
+      when is_len l && T_int.is_zero z ->
+        Formula.mk_true ()
+    | a -> Formula.mk_atom a
+  in
+  match term c with
+  | Term.FunApp (T_bool.Formula phi, [], info) ->
+      T_bool.of_formula ~info (Formula.map_atom phi ~f:atom)
+  | c' -> c'
+
+let unfold_rec_apps_why ?(fuel = 4096) ?fenv ?elements phi =
   let fenv = match fenv with Some fenv -> fenv | None -> get_fenv () in
   if Map.Poly.is_empty fenv || Set.is_empty (Formula.fvar_apps_of phi) then
     Error Stop_other
@@ -8297,6 +10063,18 @@ let unfold_rec_apps_why ?(fuel = 4096) ?fenv phi =
       | LetTerm _ -> unf (Term.elim_let t)
       | FunApp (T_bool.IfThenElse, [ c; a; b ], info) ->
           let c' = simplify_term (unf c) in
+          let c' =
+            match elements with
+            | Some elements
+              when not (T_bool.is_true c' || T_bool.is_false c') ->
+                let d = simplify_term (decide_guard_over_elements ~elements c') in
+                (* counted only: a guard these facts decided *)
+                if T_bool.is_true d || T_bool.is_false d then
+                  (Common.PhaseTime.with_phase "kfn-guard-decided" (fun () -> ());
+                   Common.PhaseTime.event "kfn-guard-decided");
+                d
+            | _ -> c'
+          in
           if T_bool.is_true c' then unf a
           else if T_bool.is_false c' then unf b
           else if has_app a || has_app b then raise (Unfold_stop_at_guard c')
@@ -8699,10 +10477,10 @@ let abstract_seq_reads_and_functions phi =
    too, merged spine blocks, the constructor one-point through testers, the
    merge of definitions by cases and the single-constructor split of
    equations everywhere), restored afterwards whatever [f] does.  Every
-   switch adds an equivalence in every model, so the rewrite stays exact; the
-   switches are process-wide, so a caller in a parallel domain must not rely
-   on another domain's reading of them meanwhile (the callers run [f] in a
-   forked copy). *)
+   switch adds an equivalence in every model, so the rewrite stays exact.
+   The three choices shared with a configured ladder are overridden in this
+   domain's one-point policy. The remaining focused-helper references are
+   process-wide, so another domain can see those exact rewrites too. *)
 let with_shape_rewrites f =
   let refs =
     [
@@ -8718,9 +10496,22 @@ let with_shape_rewrites f =
   in
   let saved = List.map refs ~f:( ! ) in
   List.iter refs ~f:(fun r -> r := true);
-  Common.Timer.protect
-    ~finally:(fun () -> List.iter2_exn refs saved ~f:( := ))
-    f
+  let run () =
+    Common.Timer.protect
+      ~finally:(fun () -> List.iter2_exn refs saved ~f:( := ))
+      f
+  in
+  match configured_onepoint_policy () with
+  | None -> run ()
+  | Some policy ->
+      with_onepoint_policy
+        {
+          policy with
+          surjective_pairing = true;
+          surjective_pairing_nested = true;
+          lift_spine_blocks = true;
+        }
+        run
 
 (* [relevant_premises ~k phi]: [phi] (in negation normal form) with only some
    of its top-level disjuncts: the GOAL -- the largest disjunct that is a

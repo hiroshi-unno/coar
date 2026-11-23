@@ -1,0 +1,5 @@
+# x is drawn from the normal distribution of mean 1 and variance 2 (standard deviation sqrt(2)):
+# E[x^2] = 1 + 2 = 3.  Expected: valid (the exact value).
+real x;
+x := normal_var(1, 2);
+?Ex [x * x] <= 3

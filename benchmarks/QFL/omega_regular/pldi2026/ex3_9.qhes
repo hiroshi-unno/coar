@@ -1,0 +1,10 @@
+/* Kura and Unno, "A Hierarchy of Supermartingales for omega-Regular Verification", PLDI 2026
+   (doi:10.1145/3808257), Example 3.9 (while (true) { m := n; while (m > 0) { m := m - 1 }; n := n + 1 },
+   Streett pair ({l1} x N^2, {l0} x N^2)) on real variables, as in the arXiv long version
+   (arXiv 2512.00270), Appendix F.2, without the invariant m > -1, n >= 0.  The source asks the property
+   from every state of {l0, l1} x N^2; this file asks it from (l0, 0, 0). */
+X0 0.0 0.0 >= 1.0 s.t.
+X0 (m : real) (n : real) : real =nu
+  X1 n n;
+X1 (m : real) (n : real) : real =mu
+  if m > 0.0 then X1 (m - 1.0) n else X0 m (n + 1.0);

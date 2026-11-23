@@ -1,0 +1,71 @@
+# Programs script/gen_rcaml_dq.sh also generates under the full-universal encoding of predicate polymorphism
+# (gen_rcaml_dq_corpus.py --encoding fu), one path per line: the list a regeneration from nothing reads, since the
+# manifest that otherwise names them is removed with the cache.  The programs of the cache's tracked `*_fu_*`
+# instances; the two `state` programs and `popl24/arm/queue-1-SAT`, whose FU instances are 57 MB and 4.1 MB, are left
+# out on purpose.
+benchmarks/OCaml/safety/popl24/arm/deferred-1-SAT.ml
+benchmarks/OCaml/safety/popl24/arm/deferred-2-SAT.ml
+benchmarks/OCaml/safety/popl24/arm/modulus-SAT.ml
+benchmarks/OCaml/safety/pred_poly/app_two_instances_valid.ml
+benchmarks/OCaml/safety/pred_poly/app_two_instances_invalid.ml
+benchmarks/OCaml/safety/pred_poly/argument_assert_one_use_valid.ml
+benchmarks/OCaml/safety/pred_poly/argument_assert_one_use_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_io_read_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_io_read_2_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_io_read_3_valid.ml
+benchmarks/OCaml/safety/pred_poly/shared_argument_two_uses_valid.ml
+benchmarks/OCaml/safety/pred_poly/shared_argument_two_uses_invalid.ml
+benchmarks/OCaml/safety/pred_poly/two_definitions_valid.ml
+benchmarks/OCaml/safety/simple/function_argument_applied_twice_valid.ml
+benchmarks/OCaml/safety/tacas2015/a-copy-print.ml
+# The ghost-free ARM copies added as the generated counterparts of the hand-made instances of benchmarks/DQpCSP/arm
+# and benchmarks/DQpfwCSP/arm (2026-11-10), and the safe-div handlers dumped through script/fetch/rcaml-dq.sortpoly:
+# under the full-universal encoding too, whose program-verdict rule labels instances the universal-interface one
+# cannot (a definition with several uses, or one whose emitted clauses assert something of a first-order argument).
+benchmarks/OCaml/safety/pred_poly/ghost_free_amb_3_simpl_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_bfs_simpl_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_deferred_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_deferred_1_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_deferred_2_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_deferred_2_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_1_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_2_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_2_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_state_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_yield_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_yield_invalid.ml
+# The programs whose full-universal instance stage 2 of the encoding (a recursive definition checked once, its
+# first-order refinements universals unless one occurs in a head outside the bound) first produced (2026-11-21): the
+# firing programs of that stage that the generator dumped, 20 of them labelled sat from the program, 3 unsat from a
+# replayed run and 7 unlabelled (a-copy-print, listed above, is the 31st).
+benchmarks/HFL/ocaml/sum_invalid.ml
+benchmarks/HFL/ocaml/sum_valid.ml
+benchmarks/HFL/ocaml/twice_ho_valid.ml
+benchmarks/OCaml/safety/pred_poly/rec_iterate_valid.ml
+benchmarks/OCaml/safety/pred_poly/rec_iterate_invalid.ml
+benchmarks/OCaml/safety/pred_poly/rec_shared_argument_two_uses_valid.ml
+benchmarks/OCaml/safety/pred_poly/rec_shared_argument_two_uses_invalid.ml
+benchmarks/OCaml/relational/simple/eqsize.ml
+benchmarks/OCaml/safety/simple/binary_generator_mapped_sum_negative_invalid.ml
+benchmarks/OCaml/safety/tacas2015/a-dotprod.ml
+benchmarks/OCaml/safety/tacas2015/arith_exp-e.ml
+benchmarks/OCaml/safety/tacas2015/bcopy2.ml
+benchmarks/OCaml/safety/tacas2015/bcopy-without-size.ml
+benchmarks/OCaml/safety/tacas2015/dotprod2.ml
+benchmarks/OCaml/safety/tacas2015/dotprod3.ml
+benchmarks/OCaml/safety/tacas2015/dotprod4.ml
+benchmarks/OCaml/safety/tacas2015/dotprod_.ml
+benchmarks/OCaml/safety/tacas2015/enc-filter.ml
+benchmarks/OCaml/safety/tacas2015/fold_left.ml
+benchmarks/OCaml/safety/tacas2015/fold_right.ml
+benchmarks/OCaml/safety/tacas2015/forall_eq_pair.ml
+benchmarks/OCaml/safety/tacas2015/forall_leq.ml
+benchmarks/OCaml/safety/tacas2015/fun_list.ml
+benchmarks/OCaml/safety/tacas2015/harmonic-e.ml
+benchmarks/OCaml/safety/tacas2015/harmonic.ml
+benchmarks/OCaml/safety/tacas2015/inc3.ml
+benchmarks/OCaml/safety/tacas2015/iter.ml
+benchmarks/OCaml/safety/tacas2015/map_filter.ml
+benchmarks/OCaml/safety/tacas2015/repeat4.ml
+benchmarks/OCaml/safety/tacas2015/sigma_sum.ml

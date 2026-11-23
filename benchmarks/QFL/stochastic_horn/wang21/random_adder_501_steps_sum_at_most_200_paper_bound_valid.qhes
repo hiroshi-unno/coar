@@ -1,0 +1,20 @@
+/* After Wang, Sun, Fu, Chatterjee and Goharshady, Quantitative Analysis of Assertion Violations in Probabilistic
+   Programs, PLDI 2021, https://doi.org/10.1145/3453483.3454102.
+   RdAdder: 501 fair increments of x; the assertion fails when x <= 200 at the end (the paper's Pr[X - E[X] >= 50]).
+   Translated by script/gen_wang21_qhes.py from PLDI21/Benchmarks/rdadder_1.txt of the paper's replication package
+   (https://doi.org/10.1145/3410310; MIT licence, Copyright (c) 2021 Jinyi Wang).
+   Asked: an upper bound on the probability that the assertion fails (reaching f).
+   The paper's figure: Table 1, RdAdder, Pr[X - E[X] >= 50].
+   Exact value at the start: 3.69791e-6, by forward propagation of the exact distribution over the transition system.
+   This file asks the paper's bound, c = 3.54000e-5, at least the exact value: valid
+   (decided by the exact value, not by the paper). */
+L_init 0.0 0.0 <= 177.0 / 5000000.0
+s.t.
+L_init (x : real) (i : real) : real =mu
+    if i <= 500.0 then (1.0 / 2.0) * L_init x (i + 1.0) + (1.0 / 2.0) * L_init (x + 1.0) (i + 1.0)
+    else if i >= 501.0 then L_lb x i
+    else 0.0;
+L_lb (x : real) (i : real) : real =mu
+    if x <= 200.0 then 1.0
+    else if x >= 200.0 then 0.0
+    else 0.0;

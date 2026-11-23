@@ -1,0 +1,5 @@
+// f of benchmarks/pfwnCSP/cav2021rel/coterm/NonCotermDemonicNondet_unsat.clp:
+//   f(int x) { while (x > 0) { x = x - *; } }
+START: 0;
+FROM: 0; assume(x > 0); x := x - nondet(); TO: 0;
+FROM: 0; assume(x <= 0); TO: 1;

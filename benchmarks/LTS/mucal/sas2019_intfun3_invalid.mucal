@@ -1,0 +1,6 @@
+; SAS 2019, intfun3-invalid: for some x, the run of g x visits A infinitely often
+; (the program is deterministic after the choice at M): exists-GF A.
+(lts "sas2019_intfun3.t2")
+(mucal
+  (nu X (dia Y))
+  (mu Y (or (and (at A) X) (dia Y))))

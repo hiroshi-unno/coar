@@ -516,20 +516,36 @@ let count_example_multiplicity =
 
 let example_multiplicity : (string, int) Hashtbl.t = Hashtbl.Poly.create ()
 let example_total = ref 0
+let example_multiplicity_lock = Stdlib.Mutex.create ()
+(* global-ok: one deliberately aggregated process-wide diagnostic report *)
+
+let example_multiplicity_counts () =
+  Stdlib.Mutex.protect example_multiplicity_lock (fun () ->
+      ( !example_total,
+        Hashtbl.length example_multiplicity,
+        Hashtbl.fold example_multiplicity ~init:0
+          ~f:(fun ~key:_ ~data acc -> max acc data) ))
+
+let clear_example_multiplicity_counts () =
+  Stdlib.Mutex.protect example_multiplicity_lock (fun () ->
+      example_total := 0;
+      Hashtbl.clear example_multiplicity)
 
 let count_examples examples =
-  Set.iter examples ~f:(fun (ex, _) ->
-      incr example_total;
-      Hashtbl.Poly.update example_multiplicity (ExClause.str_of ex)
-        ~f:(function None -> 1 | Some n -> n + 1));
-  let distinct = Hashtbl.length example_multiplicity in
-  let max_mult =
-    Hashtbl.fold example_multiplicity ~init:0 ~f:(fun ~key:_ ~data acc ->
-        max acc data)
+  let received, distinct, max_mult =
+    Stdlib.Mutex.protect example_multiplicity_lock (fun () ->
+        Set.iter examples ~f:(fun (ex, _) ->
+            incr example_total;
+            Hashtbl.Poly.update example_multiplicity (ExClause.str_of ex)
+              ~f:(function None -> 1 | Some n -> n + 1));
+        ( !example_total,
+          Hashtbl.length example_multiplicity,
+          Hashtbl.fold example_multiplicity ~init:0
+            ~f:(fun ~key:_ ~data acc -> max acc data) ))
   in
   Stdlib.prerr_endline
   @@ sprintf "[example-multiplicity] received=%d distinct=%d max=%d"
-       !example_total distinct max_mult
+       received distinct max_mult
 
 (* HOW MANY SPELLINGS OF ONE EXAMPLE THE SETS HOLD, off unless the environment
    asks ([COAR_EXDEDUP_COUNT]).  Per call of [add_examples], on stderr:
@@ -544,20 +560,30 @@ let count_examples examples =
    stored example once, which costs time and may draw fresh names, so an
    instrumented run is not a measurement of anything but these counts. *)
 let exdedup_count = Stdlib.(Sys.getenv_opt "COAR_EXDEDUP_COUNT" <> None)
-let exdedup_nf : (ExClause.t, ExClause.t) Hashtbl.Poly.t =
-  Hashtbl.Poly.create ()
+let exdedup_nf : (string, ExClause.t) Hashtbl.t =
+  Hashtbl.Poly.create () (* global-ok: process-wide opt-in diagnostic cache *)
+let exdedup_nf_lock = Stdlib.Mutex.create ()
+
+let clear_exdedup_nf_cache () =
+  Stdlib.Mutex.protect exdedup_nf_lock (fun () -> Hashtbl.clear exdedup_nf)
+
+let exdedup_nf_cache_size () =
+  Stdlib.Mutex.protect exdedup_nf_lock (fun () -> Hashtbl.length exdedup_nf)
+
+let exdedup_normal_form ex =
+  let key = ExClause.str_of ex in
+  Stdlib.Mutex.protect exdedup_nf_lock (fun () ->
+      match Hashtbl.find exdedup_nf key with
+      | Some nf -> nf
+      | None ->
+          let nf = ExClause.normalize ex in
+          Hashtbl.set exdedup_nf ~key ~data:nf;
+          nf)
 
 let count_spellings t examples =
   let before = ClauseGraph.examples_of t.examples in
   fun () ->
-    let nf_of ex =
-      match Hashtbl.find exdedup_nf ex with
-      | Some nf -> nf
-      | None ->
-          let nf = ExClause.normalize ex in
-          Hashtbl.set exdedup_nf ~key:ex ~data:nf;
-          nf
-    in
+    let nf_of = exdedup_normal_form in
     let offered = Set.length examples in
     let by_rule = Hashtbl.Poly.create () in
     let nonnorm = ref 0 in

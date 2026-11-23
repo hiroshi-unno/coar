@@ -1,0 +1,4 @@
+; F G (x = 1) holds of every run of guess_then_one.t2.  A product with a nondeterministic automaton of the
+; property itself, read universally, can be false here; the negation's automaton read existentially is exact.
+(lts "guess_then_one.t2")
+(ltl "F(G(x = 1))")

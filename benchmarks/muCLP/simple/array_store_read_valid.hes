@@ -1,0 +1,4 @@
+/* an array written at i reads back the written value at i: valid */
+forall (a: int ->> int) (i: int). P (store a i 5) i
+s.t.
+P (b: int ->> int) (j: int): bool =mu b[j] = 5;

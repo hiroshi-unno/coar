@@ -1,0 +1,27 @@
+[
+    "MuVal",
+    {
+        "pcsp_solver_dual": [
+            "Filename",
+            "./config/solver/svcomp/pcsat_muval_fp.json"
+        ],
+        "pcsp_solver_primal": [
+            "Filename",
+            "./config/solver/svcomp/pcsat_fixpoint_witness_fp.json"
+        ],
+        "output_iteration": false,
+        "output_yes_no": true,
+        "witness_depths": ["Skipped_depths_too"],
+        "print_certificates": [
+            "Checked_certificates"
+        ],
+        "violation_sources": [
+            "Refutation_ground_and_dual"
+        ],
+        "var_refinement": ["Shared_and_main_first"],
+        "ground_query_solve": ["Ground_solve", {"finite_binder_combos": 16}],
+        "certificate_budget_s": 60,
+        "certificate_cpu_deadline_s": 780,
+        "path_search": ["Path_search_first", {"budget_s": 10}]
+    }
+]

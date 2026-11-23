@@ -180,6 +180,208 @@ type rule =
       * Ast.Ident.tvar
       * Term.t list  (** [forall ys. r1(u1) /\ ... /\ cond => r(v)] *)
 
+(* Whether a relation constrained only from above at an argument -- the law
+   [forall ys. r(u) => y = t] with [y] among [ys] and [t] free of [ys], in [N]
+   the conjunct [forall ys. not r(u) \/ y = t] -- is also given the tuple
+   [u[t/y]] when that is closed ([functional_witness]).  Set by the
+   coordinator through [set_policy].  The reference is the fallback for
+   direct component callers outside a configured scope.  Off by default. *)
+let functional_witnesses = ref false (* global-ok: a configuration switch the coordinator copies from its Config.t, as its siblings are *)
+
+(* Whether the pinned negation has its fixed-length sequence binders expanded
+   ([expand_fixed_length_binders]).  Set by the coordinator through
+   [set_policy].  The reference is the fallback for direct component callers
+   outside a configured scope.  Off by default. *)
+let fixed_length_binders = ref false (* global-ok: a configuration switch the coordinator copies from its Config.t, as its siblings are *)
+
+type policy = {
+  functional_witnesses : bool;
+  fixed_length_binders : bool;
+}
+
+let policy_key : policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_policy ~functional_witnesses ~fixed_length_binders =
+  Domain.DLS.set policy_key
+    (Some { functional_witnesses; fixed_length_binders })
+
+let current_policy () =
+  Option.value (Domain.DLS.get policy_key)
+    ~default:
+      {
+        functional_witnesses = !functional_witnesses;
+        fixed_length_binders = !fixed_length_binders;
+      }
+
+let with_policy ~functional_witnesses ~fixed_length_binders f =
+  let saved = Domain.DLS.get policy_key in
+  Domain.DLS.set policy_key
+    (Some { functional_witnesses; fixed_length_binders });
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set policy_key saved)
+
+let max_fixed_length = 4
+
+(* the binders [expand_fixed_length_binders] has expanded in this process *)
+let fixed_length_expanded = ref 0 (* global-ok: an event counter, read only as a difference around one call *)
+
+(* the value of an integer numeral, also one spelled as a negation *)
+let rec num = function
+  | t when T_int.is_int t -> Some (T_int.let_int t)
+  | Term.FunApp (T_int.Neg, [ t ], _) -> Option.map (num t) ~f:Z.neg
+  | _ -> None
+
+(** [Some k] when the literal [d] says [len s = k] ([positive]) or
+    [len s <> k] (not [positive]) for a numeral [0 <= k <= max_fixed_length],
+    in any arithmetic spelling [solve_for] can isolate *)
+let fixed_length_of ~positive s d =
+  let l = Ast.Ident.mk_fresh_tvar () in
+  let lv = Term.mk_var l T_int.SInt in
+  let rec repl t =
+    match t with
+    | Term.FunApp (T_seq.SqLen _, [ Term.Var (s', _, _) ], _)
+      when Ast.Ident.tvar_equal s s' ->
+        lv
+    | Term.FunApp (f, args, info) -> Term.mk_fsym_app ~info f (List.map args ~f:repl)
+    | t -> t
+  in
+  let solve l1 r1 =
+    let l1 = repl l1 and r1 = repl r1 in
+    if
+      Set.mem (Term.tvs_of l1) s || Set.mem (Term.tvs_of r1) s
+      || not (Set.mem (Set.union (Term.tvs_of l1) (Term.tvs_of r1)) l)
+    then None
+    else
+      match Ast.ArrayPointwise.solve_for l l1 r1 with
+      | None -> None
+      | Some e -> (
+          let e = Ast.Evaluator.simplify_term e in
+          match num e with
+          | Some k when Z.(geq k zero) && Z.(leq k (of_int max_fixed_length))
+            ->
+              Some (Z.to_int k)
+          | _ -> None)
+  in
+  match d with
+  | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ l1; r1 ], _), _)
+    when positive ->
+      solve l1 r1
+  | Formula.Atom (Atom.App (Predicate.Psym T_bool.Neq, [ l1; r1 ], _), _)
+  | Formula.UnaryOp
+      ( Formula.Not,
+        Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ l1; r1 ], _), _),
+        _ )
+    when not positive ->
+      solve l1 r1
+  | _ -> None
+
+(** [phi] with every quantified sequence variable whose length its block
+    fixes replaced by a literal over fresh element variables bound in its
+    place: [forall s. len s <> k \/ body] becomes
+    [forall c1 .. ck. body[unit c1 ++ .. ++ unit ck / s]], and
+    [exists s. len s = k /\ body] becomes
+    [exists c1 .. ck. body[unit c1 ++ .. ++ unit ck / s]] ([k] a numeral,
+    the length literal found among the block's top disjuncts or conjuncts).
+    Exact: a sequence of length [k] is the concatenation of the units of its
+    [k] elements, in every model, so each block is equivalent to its
+    rewrite.  Why: a universal over a sequence that the length literal pins
+    to one item, with a recursive function applied to it, is a timeout for
+    Z3 5.1.0 (30 s) on a relation pin's pinned negation, and the same query
+    with the sequence written as the unit of an integer binder is [sat] in
+    0.04 s.  The fresh names are drawn with [Ident.mk_fresh_tvar]. *)
+let rec expand_fixed_length_binders (phi : Formula.t) : Formula.t =
+  match phi with
+  | Formula.Bind (((Formula.Forall | Formula.Exists) as b), senv, body, info)
+    -> (
+      let body = expand_fixed_length_binders body in
+      let positive = Stdlib.( = ) b Formula.Exists in
+      let parts =
+        if positive then Formula.conjuncts_list_of body
+        else Formula.disjuncts_list_of body
+      in
+      let fixed =
+        List.find_map senv ~f:(fun (x, srt) ->
+            match srt with
+            | T_seq.SSeq se ->
+                List.find_map parts ~f:(fun d ->
+                    Option.map (fixed_length_of ~positive x d) ~f:(fun k ->
+                        (x, se, k)))
+            | _ -> None)
+      in
+      match fixed with
+      | None -> Formula.mk_bind ~info b senv body
+      | Some (x, se, k) ->
+          incr fixed_length_expanded;
+          let cs =
+            List.init k ~f:(fun _ -> (Ast.Ident.mk_fresh_tvar (), se))
+          in
+          let lit =
+            match
+              List.rev_map cs ~f:(fun (c, _) ->
+                  T_seq.mk_unit se (Term.mk_var c se))
+            with
+            | [] -> T_seq.mk_empty se
+            | last :: rest ->
+                List.fold rest ~init:last ~f:(fun acc u ->
+                    T_seq.mk_concat se u acc)
+          in
+          let senv' =
+            List.filter senv ~f:(fun (y, _) -> not (Ast.Ident.tvar_equal x y))
+            @ cs
+          in
+          let body' =
+            Ast.Evaluator.simplify
+              (Formula.subst (Map.Poly.singleton x lit) body)
+          in
+          expand_fixed_length_binders
+            (if List.is_empty senv' then body'
+             else Formula.mk_bind ~info b senv' body'))
+  | Formula.Bind (b, senv, body, info) ->
+      Formula.mk_bind ~info b senv (expand_fixed_length_binders body)
+  | Formula.UnaryOp (op, p, info) ->
+      Formula.mk_unop ~info op (expand_fixed_length_binders p)
+  | Formula.BinaryOp (op, p, q, info) ->
+      Formula.mk_binop ~info op (expand_fixed_length_binders p)
+        (expand_fixed_length_binders q)
+  | Formula.Atom _ | Formula.LetRec _ | Formula.LetFormula _ -> phi
+
+(** [Some (u[t/y])] for a conjunct of [N] stating [forall ys. r(u) => y = t]:
+    [neg] its one negated relation literal, [others] its other disjuncts, one
+    of which is an integer equation solved for a binder [y] of [ys] that [u]
+    mentions, by a [t] mentioning no binder of [ys]; [None] when no such
+    disjunct exists or [u[t/y]] still mentions a binder.
+
+    Why it is offered: the least relation the conjunct allows is empty, and a
+    relation pinned empty makes every guard [r(..) => ..] of the piece
+    vacuous, so a goal demanding a witness that agrees with [r] (a sequence
+    of the values [r] relates the items to) is met by any sequence and
+    nothing is refuted.  The tuple [u[t/y]] is the one value the law permits
+    at [u]'s other arguments, the relation made total there.  Sound as every
+    pinned choice is: a [sat] answer of the pinned query is a model of [N]
+    whatever the relation was pinned to, and a choice the hypotheses do not
+    allow only makes the query unsatisfiable. *)
+let functional_witness ys (r, u) others =
+  let bound = Set.Poly.of_list (List.map ys ~f:fst) in
+  let mentions_bound t = not (Set.is_empty (Set.inter (Term.tvs_of t) bound)) in
+  List.find_map others ~f:(function
+    | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ l; rhs ], _), _) ->
+        List.find_map ys ~f:(fun (y, s) ->
+            if
+              (not (Stdlib.( = ) s T_int.SInt))
+              || not (List.exists u ~f:(fun a -> Set.mem (Term.tvs_of a) y))
+            then None
+            else
+              match Ast.ArrayPointwise.solve_for y l rhs with
+              | Some t when not (mentions_bound t) ->
+                  let u' =
+                    List.map u ~f:(fun a ->
+                        Term.subst (Map.Poly.singleton y t) a)
+                  in
+                  if List.exists u' ~f:mentions_bound then None
+                  else Some (Fact (r, u'))
+              | _ -> None)
+    | _ -> None)
+
 let int_assignments ys =
   let rec go = function
     | [] -> [ [] ]
@@ -261,7 +463,22 @@ let rec rules_of rels c =
                 | [ (r, v) ], _ :: _ -> [ Law (ys, neg, cond, r, v) ]
                 | _ -> []
               in
-              from_instances @ own)
+              let witness =
+                match (pos, neg) with
+                | [], [ lit ] when (current_policy ()).functional_witnesses ->
+                    let w =
+                      functional_witness ys lit
+                        (List.filter_map lits ~f:(function
+                          | d, None -> Some d
+                          | _ -> None))
+                    in
+                    (* a diagnostic only: counted in the phase report *)
+                    if Option.is_some w then
+                      Common.PhaseTime.event_here "relation-functional-witness";
+                    Option.to_list w
+                | _ -> []
+              in
+              from_instances @ own @ witness)
       | _ -> [])
 
 let subst_list sub = List.map ~f:(fun t -> normalize (Term.subst sub t))
@@ -380,7 +597,10 @@ let lambda_of ~tuples ~symbolic r sort =
 
 (** The pinned negation of [piece] at the sequence lengths [lengths], with the
     pinned relations, or [None] when the closure gives up or a relation stays
-    free. *)
+    free.  The second component is, with [fixed_length_binders], the same
+    question with its fixed-length sequence binders expanded
+    ([expand_fixed_length_binders]) when that expanded any, and [None]
+    otherwise; the two are equivalent in every model. *)
 let pinned_negation ~log rels seqs lengths piece =
   let defs =
     List.map2_exn seqs lengths ~f:(fun (s, se) k ->
@@ -436,7 +656,23 @@ let pinned_negation ~log rels seqs lengths piece =
                        (List.map ys ~f:(fun (y, _) -> Ast.Ident.name_of_tvar y)))
                     (Formula.str_of cond)
                     (String.concat ~sep:", " (List.map v ~f:Term.str_of))));
-        Some (Formula.and_of (pinned :: eqs), tuples, symbolic)
+        let expanded =
+          if (current_policy ()).fixed_length_binders then (
+            let before = !fixed_length_expanded in
+            let p' = expand_fixed_length_binders pinned in
+            if !fixed_length_expanded > before then (
+              Common.PhaseTime.event_here "relation-pin-fixed-length";
+              (* the expanded binders' applications of counted functions
+                 are at literal sequences and numeral counters: unfolded,
+                 they leave no recursive function under the quantifier *)
+              Some
+                (Formula.and_of
+                   (RecFunFrame.unfold_numeral_counters ~fenv:(get_fenv ()) p'
+                   :: eqs)))
+            else None)
+          else None
+        in
+        Some (Formula.and_of (pinned :: eqs), expanded, tuples, symbolic)
 
 (** the most candidate vectors of one sum [shapes] confirms one at a time
     under [by_length_vectors]; a sum with more is left to the per-sum guesses *)
@@ -695,7 +931,8 @@ let mentions_relation c =
     strengthens, and must hold only when that formula is unsatisfiable (then
     the piece has no shape and its guesses are not asked, which is what they
     would all have answered); [ask] is a satisfiability question whose model, when there
-    is one, is the countermodel.  At most [max_attempts] pinned negations are
+    is one, is the countermodel, answering [`Unsat] only when the formula
+    has no model and [`Undecided] when it did not decide.  At most [max_attempts] pinned negations are
     asked over all clauses and pieces, or, with [attempts_per_piece], at most
     [max_attempts] per piece: the first pieces can take every attempt on
     shapes that do not refute them (a piece that holds is unsatisfiable at
@@ -721,7 +958,8 @@ let refute ?(log = fun (_ : string lazy_t) -> ()) ?expired ?infeasible
     ?by_length_vectors ?(skip_relation_free_clauses = false) ?cheap_infeasible
     ?(attempts_per_piece = false) ~enabled
     ~already_valid
-    ~(guess : Formula.t -> model option) ~(ask : Formula.t -> model option)
+    ~(guess : Formula.t -> model option)
+    ~(ask : Formula.t -> [ `Sat of model | `Unsat | `Undecided ])
     clauses =
   if not enabled then None
   else
@@ -782,7 +1020,7 @@ let refute ?(log = fun (_ : string lazy_t) -> ()) ?expired ?infeasible
                     pinned_negation ~log rels seqs lengths piece
                   with
                   | None -> None
-                  | Some (q, tuples, symbolic) -> (
+                  | Some (q, expanded, tuples, symbolic) -> (
                       incr attempts;
                       incr asked;
                       if !asked > max_attempts then
@@ -795,9 +1033,26 @@ let refute ?(log = fun (_ : string lazy_t) -> ()) ?expired ?infeasible
                               @@ List.map2_exn seqs lengths ~f:(fun (s, _) k ->
                                   sprintf "%s = %d" (Ast.Ident.name_of_tvar s) k)
                               ));
-                      match ask q with
-                      | None -> None
-                      | Some model ->
+                      (* the question as pinned first, and its expanded
+                         form only when that is undecided: each is easy for
+                         the solver where the other is not -- the expanded
+                         form decided in 0.04 s a question the pinned one
+                         ran 30 s on, and on another input it ran into a
+                         10 s cap where the pinned one was [sat] in 0.1 s,
+                         so asking the expanded form in its place lost
+                         that refutation.  The two are equivalent, so an
+                         [unsat] of the first is final. *)
+                      let answer =
+                        match (ask q, expanded) with
+                        | `Undecided, Some q' ->
+                            Common.PhaseTime.event_here
+                              "relation-pin-fixed-length-asked";
+                            ask q'
+                        | r, _ -> r
+                      in
+                      match answer with
+                      | `Unsat | `Undecided -> None
+                      | `Sat model ->
                           Some
                             (model
                             @ List.map rels ~f:(fun (r, _) ->

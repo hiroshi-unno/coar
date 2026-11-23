@@ -15,4 +15,4 @@
   CoAR.HOMCSolver
   CoAR.RCaml
   CoAR.CPS)
- (modules config recCallGuard cgen solver))
+ (modules config cgen solver))

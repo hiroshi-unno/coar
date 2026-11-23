@@ -11,10 +11,12 @@
   CoAR.PCSat.common
   CoAR.common)
  (modules
+  vocabulary
   function
   predicateDNF
   predicateFlex
   predicateArrays
+  predicateTable
   WFPredicate
   WFPredicateFlex
   DWFPredicate

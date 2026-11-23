@@ -24,6 +24,13 @@
         "chain_pair_lex_candidate_const_first": 1,
         "check_problem": true,
         "check_refinement_kinds": true,
-        "verbose": true
+        "verbose": true,
+        "bounded_counterplay": [
+            "Reask_isolated_outlier",
+            [
+                "Largest_literal"
+            ]
+        ],
+        "isolated_outlier_factor": 2
     }
 ]

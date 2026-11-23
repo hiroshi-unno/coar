@@ -176,9 +176,118 @@ let length_pinned_negation pins clauses =
                (T_seq.mk_len se (Term.mk_var s (T_seq.SSeq se)))
                (T_int.from_int k)))
 
+(* Lengths the negation states.
+
+   A clause's negation often fixes a free sequence's length itself: a
+   top-level conjunct of its negation normal form is a linear equation in
+   [seq.len s] and integer literals alone ([0 = -3 + seq.len s], from a
+   premise [seq.len s = 3] of the clause).  Every model of the negation then
+   gives [s] exactly that length, so the literal of that many fresh units
+   pinned in place of [s] (as [strengthened_negation] pins the fixed
+   lengths) removes no model at all, and the read-over-concatenation split
+   turns every read of [s] at a constant index into one of its element
+   variables.  Neither of the other two sources reaches such a length when
+   it is above 2 and the relaxation is itself a sequence question the solver
+   leaves undecided: on a Rust-derived query writing [a[1][0] = 5] into a
+   three-row array of arrays, the relaxation and the clause were both
+   [unknown] for Z3 5.1.0 (theory seq incomplete), the fixed lengths 0-2
+   were [unsat], and the negation with [s] pinned to its stated length 3 was
+   [sat] in 0.08 s.  Only a length in [0, max_model_length] is pinned.
+
+   Equisatisfiability (why the pinned question is exact, not only a
+   strengthening).  Let [N] be the clause's negation and [seq.len s = k] one
+   of its top-level conjuncts, so [N] is [N /\ seq.len s = k].  A sequence
+   of length [k] is exactly a concatenation [unit e1 ++ ... ++ unit ek] of
+   [k] elements, so [N] is equivalent to
+   [exists e1..ek. N /\ s = lit] with [lit] that concatenation, and, since
+   substitution under an equation is exact, to
+   [exists e1..ek. N[s := lit] /\ s = lit].  The read-over-concatenation
+   split rewrites [N[s := lit]] into an equivalent formula (a read of a
+   literal at an index is the element at that index, or the read of the
+   rest).  So the pinned question has a model exactly when [N] has one, and
+   each of its models, read on [N]'s variables, is a model of [N]: a
+   refutation, as for every pin here.  Pinning several sequences repeats the
+   argument once per sequence. *)
+
+(** [t] as [c * seq.len s + k] with integer literals [c], [k], when [t] is
+    built from [seq.len s], integer literals, [+], [-] and multiplication
+    by a literal only *)
+let rec len_affine s (t : Term.t) : (Z.t * Z.t) option =
+  match t with
+  | Term.FunApp (T_seq.SqLen _, [ Term.Var (x, _, _) ], _)
+    when Ast.Ident.tvar_equal x s ->
+      Some (Z.one, Z.zero)
+  | Term.FunApp (T_int.Int k, [], _) -> Some (Z.zero, k)
+  | Term.FunApp (T_int.Add, [ a; b ], _) ->
+      Option.map2 (len_affine s a) (len_affine s b) ~f:(fun (ca, ka) (cb, kb) ->
+          (Z.(ca + cb), Z.(ka + kb)))
+  | Term.FunApp (T_int.Sub, [ a; b ], _) ->
+      Option.map2 (len_affine s a) (len_affine s b) ~f:(fun (ca, ka) (cb, kb) ->
+          (Z.(ca - cb), Z.(ka - kb)))
+  | Term.FunApp (T_int.Neg, [ a ], _) ->
+      Option.map (len_affine s a) ~f:(fun (c, k) -> (Z.neg c, Z.neg k))
+  | Term.FunApp (T_int.Mul, [ Term.FunApp (T_int.Int n, [], _); a ], _)
+  | Term.FunApp (T_int.Mul, [ a; Term.FunApp (T_int.Int n, [], _) ], _) ->
+      Option.map (len_affine s a) ~f:(fun (c, k) -> (Z.(n * c), Z.(n * k)))
+  | _ -> None
+
+(** the [(s, se, k)] for each free sequence [s] of [clause] whose length a
+    top-level conjunct of the clause's negation (in negation normal form)
+    states as the literal [k], [0 <= k <= max_model_length]; the first such
+    conjunct is read *)
+let stated_lengths clause =
+  match free_sequences clause with
+  | [] -> []
+  | seqs ->
+      let conjs =
+        Set.to_list
+        @@ Formula.conjuncts_of @@ Formula.nnf_of @@ Formula.negate clause
+      in
+      let sides = function
+        | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _)
+        | Formula.UnaryOp
+            ( Formula.Not,
+              Formula.Atom
+                (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _),
+              _ ) ->
+            Some (t1, t2)
+        | _ -> None
+      in
+      List.filter_map seqs ~f:(fun (s, se) ->
+          List.find_map conjs ~f:(fun phi ->
+              Option.bind (sides phi) ~f:(fun (t1, t2) ->
+                  match (len_affine s t1, len_affine s t2) with
+                  | Some (c1, k1), Some (c2, k2) ->
+                      (* (c1 - c2) * len s = k2 - k1 *)
+                      let c = Z.(c1 - c2) and d = Z.(k2 - k1) in
+                      if Z.(equal c one || equal c minus_one) then
+                        let k = Z.(d * c) in
+                        if Z.(geq k zero && leq k (of_int max_model_length))
+                        then Some (s, se, Z.to_int k)
+                        else None
+                      else None
+                  | _ -> None)))
+
+(** The negation of [clause] with each [(s, se, k)] of [pins] replaced by a
+    literal of [k] fresh units, reads over it split, and [s = literal] kept
+    as a conjunct so that a model names [s]: a strengthening of the
+    negation, as in [strengthened_negation], with a length per sequence *)
+let stated_pinned_negation pins clause =
+  let defs = List.map pins ~f:(fun (s, se, k) -> (s, se, literal_of se k)) in
+  let sub = Map.Poly.of_alist_exn @@ List.map defs ~f:(fun (s, _, t) -> (s, t)) in
+  Formula.and_of
+  @@ (Formula.nnf_of @@ Formula.negate
+     @@ Ast.Evaluator.rewrite_seq_read_over_concat (Formula.subst sub clause))
+     :: List.map defs ~f:(fun (s, se, t) ->
+         Formula.eq (Term.mk_var s (T_seq.SSeq se)) t)
+
 (** A countermodel of [and_of clauses] found under the strengthening, or
     [None]; [ask] is asked for a model of each strengthened negation in
-    turn.  Nothing is asked when [enabled] is false.  With [guess] (the
+    turn.  With [stated] (default false), first, for each clause in turn
+    whose negation states the length of some of its free sequences
+    ([stated_lengths]), that clause's negation with those sequences pinned
+    to literals of the stated lengths ([stated_pinned_negation]) is asked:
+    one question per such clause, before any other.  Nothing is asked when [enabled] is false.  With [guess] (the
     model-read lengths above), first, for each clause in turn, [guess] is
     asked for a model of the relaxation of that clause's negation, and the
     clause's negation pinned to the lengths it gives is asked; then the fixed
@@ -219,11 +328,26 @@ let length_pinned_negation pins clauses =
     lost. *)
 let refute ?guess ?classify ?(already_valid = fun (_ : int) -> false)
     ?(fixed_per_clause = false) ?(askable = fun (_ : Formula.t) -> true)
-    ~enabled ~(ask : Formula.t -> model option) clauses =
+    ?(stated = false) ~enabled ~(ask : Formula.t -> model option) clauses =
   if not enabled then None
   else
     let ask q = if askable q then ask q else None in
     let indexed = List.filteri clauses ~f:(fun i _ -> not (already_valid i)) in
+    let from_stated () =
+      if not stated then None
+      else
+        List.find_map indexed ~f:(fun c ->
+            match stated_lengths c with
+            | [] -> None
+            | pins ->
+                (* counted for a firing census: a question asked only
+                   because the clause's negation states a length *)
+                Common.PhaseTime.event_here ~in_copy:false "stated";
+                ask (stated_pinned_negation pins c))
+    in
+    match from_stated () with
+    | Some model -> Some model
+    | None ->
     let hopeless = Hash_set.Poly.create () in
     let classify =
       match (classify, guess) with

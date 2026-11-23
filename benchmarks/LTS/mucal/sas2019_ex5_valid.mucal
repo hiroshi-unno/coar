@@ -1,0 +1,10 @@
+; SAS 2019, Example 5, as benchmarks/muCLP/popl2023mod/sas2019_ex5.hes encodes it:
+; X = Y (nu); Y = box Y \/ 0 >= x \/ Z, Z = dia Z \/ (x >= 1 /\ X) (mu),
+; from x = 0 at location 0.  (The paper's prose formula has 0 >= x /\ Z where
+; the equation system E1 it gives, and the .hes, have a disjunction.)
+(lts "sas2019_ex5.t2")
+(init (= x 0))
+(mucal
+  (nu X Y)
+  (mu Y (or (box Y) (<= x 0) Z))
+  (mu Z (or (dia Z) (and (>= x 1) X))))

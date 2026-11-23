@@ -25,7 +25,10 @@ type t = {
   improve_current : bool; [@default false]
   side_conditions : mode; [@default NoSideCond]
   (* accept the optimality checker's certificate only when it is exact;
-     [false] treats every certificate as exact and accepts it at once *)
+     [false] would treat every certificate as exact and accept it at once,
+     which voids [Optimizer.check_optimality]'s premise (an inexact certificate
+     is confirmed by the improver) and can report a non-optimal solution, so
+     it is refused at load ([instantiate_ext_files]) *)
   exact_opt_check : bool; [@default true]
   (* milliseconds the improver gets to refute an inexact certificate before it
      is accepted anyway *)
@@ -52,8 +55,22 @@ end
 let is_non_trival_mode = function NonTrivial -> true | _ -> false
 let is_non_vacuous_mode = function NonVacuous -> true | _ -> false
 
+(* Refuses [exact_opt_check = false] at load: it declares every optimality
+   certificate exact, so [Optimizer.check_optimality]'s certificate would be
+   accepted at once where improving the predicate can need a permitted move
+   of another one, and a non-optimal solution would be printed as [Maxsat]
+   (in [P(0); P => Q; Q /\ x > 5 => false], [P := x = 0] from the start
+   [P = Q = (x = 0)]).  Guarantees on [Ok]: every certificate accepted at
+   once is exact; an inexact one goes to the improver first. *)
 let instantiate_ext_files cfg =
   let open Or_error in
+  (if cfg.exact_opt_check then Ok ()
+   else
+     error_string
+       "exact_opt_check = false accepts an inexact optimality certificate \
+        unconfirmed and can print a non-optimal solution as Maxsat; it is \
+        refused")
+  >>= fun () ->
   PCSPSolver.Config.load_ext_file cfg.improve_solver >>= fun improve_solver ->
   PCSPSolver.Config.load_ext_file cfg.opt_check_solver
   >>= fun opt_check_solver -> Ok { cfg with improve_solver; opt_check_solver }

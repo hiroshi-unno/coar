@@ -1,0 +1,5 @@
+/* From 0, an 8-bit counter stepped by 2 (wrapping at 256) stays even and
+   never equals 5: the greatest fixpoint holds.  Its twin starts at 1. */
+I 0b00000000
+s.t.
+I (x: bv8): bool =nu x != 0b00000101 /\ I (x add8 0b00000010);

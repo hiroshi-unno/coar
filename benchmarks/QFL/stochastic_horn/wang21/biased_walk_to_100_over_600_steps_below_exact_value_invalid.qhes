@@ -1,0 +1,20 @@
+/* After Wang, Sun, Fu, Chatterjee and Goharshady, Quantitative Analysis of Assertion Violations in Probabilistic
+   Programs, PLDI 2021, https://doi.org/10.1145/3453483.3454102.
+   Rdwalk: a walk from 0 to 100 stepping +1 with probability 3/4; the assertion y <= 600 on the step count follows each step (the paper's Pr[T > 600]).
+   Translated by script/gen_wang21_qhes.py from PLDI21/Benchmarks/rdwalk_3.txt of the paper's replication package
+   (https://doi.org/10.1145/3410310; MIT licence, Copyright (c) 2021 Jinyi Wang).
+   Asked: an upper bound on the probability that the assertion fails (reaching f).
+   The paper's figure: Table 1, Rdwalk, Pr[T > 600].
+   Exact value at the start: 9.92025e-20, by forward propagation of the exact distribution over the transition system.
+   This file asks 99/100 of the exact value, which the value exceeds; the sibling
+   biased_walk_to_100_over_600_steps_exact_value_valid.qhes asks the value. */
+L_init 0.0 0.0 <= 264224141383833520438977837918872364231139761704996099440129708441008216655243957313588572836475378740938302309718954693449528656287812154547137234729692785532658689399129971708258254471510497885758067358809117041821007771364666162993015633613158551749313826113736165692984458941093717425360217244226805420488443799587460358787573603918036127.0 / 2690387415060273534073027765008224294309363241476357800270818252562615733006522753030856958943132214575995456098743998091966394889190103285154939044176362085103047417446248575138231233831258613110385478815477582223647763323162588939045714650943432278864872464959286559174152904341047090749568870699632480399372923866604900451910549407081080380611486115786915840.0
+s.t.
+L_init (x : real) (y : real) : real =mu
+    if x <= 99.0 then (3.0 / 4.0) * L_assert (x + 1.0) (y + 1.0) + (1.0 / 4.0) * L_assert (x - 1.0) (y + 1.0)
+    else if x >= 100.0 then 0.0
+    else 0.0;
+L_assert (x : real) (y : real) : real =mu
+    if y >= 601.0 then 1.0
+    else if y <= 600.0 then L_init x y
+    else 0.0;

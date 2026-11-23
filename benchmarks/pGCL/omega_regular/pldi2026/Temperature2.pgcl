@@ -1,0 +1,13 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, Temperature2 (arXiv
+# 2405.17304v1, App. B.8). Written from the paper: x_{t+1} = x - 5 + (2w - 1) above 40, x - 0.5 + (2w - 1) on [25,
+# 40], x - 0.1 + (2w - 1) below 25, w ~ Bernoulli(0.5), property GF(x <= 30) and G(x <= 60); x0 = 35. Each step emits
+# lo (x <= 30), mid (30 < x <= 60) or hi (x > 60).
+real x
+real w
+x := 35.0
+while (true) {
+  if (x <= 30.0) { event(lo) } else { if (x <= 60.0) { event(mid) } else { event(hi) } }
+  { w := 1.0 } [1/2] { w := 0.0 }
+  if (x > 40.0) { x := x - 5.0 + (2.0 * w - 1.0) } else { if (x >= 25.0) { x := x - 0.5 + (2.0 * w - 1.0) } else { x := x - 0.1 + (2.0 * w - 1.0) } }
+}
+?Omega["G F lo & G !hi"] >= 1

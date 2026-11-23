@@ -1,0 +1,10 @@
+/* the shape of a program that counts i up while a nondeterministic value is
+   non-zero and then stops forever when i >= 100 (a goto loop): the only
+   lassos have a stem of at least 100 rounds of the first loop, whose body
+   has two exits, so the unfolding search cannot reach them: invalid */
+true => W_main_0
+s.t.
+W_main_0: bool =mu W_main_1 0;
+W_main_1 (i:int): bool =mu forall (b:int). (not (b = 0) /\ i < 1000000 => W_main_1 (i + 1)) /\ (not (not (b = 0) /\ i < 1000000) => W_main_2 i);
+W_main_2 (i:int): bool =mu (i >= 100 => W_main_3) /\ (not (i >= 100) => true);
+W_main_3: bool =mu W_main_3;

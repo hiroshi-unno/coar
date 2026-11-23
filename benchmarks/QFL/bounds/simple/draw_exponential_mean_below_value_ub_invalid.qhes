@@ -1,0 +1,4 @@
+/* E[z] = 1/l = 2 for z ~ exponential(1/2): the upper bound 1.9 is false */
+P <= 1.9
+where
+P : real =mu draw z ~ exponential(0.5). z;

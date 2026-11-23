@@ -7,6 +7,11 @@
   "variable_length_copy": ["Lambda"],
   "bounds_conditions": true,
   "inline_acyclic_joins": false,
+  "inline_cyclic_joins": false,
+  "cut_points": ["Feedback_set"],
+  "merge_occurrences": false,
+  "merge_saving": 10000,
+  "global_liveness": true,
   "every_point": false,
   "data_model": ["Auto"],
   "passes": {
@@ -15,7 +20,9 @@
     "tail_call_elimination": true,
     "inline": false,
     "promote": false,
-    "hoist": false
+    "hoist": false,
+    "extra": "",
+    "localize_globals": false
   },
   "dump_ll": null
 }

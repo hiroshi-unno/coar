@@ -1,0 +1,28 @@
+# Correctness witness: i strictly decreases between any two visits of the loop head and the loop
+# runs only while i > 0, so the loop terminates.
+- entry_type: "invariant_set"
+  metadata:
+    format_version: "2.1"
+    uuid: "2eb514ad-5dbb-4421-8280-c9dcdb05b8c7"
+    creation_time: "2026-09-29T12:00:00Z"
+    producer:
+      name: "Handcrafted"
+      version: "1.0"
+    task:
+      input_files:
+      - "termination-true.c"
+      input_file_hashes:
+        "termination-true.c": "ef3dca7a33f409baf0f1b0414153305c84392771578d7074deb53ffdcbcc1dce"
+      specification: "F end"
+      data_model: "ILP32"
+      language: "C"
+  content:
+  - invariant:
+      type: "loop_transition_invariant"
+      location:
+        file_name: "termination-true.c"
+        line: 5
+        column: 3
+        function: "main"
+      value: "\\at(i, AnyPrev) > i"
+      format: "ext_c_expression"

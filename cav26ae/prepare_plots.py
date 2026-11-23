@@ -85,8 +85,8 @@ def figure_limit(tables, timeout, label):
 
 # The arms, named by their configurations (config/solver/<arm>.json): the approach with the
 # progress property, compared against the return without it and against Z3.
-PRIMARY = 'mucyc_qsat_deepest_own_projected_repeatedly'
-COMPETITORS = ('mucyc_qsat_deepest_own', 'z3_smt')
+PRIMARY = 'mucyc_qsat_deepest_own_projected_repeatedly_reset'
+COMPETITORS = ('mucyc_qsat_deepest_own_reset', 'z3_smt')
 
 def filled(row, limit):
     """Copy a [name, verdict, elapsed] row, a blank timeout time becoming `limit`."""

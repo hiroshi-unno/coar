@@ -1,0 +1,22 @@
+/* After Wang, Sun, Fu, Chatterjee and Goharshady, Quantitative Analysis of Assertion Violations in Probabilistic
+   Programs, PLDI 2021, https://doi.org/10.1145/3453483.3454102.
+   Robot: 60 dead-reckoning steps with +-1/20 noise; the assertion fails when x - ex <= -1.8 (the paper's Pr[X - E[X] >= 1.8]).
+   Translated by script/gen_wang21_qhes.py from PLDI21/Benchmarks/robot_1.txt of the paper's replication package
+   (https://doi.org/10.1145/3410310; MIT licence, Copyright (c) 2021 Jinyi Wang).
+   Asked: an upper bound on the probability that the assertion fails (reaching f).
+   The paper's figure: Table 1, Robot, Pr[X - E[X] >= 1.8].
+   Exact value at the start: 1.59181e-6, by a binomial tail of the noise (x - ex does not depend on the headings).
+   This file asks 99/100 of the exact value, which the value exceeds; the sibling
+   dead_reckoning_robot_60_steps_drift_1_8_exact_value_valid.qhes asks the value. */
+L_init 0.0 0.0 0.0 0.0 <= 45422116178769.0 / 28823037615171174400.0
+s.t.
+L_init (i : real) (x : real) (ex : real) (dxc : real) : real =mu
+    if i <= 59.0 then (1.0 / 10.0) * L_lp i x ex (0.0 - 5.0) + (1.0 / 10.0) * L_lp i x ex (0.0 - 5.0) + (1.0 / 10.0) * L_lp i x ex (5.0) + (1.0 / 10.0) * L_lp i x ex (5.0) + (1.0 / 10.0) * L_lp i x ex (0.0) + (1.0 / 10.0) * L_lp i x ex (0.0) + (1.0 / 10.0) * L_lp i x ex (1.0 / 2.0) + (1.0 / 10.0) * L_lp i x ex (0.0 - 1.0 / 2.0) + (1.0 / 5.0) * L_lp i x ex (0.0)
+    else if i >= 60.0 then L_la i x ex dxc
+    else 0.0;
+L_la (i : real) (x : real) (ex : real) (dxc : real) : real =mu
+    if 10.0 * x + 18.0 <= 10.0 * ex then 1.0
+    else if 10.0 * x + 18.0 >= 10.0 * ex then 0.0
+    else 0.0;
+L_lp (i : real) (x : real) (ex : real) (dxc : real) : real =mu
+    (1.0 / 2.0) * L_init (i + 1.0) (dxc + x + 1.0 / 20.0) (dxc + ex) dxc + (1.0 / 2.0) * L_init (i + 1.0) (dxc + x - 1.0 / 20.0) (dxc + ex) dxc;

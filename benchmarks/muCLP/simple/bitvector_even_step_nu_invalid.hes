@@ -1,0 +1,5 @@
+/* From 1, an 8-bit counter stepped by 2 reaches 5 after two steps: the
+   greatest fixpoint fails.  Its twin starts at 0. */
+I 0b00000001
+s.t.
+I (x: bv8): bool =nu x != 0b00000101 /\ I (x add8 0b00000010);

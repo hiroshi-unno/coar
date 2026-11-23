@@ -1,0 +1,12 @@
+# A walk x := x - 2 + n with n ~ Poisson(1) until x <= 0.
+# By hand: the steps have mean -1 and finite variance, so the walk stops with probability 1 (Pr(termination) = 1;
+# x - (expected steps) is a ranking supermartingale with drift 1, Chatterjee et al.).
+# Query Pr(termination) >= 1. Expected: valid.
+int x;
+int n;
+x := 5;
+while (x > 0) {
+	n := poisson(1);
+	x := x - 2 + n;
+}
+?Ex [1] >= 1

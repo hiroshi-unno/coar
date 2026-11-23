@@ -1,0 +1,6 @@
+; 2-safety of arrayInsert from equal lengths (the arrays are not modelled):
+; the reference is benchmarks/pfwnCSP/cav2021rel/ArrayInsert_sat.clp
+(property ksafety)
+(copies (P1 "ArrayInsert.t2") (P2 "ArrayInsert.t2"))
+(pre (= len_1 len_2))
+(post (= i_1 i_2))

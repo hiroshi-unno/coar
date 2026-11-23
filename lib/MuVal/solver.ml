@@ -22,6 +22,40 @@ open Ast
 open Ast.LogicOld
 open Preprocessing
 
+(* Exchange counts belong to one public solve.  The coordinator and any work
+   it starts share the same table, while sibling solves install independent
+   tables. *)
+module SendRecords = struct
+  type t = {
+    lock : Stdlib.Mutex.t;
+    counts : (int option, int) Hashtbl.Poly.t;
+  }
+
+  let create () =
+    { lock = Stdlib.Mutex.create (); counts = Hashtbl.Poly.create () }
+
+  let key : t Domain.DLS.key =
+    Domain.DLS.new_key ~split_from_parent:Fn.id create
+
+  let reset () = Domain.DLS.set key (create ())
+
+  let set id n =
+    let t = Domain.DLS.get key in
+    Stdlib.Mutex.protect t.lock (fun () ->
+        Hashtbl.Poly.set t.counts ~key:id ~data:n)
+
+  let incr id =
+    let t = Domain.DLS.get key in
+    Stdlib.Mutex.protect t.lock (fun () ->
+        Hashtbl.Poly.update t.counts id ~f:(function
+          | None -> 1
+          | Some n -> n + 1))
+
+  let find id =
+    let t = Domain.DLS.get key in
+    Stdlib.Mutex.protect t.lock (fun () -> Hashtbl.Poly.find t.counts id)
+end
+
 module Make (Cfg : Config.ConfigType) = struct
   let config = Cfg.config
 
@@ -160,7 +194,29 @@ module Make (Cfg : Config.ConfigType) = struct
 
   let optimizer_cfg = ExtFile.unwrap config.optimizer
 
-  (* [preprocess ?erased_constants muclp]: the optimized problem; with
+  (* [branch_conjunctive ~side muclp]: with [branch_conjunctive], [muclp]
+     with its branches written as disjunctions rewritten as conjunctions
+     ([MuCLP.Util.branch_conjunctive_problem], an equivalence), under a phase
+     of its own and with one stderr line counting them; without it, [muclp]
+     itself, and with [COAR_ACT_CENSUS] set an act census of whether the
+     rewrite would have changed anything *)
+  let branch_conjunctive ~side muclp =
+    if config.branch_conjunctive then (
+      let muclp, rewritten =
+        Common.PhaseTime.with_phase "branch-conjunctive" @@ fun () ->
+        MuCLP.Util.branch_conjunctive_problem muclp
+      in
+      Out_channel.eprintf "[branch-conjunctive] side=%s rewritten=%d\n%!" side
+        rewritten;
+      muclp)
+    else (
+      if Common.ActCensus.on () then (
+        let _, rewritten = MuCLP.Util.branch_conjunctive_problem muclp in
+        if rewritten > 0 then Common.ActCensus.note "branch_conjunctive");
+      muclp)
+
+  (* [preprocess ?erased_constants muclp]: the optimized problem (with
+     [branch_conjunctive], its branches rewritten as conjunctions); with
      [erased_constants], the argument positions the optimizer removed as
      constant are added to it (see [MuCLP.Optimizer.OptimizerType]) *)
   let preprocess ?(id = None) ?(elim_forall = true) ?(elim_exists = true)
@@ -182,8 +238,31 @@ module Make (Cfg : Config.ConfigType) = struct
     (* with COAR_SHARE_CENSUS set, the sharing of the muCLP before and after
        each step of the optimization (an instrument: prints only) *)
     Common.DagCensus.report "muval-optimize: input" muclp;
+    (* [optimizer_shared_simplify]: the whole optimization inside one
+       sharing scope of the simplifier; the same problem, only more shared
+       (see the field) *)
+    let shared_scope f =
+      if config.optimizer_shared_simplify then (
+        Atomic.set Evaluator.share_simplify_terms true;
+        Atomic.set LogicOld.share_elim_let true;
+        let hits0 = Atomic.get LogicOld.shared_memo_hits in
+        let res =
+          Evaluator.with_shared_simplify_scope @@ fun () ->
+          LogicOld.with_let_pass_scope f
+        in
+        (* the firing event (an instrument): a stored image was served *)
+        if Atomic.get LogicOld.shared_memo_hits > hits0 then
+          Common.PhaseTime.event "optimizer-shared-fire";
+        res)
+      else f ()
+    in
     let muclp =
       Common.PhaseTime.with_phase "muval-optimize" @@ fun () ->
+      shared_scope @@ fun () ->
+      (* the free variables of a formula read once per shared node
+         ([LogicOld.with_shared_tvs]): exact, and the optimizer asks them of
+         every quantifier's body in a problem its inlining shares *)
+      LogicOld.with_shared_tvs @@ fun () ->
       let muclp = MuCLP.Problem.simplify muclp in
       Common.DagCensus.report "muval-optimize: after simplify" muclp;
       Optimizer.f ~id ~elim_forall ~elim_exists ~elim_pvar_args ?erased_constants
@@ -192,7 +271,7 @@ module Make (Cfg : Config.ConfigType) = struct
     Common.DagCensus.report "muval-optimize: output" muclp;
     Debug.print ~id
     @@ lazy (sprintf "after optimization: %s\n" @@ MuCLP.Problem.str_of muclp);
-    Ok muclp
+    Ok (branch_conjunctive ~side:"primal" muclp)
 
   (* [reduction_stats ~side ~muclp pfwcsp]: one line describing the parity
      unknowns of [pfwcsp], read off its kind map.  A family is one [Kind.nwf]
@@ -296,12 +375,22 @@ module Make (Cfg : Config.ConfigType) = struct
   (* [~ad:true] reduces with [ReducerAD] (the second primal of
      [alternation_depth_primal]); the families then still carry their
      switches, which [check] removes. *)
-  let pfwcsp_of ?(id = None) ?(ad = false) ?layout ~side ~messenger ~exc_info
-      unknowns muclp =
+  let pfwcsp_of ?(id = None) ?(ad = false) ?layout ?(tiers = TemplateTiers.empty)
+      ~side ~messenger ~exc_info unknowns muclp =
+    (* the tier table read as positions of the problem the reduction receives,
+       before [aconv_tvar] renames its parameters (it keeps their positions) *)
+    let tier_positions = TemplateTiers.positions tiers muclp in
     let muclp =
-      MuCLP.Problem.complete_psort (Kind.pred_sort_env_map_of unknowns)
-      @@ MuCLP.Problem.complete_tsort
-      @@ MuCLP.Problem.aconv_tvar muclp
+      let muclp =
+        Common.PhaseTime.with_phase "muval-aconv" @@ fun () ->
+        MuCLP.Problem.aconv_tvar muclp
+      in
+      let muclp =
+        Common.PhaseTime.with_phase "muval-complete-tsort" @@ fun () ->
+        MuCLP.Problem.complete_tsort muclp
+      in
+      Common.PhaseTime.with_phase "muval-complete-psort" @@ fun () ->
+      MuCLP.Problem.complete_psort (Kind.pred_sort_env_map_of unknowns) muclp
     in
     (*Debug.print ~id @@ lazy (sprintf "Preprocessed muCLP: %s\n" @@ str_of muclp);*)
     Common.DagCensus.report ("muval-reduce: input " ^ side) muclp;
@@ -309,6 +398,23 @@ module Make (Cfg : Config.ConfigType) = struct
       let pfwcsp, _ =
         let exchange = Option.is_some exc_info in
         Common.PhaseTime.with_phase "muval-reduce" @@ fun () ->
+        (* the free variables of a formula read once per shared node
+           ([LogicOld.with_shared_tvs], exact): the reduction asks them of
+           every clause of a greatest fixpoint's clausal form, whose pure parts
+           share the inlined bodies' terms *)
+        LogicOld.with_shared_tvs @@ fun () ->
+        (* and the predicate variables of a formula once per formula
+           ([LogicOld.with_shared_pvs], exact): the elimination of each
+           fixpoint block asks them of every body *)
+        LogicOld.with_shared_pvs @@ fun () ->
+        (* and the simplifier remembering each node's result by identity
+           ([Evaluator.with_shared_simplify_scope], exact: the same values and
+           draws): the elimination of a greatest fixpoint simplifies each
+           predicate's substituted body, whose parts the substitution shares,
+           and a result rebuilt per path made the clause sets' polymorphic
+           comparisons walk equal copies as trees, where shared copies compare
+           at once *)
+        Evaluator.with_shared_simplify_scope @@ fun () ->
         let name_shared_args =
           match config.name_args with
           | Shared_args -> true
@@ -345,12 +451,35 @@ module Make (Cfg : Config.ConfigType) = struct
           Reducer.f ~id ~factor_guards ~merge_witness_vars ?layout ?name_bound ~name_gain
             ~name_shared_args ~exchange ~messenger muclp unknowns
       in
-      match exc_info with
-      | None -> pfwcsp
-      | Some (partial_sol_targets, dep_graph) ->
-          PCSP.Problem.update_params pfwcsp
-          @@ PCSP.Problem.
-               { (params_of pfwcsp) with partial_sol_targets; dep_graph }
+      let pfwcsp =
+        match exc_info with
+        | None -> pfwcsp
+        | Some (partial_sol_targets, dep_graph) ->
+            PCSP.Problem.update_params pfwcsp
+            @@ PCSP.Problem.
+                 { (params_of pfwcsp) with partial_sol_targets; dep_graph }
+      in
+      if Map.Poly.is_empty tier_positions then pfwcsp
+      else
+        (* only the unknowns that kept the predicate's arguments as they
+           were: a least fixpoint's unknown, extended by the reduction, has no
+           reading of these positions *)
+        let senv = PCSP.Problem.senv_of pfwcsp in
+        let template_tiers =
+          Map.Poly.filteri tier_positions ~f:(fun ~key ~data ->
+              match Map.Poly.find senv key with
+              | Some sort -> List.length (Logic.Sort.args_of sort) = List.length data
+              | None -> false)
+        in
+        Debug.print ~id
+        @@ lazy
+             (sprintf "template tiers (%s): %s" side
+                (String.concat_map_list ~sep:"; "
+                   (Map.Poly.to_alist template_tiers) ~f:(fun (x, ts) ->
+                     sprintf "%s %s" (Ident.name_of_tvar x)
+                       (String.concat_map_list ~sep:"," ts ~f:string_of_int))));
+        PCSP.Problem.update_params pfwcsp
+          { (PCSP.Problem.params_of pfwcsp) with template_tiers }
     in
     if Common.DagCensus.enabled then (
       let phis = PCSP.Problem.formulas_of ~full_clauses:false pfwcsp in
@@ -380,7 +509,76 @@ module Make (Cfg : Config.ConfigType) = struct
      refutation, the ranking certificates and the prepended positions.
      Without [want_certificate] the third component is [None] and the run is
      the one it always was. *)
-  let check ~primal ?(ad = false) ?(id = None) ~messenger ~exc_info muclp =
+  (* [skolemised ?id muclp]: [muclp] with its existentials eliminated as
+     [check] eliminates them (see [check] for the two modes), the unknowns
+     the elimination introduced, and whether the elimination was bounded
+     ([bounded_exists]), on which side a refutation is not one of [muclp].
+     Shared by [check] and [pfwcsp_of_query], so that the problem the
+     Printer prints is the one [check] solves. *)
+  let skolemised ?(id = None) muclp =
+    let skolem_instead =
+      (match config.qelim.MuCLP.Qelim.Config.elimination with
+       | MuCLP.Qelim.(Mu | Mu' | Mus | Nu _) -> true
+       | SkolemFun | SkolemPred -> false)
+      && not (stepping_elim_applies muclp)
+    in
+    let bounded_exists =
+      (match config.qelim.MuCLP.Qelim.Config.elimination with
+       | MuCLP.Qelim.Nu _ -> not skolem_instead
+       | Mu | Mu' | Mus | SkolemFun | SkolemPred -> false)
+      && not (MuCLP.Problem.has_only_forall muclp)
+    in
+    let muclp, unknowns =
+      let unknowns = (Map.Poly.empty, Map.Poly.empty) in
+      if MuCLP.Problem.has_only_forall muclp then
+        (* Skolemization is not required *)
+        (muclp, unknowns)
+      else (
+        (* Skolemize existential quantifiers *)
+        if false then
+          Debug.print ~id
+          @@ lazy (sprintf "Input muCLP: %s\n" @@ MuCLP.Problem.str_of muclp);
+        let muclp, unknowns =
+          if skolem_instead then (
+            Debug.print ~id
+            @@ lazy
+                 "an existential is neither an integer nor a bit-vector: \
+                  Skolemised instead of the configured stepping elimination";
+            Qelim_skolem.elim_exists (muclp, unknowns))
+          else Qelim.elim_exists (muclp, unknowns)
+        in
+        Debug.print ~id
+        @@ lazy (sprintf "Skolemized: %s\n" @@ MuCLP.Problem.str_of muclp);
+        (muclp, unknowns))
+    in
+    (bounded_exists, muclp, unknowns)
+
+  (* [dual_of muclp]: the dual problem [check ~primal:false] solves; with
+     [dual_definitional_forall], its definitional existentials read as
+     universals (see the field), under phases of their own and with one line
+     on stderr counting what was rewritten; with [branch_conjunctive], its
+     branches rewritten as conjunctions after that *)
+  let dual_of muclp =
+    branch_conjunctive ~side:"dual"
+    @@
+    if not config.dual_definitional_forall then MuCLP.Util.get_dual muclp
+    else
+      let dual =
+        Common.PhaseTime.with_phase "dual-negate" @@ fun () ->
+        MuCLP.Util.get_dual muclp
+      in
+      Common.PhaseTime.with_phase "dual-definitional" @@ fun () ->
+      let dual, rewritten, declined =
+        MuCLP.Util.definitional_exists_as_forall_problem dual
+      in
+      Out_channel.eprintf
+        "[dual-definitional] rewritten=%d declined=%d only_forall=%s\n%!"
+        rewritten declined
+        (try Bool.to_string (MuCLP.Problem.has_only_forall dual)
+         with exn_ when not (Common.Timer.is_async exn_) -> "unknown");
+      dual
+
+  let check ~primal ?(ad = false) ?(id = None) ?tiers ~messenger ~exc_info muclp =
     let check_forall_only (exi_senv, kind_map) muclp :
         (Verdict.t * int * Certificate.evidence option) Or_error.t =
       let open Or_error.Monad_infix in
@@ -390,7 +588,7 @@ module Make (Cfg : Config.ConfigType) = struct
       in
       let pcsp =
         muclp
-        |> pfwcsp_of ~id ~ad ?layout
+        |> pfwcsp_of ~id ~ad ?layout ?tiers
              ~side:(if ad then "primal-ad" else if primal then "primal" else "dual")
              ~messenger ~exc_info (exi_senv, kind_map)
         |> PCSP.Problem.map ~f:Logic.Term.refresh
@@ -503,41 +701,13 @@ module Make (Cfg : Config.ConfigType) = struct
        [skolem_instead]: a stepping elimination asked for on a problem whose
        existentials it cannot state ([stepping_elim_applies]) is replaced by
        the exact Skolemising one, so that side is not bounded. *)
-    let skolem_instead =
-      (match config.qelim.MuCLP.Qelim.Config.elimination with
-       | MuCLP.Qelim.(Mu | Mu' | Mus | Nu _) -> true
-       | SkolemFun | SkolemPred -> false)
-      && not (stepping_elim_applies muclp)
+    let bounded_exists, muclp, unknowns =
+      if config.dual_definitional_forall then
+        Common.PhaseTime.with_phase "skolemise" @@ fun () -> skolemised ~id muclp
+      else skolemised ~id muclp
     in
-    let bounded_exists =
-      (match config.qelim.MuCLP.Qelim.Config.elimination with
-       | MuCLP.Qelim.Nu _ -> not skolem_instead
-       | Mu | Mu' | Mus | SkolemFun | SkolemPred -> false)
-      && not (MuCLP.Problem.has_only_forall muclp)
-    in
-    let muclp, unknowns =
-      let unknowns = (Map.Poly.empty, Map.Poly.empty) in
-      if MuCLP.Problem.has_only_forall muclp then
-        (* Skolemization is not required *)
-        (muclp, unknowns)
-      else (
-        (* Skolemize existential quantifiers *)
-        if false then
-          Debug.print ~id
-          @@ lazy (sprintf "Input muCLP: %s\n" @@ MuCLP.Problem.str_of muclp);
-        let muclp, unknowns =
-          if skolem_instead then (
-            Debug.print ~id
-            @@ lazy
-                 "an existential is neither an integer nor a bit-vector: \
-                  Skolemised instead of the configured stepping elimination";
-            Qelim_skolem.elim_exists (muclp, unknowns))
-          else Qelim.elim_exists (muclp, unknowns)
-        in
-        Debug.print ~id
-        @@ lazy (sprintf "Skolemized: %s\n" @@ MuCLP.Problem.str_of muclp);
-        (muclp, unknowns))
-    in
+    Common.DagCensus.report
+      ("muval-skolemised " ^ if primal then "primal" else "dual") muclp;
     (* [real_witness]: a Skolem witness predicate ([FN], witness last) of an
        existential over the reals.  The constraint solver searched such a
        witness among the integers only: [exists r : real. r + r = 1 /\ P r]
@@ -583,6 +753,25 @@ module Make (Cfg : Config.ConfigType) = struct
      optimized problem the reduction would receive: the decision is exact for
      that problem, and the optimizer is equivalence-preserving.  With
      [output_reduction_stats], one stderr line says what happened. *)
+  (* [pfwcsp_of_query ~primal muclp]: the predicate constraint problem
+     [check] hands its constraint solver for [muclp] ([~primal:true]) or for
+     its dual ([MuCLP.Util.get_dual]), after the preprocessing [solve]
+     applies first: what the Printer's [PfwCSP_primal] and [PfwCSP_dual]
+     modes print.  Without the exchange of partial solutions between the two
+     sides (a parallel mode's) and without a certificate layout, neither of
+     which changes the clauses. *)
+  let pfwcsp_of_query ~primal muclp =
+    let open Or_error.Monad_infix in
+    preprocess ~elim_forall:true ~elim_exists:true ~elim_pvar_args:true muclp
+    >>= fun muclp ->
+    let muclp = if primal then muclp else dual_of muclp in
+    let _, muclp, unknowns = skolemised muclp in
+    Ok
+      (pfwcsp_of
+         ~side:(if primal then "primal" else "dual")
+         ~messenger:None ~exc_info:None unknowns muclp
+      |> PCSP.Problem.map ~f:Logic.Term.refresh)
+
   let ground_decide ?(id = None) muclp =
     MuCLP.GroundSolve.run ~phase:"muval-ground-solve"
       ~report:(fun line ->
@@ -901,24 +1090,26 @@ module Make (Cfg : Config.ConfigType) = struct
                   stop_after_fruitless;
                 }))
 
-  let rec solve_primal ?(id = None) ~messenger ~exc_info flip_on_failure muclp =
+  let rec solve_primal ?(id = None) ?tiers ~messenger ~exc_info flip_on_failure
+      muclp =
     Or_error.Monad_infix.(
-      check ~primal:true ~id ~messenger ~exc_info muclp >>= function
+      check ~primal:true ~id ?tiers ~messenger ~exc_info muclp >>= function
       | ((Unknown | Timeout) as r), info, ev ->
           if flip_on_failure then
-            solve_dual ~id ~messenger ~exc_info false muclp
+            solve_dual ~id ?tiers ~messenger ~exc_info false muclp
           else Ok (r, info, ev)
       | x ->
           Debug.print @@ lazy "primal finished";
           Ok x)
 
-  and solve_dual ?(id = None) ~messenger ~exc_info flip_on_failure muclp =
+  and solve_dual ?(id = None) ?tiers ~messenger ~exc_info flip_on_failure muclp
+      =
     Or_error.Monad_infix.(
-      check ~primal:false ~id ~messenger ~exc_info (MuCLP.Util.get_dual muclp)
+      check ~primal:false ~id ?tiers ~messenger ~exc_info (dual_of muclp)
       >>= function
       | ((Unknown | Timeout) as r), info, ev ->
           if flip_on_failure then
-            solve_primal ~id ~messenger ~exc_info false muclp
+            solve_primal ~id ?tiers ~messenger ~exc_info false muclp
           else Ok (r, info, ev)
       | res, info, ev ->
           Debug.print @@ lazy "dual finished";
@@ -926,7 +1117,7 @@ module Make (Cfg : Config.ConfigType) = struct
 
   (* [number_of_pairs] primal/dual pairs, each in its own domains; the first
      task to decide answers.  Requires [number_of_pairs >= 1]. *)
-  let solve_primal_dual ~number_of_pairs muclp =
+  let solve_primal_dual ?tiers ~number_of_pairs muclp =
     let open Or_error.Monad_infix in
     assert (number_of_pairs >= 1);
     let pool =
@@ -938,13 +1129,15 @@ module Make (Cfg : Config.ConfigType) = struct
           let id = Some ((i * 2) + 1) in
           Util.Task.async pool (fun () ->
               Debug.print @@ lazy "task_prove";
-              solve_primal ~id ~messenger:None ~exc_info:None false muclp)
+              solve_primal ~id ?tiers ~messenger:None ~exc_info:None false
+                muclp)
         in
         let task_dual =
           let id = Some ((i * 2) + 2) in
           Util.Task.async pool (fun () ->
               Debug.print @@ lazy "task_disprove";
-              solve_dual ~id ~messenger:None ~exc_info:None false muclp)
+              solve_dual ~id ?tiers ~messenger:None ~exc_info:None false
+                muclp)
         in
         task_primal :: task_dual :: gen_tasks (i + 1)
       else []
@@ -978,8 +1171,15 @@ module Make (Cfg : Config.ConfigType) = struct
       in
       loop ()
     in
+    (* once the answer is read, the race is stopped: the tasks still running
+       park at their next safe point instead of computing answers nobody
+       reads (they took the processor time the caller's certificate step,
+       the verdict's last step, then ran short of) *)
     try
-      gen_tasks 0 |> await_decided >>= function
+      let tasks = gen_tasks 0 in
+      Common.Timer.protect ~finally:(fun () -> Util.Task.stop pool)
+        (fun () -> await_decided tasks)
+      >>= function
       | sol, info, ev ->
           Debug.print @@ lazy "task over";
           Ok (sol, info, ev)
@@ -1017,7 +1217,14 @@ module Make (Cfg : Config.ConfigType) = struct
           | _, PCSP.Problem.CandidateSolution sol -> Hash_set.add cache sol
           | _ -> assert false)
 
-  let send_records : (int option, int) Hashtbl.Poly.t = Hashtbl.Poly.create ()
+  (* The resource limit of the question whether a bound about to be sent is
+     trivially valid (see its use below): a count of Z3's own steps, so the
+     question stops at the same point on every run.  The value is the one two
+     other optional validity questions of the tree are asked under (the side
+     conditions of the pointwise sequence rewrite and the guard witness check
+     of the sequence elimination); the question is optional, so the
+     value bounds only the time it can take, never an answer. *)
+  let trivial_bound_rlimit = 2_000_000
 
   (* [send_partial_solutions messenger_from messengers_to main_id from_id
      to_ids ...]: the bounds read off the sending side's candidate partial
@@ -1157,9 +1364,24 @@ module Make (Cfg : Config.ConfigType) = struct
                      @@ Evaluator.simplify_neg upper_bound);
                 None)
               else if
-                Evaluator.is_valid
-                  (Z3Smt.Z3interface.is_valid ~id:main_id @@ get_fenv ())
-                  upper_bound
+                (* Whether the bound is trivial only decides whether sending
+                   it is worth the receiver's time: a valid bound sent is a
+                   learned clause that says nothing, and a bound kept back is
+                   one fact fewer, so either answer leaves every verdict as
+                   it is.  The question is asked in the domain that collects
+                   the two sides' verdicts, and while it runs no verdict is
+                   collected: on a nonlinear bound (a geometric series' loop
+                   invariant) one such question did not return in 795 s while
+                   the primal had already ended, and the run timed out with
+                   its answer unread.  So it is asked under a resource limit
+                   (Z3's [rlimit], a count of the solver's own steps, the same
+                   on every run whatever the load), and a question the limit
+                   stops counts as "not trivial", which sends the bound. *)
+                Z3Smt.Z3interface.with_rlimit ~label:"muval-trivial-bound"
+                  (Some trivial_bound_rlimit) (fun () ->
+                    Evaluator.is_valid
+                      (Z3Smt.Z3interface.is_valid ~id:main_id @@ get_fenv ())
+                      upper_bound)
               then (
                 Debug.print
                 @@ lazy
@@ -1202,9 +1424,7 @@ module Make (Cfg : Config.ConfigType) = struct
                     @@ Logic.ExtTerm.subst sub
                     @@ Logic.ExtTerm.of_old_formula upper_bound )
                 in
-                Hashtbl.Poly.update send_records from_id ~f:(function
-                  | None -> 1
-                  | Some times -> times + 1);
+                SendRecords.incr from_id;
                 Some (arity, lb_pred, ub_pred)))
         in
         if Fn.non Map.Poly.is_empty bounds then (
@@ -1228,11 +1448,19 @@ module Make (Cfg : Config.ConfigType) = struct
   let id_primal = Some 1
   let id_dual = Some 2
   let id_primal_ad = Some 3
+  let id_havoc = Some 4
+  let id_lasso = Some 5
 
-  let solve_primal_dual_exc ?erased_constants muclp =
+  (* [havoc_input] ([havoc_summaries]): the received problem with its return
+     summaries [false]; [havoc_erased] collects the argument positions its
+     optimization removes as constant, as [erased_constants] does for
+     [muclp]'s; [havoc_answered] is set when the run's answer is the havocked
+     primal's, whose evidence is then about [havoc_input], not [muclp] *)
+  let solve_primal_dual_exc ?tiers ?erased_constants ?havoc_input ?havoc_erased
+      ?havoc_answered muclp =
     let open Or_error.Monad_infix in
-    Hashtbl.Poly.set send_records ~key:id_primal ~data:0;
-    Hashtbl.Poly.set send_records ~key:id_dual ~data:0;
+    SendRecords.set id_primal 0;
+    SendRecords.set id_dual 0;
     (* [solve] has already preprocessed [muclp]; this second preprocessing is
        not a no-op.  One run of the optimizer is one round of a shrinking
        fixpoint iteration (its inlining decides eligibility on the input's call
@@ -1243,7 +1471,8 @@ module Make (Cfg : Config.ConfigType) = struct
        changes what the solver receives.  With COAR_OPTIMIZER_IDEMPOTENCE set,
        one stderr line says whether this round changed the problem
        (COAR_OPTIMIZER_IDEMPOTENCE_EXIT then exits, ..._DUMP=<prefix> writes
-       both problems when they differ); unset, nothing is computed. *)
+       the problem this round receives to <prefix>.in, and the one it returns
+       to <prefix>.out when they differ); unset, nothing is computed. *)
     let input = muclp in
     preprocess ~elim_forall:true ~elim_exists:true ~elim_pvar_args:true
       ?erased_constants muclp
@@ -1284,15 +1513,33 @@ module Make (Cfg : Config.ConfigType) = struct
          structural (List.length input.preds) (List.length muclp.preds)
          (String.length s_in) (String.length s_out);
        (match Sys.getenv "COAR_OPTIMIZER_IDEMPOTENCE_DUMP" with
-       | Some prefix when not (String.equal s_in s_out) ->
+       | Some prefix ->
            Out_channel.write_all (prefix ^ ".in") ~data:s_in;
-           Out_channel.write_all (prefix ^ ".out") ~data:s_out
-       | _ -> ());
+           if not (String.equal s_in s_out) then
+             Out_channel.write_all (prefix ^ ".out") ~data:s_out
+       | None -> ());
        if Option.is_some (Sys.getenv "COAR_OPTIMIZER_IDEMPOTENCE_EXIT") then
          Common.ProcessExit.exit 0));
     match ground_decide ~id:id_mean muclp with
     | Some sol -> Ok (sol, 0, ground_evidence muclp)
     | None ->
+    (* [havoc_input] ([havoc_summaries]): the received problem with its
+       return summaries [false], optimized here; [None] when the caller gave
+       none or the optimization failed *)
+    let havoc =
+      match havoc_input with
+      | None -> None
+      | Some h -> (
+          match
+            preprocess ~id:id_havoc ~elim_forall:true ~elim_exists:true
+              ~elim_pvar_args:true ?erased_constants:havoc_erased h
+          with
+          | Ok h -> Some h
+          | Error e ->
+              prerr_endline
+                ("[havoc-summaries] not run: " ^ Error.to_string_hum e);
+              None)
+    in
     let arity_map =
       let open Reducer.DepGraph in
       let g = transitive_closure @@ gen_init_graph muclp.query muclp.preds in
@@ -1333,23 +1580,59 @@ module Make (Cfg : Config.ConfigType) = struct
     let messenger_primal_ad =
       if ad_primal then Some (Messenger.create 2) else None
     in
+    (* [lasso_race]: the race runs the linear lasso search only on a
+       termination problem, the one shape whose invalidity a lasso shows *)
+    let lasso_race =
+      match config.lasso_race with
+      | Config.No_lasso_race -> false
+      | Lasso_path_race -> Violation.is_nontermination_shape muclp
+      | Lasso_path_first _ -> false
+    in
+    (* [Lasso_path_first]: the bounded lasso search once, before any task
+       starts; a replayed lasso answers NO (sound as for [task_lasso]
+       below) *)
+    let lasso_first =
+      match config.lasso_race with
+      | Config.Lasso_path_first { max_depth }
+        when Violation.is_nontermination_shape muclp ->
+          Common.PhaseTime.with_phase "lasso-path-first" @@ fun () ->
+          (match
+             LassoPath.search ~budget_s:Float.infinity ~max_depth ~id:id_mean
+               ~print:(Debug.print ~id:id_mean) muclp
+           with
+          | Ok _ ->
+              Common.PhaseTime.event "lasso-path-answered";
+              true
+          | Error why ->
+              Debug.print @@ lazy ("the bounded lasso search found none: " ^ why);
+              false
+          | exception exn_ when not (Common.Timer.is_async exn_) -> false)
+      | _ -> false
+    in
+    if lasso_first then
+      Ok (Verdict.Invalid, 0, ground_evidence muclp)
+    else
     let pool =
-      Util.Task.setup_pool ~num_additional_domains:(if ad_primal then 3 else 2)
+      Util.Task.setup_pool
+        ~num_additional_domains:
+          (2
+          + (if ad_primal then 1 else 0)
+          + (if Option.is_some havoc then 1 else 0)
+          + if lasso_race then 1 else 0)
     in
     let task_primal =
       let id = id_primal in
       let messenger = messenger_primal in
       Util.Task.async pool (fun () ->
           Common.PhaseTime.with_phase "primal" @@ fun () ->
-          check ~primal:true ~id ~messenger ~exc_info muclp)
+          check ~primal:true ~id ?tiers ~messenger ~exc_info muclp)
     in
     let task_dual =
       let id = id_dual in
       let messenger = messenger_dual in
       Util.Task.async pool (fun () ->
           Common.PhaseTime.with_phase "dual" @@ fun () ->
-          check ~primal:false ~id ~messenger ~exc_info
-            (MuCLP.Util.get_dual muclp)
+          check ~primal:false ~id ?tiers ~messenger ~exc_info (dual_of muclp)
           >>= function
           | res, info, ev -> Ok (Verdict.flip res, info, ev))
     in
@@ -1362,8 +1645,88 @@ module Make (Cfg : Config.ConfigType) = struct
         Some
           (Util.Task.async pool (fun () ->
                Common.PhaseTime.with_phase "primal-ad" @@ fun () ->
-               check ~primal:true ~ad:true ~id ~messenger ~exc_info muclp))
+               check ~primal:true ~ad:true ~id ?tiers ~messenger ~exc_info
+                 muclp))
       else None
+    in
+    (* the primal of [havoc] ([havoc_summaries]): no exchange, and none of
+       the random examples of [extra_partial_sols], whose unknowns are the
+       full problem's *)
+    let task_havoc =
+      Option.map havoc ~f:(fun h ->
+          Util.Task.async pool (fun () ->
+              Common.PhaseTime.with_phase "primal-havoc" @@ fun () ->
+              check ~primal:true ~id:id_havoc ?tiers ~messenger:None
+                ~exc_info:(Some (Map.Poly.empty, Map.Poly.empty))
+                h))
+    in
+    (* the lasso search of [lasso_race], on the problem the race solves: a
+       lasso it returns has been replayed on [muclp] by ground evaluation
+       ([Violation.replay_lasso]), so [muclp] is invalid; the optimizer's
+       rounds preserve validity, so the received problem is invalid too.
+       Its evidence is the ground one, as for the dual's witness refutation:
+       the certificate step looks for its own lasso on the received problem.
+       [Error] when the search found none (its reason, for the trace) *)
+    let task_lasso =
+      if not lasso_race then None
+      else
+        Some
+          (Util.Task.async pool (fun () ->
+               Common.PhaseTime.with_phase "lasso-path" @@ fun () ->
+               LassoPath.search ~budget_s:Float.infinity ~id:id_lasso
+                 ~print:(Debug.print ~id:id_lasso)
+                 muclp))
+    in
+    (* [lasso_decided ()]: [Invalid] once the lasso search has found a
+       replayed lasso; its failure, an exception included, is ignored, the
+       search being an extra chance to refute, never the only one *)
+    let lasso_ignored = ref false in
+    let lasso_decided () =
+      if !lasso_ignored then None
+      else
+        match task_lasso with
+        | None -> None
+        | Some task -> (
+            match Atomic.get task with
+            | None -> None
+            | Some (Ok (Ok _)) ->
+                Common.PhaseTime.event "lasso-path-answered";
+                Some (Ok (Ok (Verdict.Invalid, 0, ground_evidence muclp)))
+            | Some res ->
+                lasso_ignored := true;
+                Debug.print
+                @@ lazy
+                     (sprintf "the lasso search ended without a lasso: %s"
+                        (match res with
+                        | Ok (Error why) -> why
+                        | Ok (Ok _) -> assert false
+                        | Error (e, _) -> Exn.to_string e));
+                None)
+    in
+    (* [havoc_decided ()]: [Valid] when the havocked primal has proved its
+       problem, with its evidence, which is about the havocked problem (the
+       caller learns so through [havoc_answered]); every other answer of it,
+       an error included, is ignored, since only its validity carries over *)
+    let havoc_ignored = ref false in
+    let havoc_decided () =
+      if !havoc_ignored then None
+      else
+        match task_havoc with
+        | None -> None
+        | Some task -> (
+            match Atomic.get task with
+            | None -> None
+            | Some (Ok (Ok (Verdict.Valid, _, _)) as sol) -> Some sol
+            | Some res ->
+                havoc_ignored := true;
+                Debug.print
+                @@ lazy
+                     (sprintf "the havocked primal ended without a proof%s"
+                        (match res with
+                        | Ok (Ok (v, _, _)) -> ": " ^ Verdict.str_of v
+                        | Ok (Error e) -> ": " ^ Error.to_string_hum e
+                        | Error (e, _) -> ": " ^ Exn.to_string e));
+                None)
     in
     (* [ad_decided ()]: the second primal's answer when it has one that decides
        the query.  An undecided answer ([Unknown], [Timeout], or the immediate
@@ -1424,9 +1787,13 @@ module Make (Cfg : Config.ConfigType) = struct
       | _, Some sol when not (undecided dual) -> answered "dual" sol
       | Some sol, Some _ -> answered "primal" sol
       | _ -> (
-      match ad_decided () with
-      | Some sol -> answered "primal-ad" sol
-      | None ->
+      match (ad_decided (), havoc_decided (), lasso_decided ()) with
+      | Some sol, _, _ -> answered "primal-ad" sol
+      | None, Some sol, _ ->
+          Option.iter havoc_answered ~f:(fun r -> r := true);
+          answered "primal-havoc" sol
+      | None, None, Some sol -> answered "lasso-path" sol
+      | None, None, None ->
           receive_candidate_solutions messenger_primal id_mean
             sol_cache_primal;
           receive_candidate_solutions messenger_dual id_mean
@@ -1483,7 +1850,13 @@ module Make (Cfg : Config.ConfigType) = struct
               arity_map target_pvars send_history_dual sol_cache_dual);
           inner ())
     in
-    match inner () with
+    (* the race is decided once [inner] returns (or raises): every task still
+       running, the losing side's, parks at its next safe point
+       ([ForkGuard.park_if_stopped]) instead of taking processor time beside
+       the certificate step that follows; nothing reads its answer *)
+    match
+      Common.Timer.protect ~finally:(fun () -> Util.Task.stop pool) inner
+    with
     | Ok sol -> sol
     | Error (err, bt) ->
         Or_error.of_exn
@@ -1520,12 +1893,19 @@ module Make (Cfg : Config.ConfigType) = struct
      [print_certificates] asks for them: without it nothing is collected and
      the run is the one it always was).  With [print_sol] the verdict line is
      printed, followed by the witness's lines. *)
-  let solve_witnessed ?(print_sol = false) muclp =
+  let solve_witnessed_once ?(print_sol = false) ?tiers muclp =
     let open Or_error.Monad_infix in
     Debug.print @@ lazy "======== MuVal ========";
-    Hashtbl.Poly.clear send_records;
+    SendRecords.reset ();
     let received = muclp in
     let erased_constants = if want_certificate then Some (ref []) else None in
+    (* [havoc_summaries]: the havocked problem, its erased positions, and
+       whether its primal gave the answer, in which case the certificate is
+       written from that problem (why that is sound: at the rebinding of
+       [received] below) *)
+    let havoc_received = ref None in
+    let havoc_erased = if want_certificate then Some (ref []) else None in
+    let havoc_answered = ref false in
     let preprocess = preprocess ?erased_constants in
     (match resolve_auto muclp config.task with
       | Config.Auto -> failwith "not reachable here"
@@ -1536,7 +1916,7 @@ module Make (Cfg : Config.ConfigType) = struct
           >>= fun muclp ->
           (match ground_decide muclp with
           | Some sol -> Ok (sol, 0, ground_evidence muclp)
-          | None -> solve_primal ~messenger:None ~exc_info:None true muclp)
+          | None -> solve_primal ?tiers ~messenger:None ~exc_info:None true muclp)
       | Config.Disprove ->
           Debug.print @@ lazy "-=-=-=-= disproving -=-=-=-=";
           preprocess ~elim_forall:true ~elim_exists:true ~elim_pvar_args:true
@@ -1544,7 +1924,7 @@ module Make (Cfg : Config.ConfigType) = struct
           >>= fun muclp ->
           (match ground_decide muclp with
           | Some sol -> Ok (sol, 0, ground_evidence muclp)
-          | None -> solve_dual ~messenger:None ~exc_info:None true muclp)
+          | None -> solve_dual ?tiers ~messenger:None ~exc_info:None true muclp)
       | Config.Parallel { number_of_pairs } ->
           Debug.print @@ lazy "-=-=-=-= proving/disproving -=-=-=-=";
           Debug.set_id id_mean;
@@ -1553,15 +1933,33 @@ module Make (Cfg : Config.ConfigType) = struct
           >>= fun muclp ->
           (match ground_decide ~id:id_mean muclp with
           | Some sol -> Ok (sol, 0, ground_evidence muclp)
-          | None -> solve_primal_dual ~number_of_pairs muclp)
+          | None -> solve_primal_dual ?tiers ~number_of_pairs muclp)
       | Config.ParallelExc ->
           Debug.print
           @@ lazy
                "-=-=-=-= proving/disproving exchange learned clauses -=-=-=-=";
           Debug.set_id id_mean;
+          (* [havoc_summaries]: the summaries are found in the problem as
+             received, where a call still has the shape the frontend wrote;
+             the optimizer's argument and binder eliminations take it apart.
+             One stderr line of counts. *)
+          let havoc_input =
+            if not config.havoc_summaries then None
+            else
+              let h, summaries = MuCLP.Util.havoc_summaries muclp in
+              Out_channel.output_string stderr
+                (sprintf "[havoc-summaries] summaries=%d of %d predicates\n"
+                   (List.length summaries) (List.length muclp.preds));
+              Out_channel.flush stderr;
+              if List.is_empty summaries then None
+              else (
+                havoc_received := Some h;
+                Some h)
+          in
           preprocess ~id:id_mean ~elim_forall:true ~elim_exists:true
             ~elim_pvar_args:true muclp
-          >>= solve_primal_dual_exc ?erased_constants)
+          >>= solve_primal_dual_exc ?tiers ?erased_constants ?havoc_input
+                ?havoc_erased ~havoc_answered)
     >>= function
     | sol, info, ev ->
         Debug.print @@ lazy "=========================";
@@ -1577,38 +1975,156 @@ module Make (Cfg : Config.ConfigType) = struct
            sending side: partial solutions the primal sent, then the dual. *)
         let str_info =
           match
-            ( Hashtbl.Poly.find send_records id_primal,
-              Hashtbl.Poly.find send_records id_dual )
+            (SendRecords.find id_primal, SendRecords.find id_dual)
           with
           | Some primal_num_sent, Some dual_num_sent ->
               sprintf "%d,%d|%d" info primal_num_sent dual_num_sent
           | _ (*ToDo*) -> sprintf "%d" info
         in
+        (* with [havoc_summaries], when the havocked primal answered, its
+           evidence is about the problem [received] with its return summaries
+           [S] given the body [false], and the certificate is read off and
+           checked over that problem, under its own erased positions.  Its
+           names, kinds, parameters, order and query are [received]'s, and so
+           are the bodies outside [S].  An assignment that passes the check
+           there passes it over [received]: an obligation outside [S] and the
+           query's are the same formula; the obligation of a member of [S] was
+           [inv => false], so [inv] is unsatisfiable and [inv => body] is
+           valid whatever the body.  A ranking's obligation over the havocked
+           problem implies the one over [received], since an unfolded
+           non-recursive member of [S] is [false] there and its body here,
+           and every predicate occurs positively (a problem where one may
+           not gets no summaries). *)
+        let received, erased_constants =
+          match (!havoc_answered, !havoc_received) with
+          | true, Some h -> (h, havoc_erased)
+          | _ -> (received, erased_constants)
+        in
         let witness =
           match ev with
           | None -> None
-          | Some ev ->
+          | Some ev -> (
               Common.PhaseTime.with_phase "muval-certificate" @@ fun () ->
-              Option.some
-              @@ Certificate.witness ~id:id_mean
-                   ~print:(Debug.print ~id:id_mean)
-                   ~ground_paths:
-                     (match config.violation_sources with
-                     | Config.Refutation_and_ground -> true
-                     | Refutation_only -> false)
-                   ?ground_budget:
-                     (match config.ground_query_solve with
-                     | MuCLP.GroundSolve.Config.Ground_solve { atom_budget } ->
-                         Some atom_budget
-                     | No_ground_solve -> None)
-                   ~invalid:(match sol with Verdict.Invalid -> true | _ -> false)
-                ~check_inductive:
-                  (match config.print_certificates with
-                  | Config.Checked_certificates -> true
-                  | No_certificates | Unchecked_certificates -> false)
-                ~erased:
-                  (match erased_constants with Some r -> List.rev !r | None -> [])
-                received ev
+              let compute () =
+                Option.some
+                @@ Certificate.witness ~id:id_mean
+                     ~print:(Debug.print ~id:id_mean)
+                     ~repair_rounds:config.certificate_repair_rounds
+                     ~ranking_repair:config.certificate_ranking_repair
+                     ~skipped_depths:
+                       (match config.witness_depths with
+                       | Config.Skipped_depths_too -> true
+                       | Doubling_depths -> false)
+                     ~ground_paths:
+                       (match config.violation_sources with
+                       | Config.Refutation_and_ground
+                       | Refutation_ground_and_dual ->
+                           true
+                       | Refutation_only -> false)
+                     ~dual_paths:
+                       (match config.violation_sources with
+                       | Config.Refutation_ground_and_dual -> true
+                       | Refutation_and_ground | Refutation_only -> false)
+                     ?ground_budget:
+                       (match config.ground_query_solve with
+                       | MuCLP.GroundSolve.Config.Ground_solve
+                           { atom_budget; _ } ->
+                           Some atom_budget
+                       | No_ground_solve -> None)
+                     ~ground_finite_combos:
+                       (match config.ground_query_solve with
+                       | MuCLP.GroundSolve.Config.Ground_solve
+                           { finite_binder_combos; _ } ->
+                           finite_binder_combos
+                       | No_ground_solve -> 0)
+                     ~error_events:
+                       (match config.error_reached with
+                       | Config.Error_reached_read -> true
+                       | No_error_reached -> false)
+                     ~invalid:
+                       (match sol with Verdict.Invalid -> true | _ -> false)
+                     ~check_inductive:
+                       (match config.print_certificates with
+                       | Config.Checked_certificates -> true
+                       | No_certificates | Unchecked_certificates -> false)
+                     ~erased:
+                       (match erased_constants with
+                       | Some r -> List.rev !r
+                       | None -> [])
+                     received ev
+              in
+              (* [certificate_budget_s]: the certificate only describes a
+                 verdict already decided, so running out of its budget costs
+                 the certificate and never the verdict; a NO of a termination
+                 problem with one reachable cut point still gets its
+                 cycle-head witness, which needs no search
+                 (Certificate.head_only).  With [certificate_cpu_deadline_s]
+                 the budget is at most what is left of that much processor
+                 time, and none at all past it.  An enclosing budget
+                 (the alarm is one per process) is left in charge, and the
+                 certificate then runs without one of its own. *)
+              let invalid =
+                match sol with Verdict.Invalid -> true | _ -> false
+              in
+              (* the budget, cut to what is left of the processor-time
+                 deadline, counted as the run's harness counts it as far as
+                 this process can see ([ForkGuard.run_cpu_used_s]): the
+                 cgroup's count where the cgroup is the run's (every process
+                 of the run: a second CoAR beside this one, the wrapper),
+                 else the process's own time (every domain) and that of its
+                 children already waited for (forked queries) *)
+              let budget =
+                match
+                  (config.certificate_budget_s, config.certificate_cpu_deadline_s)
+                with
+                | Some s, Some d when s > 0 && d > 0 ->
+                    let used =
+                      Common.ForkGuard.run_cpu_used_s ~limit_s:(Float.of_int d)
+                    in
+                    let left = d - Float.iround_down_exn used in
+                    Some (min s left, Some d)
+                | Some s, _ when s > 0 -> Some (s, None)
+                | _ -> None
+              in
+              match budget with
+              | Some (s, Some d) when s <= 0 -> (
+                  match Certificate.head_only ~invalid received ev with
+                  | Some w ->
+                      prerr_endline
+                        (sprintf
+                           "certificate: past its processor-time deadline of \
+                            %d s; the cycle head alone"
+                           d);
+                      Some w
+                  | None ->
+                      prerr_endline
+                        (sprintf
+                           "certificate: not written, past its processor-time \
+                            deadline of %d s"
+                           d);
+                      None)
+              | Some (s, _) when not !Common.Timer.already_set ->
+                  Common.Timer.enable_timeout s Fn.id ignore compute
+                    (fun _ w -> w)
+                    (fun _ -> function
+                      | Common.Timer.Timeout -> (
+                          match Certificate.head_only ~invalid received ev with
+                          | Some w ->
+                              prerr_endline
+                                (sprintf
+                                   "certificate: its budget of %d s ran out; \
+                                    the cycle head alone"
+                                   s);
+                              Some w
+                          | None ->
+                              prerr_endline
+                                (sprintf
+                                   "certificate: not written, its budget of %d \
+                                    s ran out"
+                                   s);
+                              None)
+                      | e -> raise e)
+              | Some _ | None -> compute ())
         in
         if print_sol then (
           print_endline
@@ -1619,15 +2135,288 @@ module Make (Cfg : Config.ConfigType) = struct
               List.iter (Witness.lines w) ~f:print_endline));
         Or_error.return (sol, str_info, info, witness)
 
+  (* [solve_refined ?print_sol muclp]: [solve_witnessed_once] on [muclp], or,
+     with [var_refinement], on restrictions of it (see [VarRefine]).
+
+     Guarantees with [var_refinement]: a YES is a restricted problem's YES,
+     hence [muclp]'s; its witness is the restricted problem's, whose
+     invariants read only the kept parameters and hold of [muclp]'s
+     predicates of the same names.  A NO is either a refutation tree of
+     [muclp] replayed by ground evaluation (the witness's violation path when
+     certificates are asked for) or the answer of [muclp] itself.  Every round
+     either adds a variable or falls back to [muclp], so the loop stops.
+
+     [template_tiers] is a caller's tier table for [muclp] (see
+     [TemplateTiers]), positions as in [muclp]; what it does is
+     [config.template_tiers]'s choice, and with the default nothing reads it.
+     It never changes what an answer means: the constraint solver checks every
+     candidate it proposes, and its refutations read no template.  A
+     restricted round of [var_refinement] reads it through the parameter names
+     it keeps. *)
+  let solve_refined ?(print_sol = false) ?template_tiers muclp =
+    let open Or_error.Monad_infix in
+    (* [definitional_binders_subst]: the defined bound variables replaced by
+       their values (an equivalence; predicates, arguments and order kept, so
+       [template_tiers]' positions still apply).  Here, after the path
+       search, which reads the named form better, and before everything
+       that solves.  One stderr line of counts. *)
+    let muclp =
+      if not config.definitional_binders_subst then muclp
+      else
+        Common.PhaseTime.with_phase "muval-definitional-subst" @@ fun () ->
+        let muclp, rewritten, kept =
+          MuCLP.Util.definitional_binders_as_values_problem muclp
+        in
+        Out_channel.eprintf "[definitional-subst] rewritten=%d binders_left=%d\n%!"
+          rewritten kept;
+        muclp
+    in
+    let tiers =
+      match (config.template_tiers, template_tiers) with
+      | Config.Ignore_template_tiers, _ -> TemplateTiers.empty
+      | Received_template_tiers, t ->
+          TemplateTiers.of_received muclp (Option.value t ~default:[])
+      | Thread_name_template_tiers, (None | Some []) ->
+          TemplateTiers.of_received muclp (TemplateTiers.thread_names muclp)
+      | Thread_name_template_tiers, Some t -> TemplateTiers.of_received muclp t
+    in
+    let solve_witnessed_once ?print_sol m =
+      solve_witnessed_once ?print_sol ~tiers m
+    in
+    match config.var_refinement with
+    | Config.No_var_refinement -> solve_witnessed_once ~print_sol muclp
+    | (Config.Shared_and_main_first | Config.Nothing_first)
+      when not (VarRefine.applies muclp) ->
+        (* not a safety problem with a thread other than main: solved as
+           received, with nothing run before it, so such a problem behaves
+           exactly as with [No_var_refinement] *)
+        solve_witnessed_once ~print_sol muclp
+    | (Config.Shared_and_main_first | Config.Nothing_first) as mode ->
+        let t_start = Core_unix.gettimeofday () in
+        (* progress of the loop, a trace like every other: shown with
+           [verbose] only, so stderr stays quiet under a plain config *)
+        let note fmt =
+          ksprintf
+            (fun s ->
+              Debug.print
+              @@ lazy
+                   (sprintf "var-refine: [%.1f s] %s"
+                      (Core_unix.gettimeofday () -. t_start)
+                      s))
+            fmt
+        in
+        let all = VarRefine.params muclp in
+        let finish ((sol, str_info, _, witness) as answer) =
+          if print_sol then (
+            let str_sol =
+              MuCLP.Problem.(
+                if config.output_yes_no then lts_str_of_solution
+                else str_of_solution)
+                sol
+            in
+            print_endline
+            @@
+            if config.output_iteration then sprintf "%s,%s" str_sol str_info
+            else str_sol;
+            Option.iter witness ~f:(fun w ->
+                List.iter (Witness.lines w) ~f:print_endline));
+          Or_error.return answer
+        in
+        let full round why =
+          note "round %d: the full problem (%s)" round why;
+          solve_witnessed_once muclp >>= finish
+        in
+        let rec go round keep =
+          match VarRefine.restrict muclp keep with
+          | None -> full round "nothing to restrict"
+          | Some r -> (
+              note "round %d: %d of %d variables kept" round (Set.length keep)
+                (Set.length all);
+              (* the round runs in a forked copy, killed when it answers: the
+                 parallel solve returns with the losing side still running in
+                 its domain (nothing stops it), so rounds run in this process
+                 would pile up abandoned primal or dual solves that keep
+                 taking CPU and memory; and with no domain left here, the
+                 questions of the refinement can themselves be asked in
+                 copies that are killed at their budget *)
+              let answer =
+                match
+                  PCSatCommon.ForkedQuery.run_forked ~ms:(86_400 * 1000) (fun () ->
+                      match solve_witnessed_once r with
+                      | Ok (sol, str_info, info, _) -> Ok (sol, str_info, info)
+                      | Error e -> Error (Error.to_string_hum e))
+                with
+                | `Value (Ok v) -> Ok (Some v)
+                | `Value (Error e) -> Error (Error.of_string e)
+                | `Lost -> Ok None
+                | `Not_forked ->
+                    solve_witnessed_once r
+                    >>| fun (sol, str_info, info, _) -> Some (sol, str_info, info)
+              in
+              answer >>= function
+              | None -> full (round + 1) "the restricted round's copy died"
+              | Some (sol, str_info, info) ->
+              match sol with
+              | Verdict.Valid ->
+                  note "round %d: YES" round;
+                  if want_certificate then
+                    (* the witness does not survive the copy's Marshal (its
+                       formulas hold extensible variants): solve this round
+                       again here for it *)
+                    solve_witnessed_once r >>= finish
+                  else finish (sol, str_info, info, None)
+              | Verdict.Invalid -> (
+                  note "round %d: the restricted problem is NO" round;
+                  let print = Debug.print ~id:id_mean in
+                  match
+                    Common.PhaseTime.with_phase "muval-var-refine" @@ fun () ->
+                    match VarRefine.abstract_path ~id:id_mean ~print r with
+                    | Error why -> VarRefine.Undecided why
+                    | Ok abs ->
+                        VarRefine.concretise ~id:id_mean muclp
+                          ~dropped:(Set.diff all keep) abs
+                  with
+                  | VarRefine.Real v ->
+                      note "round %d: NO, the counterexample is real" round;
+                      finish
+                        ( Verdict.Invalid,
+                          str_info,
+                          info,
+                          if want_certificate then
+                            Some
+                              {
+                                (Witness.empty Witness.Ground) with
+                                violation = Some v;
+                                error_reached =
+                                  (match config.error_reached with
+                                  | Config.Error_reached_read ->
+                                      Certificate.error_of_path v
+                                  | No_error_reached -> None);
+                              }
+                          else None )
+                  | VarRefine.Spurious vs ->
+                      note "round %d: spurious, adding %s" round
+                        (String.concat_map_list ~sep:" " vs ~f:Ident.name_of_tvar);
+                      go (round + 1) (Set.union keep (Set.Poly.of_list vs))
+                  | VarRefine.Undecided why -> full (round + 1) why)
+              | Verdict.Unknown | Verdict.Timeout ->
+                  full (round + 1) "the restricted problem was not decided")
+        in
+        (* the ground decision first, on the problem as received: it decides
+           on the finite reachable part, and a restriction turns each dropped
+           variable into an unbounded universal binder, which takes that
+           part away (inputs decided this way in well under a second were
+           otherwise lost to the restricted rounds) *)
+        let grounded =
+          match
+            preprocess ~id:id_mean ~elim_forall:true ~elim_exists:true
+              ~elim_pvar_args:true muclp
+          with
+          | Ok m -> Option.is_some (ground_decide ~id:id_mean m)
+          | Error _ -> false
+        in
+        if grounded then full 1 "decided on its ground part"
+        else
+          go 1
+            (match mode with
+            | Config.Nothing_first -> Set.Poly.empty
+            | _ -> VarRefine.initial_vocabulary muclp)
+
+  (* [solve_witnessed ?print_sol muclp]: [solve_refined], after the bounded
+     search for a violation path when [path_search] asks for one.
+
+     Guarantees: a NO from the search is a refutation tree of [muclp] replayed
+     on [muclp] by ground evaluation ([Violation.replay]), so it is exact, and
+     it is the witness's violation path when certificates are asked for.  The
+     search answers nothing else: when it is off, when [muclp] is not a safety
+     problem, or when it finds no path within its budget, the answer is
+     [solve_refined]'s.  The search takes at most [budget_s] seconds: it runs
+     in a forked copy killed then, and is skipped when no copy can be made.
+     [template_tiers] is passed on to [solve_refined]. *)
+  let solve_witnessed ?(print_sol = false) ?template_tiers muclp =
+    let searched_path =
+      match config.path_search with
+      | Config.No_path_search -> None
+      | Path_search_first { budget_s; question_s } ->
+          if not (Violation.is_safety_shape muclp) then None
+          else
+            Common.PhaseTime.with_phase "muval-path-search" @@ fun () ->
+            let deadline = Core_unix.gettimeofday () +. Float.of_int budget_s in
+            let print = Debug.print ~id:id_mean in
+            (* The search runs in a forked copy that is killed at the budget:
+               a question's own time limit is a request the SMT solver does
+               not always honour, and building a large unfolding takes time
+               no limit covers, so in this process the search overran its
+               budget by the rest of the run on inputs it could not help.
+               A candidate is plain data and closures of this same program,
+               which cross back as the forked questions' own candidates do. *)
+            let search () =
+              (* as a path when every body is one (linear in the depth), else
+                 as a tree, callee summaries included *)
+              match
+                VarRefine.abstract_path ~deadline
+                    ~question_ms:(question_s * 1000) ~id:id_mean ~print muclp
+                with
+                | Ok cand -> Some cand
+                | Error _ -> (
+                    try
+                      Violation.search ~deadline ~skipped_depths:true
+                        ~id:id_mean ~print
+                        ~max_depth:Violation.search_max_depth muclp
+                        (Hashtbl.Poly.create ())
+                    with exn_ when not (Common.Timer.is_async exn_) -> None)
+            in
+            let cand =
+              match
+                PCSatCommon.ForkedQuery.run_forked ~ms:(budget_s * 1000) search
+              with
+              | `Value cand -> cand
+              | `Lost | `Not_forked -> None
+            in
+            Option.bind cand ~f:(fun cand ->
+                match Violation.replay ~source:"path-search" muclp cand with
+                | Ok v -> Some v
+                | Error _ -> None)
+    in
+    match searched_path with
+    | None -> solve_refined ~print_sol ?template_tiers muclp
+    | Some v ->
+        let sol = Verdict.Invalid in
+        let witness =
+          if want_certificate then
+            Some
+              {
+                (Witness.empty Witness.Ground) with
+                violation = Some v;
+                error_reached =
+                  (match config.error_reached with
+                  | Config.Error_reached_read -> Certificate.error_of_path v
+                  | No_error_reached -> None);
+              }
+          else None
+        in
+        if print_sol then (
+          let str_sol =
+            MuCLP.Problem.(
+              if config.output_yes_no then lts_str_of_solution
+              else str_of_solution)
+              sol
+          in
+          print_endline
+          @@ if config.output_iteration then sprintf "%s,0" str_sol else str_sol;
+          Option.iter witness ~f:(fun w ->
+              List.iter (Witness.lines w) ~f:print_endline));
+        Or_error.return (sol, "0", 0, witness)
+
   (* [solve_certified ?print_sol muclp]: [solve_witnessed] with the witness
      as its certificate lines (empty unless [print_certificates] asks) *)
-  let solve_certified ?(print_sol = false) muclp =
-    Or_error.map (solve_witnessed ~print_sol muclp)
+  let solve_certified ?(print_sol = false) ?template_tiers muclp =
+    Or_error.map (solve_witnessed ~print_sol ?template_tiers muclp)
       ~f:(fun (sol, str_info, info, w) ->
         (sol, str_info, info, Option.value_map w ~default:[] ~f:Witness.lines))
 
-  let solve ?(print_sol = false) muclp =
-    Or_error.map (solve_certified ~print_sol muclp)
+  let solve ?(print_sol = false) ?template_tiers muclp =
+    Or_error.map (solve_certified ~print_sol ?template_tiers muclp)
       ~f:(fun (sol, str_info, info, _) -> (sol, str_info, info))
 
   let solve_pcsp ?(print_sol = false) pcsp =
@@ -1649,6 +2438,30 @@ module Make (Cfg : Config.ConfigType) = struct
        cannot refuse the pairing and the check has to happen here.  Naming the
        one kind that IS supported cannot go stale the way a list of kinds to
        refuse did: the kinds nobody thought of were accepted by such a list. *)
+    (* a universally quantified Horn system read from SMT-LIB: the reader has
+       named each universal premise by a functional predicate, which the
+       refusal below would reject, so the assertions as written are solved as
+       the fixpoint problem of [MuCLP.OfUchc] instead (valid iff satisfiable) *)
+    match MuCLP.OfUchc.of_kept_pcsp pcsp with
+    | Some muclp ->
+        let open Or_error.Monad_infix in
+        solve ~print_sol:false muclp >>= fun (sol, _, _) ->
+        let sol =
+          match sol with
+          | Valid -> PCSP.Problem.Sat Map.Poly.empty
+          | Invalid -> PCSP.Problem.Unsat None
+          | Unknown -> PCSP.Problem.Unknown
+          | Timeout -> PCSP.Problem.Timeout
+        in
+        if print_sol then print_endline (PCSP.Problem.str_of_solution sol);
+        Or_error.return
+          ( sol,
+            {
+              PCSatCommon.State.num_cegis_iters = -1;
+              unsat_witness = None;
+              kind_certificates = Map.Poly.empty;
+            } )
+    | None ->
     PCSP.Problem.refuse_non_ord_kinds ~backend:"MuVal" pcsp;
     let (module Preprocessor : Preprocessor.PreprocessorType) =
       Preprocessor.(make @@ Config.make true config.verbose 4 4 true)

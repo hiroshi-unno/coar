@@ -1,0 +1,14 @@
+/* After Xue, Sufficient and Necessary Barrier-like Conditions for Safety and Reach-avoid Verification of Stochastic
+   Discrete-time Systems, Automatica 2026, https://doi.org/10.1016/j.automatica.2026.112919 (read as arXiv 2408.15572),
+   Section V. The system x' = (-0.5 + t) x with t uniform on [-1, 1] (Eq. (16)), x0 = -0.8, safe set x^2 <= 1.
+   Reach-avoid (Example 2), target x^2 <= 0.01: the paper lower-bounds the reach-avoid probability by eps2; every
+   run leaves the safe set minus the target almost surely (the paper's Proposition 6), so 1 - eps2 bounds the
+   probability of leaving the safe set before reaching the target, which is asked here. Asked: 1 - eps2 = 0.25 (eps2 = 0.75).
+   No exact value is known: the paper's Monte Carlo estimate (10^4 trajectories of 10^4 steps) is reach-avoid 0.8240, so failing 0.1760. The bound is
+   the paper's, certified by a feasible SDP (Table III, eps2 = 0.75, gamma = 1, degree 18), numerically; it is above the estimate by more than 0.07. */
+P (-0.8) <= 0.25
+s.t.
+P (x : real) : real =mu
+  if x * x > 1.0 then 1.0
+  else if x * x <= 0.01 then 0.0
+  else (rnd t in [-1.0, 1.0]. P ((-0.5 + t) * x));

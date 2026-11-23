@@ -46,11 +46,18 @@ let enabled =
 
 let on () = Lazy.force enabled
 
+let lock =
+  Stdlib.Mutex.create ()
+  (* global-ok: one deliberately aggregated process-wide diagnostic report *)
+
 (* (phase, kind, name) -> count, where [kind] is one of the three questions.
    An association list rather than a hashtable: there are a few dozen keys and
    the report wants them in insertion order, which is the order a reader meets
    the phases in. *)
 let counts : ((string * string * string) * int ref) list ref = ref []
+
+let equal_count_key (a1, b1, c1) (a2, b2, c2) =
+  String.equal a1 a2 && String.equal b1 b2 && String.equal c1 c2
 
 (* A ZERO IS REGISTERED, which is the opposite of what a counter usually wants
    and is the whole point here.  The question this instrument answers is whether
@@ -60,9 +67,12 @@ let counts : ((string * string * string) * int ref) list ref = ref []
    report that silently omits the zeros cannot tell them apart, which is the
    shape of every probe in this tree that was read as evidence and was not. *)
 let bump key n =
-  match List.Assoc.find !counts ~equal:Stdlib.( = ) key with
-  | Some r -> r := !r + n
-  | None -> counts := !counts @ [ (key, ref n) ]
+  Stdlib.Mutex.protect lock (fun () ->
+      match
+        List.Assoc.find !counts ~equal:equal_count_key key
+      with
+      | Some r -> r := !r + n
+      | None -> counts := !counts @ [ (key, ref n) ])
 
 (* examples reaching a phase, split by what they carry.  [ground] is a plain
    application, [parametric] one with parameters, [guarded] one whose guard is
@@ -100,11 +110,14 @@ let use phase what n = if on () then bump (str_of_phase phase, "use", what) n
 *)
 let expect phase kind names =
   if on () then
-    List.iter names ~f:(fun what ->
-        let key = (str_of_phase phase, kind, what) in
-        match List.Assoc.find !counts ~equal:Stdlib.( = ) key with
-        | Some _ -> ()
-        | None -> counts := !counts @ [ (key, ref 0) ])
+    Stdlib.Mutex.protect lock (fun () ->
+        List.iter names ~f:(fun what ->
+            let key = (str_of_phase phase, kind, what) in
+            match
+              List.Assoc.find !counts ~equal:equal_count_key key
+            with
+            | Some _ -> ()
+            | None -> counts := !counts @ [ (key, ref 0) ]))
 
 (* The size of the version space at the end of a round: how many examples are
    decided positive, decided negative, and undecided.
@@ -125,12 +138,19 @@ let expect phase kind names =
 let vspace : (int * int * int * int) option ref = ref None
 
 let version_space ~pos ~neg ~und ~vacuous =
-  if on () then vspace := Some (pos, neg, und, vacuous)
+  if on () then
+    Stdlib.Mutex.protect lock (fun () ->
+        vspace := Some (pos, neg, und, vacuous))
 
 let report ~round print =
-  if on () && ((not (List.is_empty !counts)) || Option.is_some !vspace) then (
+  let counts, vspace =
+    Stdlib.Mutex.protect lock (fun () ->
+        ( List.map !counts ~f:(fun (key, n) -> (key, !n)),
+          !vspace ))
+  in
+  if on () && ((not (List.is_empty counts)) || Option.is_some vspace) then (
     print @@ lazy (sprintf "[generality] round %d" round);
-    (match !vspace with
+    (match vspace with
     | None -> ()
     | Some (pos, neg, und, vacuous) ->
         print
@@ -144,10 +164,11 @@ let report ~round print =
                    "   (every decided example is the vacuous one: validation \
                     decided nothing)"
                  else "")));
-    List.iter !counts ~f:(fun ((p, kind, what), n) ->
-        print @@ lazy (sprintf "[generality]   %s %s %s = %d" p kind what !n)))
+    List.iter counts ~f:(fun ((p, kind, what), n) ->
+        print @@ lazy (sprintf "[generality]   %s %s %s = %d" p kind what n)))
 
 let reset () =
   if on () then (
-    counts := [];
-    vspace := None)
+    Stdlib.Mutex.protect lock (fun () ->
+        counts := [];
+        vspace := None))

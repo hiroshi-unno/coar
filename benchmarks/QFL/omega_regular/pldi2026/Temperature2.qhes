@@ -1,0 +1,16 @@
+/* Abate, Giacobbe and Roy, "Stochastic Omega-Regular Verification and Control with Supermartingales",
+   CAV 2024, benchmark Temperature2 (arXiv 2405.17304v1, Appendix B.8; the authors' artifact,
+   doi:10.5281/zenodo.11354812, linear_farkas_9_temp_safe.py, X_VEC_INIT = [35]):
+     x' = x - 5 + (2w - 1) if x > 40,  x - 0.5 + (2w - 1) if 25 <= x <= 40,  x - 0.1 + (2w - 1) if x < 25,
+     w ~ Bernoulli(0.5), x0 = 35,  property GF(x <= 30) and G(x <= 60), asked almost surely from x0.
+   The initial state is the source's 35, not Temperature1's 280: from 280 the first state is above 60
+   and the property fails with probability 1. */
+X 35.0 >= 1.0 s.t.
+X2 (x : real) : real =nu
+  if x > 40.0 then (1.0/2.0) * X (x - 6.0) + (1.0/2.0) * X (x - 4.0) else if x >= 25.0 then (1.0/2.0) * X (x - 1.5) + (1.0/2.0) * X (x + 0.5) else (1.0/2.0) * X (x - 1.1) + (1.0/2.0) * X (x + 0.9);
+X3 (x : real) : real =mu
+  if x > 40.0 then (1.0/2.0) * X (x - 6.0) + (1.0/2.0) * X (x - 4.0) else if x >= 25.0 then (1.0/2.0) * X (x - 1.5) + (1.0/2.0) * X (x + 0.5) else (1.0/2.0) * X (x - 1.1) + (1.0/2.0) * X (x + 0.9);
+X3_sink (x : real) : real =mu
+  if x > 40.0 then (1.0/2.0) * X3_sink (x - 6.0) + (1.0/2.0) * X3_sink (x - 4.0) else if x >= 25.0 then (1.0/2.0) * X3_sink (x - 1.5) + (1.0/2.0) * X3_sink (x + 0.5) else (1.0/2.0) * X3_sink (x - 1.1) + (1.0/2.0) * X3_sink (x + 0.9);
+X (x : real) : real =nu
+  if x <= 30.0 then X2 x else if x <= 60.0 then X3 x else X3_sink x;

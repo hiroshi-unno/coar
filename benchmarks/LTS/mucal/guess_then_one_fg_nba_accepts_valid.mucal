@@ -1,0 +1,4 @@
+; F G (x = 1) as Spot's nondeterministic Buchi automaton of the runs that satisfy it: autfilt complements it (the
+; existential route) or determinises it (the universal route) before the product.
+(lts "guess_then_one.t2")
+(automaton "fg_x_one_nba.hoa" accepts)

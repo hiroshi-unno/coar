@@ -1,0 +1,35 @@
+[
+    "MuVal",
+    {
+        "pcsp_solver_primal": [
+            "Filename",
+            "./config/solver/pcsat_fixpoint_witness_mod2_readback.json"
+        ],
+        "optimizer": [
+            "Filename",
+            "./config/muclp/optimizer/enable_passthrough_cap_100.json"
+        ],
+        "output_iteration": false,
+        "output_yes_no": true,
+        "witness_depths": ["Skipped_depths_too"],
+        "print_certificates": [
+            "Checked_certificates"
+        ],
+        "violation_sources": [
+            "Refutation_ground_and_dual"
+        ],
+        "var_refinement": [
+            "Shared_and_main_first"
+        ],
+        "certificate_budget_s": 60,
+        "certificate_cpu_deadline_s": 780,
+        "pcsp_solver_dual": [
+            "Filename",
+            "./config/solver/pcsat_muval_mod2_readback.json"
+        ],
+        "ground_query_solve": ["Ground_solve", {"finite_binder_combos": 16}],
+        "havoc_summaries": true,
+        "certificate_repair_rounds": 1,
+        "certificate_ranking_repair": true
+    }
+]

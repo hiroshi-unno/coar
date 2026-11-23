@@ -1,0 +1,12 @@
+; SAS 2019, Example 6 (benchmarks/muCLP/popl2023mod/sas2019_ex6.hes): the CTL*
+; property AG(AFG(x = 0) \/ AFG(x = 1)) as SAS 2019 writes it in the modal
+; mu-calculus, nu X. box X /\ ((mu Y. nu Z. box Y \/ (x = 0 /\ box Z)) \/ (the same for x = 1)),
+; from x = 0 at location 0.
+(lts "sas2019_ex6.t2")
+(init (= x 0))
+(mucal
+  (nu X (and (box X) (or Y U)))
+  (mu Y Z)
+  (mu U V)
+  (nu Z (or (box Y) (and (= x 0) (box Z))))
+  (nu V (or (box U) (and (= x 1) (box V)))))

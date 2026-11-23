@@ -1,0 +1,4 @@
+{
+    "term_depth_follows_shape": true,
+    "const_bound_follows_depth": true
+}

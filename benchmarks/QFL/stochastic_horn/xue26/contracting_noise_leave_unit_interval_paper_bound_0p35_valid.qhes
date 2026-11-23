@@ -1,0 +1,11 @@
+/* After Xue, Sufficient and Necessary Barrier-like Conditions for Safety and Reach-avoid Verification of Stochastic
+   Discrete-time Systems, Automatica 2026, https://doi.org/10.1016/j.automatica.2026.112919 (read as arXiv 2408.15572),
+   Section V. The system x' = (-0.5 + t) x with t uniform on [-1, 1] (Eq. (16)), x0 = -0.8, safe set x^2 <= 1.
+   Safety (Example 1): the bad event is leaving the safe set, x^2 > 1. Asked: 1 - eps1 = 0.35 (eps1 = 0.65).
+   No exact value is known: the paper's Monte Carlo estimate (10^4 trajectories of 10^4 steps) is safety 0.8286, so leaving 0.1714. The bound is
+   the paper's, certified by a feasible SDP (Table I, eps1 = 0.65, degree 18), numerically; it is above the estimate by more than 0.07. */
+P (-0.8) <= 0.35
+s.t.
+P (x : real) : real =mu
+  if x * x > 1.0 then 1.0
+  else (rnd t in [-1.0, 1.0]. P ((-0.5 + t) * x));

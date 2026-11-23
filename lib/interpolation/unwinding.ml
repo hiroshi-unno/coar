@@ -264,8 +264,9 @@ module Config = struct
 
   type back_end =
     | Chc_solver  (** the expansion handed whole to the caller's CHC solver *)
-    | Recursion_free of R.search * Interpolant.leaf list
-        (** [RecursionFreeChc.solve] with this search and these leaves *)
+    | Recursion_free of R.system_method list * Interpolant.leaf list
+        (** [RecursionFreeChc.solve_first] with these methods, asked in order
+            (the first that answers wins), and these leaves *)
   [@@deriving yojson]
 
   type t = {
@@ -273,7 +274,7 @@ module Config = struct
     back_end : back_end;
         [@default
           Recursion_free
-            ( R.Single_refutation,
+            ( [ R.Single_refutation ],
               [
                 Interpolant.Farkas_lia;
                 Interpolant.Farkas_lra;
@@ -295,11 +296,10 @@ type expansion_shape =
   | Levels of int  (** [Expand(C, i)] *)
   | Paths of path list  (** [Expand(C, Pi)] *)
 
-(* PPDP's counterexample (RCAML_PAPER_COVERAGE's definition is the
-   project's; here, what this module produces): the expansion at which the
-   system was refuted, the model and derivation of the refutation with every
-   clause the original system's, and the refuted formula projected onto the
-   vocabulary. *)
+(* PPDP's counterexample (here, what this module produces): the expansion
+   at which the system was refuted, the model and derivation of the
+   refutation with every clause the original system's, and the refuted
+   formula projected onto the vocabulary. *)
 type counterexample = {
   expansion : expansion_shape;
   witness : R.witness;
@@ -446,14 +446,15 @@ let solve_by_chc_solver ~solve_chc (esys : R.system) =
   | Result.Error e -> `Unknown (Error.to_string_hum e)
 
 let solve_expansion ~config ~solve_chc ~qelim ~id e =
+  let recursion_free methods leaves =
+    match R.solve_first ~methods ~leaves ~solve_chc ~qelim ~id e.esys with
+    | R.Solved theta -> `Solved theta
+    | R.No_solution w -> `Refuted (Some w)
+    | R.Declined reason -> `Unknown ("the recursion-free back end: " ^ reason)
+  in
   match config.Config.back_end with
   | Config.Chc_solver -> solve_by_chc_solver ~solve_chc e.esys
-  | Config.Recursion_free (search, leaves) -> (
-      match R.solve ~search ~leaves ~solve_chc ~qelim ~id e.esys with
-      | R.Solved theta -> `Solved theta
-      | R.No_solution w -> `Refuted (Some w)
-      | R.Declined reason -> `Unknown ("the recursion-free back end: " ^ reason)
-      )
+  | Config.Recursion_free (methods, leaves) -> recursion_free methods leaves
 
 (* the witness of an expansion's refutation, every clause replaced by the
    original clause it copies (the variables are the same: an expansion
@@ -785,11 +786,12 @@ let pcsp_counterexample (cex : counterexample) : PCSP.Problem.counterexample =
     expansion = str_of_shape cex.expansion;
   }
 
-(* [recursion_free_solver ~search ~leaves ~solve_chc ~qelim ~on_refutation]:
+(* [recursion_free_solver ~methods ~leaves ~solve_chc ~qelim ~on_refutation]:
    a CHC solver of [solve_chc]'s type for recursion-free problems, which
-   solves each one by [RecursionFreeChc.solve] (top-down interpolation
-   against the least solution, through [leaves]) instead of handing it on.
-   A solution is checked by [RecursionFreeChc.solve] before it is returned;
+   solves each one by [RecursionFreeChc.solve_first] with [methods] (with
+   [Single_refutation], top-down interpolation against the least solution,
+   through [leaves]) instead of handing it on.
+   A solution is checked by [RecursionFreeChc.solve_first] before it is returned;
    a refutation is [Unsat], with its counterexample (over the expansion's
    copies, the goal's variables as vocabulary) handed to [on_refutation]
    first; a problem it declines, or one outside its clause form, is
@@ -798,7 +800,7 @@ let pcsp_counterexample (cex : counterexample) : PCSP.Problem.counterexample =
    uniform-depth unwinding with this solver is the constraint solving of Unno
    and Kobayashi, "Dependent Type Inference with Interpolants", PPDP 2009,
    section 4 (Fig. 5), with its counterexample (section 4.2). *)
-let recursion_free_solver ~search ~leaves ~solve_chc ~qelim ~on_refutation
+let recursion_free_solver ~methods ~leaves ~solve_chc ~qelim ~on_refutation
     ~print ~bpvs pcsp =
   ignore bpvs;
   match system_of_pcsp pcsp with
@@ -806,7 +808,7 @@ let recursion_free_solver ~search ~leaves ~solve_chc ~qelim ~on_refutation
       print (lazy ("[Unwinding] not a clause system: " ^ reason));
       Ok (PCSP.Problem.Unknown, -1)
   | sys -> (
-      match R.solve ~search ~leaves ~solve_chc ~qelim ~id:None sys with
+      match R.solve_first ~methods ~leaves ~solve_chc ~qelim ~id:None sys with
       | R.Solved theta -> Ok (PCSP.Problem.Sat (solution_of sys theta), -1)
       | R.No_solution w ->
           let depth =

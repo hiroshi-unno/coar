@@ -1,0 +1,6 @@
+/* a counter kept in a[0] counts down with k; a[0] = k throughout, so a[0] > k fails at the
+   first step whenever n > 0: invalid */
+forall (a: int ->> int) (n: int). a[0] = n /\ n >= 0 => Down a n
+s.t.
+Down (a: int ->> int) (k: int): bool =mu
+  k <= 0 \/ (a[0] > k /\ Down (store a 0 (a[0] - 1)) (k - 1));

@@ -264,6 +264,7 @@ let splits_done = Atomic.make 0
 let rewrite_counted ?(max_splits = 32) ?(max_growth = 4) phi =
   let budget = ref max_splits in
   let size0 = Formula.ast_size phi in
+  let size0_expanded = lazy (Formula.expanded_size phi) in
   let size = ref size0 in
   let rec formula phi =
     match phi with
@@ -290,6 +291,18 @@ let rewrite_counted ?(max_splits = 32) ?(max_growth = 4) phi =
     let body_size = lazy (Formula.ast_size body) in
     match candidate with
     | Some _ when !size + Lazy.force body_size > max_growth * size0 ->
+        (* census only (decides nothing): a split this bound declines that
+           the same bound read off the expansion's size would have made *)
+        if
+          AstSizeCensus.enabled
+          && !size + Lazy.force body_size
+             <= max_growth * Lazy.force size0_expanded
+        then
+          Stdlib.prerr_string
+            (Printf.sprintf
+               "[ast-size-census] int-binder-split flip size=%d body=%d \
+                legacy0=%d expanded0=%d\n"
+               !size (Lazy.force body_size) size0 (Lazy.force size0_expanded));
         Formula.mk_bind ~info binder senv body
     | None -> Formula.mk_bind ~info binder senv body
     | Some (x, (c, _)) -> (

@@ -1,0 +1,10 @@
+// SAS 2019 problem intfun3-invalid (sas2019_intfun3-invalid.hes):
+//   let f x = if x = 0 then 2 else f (x - 3)
+//   let g x = if x >= 0 then (A; let a = f x in g (x + a))
+// with g's argument chosen at M.
+START: M;
+FROM: M; x := nondet(); TO: G;
+FROM: G; assume(x >= 0); TO: A;
+FROM: A; z := x; TO: F;
+FROM: F; assume(z == 0); x := x + 2; TO: G;
+FROM: F; assume(z != 0); z := z - 3; TO: F;

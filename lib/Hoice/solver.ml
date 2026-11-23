@@ -167,8 +167,13 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
     in
     Set.iter (PCSP.Problem.clauses_of pcsp) ~f:(fun (uni_senv, ps, ns, phi) ->
         let senv, phi =
-          (* assume that [phi] is alpha-renamed *)
-          Formula.elim_let_equivalid @@ Normalizer.normalize_let
+          (* the let binders are renamed apart first: the lifted bindings
+             join the clause's universals through [Map.force_merge], which
+             merges two equal names of one sort silently, so two bindings
+             sharing a name (or one named like a universal) would become one
+             variable *)
+          Formula.elim_let_equivalid
+          @@ Normalizer.normalize_let ~rename:true
           @@ Logic.ExtTerm.to_old_fml exi_senv uni_senv phi
         in
         let body =

@@ -3,5 +3,5 @@
  (public_name CoAR.OptiMathSAT)
  (preprocess
   (pps ppx_deriving_yojson CoAR.ppx_config_full_json))
- (libraries core CoAR.Printer CoAR.SMT)
+ (libraries core CoAR.Printer CoAR.SMT CoAR.ExternalSmt)
  (modules config solver))

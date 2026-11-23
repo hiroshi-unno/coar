@@ -16,7 +16,7 @@
 
    Binding forms are [Bin] (lambda, the quantifiers and the fixpoint
    binders) and [Let].  [Term.subst] is capture-avoiding -- it renames every
-   binder it passes, drawing fresh names from the global counter -- and
+   binder it passes, drawing names outside the input and substitution -- and
    simultaneous, and beta-reduces the redexes the substitution creates;
    [rename] is not capture-avoiding.  The faster forms beside it
    ([subst_sharing], [subst_up_to_bound_names], [subst_rename_on_capture])
@@ -230,6 +230,10 @@ module type TermType = sig
 
   val rename : Ident.tvar_map -> term -> term
 
+  val rename_shared : Ident.tvar_map -> term -> term
+  (** [rename_shared map t] equals [rename map t], with a subterm [t] reaches
+      on several paths renamed once (a table for this call) *)
+
   val subst :
     ?beta_red:bool -> term_subst_map -> ?next:(term -> term) -> term -> term
 
@@ -238,6 +242,25 @@ module type TermType = sig
       on, and switched off only to compare in a test *)
 
   val multi_beta_taken : int Atomic.t
+
+  val freshness_by_index : bool Atomic.t
+  (** how [subst] and its relatives decide that a drawn bound name is new: by
+      the largest generated number spelled in the input first (on), or by the
+      set of every name spelled there (off, the default); the same names either
+      way, see [substitution_freshness] *)
+
+  val census_report : unit -> string
+  (* the counts and seconds of the name censuses taken, under
+     [COAR_CGEN_PROFILE] (an instrument) *)
+
+  val largest_generated_index : term -> int
+  (* an upper bound of the number of every generated name ([#tvar<k>])
+     spelled in the term, -1 when none; the exact largest unless a bound was
+     remembered for the term (see [substitution_freshness]) *)
+
+  val largest_index_remembered : term -> int option
+  (* the bound remembered for this physical term in this domain, if any; for
+     a test that the memo keeps its entries across garbage collections *)
   val beta_reduction : ?next:(term -> term) -> term -> term
   val refresh : sort_env_map * term -> sort_env_map * term
   val unify : term -> term -> term_subst_map option
@@ -298,6 +321,12 @@ module type TermType = sig
   val ast_size : term -> int
   val ast_size_up_to : int -> term -> int
 
+  val share_equal_subterms : term -> term
+  (** [share_equal_subterms t] is a term equal to [t] ([Stdlib.( = )]) in which
+      structurally equal subterms are one physical value (a hash-consed copy;
+      the table lives for the call only).  Returns [t] itself if a node holds a
+      value polymorphic comparison cannot compare (a function literal). *)
+
   val let_sort_env_of :
     term ->
     (Ident.tvar, Sort.t, Comparator.Poly.comparator_witness) Map.Poly.map
@@ -325,8 +354,7 @@ module Term : TermType = struct
           ( open_sort_of sort_of_sym subst_sort var_env t1,
             open_sort_of sort_of_sym subst_sort var_env t2 )
         with
-        | Sort.SArrow (s11, c), s2 when Sort.is_pure_triple c ->
-            if Stdlib.(s11 = s2) then c.val_type else (*ToDo*) c.val_type
+        | Sort.SArrow (_, c), _ when Sort.is_pure_triple c -> c.val_type
         | _ -> failwith "The sort of App is unmached")
     | Bin (bind, tvar, sort, term, _) -> (
         match bind with
@@ -762,6 +790,76 @@ module Term : TermType = struct
       !n
     with Over -> cap + 1
 
+  (* Each node is keyed by its constructor, its own fields other than
+     subterms (info included, so only equal nodes meet) and the ids of its
+     already shared subterms; the first node met with a key is the one kept.
+     [seen] remembers, by address, the image of every node visited, so a
+     subterm that is already one value is walked once and not as a tree (an
+     address that moves when the minor collector promotes the node only
+     costs a second walk).  Contract: the result is [Stdlib.( = )] to [t] and
+     draws no fresh name. *)
+  let share_equal_subterms t =
+    let module Phys = Stdlib.Hashtbl.Make (struct
+      type t = term
+
+      let equal = phys_equal
+      let hash = Common.Ext.Hashtbl.phys_hash
+    end) in
+    let seen : (term * int) Phys.t = Phys.create 4096 in
+    let canon = Common.Ext.Hashtbl.PolyDeep.create () in
+    let next = ref 0 in
+    let intern key node =
+      match Hashtbl.find canon key with
+      | Some img -> img
+      | None ->
+          incr next;
+          let img = (node, !next) in
+          Hashtbl.set canon ~key ~data:img;
+          img
+    in
+    let rec go t =
+      match Phys.find_opt seen t with
+      | Some img -> img
+      | None ->
+          let img =
+            match t with
+            | Var (x, i) -> intern (`V (x, i)) t
+            | Con (s, i) -> intern (`C (s, i)) t
+            | App (t1, t2, i) ->
+                let t1', n1 = go t1 in
+                let t2', n2 = go t2 in
+                intern
+                  (`A (n1, n2, i))
+                  (if phys_equal t1 t1' && phys_equal t2 t2' then t
+                   else App (t1', t2', i))
+            | Bin (b, x, s, t1, i) ->
+                let t1', n1 = go t1 in
+                intern
+                  (`B (b, x, s, n1, i))
+                  (if phys_equal t1 t1' then t else Bin (b, x, s, t1', i))
+            | Let (x, s, t1, t2, i) ->
+                let t1', n1 = go t1 in
+                let t2', n2 = go t2 in
+                intern
+                  (`L (x, s, n1, n2, i))
+                  (if phys_equal t1 t1' && phys_equal t2 t2' then t
+                   else Let (x, s, t1', t2', i))
+            | TyApp (t1, s, i) ->
+                let t1', n1 = go t1 in
+                intern
+                  (`TA (n1, s, i))
+                  (if phys_equal t1 t1' then t else TyApp (t1', s, i))
+            | TyLam (x, t1, i) ->
+                let t1', n1 = go t1 in
+                intern
+                  (`TL (x, n1, i))
+                  (if phys_equal t1 t1' then t else TyLam (x, t1', i))
+          in
+          Phys.replace seen t img;
+          img
+    in
+    try fst (go t) with Invalid_argument _ -> t
+
   (** Construction *)
 
   (* [mk_binds] with the binder chosen per variable, and WITHOUT dropping the
@@ -915,6 +1013,265 @@ module Term : TermType = struct
         | _ -> None)
     | _ -> None
 
+  (* [freshness_by_index] (off by default; set for the whole process by the
+     template synthesizer's [parametric.freshness_by_index]): how
+     [substitution_freshness] decides that a drawn name is new.  Off, every
+     substitution builds the set of every name spelled in its input and in its
+     map (keys and values) before its first fresh name.  On, it first computes
+     only the largest number [n] of a generated name ([#tvar<digits>]) spelled
+     there, remembering that number per term by physical identity
+     ([largest_generated_index]), and returns a drawn [#tvar<k>] with
+     [k > n] without the set; the set is built, exactly as before, only for a
+     draw it cannot so decide.  The names drawn, and so the result, are the
+     same either way (the argument is at [substitution_freshness]); only the
+     work differs.  Why: constraint generation substitutes the same hole and
+     template lambdas into every atom of every example clause, and each
+     substitution -- each one-argument beta step too -- traversed those
+     lambdas again and added every name met to a balanced set; on a
+     Rust-derived input whose holes take ten and more parameters, stack
+     samples of a constraint generation that ran past the time limit fell
+     in that census about as often as in the substitution itself. *)
+  let freshness_by_index = Atomic.make false (* global-ok: process-wide switch, set once from a synthesizer config before solving *)
+  let freshness_by_index_fired = Atomic.make false (* global-ok: a once-per-process trace flag *)
+
+  (* An instrument, read once: with [COAR_CGEN_PROFILE] set, the censuses
+     [substitution_freshness] forces are counted and timed ([census_report]),
+     the full name set and the largest-index computation apart.  It changes
+     nothing it measures. *)
+  let census_profile_on =
+    Lazy.from_val
+      (match Sys.getenv "COAR_CGEN_PROFILE" with
+      | None | Some "" -> false
+      | Some _ -> true)
+
+  let census_counts = Array.init 4 ~f:(fun _ -> Atomic.make 0) (* global-ok: instrument counters *)
+
+  let census_timed slot f =
+    if not (Lazy.force census_profile_on) then f ()
+    else
+      let t0 = Common.Clock.now_float () in
+      Exn.protect ~f ~finally:(fun () ->
+          let us =
+            Float.to_int
+              (1e6
+              *. Time_float.Span.to_sec
+                   (Time_float.diff (Common.Clock.now_float ()) t0))
+          in
+          Atomic.incr census_counts.(2 * slot);
+          ignore (Atomic.fetch_and_add census_counts.((2 * slot) + 1) us : int))
+
+  (* an instrument: lookups of [largest_index_memo] (below) that found a
+     bound, and lookups that did not, under [COAR_CGEN_PROFILE] *)
+  let memo_lookups = Array.init 2 ~f:(fun _ -> Atomic.make 0) (* global-ok: instrument counters *)
+
+  let census_report () =
+    let g i = Atomic.get census_counts.(i) in
+    sprintf "census-set %d %.3f census-index %d %.3f memo-hit %d memo-miss %d"
+      (g 0)
+      (Float.of_int (g 1) /. 1e6)
+      (g 2)
+      (Float.of_int (g 3) /. 1e6)
+      (Atomic.get memo_lookups.(0))
+      (Atomic.get memo_lookups.(1))
+
+  (* the number [k] of a generated name [#tvar<k>] ([Ident.is_generated_tvar]),
+     read as [substitution_freshness]'s census always read it *)
+  let generated_index v =
+    if Ident.is_generated_tvar v then
+      int_of_string_opt
+        (String.subo (Ident.name_of_tvar v)
+           ~pos:(String.length Ident.default_tvar_prefix))
+    else None
+
+  (* Keys are compared by physical identity but hashed by structure
+     ([Stdlib.Hashtbl.hash]: a bounded walk of the first meaningful nodes,
+     which reads no address).  An address hash
+     ([Common.Ext.Hashtbl.phys_hash]) picks the bucket from where the value
+     lies when it is added; a value still in the minor heap moves when it is
+     promoted, every later lookup then hashes to another bucket, and the
+     entry is never found again.  The terms this memo serves -- the
+     templates and the substitution results a constraint generation builds
+     -- are built just before their first census, so their entries were
+     made while the keys were young and were lost at the next minor
+     collection, and each census read its input again.  A structural hash
+     keeps an entry reachable across promotion and compaction; terms of one
+     shape share a bucket, which costs a walk of physical comparisons per
+     lookup, and there is one lookup per census. *)
+  module TermEphemeron = Stdlib.Ephemeron.K1.Make (struct
+    type t = term
+
+    let equal = phys_equal
+    let hash (t : t) = Stdlib.Hashtbl.hash t
+  end)
+
+  (* per domain: a term (by physical identity, held weakly) -> an upper bound
+     of the [generated_index] of every name spelled in it (-1: none): the
+     exact largest for a term read by [largest_generated_index] (kept only
+     for terms of at least 64 nodes), or the bound [subst] knows for its
+     result ([substitution_freshness]'s [record]); emptied at 4096 entries *)
+  let largest_index_memo : int TermEphemeron.t Stdlib.Domain.DLS.key =
+    Stdlib.Domain.DLS.new_key (fun () -> TermEphemeron.create 256)
+
+  (* [largest_generated_index t]: a number at least the [generated_index] of
+     every variable, binder or [let] name spelled anywhere in [t] (-1 when
+     none): the exact largest when [t] is read here, an upper bound when the
+     memo holds one [subst] recorded.  Terms are immutable, so a bound kept
+     for a physical term stays a bound, wherever the collector moves it. *)
+  let largest_generated_index t =
+    let memo = Stdlib.Domain.DLS.get largest_index_memo in
+    match TermEphemeron.find_opt memo t with
+    | Some n ->
+        if Lazy.force census_profile_on then Atomic.incr memo_lookups.(0);
+        n
+    | None ->
+        if Lazy.force census_profile_on then Atomic.incr memo_lookups.(1);
+        let module Seen = Stdlib.Hashtbl.Make (struct
+          type t = term
+
+          let equal = phys_equal
+          let hash = Common.Ext.Hashtbl.phys_hash
+        end) in
+        let seen = Seen.create 64 in
+        let best = ref (-1) in
+        let nodes = ref 0 in
+        let note v =
+          match generated_index v with
+          | Some n when n > !best -> best := n
+          | _ -> ()
+        in
+        let rec visit = function
+          | [] -> ()
+          | t :: pending ->
+              if Seen.mem seen t then visit pending
+              else (
+                Seen.add seen t ();
+                incr nodes;
+                match t with
+                | Var (v, _) -> note v; visit pending
+                | Bin (_, v, _, body, _) -> note v; visit (body :: pending)
+                | Let (v, _, def, body, _) ->
+                    note v;
+                    visit (def :: body :: pending)
+                | App (a, b, _) -> visit (a :: b :: pending)
+                | TyApp (a, _, _) | TyLam (_, a, _) -> visit (a :: pending)
+                | Con _ -> visit pending)
+        in
+        visit [ t ];
+        if !nodes >= 64 then (
+          if TermEphemeron.length memo >= 4096 then TermEphemeron.reset memo;
+          TermEphemeron.replace memo t !best);
+        !best
+
+  let largest_index_remembered t =
+    TermEphemeron.find_opt (Stdlib.Domain.DLS.get largest_index_memo) t
+
+  (* Fresh binders avoid every spelling in the input and substitution,
+     including bound names and keys. A replay's counter need not be ahead of
+     source names. Read shared nodes once and defer the census until needed.
+
+     With [freshness_by_index] the census is first only the largest number
+     [n] of a generated name spelled in [input], [env]'s keys or [env]'s
+     values, and a draw [#tvar<k>] with [k > n] is returned without the name
+     set.  Exact, i.e. [fresh] returns the same name in the same order as
+     without it: (1) a name spelled there that equals [#tvar<k>] is generated
+     and reads as [k], so [k > n] means none does; (2) an unprefixed draw
+     outside a replay comes from the process-global counter, which only
+     grows (the diagnostic checks that rewind it do so between whole
+     builds, never inside a substitution), so it differs from every name
+     drawn earlier in this substitution, which the set would also hold; (3) any other draw -- [k <=
+     n], or a replay's name, which is not generated -- asks the full set as
+     before.  [uniform_draws] compares the same [n] with the counter as
+     before: the set's largest generated number is read when the set is
+     built, before [fresh] adds a drawn name to it. *)
+  let substitution_freshness_recording env input =
+    let occupied = lazy (census_timed 0 @@ fun () ->
+      let module Seen = Stdlib.Hashtbl.Make (struct
+        type t = term
+        let equal = phys_equal
+        let hash = Common.Ext.Hashtbl.phys_hash
+      end) in
+      let seen = Seen.create 128 in
+      let names = ref (Map.key_set env) in
+      let rec visit = function
+        | [] -> ()
+        | t :: pending ->
+            if Seen.mem seen t then visit pending
+            else (
+              Seen.add seen t ();
+              match t with
+              | Var (v, _) -> names := Set.add !names v; visit pending
+              | Bin (_, v, _, body, _) ->
+                  names := Set.add !names v; visit (body :: pending)
+              | Let (v, _, def, body, _) ->
+                  names := Set.add !names v; visit (def :: body :: pending)
+              | App (a, b, _) -> visit (a :: b :: pending)
+              | TyApp (a, _, _) | TyLam (_, a, _) -> visit (a :: pending)
+              | Con _ -> visit pending)
+      in
+      visit (input :: Map.Poly.data env);
+      let largest = Set.fold !names ~init:(-1) ~f:(fun acc v ->
+        match generated_index v with
+        | Some n -> Int.max acc n
+        | None -> acc) in
+      (names, largest)) in
+    let by_index = Atomic.get freshness_by_index in
+    let largest =
+      lazy
+        (if not by_index then snd (Lazy.force occupied)
+         else
+           census_timed 1 @@ fun () ->
+           Map.Poly.fold env ~init:(largest_generated_index input)
+             ~f:(fun ~key ~data acc ->
+               let acc =
+                 match generated_index key with
+                 | Some n -> Int.max acc n
+                 | None -> acc
+               in
+               Int.max acc (largest_generated_index data)))
+    in
+    let rec fresh () =
+      let v = Ident.mk_fresh_tvar () in
+      match generated_index v with
+      | Some k when by_index && k > Lazy.force largest ->
+          (* the firing event (an instrument), once per process: a draw
+             decided without the name set *)
+          if not (Atomic.exchange freshness_by_index_fired true) then
+            Common.PhaseTime.event "freshness-by-index";
+          v
+      | _ ->
+          let names, _ = Lazy.force occupied in
+          if Set.mem !names v then fresh ()
+          else (names := Set.add !names v; v)
+    in
+    (* The batched beta step skips discarded draws arithmetically. That is
+       exact only while none of those draws could collide with source names. *)
+    let uniform_draws () = Lazy.force largest < Atomic.get Ident.tvar_count in
+    (* [record r], for the result [r] of substituting [env] into [input]: a
+       name spelled in [r] is spelled in [input] or in [env]'s range, or was
+       drawn here, below the counter as it is now; so the larger of
+       [largest] and the counter minus one bounds every generated number in
+       [r], and is kept for [r] unless the memo already holds a bound for it.
+       A bound that is not the exact largest only sends more draws to the
+       full set, and can make [uniform_draws] of a later substitution into
+       [r] answer [false] where the exact number would answer [true], which
+       declines [subst]'s many-argument reduction for the one-argument
+       steps whose term and counter it equals; so the names drawn stay the
+       same.  Only once [largest] was computed, i.e. where a census was
+       taken. *)
+    let record r =
+      if by_index && Lazy.is_val largest then
+        let memo = Stdlib.Domain.DLS.get largest_index_memo in
+        if Option.is_none (TermEphemeron.find_opt memo r) then (
+          if TermEphemeron.length memo >= 4096 then TermEphemeron.reset memo;
+          TermEphemeron.replace memo r
+            (Int.max (Lazy.force largest) (Atomic.get Ident.tvar_count - 1)))
+    in
+    (fresh, uniform_draws, record)
+
+  let substitution_freshness env input =
+    let fresh, uniform_draws, _ = substitution_freshness_recording env input in
+    (fresh, uniform_draws)
+
   (* [multi_beta_subst [x1 .. xj] [c1 .. cj] r] is the last of the [j]
      one-argument steps of [multi_beta_plan] taken alone: [r] with every
      binder renamed to a fresh name in preorder and [x1 .. xj] replaced, under
@@ -925,7 +1282,7 @@ module Term : TermType = struct
      rebuilt, a constant node kept), while the last argument is put in as it
      is, as the last step puts it; and an application is built without the
      spine reduction, which the steps would have found redex-free. *)
-  let multi_beta_subst xs cs r ~next =
+  let multi_beta_subst ~fresh xs cs r ~next =
     let rec copy = function
       | Var (v, info) -> Var (v, info)
       | App (a, b, info) -> App (copy a, copy b, info)
@@ -947,12 +1304,12 @@ module Term : TermType = struct
               | None -> Var (var, info)
               | Some c -> if Ident.tvar_equal var last then c else copy c))
       | Bin (bind, var, sort, body, info) ->
-          let var' = Ident.mk_fresh_tvar () in
+          let var' = fresh () in
           go (Map.Poly.set ren ~key:var ~data:var') body ~next:(fun t ->
               next @@ Bin (bind, var', sort, t, info))
       | Let (var, sort, t1, t2, info) ->
           go ren t1 ~next:(fun t1 ->
-              let var' = Ident.mk_fresh_tvar () in
+              let var' = fresh () in
               go (Map.Poly.set ren ~key:var ~data:var') t2 ~next:(fun t2 ->
                   next @@ Let (var', sort, t1, t2, info)))
       | App (t1, t2, info) ->
@@ -967,9 +1324,11 @@ module Term : TermType = struct
     go Map.Poly.empty r ~next
 
   let rec subst ?(beta_red = true) env ?(next = Fn.id) t =
-    subst_ren ~beta_red env Map.Poly.empty ~next t
+    let fresh, uniform_draws, record = substitution_freshness_recording env t in
+    subst_ren ~fresh ~uniform_draws ~beta_red env Map.Poly.empty
+      ~next:(fun r -> record r; next r) t
 
-  and subst_ren ~beta_red env ren ~next = function
+  and subst_ren ~fresh ~uniform_draws ~beta_red env ren ~next = function
     | Var (var, info) -> (
         next
         @@
@@ -983,31 +1342,33 @@ module Term : TermType = struct
             | None -> mk_var var'
             | Some t -> t))
     | Bin (bind, var, sort, term, info) ->
-        let var' = Ident.mk_fresh_tvar () in
-        subst_ren ~beta_red env (Map.Poly.set ren ~key:var ~data:var') term
+        let var' = fresh () in
+        subst_ren ~fresh ~uniform_draws ~beta_red env (Map.Poly.set ren ~key:var ~data:var') term
           ~next:(fun t -> next @@ Bin (bind, var', sort, t, info))
     | Let (var, sort, t1, t2, info) ->
-        subst_ren ~beta_red env ren t1 ~next:(fun t1 ->
-            let var' = Ident.mk_fresh_tvar () in
-            subst_ren ~beta_red env (Map.Poly.set ren ~key:var ~data:var') t2
+        subst_ren ~fresh ~uniform_draws ~beta_red env ren t1 ~next:(fun t1 ->
+            let var' = fresh () in
+            subst_ren ~fresh ~uniform_draws ~beta_red env (Map.Poly.set ren ~key:var ~data:var') t2
               ~next:(fun t2 -> next @@ Let (var', sort, t1, t2, info)))
     | App (t1, t2, info) as t -> (
         match
-          if beta_red && Atomic.get multi_beta then multi_beta_plan env ren t
+          if beta_red && Atomic.get multi_beta then
+            Option.filter (multi_beta_plan env ren t)
+              ~f:(fun _ -> uniform_draws ())
           else None
         with
-        | None -> subst_app ~beta_red env ren t1 t2 info ~next
+        | None -> subst_app ~fresh ~uniform_draws ~beta_red env ren t1 t2 info ~next
         | Some (xs, rest_lam, args, rest, skip) ->
             Atomic.incr multi_beta_taken;
-            subst_list ~beta_red env ren args ~next:(fun args' ->
+            subst_list ~fresh ~uniform_draws ~beta_red env ren args ~next:(fun args' ->
                 Ident.skip_fresh_tvars skip;
-                multi_beta_subst xs args' rest_lam ~next:(fun r ->
-                    continue_spine ~beta_red env ren r rest ~next)))
+                multi_beta_subst ~fresh xs args' rest_lam ~next:(fun r ->
+                    continue_spine ~fresh ~uniform_draws ~beta_red env ren r rest ~next)))
     | TyApp (term, sort, info) ->
-        subst_ren ~beta_red env ren term ~next:(fun t ->
+        subst_ren ~fresh ~uniform_draws ~beta_red env ren term ~next:(fun t ->
             next @@ TyApp (t, sort, info))
     | TyLam (svar, term, info) ->
-        subst_ren ~beta_red env ren term ~next:(fun t ->
+        subst_ren ~fresh ~uniform_draws ~beta_red env ren term ~next:(fun t ->
             next @@ TyLam (svar, t, info))
     | t -> next t
 
@@ -1017,34 +1378,34 @@ module Term : TermType = struct
      directly rather than through [subst_ren]: the plan was asked of the
      outermost node, and an inner node's plan has the same head and a prefix
      of its arguments, so it could only reduce fewer of them *)
-  and subst_app ~beta_red env ren t1 t2 info ~next =
+  and subst_app ~fresh ~uniform_draws ~beta_red env ren t1 t2 info ~next =
     let k1 ~next =
       match t1 with
-      | App (a, b, i) -> subst_app ~beta_red env ren a b i ~next
-      | _ -> subst_ren ~beta_red env ren t1 ~next
+      | App (a, b, i) -> subst_app ~fresh ~uniform_draws ~beta_red env ren a b i ~next
+      | _ -> subst_ren ~fresh ~uniform_draws ~beta_red env ren t1 ~next
     in
     k1 ~next:(fun t1 ->
-        subst_ren ~beta_red env ren t2 ~next:(fun t2 ->
+        subst_ren ~fresh ~uniform_draws ~beta_red env ren t2 ~next:(fun t2 ->
             (if beta_red then beta_reduction ~next else next)
             @@ App (t1, t2, info)))
 
-  and subst_list ~beta_red env ren ts ~next =
+  and subst_list ~fresh ~uniform_draws ~beta_red env ren ts ~next =
     match ts with
     | [] -> next []
     | t :: ts ->
-        subst_ren ~beta_red env ren t ~next:(fun t' ->
-            subst_list ~beta_red env ren ts ~next:(fun ts' -> next (t' :: ts')))
+        subst_ren ~fresh ~uniform_draws ~beta_red env ren t ~next:(fun t' ->
+            subst_list ~fresh ~uniform_draws ~beta_red env ren ts ~next:(fun ts' -> next (t' :: ts')))
 
   (* the arguments of a spine left after the many-argument reduction (which
      runs only with [beta_red]), applied one at a time exactly as [subst_app]
      applies them *)
-  and continue_spine ~beta_red env ren r rest ~next =
+  and continue_spine ~fresh ~uniform_draws ~beta_red env ren r rest ~next =
     match rest with
     | [] -> next r
     | (c, info) :: rest ->
-        subst_ren ~beta_red env ren c ~next:(fun c' ->
+        subst_ren ~fresh ~uniform_draws ~beta_red env ren c ~next:(fun c' ->
             beta_reduction
-              ~next:(fun t -> continue_spine ~beta_red env ren t rest ~next)
+              ~next:(fun t -> continue_spine ~fresh ~uniform_draws ~beta_red env ren t rest ~next)
               (App (r, c', info)))
 
   (* [beta_reduction t] reduces the redexes along the application spine of
@@ -1116,6 +1477,7 @@ module Term : TermType = struct
      nest deep, one variable per round, and on a 4.7 MB input those rounds
      spent 15 s and more in the substitution alone. *)
   let subst_sharing_linear env t =
+    let fresh, _ = substitution_freshness env t in
     let avoid =
       Map.Poly.fold env ~init:Set.Poly.empty ~f:(fun ~key:_ ~data acc ->
           Set.union acc (fvs_of data))
@@ -1136,7 +1498,7 @@ module Term : TermType = struct
             let env = Map.Poly.remove env v in
             if Map.Poly.is_empty env then t
             else if Set.mem avoid v && reaches env body then
-              let v' = Ident.mk_fresh_tvar () in
+              let v' = fresh () in
               Bin (b, v', srt, go (Map.Poly.set env ~key:v ~data:(mk_var v')) body, info)
             else
               let body' = go env body in
@@ -1147,7 +1509,7 @@ module Term : TermType = struct
             if Map.Poly.is_empty env2 then
               if phys_equal t1 t1' then t else Let (v, srt, t1', t2, info)
             else if Set.mem avoid v && reaches env2 t2 then
-              let v' = Ident.mk_fresh_tvar () in
+              let v' = fresh () in
               Let
                 ( v',
                   srt,
@@ -1196,6 +1558,40 @@ module Term : TermType = struct
     in
     go env t
 
+  (* A parameter-independent body can still mention free variables. Direct
+     insertion is safe only if no input binder can capture those variables
+     and the remaining substitution cannot rewrite them a second time. *)
+  let shortcut_needs_substitution closed rest input =
+    let introduced =
+      Map.Poly.fold closed ~init:Set.Poly.empty
+        ~f:(fun ~key:_ ~data:(_, body) acc -> Set.union acc (fvs_of body))
+    in
+    if not (Set.is_empty (Set.inter introduced (Map.key_set rest))) then true
+    else if Set.is_empty introduced then false
+    else
+      let module Seen = Stdlib.Hashtbl.Make (struct
+        type t = term
+        let equal = phys_equal
+        let hash = Common.Ext.Hashtbl.phys_hash
+      end) in
+      let seen = Seen.create 128 in
+      let rec visit = function
+        | [] -> false
+        | t :: pending ->
+            if Seen.mem seen t then visit pending
+            else (
+              Seen.add seen t ();
+              match t with
+              | Bin (_, v, _, body, _) ->
+                  Set.mem introduced v || visit (body :: pending)
+              | Let (v, _, def, body, _) ->
+                  Set.mem introduced v || visit (def :: body :: pending)
+              | App (a, b, _) -> visit (a :: b :: pending)
+              | TyApp (a, _, _) | TyLam (_, a, _) -> visit (a :: pending)
+              | Var _ | Con _ -> visit pending)
+      in
+      visit [ input ]
+
   (* [subst env t] up to the names of bound variables, for an [env] of
      lambda terms substituted into a beta-normal [t] -- the shape a template
      hole map has.
@@ -1216,6 +1612,7 @@ module Term : TermType = struct
      [t] when such occurrences remain.  The variables of [env] must not be
      rebound inside [t] (fresh names, as template holes are). *)
   let subst_up_to_bound_names env term =
+    let original = term in
     let closed, rest =
       Map.Poly.partition_map env ~f:(fun lam ->
           let params, body = let_lam lam in
@@ -1225,6 +1622,8 @@ module Term : TermType = struct
           then First (List.length params, body)
           else Second lam)
     in
+    if shortcut_needs_substitution closed rest term then subst env term
+    else
     (* an occurrence of a closed entry that [go] could not replace, a partial
        application; [subst] below then takes the whole of [env] *)
     let leftover = ref false in
@@ -1255,7 +1654,7 @@ module Term : TermType = struct
         in
         go term
     in
-    if !leftover then subst env term
+    if !leftover then subst env original
     else if Map.Poly.is_empty rest then term
     else subst rest term
 
@@ -1291,7 +1690,7 @@ module Term : TermType = struct
           Set.union acc (fvs_of t))
     in
     (* [avoid] holds every variable free in [env]'s range *)
-    let rec go env avoid t =
+    let rec go fresh env avoid t =
       if Map.Poly.is_empty env then t
       else
         match t with
@@ -1300,35 +1699,35 @@ module Term : TermType = struct
         | Con _ -> t
         | App _ ->
             let head, args = let_apps t in
-            apply (go env avoid head) (List.map args ~f:(go env avoid))
+            apply fresh (go fresh env avoid head) (List.map args ~f:(go fresh env avoid))
         | Bin (b, v, srt, body, info) ->
             let env = Map.Poly.remove env v in
             if Set.mem avoid v then
-              let v' = Ident.mk_fresh_tvar () in
+              let v' = fresh () in
               Bin
                 ( b,
                   v',
                   srt,
-                  go (Map.Poly.set env ~key:v ~data:(mk_var v')) avoid body,
+                  go fresh (Map.Poly.set env ~key:v ~data:(mk_var v')) avoid body,
                   info )
-            else Bin (b, v, srt, go env avoid body, info)
+            else Bin (b, v, srt, go fresh env avoid body, info)
         | Let (v, srt, t1, t2, info) ->
-            let t1 = go env avoid t1 in
+            let t1 = go fresh env avoid t1 in
             let env2 = Map.Poly.remove env v in
             if Set.mem avoid v then
-              let v' = Ident.mk_fresh_tvar () in
+              let v' = fresh () in
               Let
                 ( v',
                   srt,
                   t1,
-                  go (Map.Poly.set env2 ~key:v ~data:(mk_var v')) avoid t2,
+                  go fresh (Map.Poly.set env2 ~key:v ~data:(mk_var v')) avoid t2,
                   info )
-            else Let (v, srt, t1, go env2 avoid t2, info)
-        | TyApp (t1, srt, info) -> TyApp (go env avoid t1, srt, info)
-        | TyLam (sv, t1, info) -> TyLam (sv, go env avoid t1, info)
+            else Let (v, srt, t1, go fresh env2 avoid t2, info)
+        | TyApp (t1, srt, info) -> TyApp (go fresh env avoid t1, srt, info)
+        | TyLam (sv, t1, info) -> TyLam (sv, go fresh env avoid t1, info)
     (* [head args] with [head] and [args] already substituted, reducing a
        lambda head by all the arguments it takes at once *)
-    and apply head args =
+    and apply fresh head args =
       match (head, args) with
       | Bin (Lambda, _, _, _, _), _ :: _ ->
           let params, body = let_lam head in
@@ -1341,8 +1740,8 @@ module Term : TermType = struct
             List.fold2_exn now_params now ~init:Map.Poly.empty
               ~f:(fun env (x, _) a -> Map.Poly.set env ~key:x ~data:a)
           in
-          apply
-            (go env (fvs_of_terms now) (mk_lambda later_params body))
+          apply fresh
+            (go fresh env (fvs_of_terms now) (mk_lambda later_params body))
             later
       | _ -> mk_apps head args
     in
@@ -1350,12 +1749,15 @@ module Term : TermType = struct
       Map.Poly.fold env ~init:Set.Poly.empty ~f:(fun ~key:_ ~data acc ->
           Set.union acc (fvs_of data))
     in
-    fun term -> go env avoid term
+    fun term ->
+      let fresh, _ = substitution_freshness env term in
+      go fresh env avoid term
 
   (* [subst_up_to_bound_names] with every substitution it would hand to
      [subst] -- the entries whose body reads their parameters, and the whole
      map where a closed entry is partially applied -- done by
-     [subst_rename_on_capture] instead.  Same contract: where [term] and
+     [subst_rename_on_capture] instead. Same contract, including that no key of
+     [env] is rebound inside [term]: where [term] and
      [env]'s range are beta-normal, the result is alpha-equivalent to
      [subst env term]; in time linear in what is built, and it draws a fresh
      name only for a binder that could capture. *)
@@ -1369,6 +1771,9 @@ module Term : TermType = struct
           then First (List.length params, body)
           else Second lam)
     in
+    if shortcut_needs_substitution closed rest term then
+      subst_rename_on_capture env term
+    else
     let leftover = ref false in
     let term' =
       if Map.Poly.is_empty closed then term
@@ -1401,9 +1806,59 @@ module Term : TermType = struct
     else if Map.Poly.is_empty rest then term'
     else subst_rename_on_capture rest term'
 
-  let refresh (senv, t) =
-    let map = Map.Poly.map senv ~f:(fun _ -> Ident.mk_fresh_tvar ()) in
+  (* Rename the environment and its free occurrences together. Replacement
+     names avoid every input binder and environment key, including raw names
+     not reserved by a reader; the map is injective and cannot capture. *)
+  let refresh_with ~rename (senv, t) =
+    let reserved = Map.Poly.mapi senv ~f:(fun ~key ~data:_ -> mk_var key) in
+    let fresh, _ = substitution_freshness reserved t in
+    let map = Map.Poly.map senv ~f:(fun _ -> fresh ()) in
     (Map.rename_keys_map map senv, rename map t)
+
+  (* [rename_shared map t] is [rename map t] (an equal value), with a subterm
+     that [t] reaches on several paths renamed once per map in force there
+     ([PhysMemo], keyed by the node's identity and the map's), so a shared
+     input gives a shared output instead of a tree.  Exact: [rename] is a
+     pure function of the node and the map and draws no name.  Why: the
+     constraint problem a fixpoint-logic reduction builds shares large
+     bodies on many paths (the optimizer's inlining output), and renaming
+     its variables as a tree took gigabytes on SV-COMP inputs. *)
+  let rename_shared map t =
+    let tbl = PhysMemo.create_small () in
+    let under map var =
+      if Map.Poly.mem map var then Map.Poly.remove map var else map
+    in
+    let rec go map t =
+      match t with
+      | Var _ | Con _ -> rename map t
+      | _ -> PhysMemo.memo tbl t map () (fun () -> node map t)
+    and node map = function
+      | App (t1, t2, info) ->
+          let t1' = go map t1 in
+          App (t1', go map t2, info)
+      | Bin (bind, var, sort, term, info) ->
+          Bin (bind, var, sort, go (under map var) term, info)
+      | Let (var, sort, t1, t2, info) ->
+          let t1' = go map t1 in
+          Let (var, sort, t1', go (under map var) t2, info)
+      | TyApp (term, sort, info) -> TyApp (go map term, sort, info)
+      | TyLam (svar, term, info) -> TyLam (svar, go map term, info)
+      | (Var _ | Con _) as t -> rename map t
+    in
+    go map t
+
+  (* The names are drawn one per environment key, in key order, before the
+     renaming, which draws none; so keeping the renaming shared
+     ([rename_shared]) gives the same names in the same order and an equal
+     value, only more shared. *)
+  let refresh (senv, t) =
+    LogicOld.share_checked "term-refresh"
+      ~show:(fun (senv, t) ->
+        String.concat ~sep:","
+          (List.map (Map.Poly.keys senv) ~f:Ident.name_of_tvar)
+        ^ " |- " ^ str_of t)
+      ~plain:(fun () -> refresh_with ~rename (senv, t))
+      ~shared:(fun () -> refresh_with ~rename:rename_shared (senv, t))
 
   let rec unify t1 t2 =
     match (t1, t2) with
@@ -1631,6 +2086,20 @@ module type BoolTermType = sig
       unknowns its positive and its negative atoms apply, computed without
       the clauses *)
 
+  val cnf_clause_bound : sort_env_map -> sort_env_map -> term -> int
+  (** the number of clauses [cnf_of] builds on [t] (in NNF) before equal
+      ones meet, so an upper bound on its result's size, saturating at
+      [2^40]; read by the same walker as [cnf_of], without the clauses *)
+
+  val cnf_has_disjunctive_head :
+    sort_env_map -> sort_env_map -> term -> bool option
+  (** [Some b]: [b] is whether some clause of [cnf_of exi_senv uni_senv t]
+      ([t] in NNF) has two or more distinct positive applications of
+      unknowns; [None] when [t] holds a [let] binding an unknown's argument
+      context, whose clauses rename atoms.  Read by the same walker as
+      [cnf_of], without the clauses, in time linear in [t] times the number
+      of distinct positive atoms *)
+
   val cnf_pvar_name_ids_of :
     (Ident.tvar -> int) ->
     sort_env_map ->
@@ -1679,6 +2148,13 @@ module type BoolTermType = sig
       grow exponentially in the number of disjunctions *)
 
   val nnf_of : term -> term
+
+  val nnf_of_shared : unit -> term -> term
+  (** [nnf_of_shared ()] is a function [nnf] with [nnf t] equal to [nnf_of t]
+      for every [t], which remembers the image of every node it meets, and of
+      the negation of every node, by physical identity for as long as [nnf]
+      lives *)
+
   val elim_imp : term -> term
 
   val with_shared_nnf_cnf : (unit -> 'a) -> 'a
@@ -2147,7 +2623,13 @@ module BoolTerm : BoolTermType = struct
             NnfPhysTbl.add tbls.nnf_tbl t t';
             t')
 
-  and nnf_of_node = function
+  and nnf_of_node t =
+    nnf_of_node_with ~pos:nnf_of ~neg:(fun u -> nnf_of (neg_of u)) t
+
+  (* [nnf_of_node_with ~pos ~neg t]: one step of [nnf_of] at the root of [t],
+     [pos u] standing for [nnf_of u] and [neg u] for [nnf_of (neg_of u)] on
+     the parts *)
+  and nnf_of_node_with ~pos ~neg = function
     | App (Con (Not, _), Con (True, _), _) ->
         (* not true -> false *)
         mk_bool false
@@ -2156,53 +2638,53 @@ module BoolTerm : BoolTermType = struct
         mk_bool true
     | App (Con (Not, _), App (Con (Not, _), t, _), _) ->
         (* not (not t) -> t *)
-        nnf_of t
+        pos t
     | App (Con (Not, _), App (App (Con (And, _), t1, _), t2, _), _) ->
         (* not (t1 and t2) -> (not t1) or (not t2) *)
-        mk_apps (mk_or ()) [ nnf_of @@ neg_of t1; nnf_of @@ neg_of t2 ]
+        mk_apps (mk_or ()) [ neg t1; neg t2 ]
     | App (Con (Not, _), App (App (Con (Or, _), t1, _), t2, _), _) ->
         (* not (t1 or t2) -> (not t1) and (not t2) *)
-        mk_apps (mk_and ()) [ nnf_of @@ neg_of t1; nnf_of @@ neg_of t2 ]
+        mk_apps (mk_and ()) [ neg t1; neg t2 ]
     | App (Con (Not, _), App (App (Con (Imply, _), t1, _), t2, _), _) ->
         (* not (t1 => t2) -> t1 and (not t2) *)
-        mk_apps (mk_and ()) [ nnf_of t1; nnf_of @@ neg_of t2 ]
+        mk_apps (mk_and ()) [ pos t1; neg t2 ]
     | App (Con (Not, _), App (App (Con (Iff, _), t1, _), t2, _), _) ->
         (* not (t1 <=> t2) -> t1 <> t2 *)
-        mk_apps (mk_neq SBool) [ nnf_of t1; nnf_of t2 ]
+        mk_apps (mk_neq SBool) [ pos t1; pos t2 ]
     | App (Con (Not, _), App (App (Con (Xor, _), t1, _), t2, _), _) ->
         (* not (t1 xor t2) -> t1 = t2 *)
-        mk_apps (mk_eq SBool) [ nnf_of t1; nnf_of t2 ]
+        mk_apps (mk_eq SBool) [ pos t1; pos t2 ]
     | App (Con (Not, _), Bin (Forall, x, s, t, _), _) ->
-        mk_bind Exists x s (nnf_of @@ neg_of t)
+        mk_bind Exists x s (neg t)
     | App (Con (Not, _), Bin (Exists, x, s, t, _), _) ->
-        mk_bind Forall x s (nnf_of @@ neg_of t)
+        mk_bind Forall x s (neg t)
     | App (Con (Not, _), Let (v, s, d, b, _), _) ->
-        mk_let v s (nnf_of d) (nnf_of @@ neg_of b)
+        mk_let v s (pos d) (neg b)
     | App (Con (Not, _), t, _) as term -> (
         match let_apps t with
         | TyApp (Con (Eq, _), s, _), [ t1; t2 ] ->
-            nnf_of @@ mk_apps (mk_neq s) [ t1; t2 ]
+            pos @@ mk_apps (mk_neq s) [ t1; t2 ]
         | TyApp (Con (Neq, _), s, _), [ t1; t2 ] ->
-            nnf_of @@ mk_apps (mk_eq s) [ t1; t2 ]
+            pos @@ mk_apps (mk_eq s) [ t1; t2 ]
         | _ -> term)
     | App (App (Con (And, _), t1, _), t2, _) ->
-        mk_apps (mk_and ()) [ nnf_of t1; nnf_of t2 ]
+        mk_apps (mk_and ()) [ pos t1; pos t2 ]
     | App (App (Con (Or, _), t1, _), t2, _) ->
-        mk_apps (mk_or ()) [ nnf_of t1; nnf_of t2 ]
+        mk_apps (mk_or ()) [ pos t1; pos t2 ]
     | App (App (Con (Imply, _), t1, _), t2, _) ->
-        mk_apps (mk_or ()) [ nnf_of @@ neg_of t1; nnf_of t2 ]
+        mk_apps (mk_or ()) [ neg t1; pos t2 ]
     | App (App (Con (Iff, _), t1, _), t2, _) ->
         (* t1 <=> t2 -> t1 = t2 *)
-        nnf_of @@ mk_apps (mk_eq SBool) [ t1; t2 ]
+        pos @@ mk_apps (mk_eq SBool) [ t1; t2 ]
     | App (App (Con (Xor, _), t1, _), t2, _) ->
         (* t1 xor t2 -> t1 <> t2 *)
-        nnf_of @@ mk_apps (mk_neq SBool) [ t1; t2 ]
-    | Bin (b, x, s, t, _) -> mk_bind b x s (nnf_of t)
-    | Let (v, s, d, b, _) -> mk_let v s (nnf_of d) (nnf_of b)
+        pos @@ mk_apps (mk_neq SBool) [ t1; t2 ]
+    | Bin (b, x, s, t, _) -> mk_bind b x s (pos t)
+    | Let (v, s, d, b, _) -> mk_let v s (pos d) (pos b)
     | term -> (
         match let_apps term with
         | TyApp (Con (Eq, _), SBool, _), [ t1; t2 ] ->
-            mk_apps (mk_eq SBool) [ nnf_of t1; nnf_of t2 ]
+            mk_apps (mk_eq SBool) [ pos t1; pos t2 ]
         (* t1 = t2 -> (t1 and t2) or (not t1 and not t2) *)
         (*mk_apps (mk_or ()) [mk_apps (mk_and ()) [nnf_of t1; nnf_of t2];
                              mk_apps (mk_and ()) [nnf_of @@ neg_of t1; nnf_of @@ neg_of t2]]*)
@@ -2210,7 +2692,7 @@ module BoolTerm : BoolTermType = struct
         (*mk_apps (mk_and ()) [mk_apps (mk_or ()) [nnf_of @@ neg_of t1; nnf_of t2];
                              mk_apps (mk_or ()) [nnf_of t1; nnf_of @@ neg_of t2]]*)
         | TyApp (Con (Neq, _), SBool, _), [ t1; t2 ] ->
-            mk_apps (mk_neq SBool) [ nnf_of t1; nnf_of t2 ]
+            mk_apps (mk_neq SBool) [ pos t1; pos t2 ]
         (* t1 <> t2 -> (t1 and not t2) or (not t1 and t2) *)
         (*mk_apps (mk_or ()) [mk_apps (mk_and ()) [nnf_of t1; nnf_of @@ neg_of t2];
                              mk_apps (mk_and ()) [nnf_of @@ neg_of t1; nnf_of t2]]*)
@@ -2218,6 +2700,25 @@ module BoolTerm : BoolTermType = struct
         (*mk_apps (mk_and ()) [mk_apps (mk_or ()) [nnf_of t1; nnf_of t2];
                              mk_apps (mk_or ()) [nnf_of @@ neg_of t1; nnf_of @@ neg_of t2]]*)
         | _ -> term)
+
+  let nnf_of_shared () =
+    let tpos = NnfPhysTbl.create 1024 and tneg = NnfPhysTbl.create 1024 in
+    let rec pos t =
+      match NnfPhysTbl.find_opt tpos t with
+      | Some t' -> t'
+      | None ->
+          let t' = nnf_of_node_with ~pos ~neg t in
+          NnfPhysTbl.add tpos t t';
+          t'
+    and neg t =
+      match NnfPhysTbl.find_opt tneg t with
+      | Some t' -> t'
+      | None ->
+          let t' = nnf_of_node_with ~pos ~neg (neg_of t) in
+          NnfPhysTbl.add tneg t t';
+          t'
+    in
+    pos
 
   (* Does [t] mention one of [unknowns] freely?  [fvs_of] answers that by
      building the whole free-variable set of [t] and handing it to a
@@ -2640,6 +3141,95 @@ module BoolTerm : BoolTermType = struct
       }
     in
     aux ops exi_senv (Map.key_set exi_senv) uni_senv t Fn.id
+
+  (* The counting instance of the walker: [top] none, [bot], [pure], [pos]
+     and [neg] one clause, [conj] the sum, [disj] the product, [let_] and
+     [let_levels] the identity, each saturating at [2^40].  By induction on
+     the walk it is the number of clauses [cnf_of] builds before equal ones
+     meet in its sets, so an upper bound on [Set.length (cnf_of ...)] (equal
+     when no two built clauses coincide).  A diagnostic: nothing decides on
+     it. *)
+  let cnf_clause_bound exi_senv uni_senv t =
+    let cap = 1 lsl 40 in
+    let ops =
+      {
+        top = 0;
+        bot = 1;
+        pure = (fun _ -> 1);
+        pos = (fun _ -> 1);
+        neg = (fun _ -> 1);
+        conj = (fun a b -> Int.min cap (a + b));
+        disj =
+          (fun a b ->
+            if a = 0 || b = 0 then 0 else if a > cap / b then cap else a * b);
+        let_ = (fun _ _ _ _ res -> res);
+        let_levels = (fun _ res -> res);
+      }
+    in
+    aux ops exi_senv (Map.key_set exi_senv) uni_senv t Fn.id
+
+  (* The instance of the walker that decides whether the clausal form has a
+     clause with two or more distinct positive atoms, a disjunctive head.  A
+     clause set is abstracted by [(none, one, many, exact)]: [none], some
+     clause has no positive atom; [one], the atoms that are the only positive
+     atom of some clause; [many], some clause has two or more; [exact] false
+     once a [let] level has rewritten atoms, after which the answer is not
+     claimed.  Exact on the rest, by induction on the walk, since each
+     operation commutes with the abstraction: a conjunction is a union of
+     clause sets (merging atom-free clauses keeps one atom-free clause); a
+     disjunction is the pairwise union of the two sides' clauses, empty when
+     either side has none, and a pair's union of positive atoms is empty iff
+     both are, is the one atom [p] iff each side contributes nothing or just
+     [p], and has two or more iff a side already has two or more or the two
+     sides contribute distinct atoms; atoms are compared by the structural
+     equality the concrete sets use.
+     Why: a constraint format with at most one head atom per clause refuses
+     such a problem, and the distributive clausal form a refusal would read
+     the answer from can be exponential in the formula -- the dual of a game
+     whose state has [k] guarded successors is a disjunction of [k]
+     conjunctions with an unknown in each, at least [2^k] clauses -- while
+     this walk is linear. *)
+  let cnf_has_disjunctive_head exi_senv uni_senv t =
+    let nonempty (none, one, many, _) = none || many || not (Set.is_empty one) in
+    let ops =
+      {
+        top = (false, Set.Poly.empty, false, true);
+        bot = (true, Set.Poly.empty, false, true);
+        pure = (fun _ -> (true, Set.Poly.empty, false, true));
+        pos = (fun t -> (false, Set.Poly.singleton t, false, true));
+        neg = (fun _ -> (true, Set.Poly.empty, false, true));
+        conj =
+          (fun (n1, o1, m1, e1) (n2, o2, m2, e2) ->
+            (n1 || n2, Set.union o1 o2, m1 || m2, e1 && e2));
+        disj =
+          (fun ((n1, o1, m1, e1) as r1) ((n2, o2, m2, e2) as r2) ->
+            let exact = e1 && e2 in
+            if not (nonempty r1 && nonempty r2) then
+              (false, Set.Poly.empty, false, exact)
+            else
+              let one =
+                Set.union
+                  (Set.union
+                     (if n1 then o2 else Set.Poly.empty)
+                     (if n2 then o1 else Set.Poly.empty))
+                  (Set.inter o1 o2)
+              in
+              let distinct_pair =
+                (not (Set.is_empty o1))
+                && (not (Set.is_empty o2))
+                && Set.length (Set.union o1 o2) >= 2
+              in
+              (n1 && n2, one, m1 || m2 || distinct_pair, exact));
+        let_ = (fun _ _ _ _ (n, o, m, _) -> (n, o, m, false));
+        let_levels =
+          (fun levels ((n, o, m, _) as res) ->
+            if List.is_empty levels then res else (n, o, m, false));
+      }
+    in
+    let _, _, many, exact =
+      aux ops exi_senv (Map.key_set exi_senv) uni_senv t Fn.id
+    in
+    if exact then Some many else None
 
   let cnf_pvar_names_of exi_senv uni_senv t =
     let ids = Hashtbl.Poly.create () in
@@ -4838,6 +5428,79 @@ module RegexTerm : RegexTermType = struct
   let is_regex_sort = function SRegEx -> true | _ -> false
 end
 
+(** IEEE 754 floating point as the SMT-LIB FloatingPoint theory has it: the
+    counterpart of [LogicOld.T_fp], symbol for symbol (the conversions below
+    are the identity on the data).  The comparisons and classifications are
+    symbols of sort [... -> SBool] here, as every predicate symbol of this term
+    language is. *)
+module type FPTermType = sig
+  include TermType
+
+  type Sort.t += SFP of IeeeFloat.fmt
+
+  type sym +=
+    | FPNum of IeeeFloat.fmt * Z.t
+          (** a literal by its bit pattern, kept normalised
+              ([IeeeFloat.normalize]) *)
+    | FPOp of IeeeFloat.op * IeeeFloat.fmt
+    | FPConv of IeeeFloat.conv
+    | FPCmp of IeeeFloat.cmp * IeeeFloat.fmt
+    | FPClass of IeeeFloat.cls * IeeeFloat.fmt
+
+  val mk_fpnum : IeeeFloat.fmt -> Z.t -> term
+  val is_fp_sort : Sort.t -> bool
+end
+
+module FPTerm : FPTermType = struct
+  include Term
+
+  type Sort.t += SFP of IeeeFloat.fmt
+
+  type sym +=
+    | FPNum of IeeeFloat.fmt * Z.t
+    | FPOp of IeeeFloat.op * IeeeFloat.fmt
+    | FPConv of IeeeFloat.conv
+    | FPCmp of IeeeFloat.cmp * IeeeFloat.fmt
+    | FPClass of IeeeFloat.cls * IeeeFloat.fmt
+
+  (** Sorts *)
+
+  let sort_of_sym = function
+    | FPNum (f, _) -> SFP f
+    | FPOp (op, f) ->
+        Sort.mk_fun
+          (List.init (IeeeFloat.arity_of_op op + 1) ~f:(fun _ -> SFP f))
+    | FPConv c ->
+        let sort = function
+          | `FP f -> SFP f
+          | `Real -> RealTerm.SReal
+          | `BV w -> BVTerm.SBV (Some w)
+        in
+        let a, r = IeeeFloat.conv_sides c in
+        Sort.mk_arrow (sort a) (sort r)
+    | FPCmp (_, f) -> Sort.mk_fun [ SFP f; SFP f; BoolTerm.SBool ]
+    | FPClass (_, f) -> Sort.mk_arrow (SFP f) BoolTerm.SBool
+    | _ -> failwith "FPTerm.sort_of_sym"
+
+  (** Printing *)
+
+  let str_of_sym = function
+    | FPNum (f, bits) -> IeeeFloat.str_of_literal f bits
+    | FPOp (op, f) -> IeeeFloat.str_of_op_sym op f
+    | FPConv c -> IeeeFloat.str_of_conv_sym c
+    | FPCmp (c, f) -> IeeeFloat.str_of_cmp_sym c f
+    | FPClass (c, f) -> IeeeFloat.str_of_cls_sym c f
+    | _ -> failwith "FPTerm.str_of_sym"
+
+  (** Construction *)
+
+  let mk_fpnum f bits = mk_con (FPNum (f, IeeeFloat.normalize f bits))
+
+  (** Observation *)
+
+  let is_fp_sort = function SFP _ -> true | _ -> false
+end
+
 module type ExtTermType = sig
   include BoolTermType
   include IRBTermType
@@ -4849,6 +5512,7 @@ module type ExtTermType = sig
   include StringTermType
   include TraceTermType
   include RegexTermType
+  include FPTermType
 
   type sym +=
     | Leq
@@ -4944,6 +5608,12 @@ module type ExtTermType = sig
       name: the conversions then give, inside a scope, the values and the
       fresh-name draws they give outside one *)
 
+  val with_term_conversion_policy :
+    formulas:bool -> terms:bool -> (unit -> 'a) -> 'a
+
+  val term_conversion_formulas_enabled : unit -> bool
+  val term_conversion_terms_enabled : unit -> bool
+
   val with_exact_term_conversion : (unit -> 'a) -> 'a
   (** [with_exact_term_conversion f] runs [f] in a scope of
       [with_shared_term_conversion] that behaves as under
@@ -5035,6 +5705,7 @@ module ExtTerm :
   include StringTerm
   include TraceTerm
   include RegexTerm
+  include FPTerm
 
   type sym +=
     | Leq
@@ -5087,6 +5758,8 @@ module ExtTerm :
          ]
 
   let sort_of_sym = function
+    | (FPNum _ | FPOp _ | FPConv _ | FPCmp _ | FPClass _) as sym ->
+        FPTerm.sort_of_sym sym
     | BVLeq (size, _signed)
     | BVGeq (size, _signed)
     | BVLt (size, _signed)
@@ -5128,7 +5801,7 @@ module ExtTerm :
     | Sort.SVar svar -> Set.Poly.singleton svar
     | Sort.SArrow (s, c) -> Set.union (svs_of_sort s) (svs_of_triple c)
     | Sort.SForAll (svar, s1) -> Set.remove (svs_of_sort s1) svar
-    | SBool | SInt | SReal | SBV _ | SString | STrace _ | SRegEx ->
+    | SBool | SInt | SReal | SBV _ | SFP _ | SString | STrace _ | SRegEx ->
         Set.Poly.empty
     | SArray (s1, s2) ->
         Set.Poly.union_list @@ List.map [ s1; s2 ] ~f:svs_of_sort
@@ -5170,7 +5843,7 @@ module ExtTerm :
     | Sort.SForAll (svar', s1) ->
         if Stdlib.(svar' = svar) then Sort.SForAll (svar', s1)
         else Sort.SForAll (svar', subst_sorts_sort (svar, sort) s1)
-    | (SBool | SInt | SReal | SBV _ | SString | STrace _ | SRegEx) as sort ->
+    | (SBool | SInt | SReal | SBV _ | SFP _ | SString | STrace _ | SRegEx) as sort ->
         sort
     | SArray (s1, s2) ->
         SArray
@@ -5224,6 +5897,7 @@ module ExtTerm :
     | SInt -> "int"
     | SReal -> "real"
     | SBV size -> sprintf "bv%s" (BVTerm.str_of_size size)
+    | SFP f -> IeeeFloat.str_of_fmt f
     | SString -> "string"
     | STrace true -> "fin_trace"
     | STrace false -> "inf_trace"
@@ -5252,6 +5926,8 @@ module ExtTerm :
   let str_of_sort = (*open_str_of_sort*) str_of_sort_theory
 
   let str_of_sym = function
+    | (FPNum _ | FPOp _ | FPConv _ | FPCmp _ | FPClass _) as sym ->
+        FPTerm.str_of_sym sym
     | Leq -> "Leq"
     | Geq -> "Geq"
     | Lt -> "Lt"
@@ -5522,7 +6198,7 @@ module ExtTerm :
           sort s;
           triple c
       | Sort.SForAll (_, s) -> sort s
-      | SBool | SInt | SReal | SBV _ | SString | STrace _ | SRegEx -> ()
+      | SBool | SInt | SReal | SBV _ | SFP _ | SString | STrace _ | SRegEx -> ()
       | SArray (s1, s2) ->
           sort s1;
           sort s2
@@ -5596,9 +6272,90 @@ module ExtTerm :
      never share one; a nested scope reuses the enclosing tables.  Sharing
      changes no result, since each conversion is a function of its argument
      and datatype values are immutable. *)
+  (* Each direction's datatype memo is two tables in front of one another: the
+     image of a datatype value by its address, then by its structure.  The
+     structural table alone answers a lookup with a hash of the value's prefix
+     and a structural comparison against the entries of its bucket, and the
+     instances of one parametric datatype share a prefix, so on inputs whose
+     formulas mention a few large datatypes at every variable, constructor and
+     selector those comparisons were the largest single cost of the
+     conversions between the two term representations.  Most lookups ask about
+     a value already asked about (the same physical datatype in the sort of
+     every variable of one formula), which the address table answers with no
+     comparison.  The address table only ever holds the image the structural
+     table gave or computed for that key, so it returns the value the
+     structural table would; a missed address (a young value moved by the
+     collector, a fresh copy) falls through to the structural table.  It keeps
+     the copies it was asked about alive for the scope, as the term tables
+     do. *)
+  module OldDtAddrTbl = Stdlib.Hashtbl.Make (struct
+    type t = LogicOld.Datatype.t
+
+    let equal = phys_equal
+    let hash = Common.Ext.Hashtbl.phys_hash
+  end)
+
+  module NewDtAddrTbl = Stdlib.Hashtbl.Make (struct
+    type t = Datatype.t
+
+    let equal = phys_equal
+    let hash = Common.Ext.Hashtbl.phys_hash
+  end)
+
+  type old_dt_memo = {
+    old_by_value : Datatype.t OldDtPhysTbl.t;
+    old_by_addr : Datatype.t OldDtAddrTbl.t;
+  }
+
+  type new_dt_memo = {
+    new_by_value : LogicOld.Datatype.t NewDtPhysTbl.t;
+    new_by_addr : LogicOld.Datatype.t NewDtAddrTbl.t;
+  }
+
+  let create_old_dt_memo n =
+    { old_by_value = OldDtPhysTbl.create n; old_by_addr = OldDtAddrTbl.create n }
+
+  let create_new_dt_memo n =
+    { new_by_value = NewDtPhysTbl.create n; new_by_addr = NewDtAddrTbl.create n }
+
+  (* [old_dt_memo_find memo dt ~compute] is the image of [dt] in [memo],
+     computed by [compute] and remembered when neither table has it.
+     Assumes [compute ()] is the conversion of [dt], a function of [dt]'s
+     structure.  Guarantees a value equal to [compute ()]. *)
+  let old_dt_memo_find memo dt ~compute =
+    match OldDtAddrTbl.find_opt memo.old_by_addr dt with
+    | Some img -> img
+    | None ->
+        let img =
+          match OldDtPhysTbl.find_opt memo.old_by_value dt with
+          | Some img -> img
+          | None ->
+              let img = compute () in
+              OldDtPhysTbl.add memo.old_by_value dt img;
+              img
+        in
+        OldDtAddrTbl.add memo.old_by_addr dt img;
+        img
+
+  (* the same for the conversion of new datatype values to old ones *)
+  let new_dt_memo_find memo dt ~compute =
+    match NewDtAddrTbl.find_opt memo.new_by_addr dt with
+    | Some img -> img
+    | None ->
+        let img =
+          match NewDtPhysTbl.find_opt memo.new_by_value dt with
+          | Some img -> img
+          | None ->
+              let img = compute () in
+              NewDtPhysTbl.add memo.new_by_value dt img;
+              img
+        in
+        NewDtAddrTbl.add memo.new_by_addr dt img;
+        img
+
   type dt_conversion_tables = {
-    of_old_tbl : Datatype.t OldDtPhysTbl.t;
-    to_old_tbl : LogicOld.Datatype.t NewDtPhysTbl.t;
+    of_old_tbl : old_dt_memo;
+    to_old_tbl : new_dt_memo;
   }
 
   let dt_conversion_scope : dt_conversion_tables option Domain.DLS.key =
@@ -5611,8 +6368,8 @@ module ExtTerm :
         Domain.DLS.set dt_conversion_scope
           (Some
              {
-               of_old_tbl = OldDtPhysTbl.create 64;
-               to_old_tbl = NewDtPhysTbl.create 64;
+               of_old_tbl = create_old_dt_memo 64;
+               to_old_tbl = create_new_dt_memo 64;
              });
         Exn.protect ~f ~finally:(fun () ->
             Domain.DLS.set dt_conversion_scope None)
@@ -5698,12 +6455,34 @@ module ExtTerm :
 
   let share_term_conversion : bool Atomic.t = Atomic.make false
 
+  let term_conversion_policy_key : (bool * bool) option Domain.DLS.key =
+    Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+  let with_term_conversion_policy ~formulas ~terms f =
+    let previous = Domain.DLS.get term_conversion_policy_key in
+    Domain.DLS.set term_conversion_policy_key (Some (formulas, terms));
+    Exn.protect ~f ~finally:(fun () ->
+        Domain.DLS.set term_conversion_policy_key previous)
+
+  let term_conversion_formulas () =
+    match Domain.DLS.get term_conversion_policy_key with
+    | Some (enabled, _) -> enabled
+    | None -> Atomic.get share_term_conversion
+
+  let term_conversion_terms () =
+    match Domain.DLS.get term_conversion_policy_key with
+    | Some (_, enabled) -> enabled
+    | None -> Atomic.get share_term_conversion_terms
+
+  let term_conversion_formulas_enabled = term_conversion_formulas
+  let term_conversion_terms_enabled = term_conversion_terms
+
 
   let term_conversion_scope : term_conversion_tables option Domain.DLS.key =
     Domain.DLS.new_key (fun () -> None)
 
   let with_shared_term_conversion f =
-    if not (Atomic.get share_term_conversion) then f ()
+    if not (term_conversion_formulas ()) then f ()
     else
       match Domain.DLS.get term_conversion_scope with
       | Some _ -> f ()
@@ -5733,7 +6512,7 @@ module ExtTerm :
   (* whether a scope remembers term images and remembers an image only when
      computing it drew no fresh name (the exact discipline) *)
   let terms_shared tbls =
-    tbls.exact_terms || Atomic.get share_term_conversion_terms
+    tbls.exact_terms || term_conversion_terms ()
 
   (* [with_exact_term_conversion f] runs [f] in a term-conversion scope with
      the exact discipline of [share_term_conversion_terms], whatever the two
@@ -5821,6 +6600,7 @@ module ExtTerm :
     | LogicOld.T_int.SInt -> SInt
     | LogicOld.T_real.SReal -> SReal
     | LogicOld.T_bv.SBV size -> SBV size
+    | LogicOld.T_fp.SFP f -> SFP f
     | LogicOld.T_string.SString -> SString
     | LogicOld.T_trace.STrace fin -> STrace fin
     | LogicOld.T_regex.SRegEx -> SRegEx
@@ -5834,14 +6614,11 @@ module ExtTerm :
           match (tbl, Domain.DLS.get dt_conversion_scope) with
           | Some tbl, _ -> tbl
           | None, Some scope -> scope.of_old_tbl
-          | None, None -> OldDtPhysTbl.create 16
+          | None, None -> create_old_dt_memo 16
         in
-        match OldDtPhysTbl.find_opt tbl dt with
-        | Some dt' -> SDT dt'
-        | None ->
-            let dt' = Datatype.of_old (of_old_sort_in (Some tbl)) dt in
-            OldDtPhysTbl.add tbl dt dt';
-            SDT dt')
+        SDT
+          (old_dt_memo_find tbl dt ~compute:(fun () ->
+               Datatype.of_old (of_old_sort_in (Some tbl)) dt)))
     | LogicOld.T_dt.SUS (name, args) ->
         SUS (name, List.map args ~f:(of_old_sort_in tbl))
     | LogicOld.T_ref.SRef sort -> SRef (of_old_sort_in tbl sort)
@@ -5861,6 +6638,16 @@ module ExtTerm :
     }
 
   let of_old_sort = of_old_sort_in None
+
+  (* the datatype a constructor, selector or tester symbol carries, converted
+     through the datatype memo: converting it afresh at every occurrence
+     rebuilt the datatype's record, every constructor and every selector sort
+     each time.  Equal to [Datatype.of_old of_old_sort] of it, since the
+     memo's image of a datatype is that conversion. *)
+  let of_old_datatype dt =
+    match of_old_sort (LogicOld.T_dt.SDT dt) with
+    | SDT dt' -> dt'
+    | _ -> assert false
 
   let of_old_sort_list = List.map ~f:of_old_sort
   let of_old_sort_bind (x, s) = (x, of_old_sort s)
@@ -5899,6 +6686,9 @@ module ExtTerm :
     | LogicOld.T_real.RDiv, [ _; _ ] -> mk_rdiv ()
     | LogicOld.T_real.RPower, [ _; _ ] -> mk_rpower ()
     | LogicOld.T_bv.BVNum (size, n), [] -> mk_bvnum ~size n
+    | LogicOld.T_fp.FPNum (f, bits), [] -> mk_fpnum f bits
+    | LogicOld.T_fp.FPOp (op, f), _ -> mk_con (FPOp (op, f))
+    | LogicOld.T_fp.FPConv c, [ _ ] -> mk_con (FPConv c)
     | LogicOld.T_bv.BVNot size, [ _ ] -> mk_bvnot ~size
     | LogicOld.T_bv.BVAnd size, [ _; _ ] -> mk_bvand ~size
     | LogicOld.T_bv.BVOr size, [ _; _ ] -> mk_bvor ~size
@@ -5970,9 +6760,9 @@ module ExtTerm :
     | LogicOld.T_tuple.TupleSel (sorts, i), _ ->
         mk_tuple_sel (of_old_sort_list sorts) i
     | LogicOld.T_dt.DTCons (name, _, dt), _ ->
-        mk_cons (Datatype.of_old of_old_sort dt) name
+        mk_cons (of_old_datatype dt) name
     | LogicOld.T_dt.DTSel (name, dt, _), _ ->
-        mk_sel (Datatype.of_old of_old_sort dt) name
+        mk_sel (of_old_datatype dt) name
     | LogicOld.T_ref.Ref sort, [ _ ] -> mk_ref (of_old_sort sort)
     | LogicOld.T_ref.Deref sort, [ _ ] -> mk_deref (of_old_sort sort)
     | LogicOld.T_ref.Update sort, [ _; _ ] -> mk_update (of_old_sort sort)
@@ -5996,6 +6786,8 @@ module ExtTerm :
     | LogicOld.T_real.RLt, [ _; _ ] -> mk_rlt ()
     | LogicOld.T_real.RGt, [ _; _ ] -> mk_rgt ()
     | LogicOld.T_bv.BVLeq (size, signed), [ _; _ ] -> mk_bvleq ~size ~signed
+    | LogicOld.T_fp.FPCmp (c, f), [ _; _ ] -> mk_con (FPCmp (c, f))
+    | LogicOld.T_fp.FPClass (c, f), [ _ ] -> mk_con (FPClass (c, f))
     | LogicOld.T_bv.BVGeq (size, signed), [ _; _ ] -> mk_bvgeq ~size ~signed
     | LogicOld.T_bv.BVLt (size, signed), [ _; _ ] -> mk_bvlt ~size ~signed
     | LogicOld.T_bv.BVGt (size, signed), [ _; _ ] -> mk_bvgt ~size ~signed
@@ -6022,9 +6814,9 @@ module ExtTerm :
     | LogicOld.T_tuple.NotIsTuple sorts, _ ->
         mk_is_not_tuple (of_old_sort_list sorts)
     | LogicOld.T_dt.IsCons (name, dt), _ ->
-        mk_is_cons name (Datatype.of_old of_old_sort dt)
+        mk_is_cons name (of_old_datatype dt)
     | LogicOld.T_dt.NotIsCons (name, dt), _ ->
-        mk_is_not_cons name (Datatype.of_old of_old_sort dt)
+        mk_is_not_cons name (of_old_datatype dt)
     | _ ->
         failwith
         @@ sprintf "[Logic.of_old_pred_sym] %s not supported"
@@ -6034,7 +6826,9 @@ module ExtTerm :
     match Domain.DLS.get term_conversion_scope with
     | Some tbls when terms_shared tbls -> (
         match OldTermPhysTbl.find_opt tbls.of_old_term_tbl t with
-        | Some t' -> t'
+        | Some t' ->
+            Atomic.incr LogicOld.shared_memo_hits;
+            t'
         | None ->
             let t' = of_old_term_node t in
             OldTermPhysTbl.add tbls.of_old_term_tbl t t';
@@ -6071,7 +6865,9 @@ module ExtTerm :
     | None -> of_old_formula_node phi
     | Some tbls -> (
         match OldFmlPhysTbl.find_opt tbls.of_old_fml_tbl phi with
-        | Some t -> t
+        | Some t ->
+            Atomic.incr LogicOld.shared_memo_hits;
+            t
         | None ->
             let t = of_old_formula_node phi in
             OldFmlPhysTbl.add tbls.of_old_fml_tbl phi t;
@@ -6119,6 +6915,7 @@ module ExtTerm :
     | SInt -> LogicOld.T_int.SInt
     | SReal -> LogicOld.T_real.SReal
     | SBV size -> LogicOld.T_bv.SBV size
+    | SFP f -> LogicOld.T_fp.SFP f
     | SString -> LogicOld.T_string.SString
     | STrace fin -> LogicOld.T_trace.STrace fin
     | SRegEx -> LogicOld.T_regex.SRegEx
@@ -6132,14 +6929,11 @@ module ExtTerm :
           match (tbl, Domain.DLS.get dt_conversion_scope) with
           | Some tbl, _ -> tbl
           | None, Some scope -> scope.to_old_tbl
-          | None, None -> NewDtPhysTbl.create 16
+          | None, None -> create_new_dt_memo 16
         in
-        match NewDtPhysTbl.find_opt tbl dt with
-        | Some dt' -> LogicOld.T_dt.SDT dt'
-        | None ->
-            let dt' = Datatype.to_old (to_old_sort_in (Some tbl)) dt in
-            NewDtPhysTbl.add tbl dt dt';
-            LogicOld.T_dt.SDT dt')
+        LogicOld.T_dt.SDT
+          (new_dt_memo_find tbl dt ~compute:(fun () ->
+               Datatype.to_old (to_old_sort_in (Some tbl)) dt)))
     | SUS (name, args) ->
         LogicOld.T_dt.SUS (name, List.map args ~f:(to_old_sort_in tbl))
     | SRef sort -> LogicOld.T_ref.SRef (to_old_sort_in tbl sort)
@@ -6158,6 +6952,13 @@ module ExtTerm :
     }
 
   let to_old_sort = to_old_sort_in None
+
+  (* the reverse of [of_old_datatype]: equal to [Datatype.to_old to_old_sort]
+     of the datatype, answered by the datatype memo *)
+  let to_old_datatype dt =
+    match to_old_sort (SDT dt) with
+    | LogicOld.T_dt.SDT dt' -> dt'
+    | _ -> assert false
 
   let to_old_sort_bind (x, s) = (x, to_old_sort s)
 
@@ -6195,6 +6996,9 @@ module ExtTerm :
     | RDiv -> LogicOld.T_real.RDiv |> Option.some
     | RPower -> LogicOld.T_real.RPower |> Option.some
     | BVNum (size, n) -> LogicOld.T_bv.BVNum (size, n) |> Option.some
+    | FPNum (f, bits) -> LogicOld.T_fp.FPNum (f, bits) |> Option.some
+    | FPOp (op, f) -> LogicOld.T_fp.FPOp (op, f) |> Option.some
+    | FPConv c -> LogicOld.T_fp.FPConv c |> Option.some
     | BVNot size -> LogicOld.T_bv.BVNot size |> Option.some
     | BVAnd size -> LogicOld.T_bv.BVAnd size |> Option.some
     | BVOr size -> LogicOld.T_bv.BVOr size |> Option.some
@@ -6262,11 +7066,11 @@ module ExtTerm :
         |> Option.some
     | DTCons (name, sorts, dt) ->
         LogicOld.T_dt.DTCons
-          (name, List.map sorts ~f:to_old_sort, Datatype.to_old to_old_sort dt)
+          (name, List.map sorts ~f:to_old_sort, to_old_datatype dt)
         |> Option.some
     | DTSel (name, dt, sort) ->
         LogicOld.T_dt.DTSel
-          (name, Datatype.to_old to_old_sort dt, to_old_sort sort)
+          (name, to_old_datatype dt, to_old_sort sort)
         |> Option.some
     | Ref sort -> LogicOld.T_ref.Ref (to_old_sort sort) |> Option.some
     | Deref sort -> LogicOld.T_ref.Deref (to_old_sort sort) |> Option.some
@@ -6287,6 +7091,8 @@ module ExtTerm :
     | RLt -> LogicOld.T_real.RLt |> Option.some
     | RGt -> LogicOld.T_real.RGt |> Option.some
     | BVLeq (size, signed) -> LogicOld.T_bv.BVLeq (size, signed) |> Option.some
+    | FPCmp (c, f) -> LogicOld.T_fp.FPCmp (c, f) |> Option.some
+    | FPClass (c, f) -> LogicOld.T_fp.FPClass (c, f) |> Option.some
     | BVGeq (size, signed) -> LogicOld.T_bv.BVGeq (size, signed) |> Option.some
     | BVLt (size, signed) -> LogicOld.T_bv.BVLt (size, signed) |> Option.some
     | BVGt (size, signed) -> LogicOld.T_bv.BVGt (size, signed) |> Option.some
@@ -6305,10 +7111,10 @@ module ExtTerm :
         LogicOld.T_tuple.NotIsTuple (List.map ~f:to_old_sort sorts)
         |> Option.some
     | IsCons (name, dt) ->
-        LogicOld.T_dt.IsCons (name, Datatype.to_old to_old_sort dt)
+        LogicOld.T_dt.IsCons (name, to_old_datatype dt)
         |> Option.some
     | NotIsCons (name, dt) ->
-        LogicOld.T_dt.NotIsCons (name, Datatype.to_old to_old_sort dt)
+        LogicOld.T_dt.NotIsCons (name, to_old_datatype dt)
         |> Option.some
     | _ -> None
 
@@ -6576,7 +7382,9 @@ module ExtTerm :
               to_old_reusable_in tbls exi_senv uni_senv term e.tentry_exi
                 e.tentry_uni)
         with
-        | Some e -> e.tentry_img
+        | Some e ->
+            Atomic.incr LogicOld.shared_memo_hits;
+            e.tentry_img
         | None ->
             let stamp = Ident.fresh_stamp () in
             let img = to_old_term exi_senv uni_senv term [] in
@@ -6661,7 +7469,7 @@ module ExtTerm :
         LogicOld.Atom.of_bool_term @@ to_old_term exi_senv uni_senv term args
     | Con (DTSel (name, dt, _), _), [ arg ] ->
         LogicOld.Atom.of_bool_term
-        @@ LogicOld.T_dt.mk_sel (Datatype.to_old to_old_sort dt) name
+        @@ LogicOld.T_dt.mk_sel (to_old_datatype dt) name
         @@ to_old_trm exi_senv uni_senv arg
     | (Con (sym, _) as term), args ->
         let pred =
@@ -6755,7 +7563,9 @@ module ExtTerm :
             match
               List.find entries ~f:(to_old_reusable tbls exi_senv uni_senv term)
             with
-            | Some e -> e.entry_img
+            | Some e ->
+                Atomic.incr LogicOld.shared_memo_hits;
+                e.entry_img
             | None ->
                 let stamp = Ident.fresh_stamp () in
                 let img = aux_node uni_senv term [] ~next:Fn.id in
@@ -6868,6 +7678,7 @@ module ExtTerm :
     | SInt -> IntTerm.zero ()
     | SReal -> RealTerm.rzero ()
     | SBV size -> BVTerm.mk_bvnum ~size Z.zero
+    | SFP f -> FPTerm.mk_fpnum f (IeeeFloat.zero f ~neg:false)
     | SString -> mk_con @@ StrConst ""
     | STrace true -> mk_con TrEpsilon
     | STrace false as sort ->

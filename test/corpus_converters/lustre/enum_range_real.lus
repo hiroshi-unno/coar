@@ -1,0 +1,10 @@
+-- An enumeration input ranges over its values only: the property c = Red or c = Green or c = Blue holds whatever
+-- the environment picks: REALIZABLE.  An enumeration translated without its range lets the environment pick a
+-- fourth value and answers unrealizable.
+type color = enum { Red, Green, Blue };
+node top(c : color) returns (ok : bool);
+let
+  ok = c = Red or c = Green or c = Blue;
+  --%PROPERTY ok;
+  --%REALIZABLE c;
+tel;

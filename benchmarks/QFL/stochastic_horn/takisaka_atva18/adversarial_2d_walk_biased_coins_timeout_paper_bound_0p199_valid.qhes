@@ -1,0 +1,27 @@
+/* Takisaka, Oyabu, Urabe and Hasuo, Ranking and Repulsing Supermartingales for Reachability in Probabilistic
+   Programs, ATVA 2018, https://doi.org/10.1007/978-3-030-01090-4_28, Section 7, benchmark (a-3) "variant of 2D
+   adversarial random walk", M1 = -2, M2 = 1, Table 3 (Prog. III, L-gamma-SclSubM, gamma = 0.999); the journal
+   version is TOPLAS 43(2), 2021, https://doi.org/10.1145/3450967, Table 3.  The model is the authors'
+   Experiment2/a_3_2.pp (github.com/takisaka/Impl_newSupermartingale, GPL-2.0), written here by hand.
+   From (x, y) = (3, 2), each round an adversary picks one of two moves: (1) z uniform on [M1, M2] = [-2, 1] is
+   added to x with probability 0.7, else to y; (2) z uniform on [-M2, -M1] = [-1, 2] is added to y with
+   probability 0.7, else to x.  Then t := t + 1, and the run terminates when x <= y.  The loop runs while t <= 100
+   (101 rounds; the text says "a time limit of 100 rounds"); a run that reaches the limit is not counted as
+   termination.  F below is the probability of that failure, the adversary maximising it.
+   The exit condition follows the model, not the text: the TOPLAS text describes the walk as terminating at x <= 0
+   or y <= 0, while the authors' model and the ATVA listing (Appendix G, `refute (x <= y)`) terminate at x <= y.
+   Question: F <= 0.199.
+   Label valid, from the paper: Prog. III certifies that termination has probability >= 0.801 under every scheduler
+   (ATVA Table 3; TOPLAS Table 3, gamma = 1 - 10^-6, certifies >= 0.871), so the failure probability is at most
+   1 - 0.801 = 0.199.  The certificate assumes the user-supplied invariant; a Monte Carlo check here (200 000 runs
+   under each constant choice of move) gave a failure frequency of about 0.003. */
+F 0.0 3.0 2.0 <= 0.199
+s.t.
+F (t : real) (x : real) (y : real) : real =mu
+  if t <= 100.0 then
+    max
+      (0.7 * (rnd z in [-2.0, 1.0]. if x + z <= y then 0.0 else F (t + 1.0) (x + z) y)
+       + 0.3 * (rnd z in [-2.0, 1.0]. if x <= y + z then 0.0 else F (t + 1.0) x (y + z)))
+      (0.7 * (rnd z in [-1.0, 2.0]. if x <= y + z then 0.0 else F (t + 1.0) x (y + z))
+       + 0.3 * (rnd z in [-1.0, 2.0]. if x + z <= y then 0.0 else F (t + 1.0) (x + z) y))
+  else 1.0;

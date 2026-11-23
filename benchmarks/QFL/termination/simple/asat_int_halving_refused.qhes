@@ -1,0 +1,6 @@
+/* An almost-sure question over an int-sorted state with integer division: x div 2 is not x / 2
+   (the halving terminates on the integers and not on the reals), so the relaxation to the reals
+   would not be sound and the problem is refused, naming the reason.  Expected: refused. */
+forall (x : int). X x >= 1.0 s.t.
+X (x : int) : real =mu if x > 0 then X (x div 2) else Y;
+Y : real =nu Y;

@@ -1,0 +1,169 @@
+# Expected result per issy-dialect source made by script/gen_temos_tslmt.py (pldi22-temos-*.tslmt) and
+# script/gen_ltlt_issy.py (syntheos-*.issy, thesis-*.issy), read by script/gen_issy_hes.py --expected.  Made on
+# 2026-11-10 from: Temos paper Table 1 (PLDI 2022: a program synthesized for each of the 16); Syntheos
+# tests/golden/baseline.json at 38268e41; Heim's thesis artifact scripts/benchmarks.py (Zenodo 21706885); and,
+# for a game that the issy corpus also holds in another encoding, script/issy_expected.txt's label of that game.
+# Columns: source <TAB> label <TAB> a second label where another source disagrees (else -) <TAB> how known.
+# REAL = realizable (MuVal answers valid), UNREAL = unrealizable (invalid), - = not annotated; two labels that
+# differ read as `disputed`.
+pldi22-temos-escalator-bidirectional.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-escalator-counting.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-escalator-simple.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-escalator-smart.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-music-intertwined.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-music-modulation.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-music-multieffect.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-music-vibrato.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-pong-automatic.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-pong-bouncing.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-pong-single.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-pong-two_player.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-scheduler-cfs.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+pldi22-temos-scheduler-load_balancer.tslmt	UNREAL	-	under the universal reading of initial cell values (issy's, which the generated .hes follows, and the reading chosen on 2026-11-02 for CTL: the property holds at every initial state): from cpu0 > cpu1 the system cannot keep !(G gt cpu0 cpu1) (by hand; issy's own solver answers Unrealizable). Alternative reading, not this corpus's: from cpu0 = cpu1 the game is realizable, and Temos paper Table 1 (synthesized=REAL) answers psi -> phi for a program that may fix its initial values; was disputed (REAL/UNREAL) until 2026-11-12
+pldi22-temos-scheduler-preemptive.tslmt	UNREAL	-	hand argument: without preemption, `gt runtime1 runtime2` forces job1, which raises runtime1 and holds runtime2, so one job runs forever and G F of the other fails from every state; issy's own solver answers Unrealizable with Z3 4.13.3, 4.15.2, 4.15.4 and Realizable only with Z3 5.1.0 (the issy#10 shape); MuStrat and MuVal answer invalid on the .hes (2026-11-10). Temos paper Table 1 reports a synthesized program, but Temos synthesizes for psi -> phi, psi the assumptions it generates by SyGuS (PLDI 2022 p. 230; |psi| = 12 for this row, Table 1 p. 240; it 'will generally fail to return unrealizability results', p. 239), so Table 1 answers psi -> phi and is not refuted; for phi as written, the question this corpus asks, the game is unrealizable
+pldi22-temos-scheduler-rr.tslmt	REAL	-	Temos paper Table 1 (synthesized)
+syntheos-bench_popl25-basic_popl25--F-G-contradiction-1.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; issy corpus label of the related game popl25-heim-f-g-contradiction-1.tslmt=UNREAL
+syntheos-bench_popl25-basic_popl25--F-G-contradiction-2.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; issy corpus label of the related game popl25-heim-f-g-contradiction-2.tslmt=UNREAL
+syntheos-bench_popl25-basic_popl25--F-real.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game popl25-heim-f-real.tslmt=REAL
+syntheos-bench_popl25-basic_popl25--F-unreal.issy	UNREAL	-	issy corpus label of the related game popl25-heim-f-unreal.tslmt=UNREAL
+syntheos-bench_popl25-basic_popl25--G-real.issy	REAL	-	issy corpus label of the related game popl25-heim-g-real.tslmt=REAL
+syntheos-bench_popl25-basic_popl25--G-unreal-1.issy	UNREAL	-	issy corpus label of the related game popl25-heim-g-unreal-1.tslmt=UNREAL
+syntheos-bench_popl25-basic_popl25--G-unreal-2.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; issy corpus label of the related game popl25-heim-g-unreal-2.tslmt=UNREAL
+syntheos-bench_popl25-basic_popl25--G-unreal-3.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; issy corpus label of the related game popl25-heim-g-unreal-3.tslmt=UNREAL
+syntheos-bench_popl25-basic_popl25--GF-G-contradiction.issy	UNREAL	-	issy corpus label of the related game popl25-heim-gf-g-contradiction.tslmt=UNREAL
+syntheos-bench_popl25-basic_popl25--GF-real.issy	REAL	-	issy corpus label of the related game popl25-heim-gf-real.tslmt=REAL
+syntheos-bench_popl25-basic_popl25--GF-unreal.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; issy corpus label of the related game popl25-heim-gf-unreal.tslmt=UNREAL
+syntheos-bench_popl25-limitations_popl25--buffer-storage.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game popl25-heim-limitations-buffer-storage.tslmt=REAL
+syntheos-bench_popl25-limitations_popl25--helipad-contradict.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; issy corpus label of the related game popl25-heim-limitations-helipad-contradict.tslmt=UNREAL
+syntheos-bench_popl25-limitations_popl25--ordered-visits-choice.issy	REAL	-	issy corpus label of the related game popl25-heim-limitations-ordered-visits-choice.tslmt=REAL
+syntheos-bench_popl25-limitations_popl25--precise-reachability.issy	REAL	-	issy corpus label of the related game popl25-heim-limitations-precise-reachability.tslmt=REAL
+syntheos-bench_popl25-limitations_popl25--storage-GF-64.issy	UNREAL	REAL	Syntheos tests/golden/baseline.json=UNREAL; issy corpus label of the related game popl25-heim-limitations-storage-gf-64.tslmt=REAL
+syntheos-bench_popl25-limitations_popl25--unordered-visits-charging.issy	REAL	-	issy corpus label of the related game popl25-heim-limitations-unordered-visits-charging.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--bloem-elevator-signal-2.issy	-	-	none
+syntheos-bench_popl25-literature_POPL25--bloem-elevator-signal-3.issy	REAL	-	issy corpus label of the related game fmcad22-maderbacher-elevator-signal-3.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--bloem-elevator-signal-4.issy	REAL	-	issy corpus label of the related game fmcad22-maderbacher-elevator-signal-4.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--bloem-elevator-signal-5.issy	REAL	-	issy corpus label of the related game fmcad22-maderbacher-elevator-signal-5.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--bloem-elevator-simple-10.issy	REAL	-	issy corpus label of the related game fmcad22-maderbacher-elevator-simple-10.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--bloem-elevator-simple-3.issy	REAL	-	issy corpus label of the related game fmcad22-maderbacher-elevator-simple-3.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--bloem-elevator-simple-4.issy	REAL	-	issy corpus label of the related game fmcad22-maderbacher-elevator-simple-4.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--bloem-elevator-simple-5.issy	REAL	-	issy corpus label of the related game fmcad22-maderbacher-elevator-simple-5.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--bloem-elevator-simple-8.issy	REAL	-	issy corpus label of the related game fmcad22-maderbacher-elevator-simple-8.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--neider-box-limited.issy	REAL	-	issy corpus label of the related game tacas16-neider-formula-box-limited.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--neider-box.issy	REAL	-	issy corpus label of the related game tacas16-neider-formula-box.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--neider-diagonal.issy	REAL	-	issy corpus label of the related game tacas16-neider-formula-diagonal.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--neider-evasion.issy	REAL	-	issy corpus label of the related game tacas16-neider-formula-evasion.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--neider-follow.issy	REAL	-	issy corpus label of the related game tacas16-neider-formula-follow.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--neider-solitary.issy	REAL	-	issy corpus label of the related game tacas16-neider-formula-solitary.tslmt=REAL
+syntheos-bench_popl25-literature_POPL25--neider-square.issy	REAL	-	issy corpus label of the related game tacas16-neider-formula-square-5x5.tslmt=REAL
+syntheos-bench_popl25-misc_popl25--helipad.issy	REAL	-	issy corpus label of the related game popl25-heim-helipad.tslmt=REAL
+syntheos-bench_popl25-misc_popl25--package-delivery.issy	REAL	-	issy corpus label of the related game popl25-heim-package-delivery.tslmt=REAL
+syntheos-bench_popl25-misc_popl25--tasks-unreal.issy	UNREAL	-	issy corpus label of the related game popl25-heim-tasks-unreal.tslmt=UNREAL
+syntheos-bench_popl25-misc_popl25--tasks.issy	REAL	-	issy corpus label of the related game popl25-heim-tasks.tslmt=REAL
+syntheos-bench_popl25-paper-examples_POPL25--discharge-GF.issy	REAL	-	issy corpus label of the related game popl25-heim-discharge-gf.tslmt=REAL
+syntheos-bench_popl25-paper-examples_POPL25--future-work.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-bench_popl25-paper-examples_POPL25--unsat.issy	UNREAL	-	issy corpus label of the related game popl25-heim-unsat.tslmt=UNREAL
+syntheos-bench_popl25-paper-examples_POPL25--vacuous.issy	UNREAL	REAL	Syntheos tests/golden/baseline.json=UNREAL; issy corpus label of the related game popl25-heim-vacuous.tslmt=REAL
+syntheos-bench_popl25-robot-missions_popl25--ordered-visits.issy	REAL	-	issy corpus label of the related game popl25-heim-ordered-visits.tslmt=REAL
+syntheos-bench_popl25-robot-missions_popl25--patrolling-alarm.issy	REAL	-	issy corpus label of the related game popl25-heim-patrolling-alarm.tslmt=REAL
+syntheos-bench_popl25-robot-missions_popl25--patrolling.issy	REAL	-	issy corpus label of the related game popl25-heim-patrolling.tslmt=REAL
+syntheos-bench_popl25-robot-missions_popl25--robot-to-target-charging-unreal.issy	UNREAL	-	issy corpus label of the related game popl25-heim-robot-to-target-charging-unreal.tslmt=UNREAL
+syntheos-bench_popl25-robot-missions_popl25--robot-to-target-charging.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game popl25-heim-robot-to-target-charging.tslmt=REAL
+syntheos-bench_popl25-robot-missions_popl25--robot-to-target-unreal.issy	UNREAL	REAL	issy corpus label of the game its name gives, popl25-heim-robot-to-target-unreal.tslmt=UNREAL; but Syntheos 38268e41's robot-to-target-unreal.yaml is byte-identical to its robot-to-target.yaml, whose related game is REAL (issy corpus label of popl25-heim-robot-to-target.tslmt=REAL)
+syntheos-bench_popl25-robot-missions_popl25--robot-to-target.issy	REAL	-	issy corpus label of the related game popl25-heim-robot-to-target.tslmt=REAL
+syntheos-bench_popl25-robot-missions_popl25--unordered-visits.issy	REAL	-	issy corpus label of the related game popl25-heim-unordered-visits.tslmt=REAL
+syntheos-bench_popl25-thermostat_popl25--thermostat-F-unreal.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; issy corpus label of the related game popl25-heim-thermostat-f-unreal.tslmt=UNREAL
+syntheos-bench_popl25-thermostat_popl25--thermostat-F.issy	REAL	-	issy corpus label of the related game popl25-heim-thermostat-f.tslmt=REAL
+syntheos-bench_popl25-thermostat_popl25--thermostat-GF-unreal.issy	UNREAL	-	issy corpus label of the related game popl25-heim-thermostat-gf-unreal.tslmt=UNREAL
+syntheos-bench_popl25-thermostat_popl25--thermostat-GF.issy	REAL	-	issy corpus label of the related game popl25-heim-thermostat-gf.tslmt=REAL
+syntheos-dynamics--autonomousDriving_real.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; Heim thesis scripts/benchmarks.py=REAL
+syntheos-dynamics--autonomousDriving_realOracle.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; Heim thesis scripts/benchmarks.py=REAL
+syntheos-dynamics--autonomousDriving_unreal.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; Heim thesis scripts/benchmarks.py=UNREAL
+syntheos-dynamics--manufacturingSystem_real.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; Heim thesis scripts/benchmarks.py=REAL
+syntheos-dynamics--manufacturingSystem_realOracle.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; Heim thesis scripts/benchmarks.py=REAL
+syntheos-dynamics--manufacturingSystem_unreal.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; Heim thesis scripts/benchmarks.py=UNREAL
+syntheos-dynamics--powerMotors_real.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; Heim thesis scripts/benchmarks.py=REAL
+syntheos-dynamics--powerMotors_realOracle.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; Heim thesis scripts/benchmarks.py=REAL
+syntheos-dynamics--powerMotors_unreal.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; Heim thesis scripts/benchmarks.py=UNREAL
+syntheos-dynamics--smartLighting_real.issy	REAL	-	Heim thesis scripts/benchmarks.py=REAL
+syntheos-dynamics--smartLighting_realOracle.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; Heim thesis scripts/benchmarks.py=REAL
+syntheos-dynamics--smartLighting_unreal.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; Heim thesis scripts/benchmarks.py=UNREAL
+syntheos-dynamics--temperatureControl_real.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; Heim thesis scripts/benchmarks.py=REAL
+syntheos-dynamics--temperatureControl_realOracle.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; Heim thesis scripts/benchmarks.py=REAL
+syntheos-dynamics--temperatureControl_unreal.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL; Heim thesis scripts/benchmarks.py=UNREAL
+syntheos-lazySynth--connect.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--cooker.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--lift1.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--lift12.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--lift13.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--lift2.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--lift3.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--lift4.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--liftAll.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--stages1.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--stages2.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--stagesAll.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--train1.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--train14.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--train2.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--train3.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--train4.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--train5.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--train57.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--train6.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--train7.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--train8.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--trainAll.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-lazySynth--usb1.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--usb2.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-lazySynth--usbAll.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL
+syntheos-tslMT_cannot--bloem-elevator-signal-3LTLT.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game fmcad22-maderbacher-elevator-signal-3.tslmt=REAL
+syntheos-tslMT_cannot--bloem-elevator-signal-4LTLT.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game fmcad22-maderbacher-elevator-signal-4.tslmt=REAL
+syntheos-tslMT_cannot--bloem-elevator-signal-5LTLT.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game fmcad22-maderbacher-elevator-signal-5.tslmt=REAL
+syntheos-tslMT_cannot--buffer-storageLTLT.issy	REAL	-	issy corpus label of the related game popl25-heim-limitations-buffer-storage.tslmt=REAL
+syntheos-tslMT_cannot--future-workLTLT.issy	UNREAL	-	Syntheos tests/golden/baseline.json=UNREAL
+syntheos-tslMT_cannot--ordered-visits-choiceLTLT.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game popl25-heim-limitations-ordered-visits-choice.tslmt=REAL
+syntheos-tslMT_cannot--ordered-visitsLTLT.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game popl25-heim-ordered-visits.tslmt=REAL
+syntheos-tslMT_cannot--precise-reachabilityLTLT.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game popl25-heim-limitations-precise-reachability.tslmt=REAL
+syntheos-tslMT_cannot--storage-GF-64LTLT.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game popl25-heim-limitations-storage-gf-64.tslmt=REAL
+syntheos-tslMT_cannot--unordered-visitsLTLT.issy	REAL	-	Syntheos tests/golden/baseline.json=REAL; issy corpus label of the related game popl25-heim-unordered-visits.tslmt=REAL
+thesis-cav23-rodriguez-connect.issy	UNREAL	-	as syntheos-lazySynth--connect.hes
+thesis-cav23-rodriguez-cooker.issy	REAL	-	as syntheos-lazySynth--cooker.hes
+thesis-cav23-rodriguez-lift1.issy	REAL	-	as syntheos-lazySynth--lift1.hes
+thesis-cav23-rodriguez-lift12.issy	REAL	-	as syntheos-lazySynth--lift12.hes
+thesis-cav23-rodriguez-lift13.issy	UNREAL	-	as syntheos-lazySynth--lift13.hes
+thesis-cav23-rodriguez-lift2.issy	REAL	-	as syntheos-lazySynth--lift2.hes
+thesis-cav23-rodriguez-lift3.issy	UNREAL	-	as syntheos-lazySynth--lift3.hes
+thesis-cav23-rodriguez-lift4.issy	UNREAL	-	as syntheos-lazySynth--lift4.hes
+thesis-cav23-rodriguez-liftAll.issy	UNREAL	-	as syntheos-lazySynth--liftAll.hes
+thesis-cav23-rodriguez-stages1.issy	UNREAL	-	as syntheos-lazySynth--stages1.hes
+thesis-cav23-rodriguez-stages2.issy	UNREAL	-	as syntheos-lazySynth--stages2.hes
+thesis-cav23-rodriguez-stagesAll.issy	UNREAL	-	as syntheos-lazySynth--stagesAll.hes
+thesis-cav23-rodriguez-train1.issy	UNREAL	-	as syntheos-lazySynth--train1.hes
+thesis-cav23-rodriguez-train14.issy	UNREAL	-	as syntheos-lazySynth--train14.hes
+thesis-cav23-rodriguez-train2.issy	REAL	-	as syntheos-lazySynth--train2.hes
+thesis-cav23-rodriguez-train3.issy	REAL	-	as syntheos-lazySynth--train3.hes
+thesis-cav23-rodriguez-train4.issy	REAL	-	as syntheos-lazySynth--train4.hes
+thesis-cav23-rodriguez-train5.issy	REAL	-	as syntheos-lazySynth--train5.hes
+thesis-cav23-rodriguez-train57.issy	UNREAL	-	as syntheos-lazySynth--train57.hes
+thesis-cav23-rodriguez-train6.issy	UNREAL	-	as syntheos-lazySynth--train6.hes
+thesis-cav23-rodriguez-train7.issy	REAL	-	as syntheos-lazySynth--train7.hes
+thesis-cav23-rodriguez-train8.issy	UNREAL	-	as syntheos-lazySynth--train8.hes
+thesis-cav23-rodriguez-trainAll.issy	UNREAL	-	as syntheos-lazySynth--trainAll.hes
+thesis-cav23-rodriguez-usb1.issy	REAL	-	as syntheos-lazySynth--usb1.hes
+thesis-cav23-rodriguez-usb2.issy	REAL	-	as syntheos-lazySynth--usb2.hes
+thesis-cav23-rodriguez-usbAll.issy	REAL	-	as syntheos-lazySynth--usbAll.hes
+thesis-cav25-rodriguez-autonomousDriving_real.issy	REAL	-	as syntheos-dynamics--autonomousDriving_real.hes; Heim thesis scripts/benchmarks.py=REAL
+thesis-cav25-rodriguez-autonomousDriving_realOracle.issy	REAL	-	as syntheos-dynamics--autonomousDriving_realOracle.hes; Heim thesis scripts/benchmarks.py=REAL
+thesis-cav25-rodriguez-autonomousDriving_unreal.issy	UNREAL	-	as syntheos-dynamics--autonomousDriving_unreal.hes; Heim thesis scripts/benchmarks.py=UNREAL
+thesis-cav25-rodriguez-manufacturingSystem_real.issy	REAL	-	as syntheos-dynamics--manufacturingSystem_real.hes; Heim thesis scripts/benchmarks.py=REAL
+thesis-cav25-rodriguez-manufacturingSystem_realOracle.issy	REAL	-	as syntheos-dynamics--manufacturingSystem_realOracle.hes; Heim thesis scripts/benchmarks.py=REAL
+thesis-cav25-rodriguez-manufacturingSystem_unreal.issy	UNREAL	-	as syntheos-dynamics--manufacturingSystem_unreal.hes; Heim thesis scripts/benchmarks.py=UNREAL
+thesis-cav25-rodriguez-powerMotors_real.issy	REAL	-	as syntheos-dynamics--powerMotors_real.hes; Heim thesis scripts/benchmarks.py=REAL
+thesis-cav25-rodriguez-powerMotors_realOracle.issy	REAL	-	as syntheos-dynamics--powerMotors_realOracle.hes; Heim thesis scripts/benchmarks.py=REAL
+thesis-cav25-rodriguez-powerMotors_unreal.issy	UNREAL	-	as syntheos-dynamics--powerMotors_unreal.hes; Heim thesis scripts/benchmarks.py=UNREAL
+thesis-cav25-rodriguez-smartLighting_real.issy	REAL	-	as syntheos-dynamics--smartLighting_real.hes; Heim thesis scripts/benchmarks.py=REAL
+thesis-cav25-rodriguez-smartLighting_realOracle.issy	REAL	-	as syntheos-dynamics--smartLighting_realOracle.hes; Heim thesis scripts/benchmarks.py=REAL
+thesis-cav25-rodriguez-smartLighting_unreal.issy	UNREAL	-	as syntheos-dynamics--smartLighting_unreal.hes; Heim thesis scripts/benchmarks.py=UNREAL
+thesis-cav25-rodriguez-temperatureControl_real.issy	REAL	-	as syntheos-dynamics--temperatureControl_real.hes; Heim thesis scripts/benchmarks.py=REAL
+thesis-cav25-rodriguez-temperatureControl_realOracle.issy	REAL	-	as syntheos-dynamics--temperatureControl_realOracle.hes; Heim thesis scripts/benchmarks.py=REAL
+thesis-cav25-rodriguez-temperatureControl_unreal.issy	UNREAL	-	as syntheos-dynamics--temperatureControl_unreal.hes; Heim thesis scripts/benchmarks.py=UNREAL

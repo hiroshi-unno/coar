@@ -1,0 +1,12 @@
+# Programs script/gen_rcaml_dq_corpus.py dumps with `sort_polymorphic_check_once` set, one path per line (under every
+# encoding it is asked for).  Each one's checked-once definition is sort-polymorphic, so under the printer
+# configurations' default (the field off: such a definition is copied per use) it yields no instance.
+# The ghost-free safe-div handlers (`optionize`, generic in its answer types): the counterparts of the hand-made
+# ARM safe-div pair in benchmarks/DQpCSP/arm.
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_1_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_2_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_2_invalid.ml
+# The pins of the sort-polymorphic path, whose cached full-universal instances were generated with the field set.
+benchmarks/OCaml/safety/pred_poly/sort_polymorphic_two_sorts_valid.ml
+benchmarks/OCaml/safety/pred_poly/sort_polymorphic_two_sorts_invalid.ml

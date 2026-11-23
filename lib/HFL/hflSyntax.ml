@@ -260,6 +260,49 @@ let rec beta t =
 
 and subst x s t =
   let fvs = lazy (String.Set.of_list (free_vars String.Set.empty s)) in
+  let rec names acc = function
+    | Var y -> Set.add acc y
+    | Int _ | Bool _ -> acc
+    | Neg a -> names acc a
+    | Op (_, a, b) | Pred (_, a, b) | And (a, b) | Or (a, b) | App (a, b) ->
+        names (names acc a) b
+    | Forall (y, a) | Exists (y, a) | Abs (y, _, a) ->
+        names (Set.add acc y) a
+  in
+  let used = ref (names (names String.Set.empty s) t) in
+  let fresh base =
+    let rec find i =
+      let candidate = sprintf "%s_%d" base i in
+      if Set.mem !used candidate then find (i + 1) else candidate
+    in
+    let candidate = find 1 in
+    used := Set.add !used candidate;
+    candidate
+  in
+  let rec rename_bound old_name new_name = function
+    | Var y -> if String.equal old_name y then Var new_name else Var y
+    | (Int _ | Bool _) as t -> t
+    | Neg a -> Neg (rename_bound old_name new_name a)
+    | Op (o, a, b) ->
+        Op (o, rename_bound old_name new_name a, rename_bound old_name new_name b)
+    | Pred (p, a, b) ->
+        Pred (p, rename_bound old_name new_name a, rename_bound old_name new_name b)
+    | And (a, b) ->
+        And (rename_bound old_name new_name a, rename_bound old_name new_name b)
+    | Or (a, b) ->
+        Or (rename_bound old_name new_name a, rename_bound old_name new_name b)
+    | App (a, b) ->
+        App (rename_bound old_name new_name a, rename_bound old_name new_name b)
+    | Forall (y, a) ->
+        if String.equal old_name y then Forall (y, a)
+        else Forall (y, rename_bound old_name new_name a)
+    | Exists (y, a) ->
+        if String.equal old_name y then Exists (y, a)
+        else Exists (y, rename_bound old_name new_name a)
+    | Abs (y, ty, a) ->
+        if String.equal old_name y then Abs (y, ty, a)
+        else Abs (y, ty, rename_bound old_name new_name a)
+  in
   let rec go t =
     match t with
     | Var y -> if String.equal x y then s else t
@@ -276,17 +319,11 @@ and subst x s t =
   and binder mk y a =
     if String.equal x y then mk y a
     else if Set.mem (Lazy.force fvs) y then
-      let y' = fresh_name y in
-      mk y' (go (subst y (Var y') a))
+      let y' = fresh y in
+      mk y' (go (rename_bound y y' a))
     else mk y (go a)
   in
   go t
-
-and fresh_name =
-  let cnt = ref 0 in
-  fun base ->
-    incr cnt;
-    sprintf "%s_%d" base !cnt
 
 (** [apps h args] is [h a1 ... an]; [unapps t] is its inverse *)
 let apps h args = List.fold args ~init:h ~f:(fun f a -> App (f, a))

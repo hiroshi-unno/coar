@@ -1,0 +1,21 @@
+issy c59b2ac09 (github.com/phheim/issy): look a quantified variable's sort up by its de Bruijn index.
+
+encTermF's table of quantified-variable sorts is extended by pushSort at each quantifier, so entry 0 is
+the innermost binder, as in FOL.sortCheck; the QVar case looked it up by the depth counted from the
+outermost binder instead.  Under nested quantifiers a Boolean variable (encoded as an int) was then
+found with another binder's sort and printed bare as a formula, `(not qvar0)` with `qvar0 : int`,
+which the muCLP reader rejects.  Introduced with the Boolean-equality change of 023e2a9c6; applied by
+`script/gen_issy_hes.py --build DIR` to the pinned commit, until issy fixes it upstream.
+
+diff --git a/src/lib/Issy/Printers/MuCLP.hs b/src/lib/Issy/Printers/MuCLP.hs
+--- a/src/lib/Issy/Printers/MuCLP.hs
++++ b/src/lib/Issy/Printers/MuCLP.hs
+@@ -61,7 +61,7 @@ encTermF (qpref, qdepth, qsorts) funarg realctx =
+       | otherwise -> v
+     Const c -> encConst funarg realctx c
+     QVar k
+-      | not funarg && qsorts (qdepth - k - 1) == Just SBool ->
++      | not funarg && qsorts k == Just SBool ->
+         "(" ++ qpref ++ show (qdepth - k - 1) ++ " = 1)"
+       | otherwise -> qpref ++ show (qdepth - k - 1)
+     Func f args ->

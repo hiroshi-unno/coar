@@ -1,0 +1,11 @@
+/* A nondeterministic Boolean choice bound by forall in a predicate body and
+   passed on as an argument (as a front end writes a choice whose value flows
+   into a later state): x advances when the choice is true and stays when it
+   is false, so x reaches 4 and the bound x <= 3 fails: invalid.  The
+   reachable part is finite; ground solving declines it while Boolean binders
+   are not expanded, and decides it with the expansion on. */
+S 0
+s.t.
+S (x: int): bool =nu x <= 3 /\ (forall (b: bool). T x b);
+T (x: int) (b: bool): bool =nu (b = tt => S (x + 1)) /\ (b = ff => S x) /\ (b = tt => U x b);
+U (x: int) (c: bool): bool =nu x >= 0 /\ (c = tt => x <= 10);

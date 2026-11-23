@@ -652,8 +652,16 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 ]
             | _ -> [])
     in
+    (* Only the rules reachable from [S] are kept.  The helpers are written for
+       every sort the formula mentions, and some are never called (a [Compare]
+       on a sort whose enumeration does not compare); HorSat2 analyses every
+       rule it is given, so such a rule costs time without changing the answer:
+       on a second-order closure problem the unreachable [Compare] rules alone
+       turned a 13 s [sat] into no answer at 600 s. *)
     HOMC.Problem.RSFD
-      ([], rules, Automata.TreeAutomaton.ATA (spec_arity, spec_rules))
+      ( [],
+        HOMC.RSFD.reachable (Ast.Ident.Tvar "S") rules,
+        Automata.TreeAutomaton.ATA (spec_arity, spec_rules) )
 
   let solve_hosat ?(print_sol = false) hosat =
     let open Or_error.Monad_infix in

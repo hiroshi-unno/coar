@@ -1,0 +1,18 @@
+/* The faulty mixing robot of the paper's Section 5, defined in Appendix F of its extended version
+   (arXiv:2605.10169v1):
+   Chatterjee, Kafshdar Goharshady, Karrabi, Seeliger, Zikelic, "Automated Approach for Solving Infinite-state
+   Polynomial Reachability Games", IJCAI 2026, pp. 45-53, https://doi.org/10.24963/ijcai.2026/6.
+   OUR encoding (the paper ships no files).  (a, b) >= 0 from (0, 0); the robot (REACH) adds da, db >= 0 with
+   da + db <= 1; the fault (SAFE) adds ea, eb in [0, 0.2]; REACH wins once a > 9b and a + b > 10 after its move.
+   Turns as Appendix F defines them: Robot -> Fault -> Robot (R(a,b): robot to move, F(a,b): fault).
+   Non-linear: nothing (linear real arithmetic).
+   Expected: SAFE wins, by hand: the fault adds 0.2 to b at each of its turns, so after the robot's k-th
+   move a <= k and b = 0.2(k - 1); a > 9b needs k < 2.25, and then a + b <= 2.2.  This contradicts the
+   paper's report that its method solves the game (a REACH strategy found); see the other reading.
+   expected: invalid */
+R 0.0 0.0
+s.t.
+R (a: real) (b: real): bool =mu exists (da: real) (db: real). da >= 0.0 /\ db >= 0.0 /\ da + db <= 1.0 /\
+  ((a + da > 9.0 * (b + db) /\ a + da + b + db > 10.0) \/ F (a + da) (b + db));
+F (a: real) (b: real): bool =mu forall (ea: real) (eb: real). 0.0 <= ea /\ ea <= 0.2 /\ 0.0 <= eb /\ eb <= 0.2 =>
+  R (a + ea) (b + eb);

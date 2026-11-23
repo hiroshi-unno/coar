@@ -1,0 +1,17 @@
+# Source: Chatterjee, Goharshady, Meggendorfer and Žikelić, CAV 2022, https://doi.org/10.1007/978-3-031-13185-1_4 (the
+# figures are in its full version, HAL hal-03675086, Appendix J), Fig. 22 (a non-almost-surely terminating random
+# walk). Written from the paper: its variables, loop and branches, probabilities and start. Renders
+# QFL/bounds/pldi2026/chatterjee22_fig22_lb.qhes; the bound 0.9 is the paper's Table 2 lower bound.
+real x;
+
+x := 10.0;
+
+while (x >= 0.0){
+	if (x <= 1000.0){
+		{ x := x - 2.0; }[0.5]{ x := x + 1.0; }
+	}{
+		{ x := x - 1.0; }[0.5]{ x := x + 2.0; }
+	}
+}
+
+?Ex [1] >= 0.9

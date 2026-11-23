@@ -66,3 +66,6 @@ let optimize_check opt = status_of_lbool (optimize_check_raw opt)
 (* [Z3.Tactic.apply] *)
 let tactic_apply t g p =
   tactic_apply_raw t g p (mk_null_apply_result (context_of_goal g))
+
+(* the lifetime of Z3 objects: held until their context is deleted *)
+module Z3Lifetime = Z3Lifetime

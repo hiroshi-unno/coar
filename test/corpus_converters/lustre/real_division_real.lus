@@ -1,0 +1,8 @@
+-- Real division by a constant: the system sets y = x / 2.0, and then y + y = x: REALIZABLE.  A wrong reciprocal
+-- (y = 2x) breaks y + y = x for x <> 0.
+node top(x : real; y : real) returns (ok : bool);
+let
+  ok = y = x / 2.0 and y + y = x;
+  --%PROPERTY ok;
+  --%REALIZABLE x;
+tel;

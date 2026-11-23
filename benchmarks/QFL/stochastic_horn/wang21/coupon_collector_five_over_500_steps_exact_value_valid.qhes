@@ -1,0 +1,24 @@
+/* After Wang, Sun, Fu, Chatterjee and Goharshady, Quantitative Analysis of Assertion Violations in Probabilistic
+   Programs, PLDI 2021, https://doi.org/10.1145/3453483.3454102.
+   Coupon: collecting 5 coupons; the assertion t <= 500 follows each step (the paper's Pr[T > 500]).
+   Translated by script/gen_wang21_qhes.py from PLDI21/Benchmarks/coupon_3.txt of the paper's replication package
+   (https://doi.org/10.1145/3410310; MIT licence, Copyright (c) 2021 Jinyi Wang).
+   Asked: an upper bound on the probability that the assertion fails (reaching f).
+   The paper's figure: Table 1, Coupon, Pr[T > 500].
+   Exact value at the start: 1.75373e-48, by forward propagation of the exact distribution over the transition system.
+   This file asks the exact value itself (holds with equality); the sibling
+   coupon_collector_five_over_500_steps_below_exact_value_invalid.qhes asks 99/100 of it. */
+L_init 0.0 0.0 <= 3428827542996055427034960156992005793796495397457707543820001219514536614243036012851663881302502510473336536695131324019135932062631282325821954936860350600439293901505552734722245855249581245422050568239088391870631247621332998711566458841613823391118895968243494121399586204392839421652567029769.0 / 1955159272639746996513266811656715327865217753966289064891912901940026640975821092929188630469129746084400097723897898979403426193794741740630485193088587449363663629141614625422102776844500405568522565547475314872264744569559713610473586510529356822556852538380215966849356544956567815099777971107249141015371751706197755993343889713287353515625.0
+s.t.
+L_init (i : real) (t : real) : real =mu
+    if (i >= 0.0 and i <= 0.0) then L_la (i + 1.0) (t + 1.0)
+    else if (i >= 1.0 and i <= 1.0) then (1.0 / 5.0) * L_la i (t + 1.0) + (4.0 / 5.0) * L_la (i + 1.0) (t + 1.0)
+    else if (i >= 2.0 and i <= 2.0) then (2.0 / 5.0) * L_la i (t + 1.0) + (3.0 / 5.0) * L_la (i + 1.0) (t + 1.0)
+    else if (i >= 3.0 and i <= 3.0) then (3.0 / 5.0) * L_la i (t + 1.0) + (2.0 / 5.0) * L_la (i + 1.0) (t + 1.0)
+    else if (i >= 4.0 and i <= 4.0) then (4.0 / 5.0) * L_la i (t + 1.0) + (1.0 / 5.0) * L_la (i + 1.0) (t + 1.0)
+    else if (i >= 5.0 and i <= 5.0) then 0.0
+    else 0.0;
+L_la (i : real) (t : real) : real =mu
+    if t >= 501.0 then 1.0
+    else if t <= 500.0 then L_init i t
+    else 0.0;

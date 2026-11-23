@@ -39,7 +39,20 @@
    reachable set has at most [atom_budget] atoms, every theory atom and every
    argument evaluated without exception to a Boolean, integer, real or
    bit-vector value, and both readings of [fix] agree; then [b] is the query's
-   truth value.  Anything else is [Declined] or [Over_budget] and says nothing
+   truth value.
+
+   FINITE BINDERS (off by default).  With [finite_combos > 0] the class also
+   admits a quantifier whose variables are all Boolean: [forall x1..xk. phi]
+   is read as the conjunction of [phi] over the [2^k] valuations of
+   [x1..xk], and [exists] as the disjunction, when [2^k <= finite_combos]
+   (otherwise the problem is declined as before).  This is an equivalence,
+   not a weakening: [bool] is [{true, false}] in every model, so under every
+   valuation and every interpretation of the predicates the expansion has
+   the binder's truth value, at any polarity.  A body replaced by an
+   equivalent formula defines the same monotone operator, so the nested
+   fixpoints, and the query's value, are unchanged; [Decided b] keeps the
+   guarantee above for both values of [b].  A binder with any variable of
+   another sort is still declined, as is one under [finite_combos = 0].  Anything else is [Declined] or [Over_budget] and says nothing
    about the query: the caller hands the problem on unchanged.  An evaluation
    the theory leaves open (an integer division by zero, a read the theory does
    not fix) raises inside the evaluator and declines, so no answer rests on an
@@ -458,15 +471,51 @@ let reachable_preds (muclp : Problem.t) =
   go muclp.query;
   (defs, seen)
 
-(** [in_class muclp]: the syntactic test, linear in the problem: the query and
-    every predicate reachable from it are quantifier-free *)
-let in_class (muclp : Problem.t) =
-  Formula.is_quantifier_free muclp.query
+(* [only_boolean_binders phi]: every [forall] and [exists] of [phi]'s
+   formula structure binds Boolean variables only, and no term or let
+   definition of [phi] hides a quantifier (one inside a term is never
+   expanded, so it stays a refusal) *)
+let only_boolean_binders =
+  Formula.fold
+    ~f:
+      (object
+         method fatom atom = Atom.is_quantifier_free atom
+         method fnot r1 = r1
+         method fand r1 r2 = r1 && r2
+         method for_ r1 r2 = r1 && r2
+         method fimply r1 r2 = r1 && r2
+         method fiff r1 r2 = r1 && r2
+         method fxor r1 r2 = r1 && r2
+
+         method fbind binder senv r1 =
+           r1
+           &&
+           match binder with
+           | Formula.Forall | Formula.Exists ->
+               List.for_all senv ~f:(fun (_, s) -> Term.is_bool_sort s)
+           | Formula.Random _ -> false
+
+         method fletrec funcs r1 =
+           List.for_all funcs ~f:(fun (def : bool Formula.def) -> def.body) && r1
+
+         method flet _tvar _sort def r1 = Term.is_quantifier_free def && r1
+       end)
+
+(** [in_class ~finite_combos muclp]: the syntactic test, linear in the
+    problem: the query and every predicate reachable from it are
+    quantifier-free, or, with [finite_combos > 0], quantify Boolean variables
+    only (see FINITE BINDERS at the head of this file) *)
+let in_class ?(finite_combos = 0) (muclp : Problem.t) =
+  let ok =
+    if finite_combos > 0 then only_boolean_binders
+    else Formula.is_quantifier_free
+  in
+  ok muclp.query
   &&
   let defs, seen = reachable_preds muclp in
   Hash_set.for_all seen ~f:(fun s ->
       match Hashtbl.find defs s with
-      | Some p -> Formula.is_quantifier_free p.Pred.body
+      | Some p -> ok p.Pred.body
       | None -> false)
 
 (* An instantiation fixes, for each universally read binder an evaluation
@@ -494,9 +543,18 @@ type instantiation = owner:string -> Ident.tvar -> Sort.t -> Value.t list option
    valuation and every interpretation of the predicates, so the result is
    implied by [phi]'s exact value (a weakening), and is exact only when no
    binder was met.  Any other binder, and a binder under [None] polarity,
-   is refused. *)
-let rec ground_bf ?inst ?(max_combos = 0) ~owner ~pol env phi =
-  let recur = ground_bf ?inst ~max_combos ~owner in
+   is refused.
+
+   With [finite_combos > 0], a binder (either kind, any polarity) whose
+   variables are all Boolean is first expanded EXACTLY, whatever [inst]: the
+   conjunction (for [forall]) or disjunction (for [exists]) of its body
+   over all [2^k] valuations, refused when [2^k > finite_combos].  The
+   expansion is equivalent to the binder under every valuation and every
+   interpretation of the predicates (FINITE BINDERS at the head of this
+   file), so it keeps an exact result exact and a weakening a weakening. *)
+let rec ground_bf ?inst ?(max_combos = 0) ?(finite_combos = 0) ~owner ~pol env
+    phi =
+  let recur = ground_bf ?inst ~max_combos ~finite_combos ~owner in
   let flip = Option.map ~f:not in
   match phi with
   | Formula.Atom (Atom.True _, _) -> T
@@ -539,6 +597,27 @@ let rec ground_bf ?inst ?(max_combos = 0) ~owner ~pol env phi =
       recur ~pol
         (Map.Poly.set env ~key:x ~data:(Evaluator.eval_term ~env def))
         body
+  | Formula.Bind (((Formula.Forall | Formula.Exists) as binder), senv, body, _)
+    when finite_combos > 0
+         && List.for_all senv ~f:(fun (_, s) -> Term.is_bool_sort s) ->
+      let k = List.length senv in
+      (* [k < 62] keeps [1 lsl k] a positive int *)
+      if k >= 62 || 1 lsl k > finite_combos then
+        raise (Decline "a Boolean binder with too many value combinations");
+      let conj = match binder with Formula.Forall -> true | _ -> false in
+      (* the valuations, enumerated with the short-circuit of the connective
+         they are joined by *)
+      let rec go acc env = function
+        | [] -> recur ~pol env body :: acc
+        | (x, _) :: rest ->
+            List.fold [ true; false ] ~init:acc ~f:(fun acc b ->
+                match acc with
+                | F :: _ when conj -> acc
+                | T :: _ when not conj -> acc
+                | _ -> go acc (Map.Poly.set env ~key:x ~data:(Value.Bool b)) rest)
+      in
+      let bs = go [] env senv in
+      if conj then mk_and (List.rev bs) else mk_or (List.rev bs)
   | Formula.Bind (binder, senv, body, _) -> (
       match (inst, binder, pol) with
       | Some inst, Formula.Forall, Some true
@@ -580,29 +659,37 @@ let rec ground_bf ?inst ?(max_combos = 0) ~owner ~pol env phi =
 (** [decide ~atom_budget muclp]: see the head of this file for what an answer
     guarantees.  Requires [atom_budget >= 0].  Never raises except for the
     asynchronous exceptions [Common.Timer.is_async] names. *)
-let rec decide ~atom_budget (muclp : Problem.t) : outcome * stats =
-  decide_gen ~atom_budget ~inst:None muclp
+let rec decide ?(finite_combos = 0) ~atom_budget (muclp : Problem.t) :
+    outcome * stats =
+  decide_gen ~finite_combos ~atom_budget ~inst:None muclp
 
 (* [decide_gen ~inst:None] is [decide]; with [~inst:(Some (inst,
    max_combos))] the class test is skipped and every body is read by
    [ground_bf ~inst], so [Decided b] is the query's value in the weakened
    problem (see [refute_instance]) *)
-and decide_gen ~atom_budget ~inst (muclp : Problem.t) : outcome * stats =
-  let outcome, stats, _ = decide_full ~atom_budget ~inst muclp in
+and decide_gen ?(finite_combos = 0) ~atom_budget ~inst (muclp : Problem.t) :
+    outcome * stats =
+  let outcome, stats, _ = decide_full ~finite_combos ~atom_budget ~inst muclp in
   (outcome, stats)
 
 (* [decide_full]: [decide_gen], and with a [Decided] answer the reached atoms
    with their truth values in the solution that reads [fix] as greatest *)
-and decide_full ~atom_budget ~inst (muclp : Problem.t) :
+and decide_full ?(on_solution = fun ~query:_ ~body:_ ~atom:_ ~value:_ -> ())
+    ?(finite_combos = 0) ~atom_budget ~inst (muclp : Problem.t) :
     outcome * stats * (Ident.pvar * Value.t list * bool) list option =
   let ground_bf ~owner env phi =
     match inst with
-    | None -> ground_bf ~owner ~pol:(Some true) env phi
+    | None -> ground_bf ~finite_combos ~owner ~pol:(Some true) env phi
     | Some (inst, max_combos) ->
-        ground_bf ~inst ~max_combos ~owner ~pol:(Some true) env phi
+        ground_bf ~inst ~max_combos ~finite_combos ~owner ~pol:(Some true) env
+          phi
   in
-  if Option.is_none inst && not (in_class muclp) then
-    ( Declined "the query or a predicate reachable from it has a quantifier",
+  if Option.is_none inst && not (in_class ~finite_combos muclp) then
+    ( Declined
+        (if finite_combos > 0 then
+           "the query or a predicate reachable from it has a quantifier over \
+            a non-Boolean variable"
+         else "the query or a predicate reachable from it has a quantifier"),
       empty_stats,
       None )
   else
@@ -691,6 +778,14 @@ and decide_full ~atom_budget ~inst (muclp : Problem.t) :
         (eval_bf ~f:(fun j -> v.(j)) query, v)
       in
       let b1, v1 = answer e1 in
+      let solved () =
+        on_solution ~query
+          ~body:(fun i -> Hashtbl.find_exn bodies i)
+          ~atom:(fun i ->
+            let _, pred, vs = Stdlib.Dynarray.get atoms i in
+            (pred.Pred.name, vs))
+          ~value:(fun i -> v1.(i))
+      in
       let valued () =
         Some
           (List.init n ~f:(fun i ->
@@ -699,14 +794,18 @@ and decide_full ~atom_budget ~inst (muclp : Problem.t) :
       in
       if !has_mu_or_nu then
         let b2, _ = answer (eqns ~mu_or_nu_as_nu:false) in
-        if Bool.equal b1 b2 then (Decided b1, stats, valued ())
+        if Bool.equal b1 b2 then (
+          solved ();
+          (Decided b1, stats, valued ()))
         else
           ( Declined
               "the answer depends on whether [fix] is read as a least or a \
                greatest fixpoint",
             stats,
             None )
-      else (Decided b1, stats, valued ())
+      else (
+        solved ();
+        (Decided b1, stats, valued ()))
     with
     | Budget ->
         (Over_budget atom_budget, { empty_stats with atoms = count () }, None)
@@ -727,7 +826,9 @@ and decide_full ~atom_budget ~inst (muclp : Problem.t) :
     predicate [P] to the set of value tuples [vs] with [P(vs)] in the list
     satisfies [I(P)(vs) => body_P(vs)[I]] for every [P] and every [vs], and
     makes the query true; that is, [I] is a post-fixpoint of every equation
-    read as a greatest fixpoint.  For [vs] outside [I(P)] the implication is
+    read as a greatest fixpoint.  [finite_combos] is [decide]'s: with Boolean
+    binders expanded the bodies are read through an equivalent formula, so
+    the same holds of the bodies as written.  For [vs] outside [I(P)] the implication is
     trivial.  For [P(vs)] in the list, the BES solution [v] satisfies
     [v(P(vs)) = v(body)] (a solution of a Boolean equation system satisfies
     every equation whatever its sign), the body's theory atoms evaluate as
@@ -738,9 +839,9 @@ and decide_full ~atom_budget ~inst (muclp : Problem.t) :
     state is among the atoms.  Reading [fix] as least gives the same query
     value ([decide] answers only then) but is not used.  The cost is
     [decide]'s once more. *)
-let true_atoms ~atom_budget (muclp : Problem.t) :
+let true_atoms ?(finite_combos = 0) ~atom_budget (muclp : Problem.t) :
     ((Ident.pvar * Value.t list) list, string) result =
-  match decide_full ~atom_budget ~inst:None muclp with
+  match decide_full ~finite_combos ~atom_budget ~inst:None muclp with
   | Decided true, _, Some valued ->
       Ok
         (List.filter_map valued ~f:(fun (p, vs, b) ->
@@ -749,6 +850,93 @@ let true_atoms ~atom_budget (muclp : Problem.t) :
   | Decided false, _, _ -> Error "the query is not valid"
   | Declined reason, _, _ -> Error reason
   | Over_budget k, _, _ -> Error (sprintf "more than %d reachable atoms" k)
+
+(** a refutation tree of a ground query: an atom, as its predicate and its
+    argument values, and the atoms under it whose falsity makes its body false
+*)
+type refutation = Refuted of (Ident.pvar * Value.t list) * refutation list
+
+(** [false_tree ~atom_budget muclp]: when [decide ~atom_budget muclp] answers
+    [Decided false], a finite refutation of the query: the atoms [roots] whose
+    falsity makes the query false, each with, under it, atoms whose falsity
+    makes its body false, down to atoms whose body is false outright; otherwise
+    [Error] with the reason.
+
+    Guarantees, under [decide]'s guarantee: every atom of the tree is false in
+    the solution that reads [fix] as greatest, the query (each body) read with
+    the tree's atoms (each node's children) false and every other atom true is
+    false, and every path is finite: an atom's children were found false at an
+    earlier round of the attractor computation below. The rounds: an atom is
+    false at round [k] when its body is false reading false exactly the atoms
+    false at an earlier round; the false atoms of the solution are all reached
+    this way when none of them lies on a cycle of least fixpoints (a safety
+    problem's greatest fixpoints only), and an atom left over (a false least
+    fixpoint on a cycle, whose falsity needs an infinite play) gives [Error].
+    Each body contributes one false conjunct (the one found false earliest) and
+    every false disjunct, so the tree has no atom its body's falsity does not
+    need. The cost is [decide]'s once more plus the rounds, at most the number
+    of atoms times the size of the system. *)
+let false_tree ?(finite_combos = 0) ~atom_budget (muclp : Problem.t) :
+    (refutation list, string) result =
+  let kept = ref None in
+  let on_solution ~query ~body ~atom ~value =
+    kept := Some (query, body, atom, value)
+  in
+  match decide_full ~on_solution ~finite_combos ~atom_budget ~inst:None muclp with
+  | Decided true, _, _ -> Error "the query is valid"
+  | Declined reason, _, _ -> Error reason
+  | Over_budget k, _, _ -> Error (sprintf "more than %d reachable atoms" k)
+  | Decided false, stats, _ -> (
+      match !kept with
+      | None -> Error "no solution was kept"
+      | Some (query, body, atom, value) -> (
+          let n = stats.atoms in
+          let round = Array.create ~len:n (-1) in
+          let false_at k j = round.(j) >= 0 && round.(j) < k in
+          let k = ref 0 and changed = ref true in
+          while !changed do
+            changed := false;
+            for i = 0 to n - 1 do
+              if round.(i) < 0 && not (value i) then
+                if not (eval_bf ~f:(fun j -> not (false_at !k j)) (body i)) then (
+                  round.(i) <- !k;
+                  changed := true)
+            done;
+            incr k
+          done;
+          (* the atoms whose falsity at rounds before [k] makes [b] false *)
+          let rec needs k = function
+            | T -> None
+            | F -> Some []
+            | A j -> if false_at k j then Some [ j ] else None
+            | Or bs ->
+                List.fold bs ~init:(Some []) ~f:(fun acc b ->
+                    match (acc, needs k b) with
+                    | Some a, Some l -> Some (a @ l)
+                    | _ -> None)
+            | And bs ->
+                List.filter_map bs ~f:(fun b ->
+                    Option.map (needs k b) ~f:(fun l ->
+                        ( List.fold l ~init:(-1) ~f:(fun m j ->
+                              Int.max m round.(j)),
+                          l )))
+                |> List.min_elt ~compare:(fun (a, _) (b, _) -> Int.compare a b)
+                |> Option.map ~f:snd
+          in
+          let rec tree j =
+            match needs round.(j) (body j) with
+            | None -> Error "an atom's falsity was not found at a round"
+            | Some kids ->
+                Result.map
+                  (Result.all (List.map kids ~f:tree))
+                  ~f:(fun ts -> Refuted (atom j, ts))
+          in
+          if Array.existsi round ~f:(fun i r -> r < 0 && not (value i)) then
+            Error "a false atom lies on a cycle of least fixpoints"
+          else
+            match needs Int.max_value query with
+            | None -> Error "the query's falsity was not found at a round"
+            | Some roots -> Result.all (List.map roots ~f:tree)))
 
 (** {1 The step as an engine selects it} *)
 
@@ -776,17 +964,32 @@ let true_atoms ~atom_budget (muclp : Problem.t) :
    default serves every engine.  A decided answer does not come from the
    engine's method (no reduction, no strategy, no proof search), so a
    configuration that must run one method only (a paper's arm) states
-   [No_ground_solve] explicitly. *)
+   [No_ground_solve] explicitly.
+
+   [finite_binder_combos] (default 0: off) admits quantifiers over Boolean
+   variables, each expanded over at most that many valuations (FINITE
+   BINDERS at the head of this file).  It is off by default because no
+   measurement has yet weighed the work an expansion adds to a problem the
+   step then declines or finds over budget; the answers it adds are exact.
+   Why it exists: a front end that writes a nondeterministic Boolean choice
+   as [forall (n:bool)] and passes [if n then 1 else 0] to a predicate
+   leaves that binder in place after optimisation, where a branch on [n]
+   would have let the optimiser remove it, and every such problem was
+   declined although its reachable part is finite. *)
 module Config = struct
   let default_atom_budget = 20000
 
   type t =
     | No_ground_solve
-    | Ground_solve of { atom_budget : int; [@default default_atom_budget] }
+    | Ground_solve of {
+        atom_budget : int; [@default default_atom_budget]
+        finite_binder_combos : int; [@default 0]
+      }
   [@@deriving yojson]
 
   (** the default of every engine's [ground_query_solve] field *)
-  let default = Ground_solve { atom_budget = default_atom_budget }
+  let default =
+    Ground_solve { atom_budget = default_atom_budget; finite_binder_combos = 0 }
 end
 
 (** [run ~phase ~report config muclp]: under [Ground_solve], the verdict
@@ -807,11 +1010,11 @@ let run ~phase ~report (config : Config.t) (muclp : Problem.t) :
     Problem.solution option =
   match config with
   | Config.No_ground_solve -> None
-  | Config.Ground_solve { atom_budget } ->
+  | Config.Ground_solve { atom_budget; finite_binder_combos } ->
       let t0 = Common.PhaseTime.now () in
       let outcome, stats =
         Common.PhaseTime.with_phase phase @@ fun () ->
-        decide ~atom_budget muclp
+        decide ~finite_combos:finite_binder_combos ~atom_budget muclp
       in
       let what =
         match outcome with

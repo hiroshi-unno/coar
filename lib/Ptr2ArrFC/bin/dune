@@ -1,0 +1,19 @@
+; The standalone executable: the Frama-C kernel with the plugin linked in.
+; Without Frama-C the plugin libraries are hidden (optional), and neither
+; `(optional)` nor an `enabled_if` on their availability keeps a bare
+; `dune build` from failing on an executable that names them (dune 3.21:
+; `optional` skips an executable only for @install, and `enabled_if` on an
+; executable accepts no %{lib-available:..}). So the source is a [select]:
+; with the plugin, ptr2arr.framac.ml; without it, ptr2arr.none.ml, a stub that
+; fails with the message (status 2).
+
+(executable
+ (name ptr2arr)
+ (flags :standard -linkall)
+ (libraries
+  unix
+  (select
+   ptr2arr.ml
+   from
+   (frama-c.kernel frama-c.init frama-c-ptr2arr.cli -> ptr2arr.framac.ml)
+   (-> ptr2arr.none.ml))))

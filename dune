@@ -1,3 +1,21 @@
+;; C and C++ stubs record the directory they were compiled in (DWARF DW_AT_comp_dir), which is
+;; <tree>/_build/default/lib/<lib>.  The OCaml objects already record /workspace_root instead (dune
+;; passes BUILD_PATH_PREFIX_MAP to the OCaml compilers; GCC does not read it), so the stubs map the
+;; tree's root the same way.  Without this, dune's shared cache restored a stub object compiled in
+;; another tree, and two builds of one commit made main.exe files that differed only in that path
+;; (.debug_info/.debug_str), so an md5 comparison of binaries reported a difference in identical code.
+;; The flag holds the tree's absolute path, so a stub is compiled once per tree rather than shared
+;; through the cache; everything built from it is still shared, since its object is byte-identical.
+;; PWD is the directory dune was started from: the root, for every build script here.  Started from
+;; elsewhere, the map does not match and the path is recorded as before.
+
+(env
+ (_
+  (c_flags
+   (:standard -ffile-prefix-map=%{env:PWD=/nonexistent-coar-root}=/workspace_root))
+  (cxx_flags
+   (:standard -ffile-prefix-map=%{env:PWD=/nonexistent-coar-root}=/workspace_root))))
+
 (rule
  (with-stdout-to
   version.ml
@@ -11,3 +29,5 @@
   (pps ppx_deriving.std))
  (flags
   (-cclib -lstdc++)))
+
+; (flags (-cclib -lstdc++ -cclib -lglpk -cclib -lgurobi)))

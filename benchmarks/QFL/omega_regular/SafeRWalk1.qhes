@@ -1,0 +1,14 @@
+/* Abate, Giacobbe and Roy, "Stochastic Omega-Regular Verification and Control with Supermartingales",
+   CAV 2024 (doi:10.1007/978-3-031-65633-0_18), benchmark SafeRWalk1 (arXiv 2405.17304v1, Appendix B.2;
+   the authors' artifact, doi:10.5281/zenodo.11354812, post_exp_encode_z3_3.py):
+     x' = x + k + (2w - 1),  w ~ Bernoulli(0.5),  x0 = 50,  property G(x < 100), the violation an absorbing
+   rejecting state (X3).  The controller k is unconstrained, as in the source (the artifact declares one
+   per automaton state but uses the safe state's in both), and chosen. */
+exists (k : real).
+X 50.0 >= 1.0 where
+X3 (x : real) : real =mu
+  (1.0 / 2.0) * X3 (x + k - 1.0) + (1.0 / 2.0) * X3 (x + k + 1.0);
+X4 (x : real) : real =nu
+  (1.0 / 2.0) * X (x + k - 1.0) + (1.0 / 2.0) * X (x + k + 1.0);
+X (x : real) : real =nu
+  if x < 100.0 then X4 x else X3 x;

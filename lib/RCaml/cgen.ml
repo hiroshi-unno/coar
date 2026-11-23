@@ -131,6 +131,43 @@ module Make (Config : Config.ConfigType) = struct
   let mu_preds = ref Map.Poly.empty (*ToDo*)
   let nu_preds = ref Map.Poly.empty (*ToDo*)
 
+  (* The typed tree of the program last read (after the rewrites of the
+     effect and guard syntax and of the top-level wrapping, before any
+     translation), and for each assertion problem of it outside a functor
+     body, by the problem's name, the asserted variable and type: what the
+     search for a failing run ([ConcreteEval]) reads.  Reset by [top_level]
+     for every program it reads. *)
+  let typed_program : Typedtree.structure option ref =
+    ref None (* global-ok: reset by [top_level] for each program, which RCaml translates and solves one at a time in one domain, as [first_order_fragment] *)
+
+  (* whether some expression of the program last read has a type that
+     mentions a mutable type ([MutableState.may_have_mutable_state]); [true]
+     before any program is read and when the program could not be typed, so
+     that what reads it errs on the safe side.  Reset by [top_level] for every
+     program it reads. *)
+  let program_may_have_mutable_state : bool ref =
+    ref true (* global-ok: reset by [top_level] for each program, as [typed_program] *)
+
+  let assertion_specs : (string, tvar * Rtype.t) Hashtbl.t =
+    Hashtbl.create (module String)
+
+  (* the source offset of the [[@@@assert]] item of each assertion problem
+     outside a functor body, by the problem's name; the earliest when two
+     items state the same assertion, so that an item's offset is never later
+     than its own.  An assertion problem carries the constraints of the
+     top-level items before its item and not those after it: what a failing
+     run of the top level alone ([ConcreteEval.toplevel_failure]) is read
+     against.  Reset with [assertion_specs]. *)
+  let assertion_offsets : (string, int) Hashtbl.t =
+    Hashtbl.create (module String) (* global-ok: reset by [top_level] for each program, as [assertion_specs] *)
+
+  (* the refinement types the program's [[@@@rtype]] annotations give to
+     names that are not constructors, by name, the last one given winning
+     (what the search for a looping run reads of an external's meaning).
+     Reset with [assertion_specs]. *)
+  let rtype_annotations : (string, Rtype.t) Hashtbl.t =
+    Hashtbl.create (module String) (* global-ok: reset by [top_level] for each program, as [assertion_specs] *)
+
   (* The copies of the fixpoint definitions an instance of a
      predicate-polymorphic scheme needs (installed as
      [Rtype.instantiate_fixpoint_preds], whose comment states the contract).
@@ -201,17 +238,35 @@ module Make (Config : Config.ConfigType) = struct
 
   let get_pvs_dtrenv bpvs = Set.Poly.map ~f:fst @@ get_penv_dtrenv bpvs
 
-  let of_constructor ~config cons_name dt =
+  (* the refinement type template of the constructor [cons_name] of [dt],
+     fresh (predicates made now), not registered *)
+  let constructor_template ~config cons_name dt =
     let open Rtype in
     let rec inner svmap dep_args =
       let make sort =
-        if config.gen_ref_type_temp_for_constructors then
+        if
+          Stdlib.(
+            config.constructor_field_refinement = Rtype.Program_invariant)
+          (* under field parameters the value's type carries the fields'
+             refinements, and the template keeps the simple ones *)
+          && not (has_field_parameters ~config dt)
+        then
           val_of_sort ~config ~refine:true ~svmap dep_args sort
         else simple_val_of_sort ~config ~svmap sort
       in
       function
       | [] ->
-          let params = List.map (Datatype.params_of dt) ~f:make in
+          (* The result's type parameters are never refined by predicates of
+             their own: the construction establishes nothing of them, so a
+             fresh predicate there would be an assumption every match could
+             read with no obligation behind it (a stored thunk's result taken
+             out at a parameter refined by [false]).  Under the constructor
+             predicate polymorphism switch [svmap] gives each parameter the
+             scheme's predicate, which the fields carry. *)
+          let params =
+            List.map (Datatype.params_of dt)
+              ~f:(simple_val_of_sort ~config ~svmap)
+          in
           let pred =
             let x = mk_fresh_tvar_with "x" in
             let ret = Term.mk_var x (T_dt.SDT dt) in
@@ -233,14 +288,6 @@ module Make (Config : Config.ConfigType) = struct
           in
           mk_rarrow x (make sort) c @@ mk_fresh_trivial_pred ()
     in
-    match Map.Poly.find !dtrenv cons_name with
-    | Some _ ->
-        failwith
-        @@ sprintf
-             "the refinement type template for the constructor %s already \
-              generated"
-             cons_name
-    | None ->
         let svs =
           Datatype.svs_of dt
           (* ToDo: does it work for GADTs? *)
@@ -273,8 +320,22 @@ module Make (Config : Config.ConfigType) = struct
           @@ inner svmap []
           @@ Datatype.sorts_of_cons_name dt cons_name
         in
+        t
+
+  let of_constructor ~config cons_name dt =
+    match Map.Poly.find !dtrenv cons_name with
+    | Some _ ->
+        failwith
+        @@ sprintf
+             "the refinement type template for the constructor %s already \
+              generated"
+             cons_name
+    | None ->
+        let t = constructor_template ~config cons_name dt in
         Debug.print
-        @@ lazy (sprintf "assigning %s : %s" cons_name @@ str_of_val ~config t);
+        @@ lazy
+             (sprintf "assigning %s : %s" cons_name
+             @@ Rtype.str_of_val ~config t);
         dtrenv := Map.Poly.add_exn !dtrenv ~key:cons_name ~data:t;
         t
 
@@ -322,9 +383,51 @@ module Make (Config : Config.ConfigType) = struct
 
   (** auxiliary functions for constraint generation *)
 
-  let instantiate_val_con positive ~config dom kind_map
+  (* [with_field_params cons_name ret_ty ty]: when [ret_ty], the type of the
+     value that a construction of [cons_name] builds or that a match against
+     it takes apart, carries field parameters [ps] ([Field_parameters]), the
+     constructor's instantiated type [ty] with each field's type replaced by
+     its parameter in [ps], whose back-references are unfolded to [ret_ty]'s
+     instance, and with the result's parameters [ps]; otherwise [ty].  The
+     result keeps its refinement (the value is the construction).  So a
+     construction must establish its fields at the instance the expected
+     type chose, and a match binds each field at the scrutinee's instance:
+     the refinements travel with the value's type, not through the
+     constructor.  Assumes the constructor's template has simple fields and
+     one arrow per field, which [constructor_template] makes. *)
+  let with_field_params cons_name ret_ty ty =
+    let open Rtype in
+    match ret_ty with
+    | RGeneral (params, T_dt.SDT dt, _) when are_field_params params dt ->
+        let offset = field_offset_of dt cons_name in
+        let rec go i = function
+          | RArrow (x, _, c, pred) ->
+              let t =
+                let refresh = aconv_val Map.Poly.empty in
+                unfold_back_refs ~refresh dt params
+                @@ refresh (List.nth_exn params (offset + i))
+              in
+              RArrow (x, t, { c with val_type = go (i + 1) c.val_type }, pred)
+          | RGeneral (_, sort, pred) -> RGeneral (params, sort, pred)
+          | RForall (penv, phis, c) ->
+              RForall (penv, phis, { c with val_type = go i c.val_type })
+          | RPoly (svs, c) -> RPoly (svs, { c with val_type = go i c.val_type })
+          | _ -> failwith "[with_field_params]"
+        in
+        go 0 ty
+    | _ -> ty
+
+  let instantiate_val_con positive ~config ~cons_name dom kind_map
       (cty, args_sorts_opt, ret_ty) =
     let open Rtype in
+    let ret_ty_with_params = ret_ty in
+    let ret_ty =
+      match ret_ty with
+      | RGeneral (params, (T_dt.SDT dt as sort), pred)
+        when are_field_params params dt ->
+          RGeneral ([], sort, pred)
+      | _ -> ret_ty
+    in
     let svs, ty0 = let_type_poly cty in
     let params, ret_sort, _pred = let_rgeneral ret_ty in
     let penv, constrs, ty = let_pred_poly ty0 in
@@ -380,12 +483,321 @@ module Make (Config : Config.ConfigType) = struct
         (ty, sort)
     in
     let constrs = Set.union constrs constrs0 in
+    let ty = with_field_params cons_name ret_ty_with_params ty in
     Debug.print
     @@ lazy
          (sprintf "instantiated constructor type: %s\nconstraints: %s"
             (str_of_val ~config ty)
             (Formula.str_of @@ Formula.and_of @@ Set.to_list constrs));
     (ty, constrs, kind_map)
+
+  (* The declaration of the datatype [dt] (its type parameters as sort
+     variables), read from the template of one of its constructors; [None]
+     when no template of its constructors is registered under its name. *)
+  let generic_datatype_of dt =
+    List.find_map (Datatype.conses_of dt) ~f:(fun cons ->
+        match Map.Poly.find !dtrenv (Datatype.name_of_cons cons) with
+        | None -> None
+        | Some cty -> (
+            let _, ty = Rtype.let_type_poly cty in
+            let _, _, ty = Rtype.let_pred_poly ty in
+            match Rtype.ret_of_val ty with
+            | Rtype.RGeneral (_, T_dt.SDT dtg, _)
+              when String.(Datatype.name_of dtg = Datatype.name_of dt)
+                   && List.length (Datatype.params_of dtg)
+                      = List.length (Datatype.params_of dt) ->
+                Some dtg
+            | _ -> None))
+
+  (* the variance annotations ([+'a], [-'a]) of the type parameters of every
+     type declared so far, by name, as [param_polarities] reports them; a
+     parameter without one is at both polarities.  OCaml checks an annotation
+     against a visible definition and trusts it for an abstract one, so it is
+     what a type whose declaration is not visible may be assumed to satisfy.
+     global-ok: written while the declarations are read, before any solver
+     domain exists *)
+  let declared_variances : (string, (bool * bool) list) Hashtbl.t =
+    Hashtbl.create (module String)
+
+  let record_declared_variances (ty : Typedtree.type_declaration) =
+    Hashtbl.set declared_variances ~key:ty.typ_name.txt
+      ~data:
+        (List.map ty.typ_params ~f:(fun (_, (variance, _)) ->
+             match variance with
+             | Asttypes.Covariant -> (true, false)
+             | Asttypes.Contravariant -> (false, true)
+             | Asttypes.Bivariant -> (false, false)
+             | Asttypes.NoVariance -> (true, true)))
+
+  (* the polarities of the [n] parameters of a datatype named [name] whose
+     declaration is not visible: its variance annotations when it was
+     declared with [n] parameters, otherwise both polarities for each (an
+     abstract type may hold a function of its parameter, so comparing it
+     covariantly would let a stored function be taken out at a weaker
+     parameter) *)
+  let invisible_param_polarities name n =
+    match Hashtbl.find declared_variances name with
+    | Some ps when List.length ps = n -> ps
+    | _ -> List.init n ~f:(fun _ -> (true, true))
+
+  (* [param_polarities dt] says, for each type parameter of the datatype
+     [dt] in order, whether it occurs in its constructors' fields at a
+     positive position and whether at a negative one: an arrow's domain is
+     negative, a reference's or an array's contents, an operation signature
+     and an answer type count at both polarities, and a parameter of a
+     datatype occurring in a field counts at that datatype's own parameter
+     polarities, computed together as the least fixed point over every
+     datatype reached (a parameter that occurs nowhere has neither, which is
+     every parameter of a datatype without constructors: no value of it
+     carries one).  A datatype with constructors whose declaration is not
+     found, or a sort this reading does not know, counts at both
+     polarities.
+     Why: a value of [dt] at parameter [T] holds values whose types mention
+     [T] where the declaration puts the parameter, so [dt<T1>] is a subtype of
+     [dt<T2>] when [T1 <: T2] for a parameter at positive positions only, when
+     [T2 <: T1] for one at negative positions only, and when both hold for
+     one at both.  Comparing every parameter covariantly is unsound for a
+     field such as [B of ('a -> int)]: a stored function that requires a
+     positive argument would be taken out at a weaker parameter and applied
+     to any integer. *)
+  let param_polarities dt =
+    let table = Hashtbl.Poly.create () in
+    let generic = Hashtbl.Poly.create () in
+    let generic_of dt =
+      let name = Datatype.name_of dt in
+      match Hashtbl.find generic name with
+      | Some g -> g
+      | None ->
+          let g = generic_datatype_of dt in
+          Hashtbl.set generic ~key:name ~data:g;
+          g
+    in
+    let both = (true, true) in
+    let join (p1, n1) (p2, n2) = (p1 || p2, n1 || n2) in
+    let none = (false, false) in
+    let polarities_of dt =
+      let name = Datatype.name_of dt in
+      match Hashtbl.find table name with
+      | Some ps -> ps
+      | None ->
+          let ps =
+            if
+              Stdlib.(Datatype.flag_of dt = Datatype.Undef)
+              || (not (List.is_empty (Datatype.conses_of dt)))
+                 && Option.is_none (generic_of dt)
+            then
+              invisible_param_polarities name
+                (List.length (Datatype.params_of dt))
+            else List.map (Datatype.params_of dt) ~f:(fun _ -> none)
+          in
+          Hashtbl.set table ~key:name ~data:ps;
+          ps
+    in
+    let rec occ sv pol sort =
+      let flip (p, n) = if pol then (p, n) else (n, p) in
+      match sort with
+      | Sort.SVar sv' ->
+          if Ident.svar_equal sv sv' then flip (true, false) else none
+      | Sort.SArrow (s, c) -> join (occ sv (not pol) s) (occ_triple sv pol c)
+      | Sort.SPoly (_, s) -> occ sv pol s
+      | T_tuple.STuple ss ->
+          List.fold ss ~init:none ~f:(fun acc s -> join acc (occ sv pol s))
+      | T_ref.SRef s | T_seq.SSeq s ->
+          let o = occ sv pol s in
+          if Stdlib.(o = none) then none else both
+      | T_array.SArray (s1, s2) ->
+          let o = join (occ sv pol s1) (occ sv pol s2) in
+          if Stdlib.(o = none) then none else both
+      | T_dt.SDT dt' ->
+          List.fold2_exn (Datatype.params_of dt') (polarities_of dt')
+            ~init:none ~f:(fun acc s (p, n) ->
+              let acc = if p then join acc (occ sv pol s) else acc in
+              if n then join acc (occ sv (not pol) s) else acc)
+      | T_dt.SUS (_, ss) ->
+          let o =
+            List.fold ss ~init:none ~f:(fun acc s -> join acc (occ sv pol s))
+          in
+          if Stdlib.(o = none) then none else both
+      | _ ->
+          if Set.mem (Term.svs_of_sort sort) sv then both else none
+    and occ_triple sv pol (c : Sort.c) =
+      let o = occ sv pol c.val_type in
+      let around =
+        let o' =
+          match c.op_sig with
+          | Sort.OpSig (map, _) ->
+              List.fold (ALMap.data map) ~init:none ~f:(fun acc s ->
+                  join acc (join (occ sv true s) (occ sv false s)))
+          | _ -> none
+        in
+        let o'' =
+          match c.cont_eff with
+          | Sort.Eff (c1, c2) ->
+              join (occ_triple sv true c1)
+                (join (occ_triple sv false c1)
+                   (join (occ_triple sv true c2) (occ_triple sv false c2)))
+          | _ -> none
+        in
+        join o' o''
+      in
+      join o (if Stdlib.(around = none) then none else both)
+    in
+    let step () =
+      let size = Hashtbl.length table in
+      let changed = ref false in
+      List.iter (Hashtbl.keys table) ~f:(fun name ->
+          let ps = Hashtbl.find_exn table name in
+          match Hashtbl.find generic name with
+          | Some (Some dtg) ->
+              let svs =
+                List.map (Datatype.params_of dtg) ~f:(function
+                  | Sort.SVar sv -> Some sv
+                  | _ -> None)
+              in
+              let fields =
+                List.concat_map (Datatype.conses_of dtg)
+                  ~f:(Datatype.sorts_of_cons dtg)
+              in
+              let ps' =
+                List.map2_exn svs ps ~f:(fun sv p ->
+                    match sv with
+                    | None -> both
+                    | Some sv ->
+                        List.fold fields ~init:p ~f:(fun acc s ->
+                            join acc (occ sv true s)))
+              in
+              if not (Stdlib.( = ) ps ps') then (
+                Hashtbl.set table ~key:name ~data:ps';
+                changed := true)
+          | _ -> ())
+      ;
+      !changed || Hashtbl.length table <> size
+    in
+    ignore (polarities_of dt);
+    while step () do
+      ()
+    done;
+    polarities_of dt
+
+  (* [sus_param_polarities name n]: the polarities of the [n] parameters of
+     the datatype [name] where a value's sort names it without its
+     declaration (an [SUS] sort, as a field's sort names its own datatype
+     under an arrow, or a parameter count that does not match the
+     declaration's): the declaration's, found through the template of one of
+     its constructors, when it has [n] parameters, otherwise
+     [invisible_param_polarities] *)
+  let sus_param_polarities name n =
+    match
+      List.find_map (Map.Poly.to_alist !dtrenv) ~f:(fun (key, cty) ->
+          (* a hidden earlier declaration of the name is not the visible one *)
+          if String.is_substring key ~substring:" (hidden " then None
+          else
+          let _, ty = Rtype.let_type_poly cty in
+          let _, _, ty = Rtype.let_pred_poly ty in
+          match Rtype.ret_of_val ty with
+          | Rtype.RGeneral (_, T_dt.SDT dtg, _)
+            when String.(Datatype.name_of dtg = name)
+                 && List.length (Datatype.params_of dtg) = n ->
+              Some dtg
+          | _ -> None)
+    with
+    | Some dtg -> param_polarities dtg
+    | None -> invisible_param_polarities name n
+
+  (* [datatypes_entering ~pos sort] is the set of names of the datatypes
+     whose values can reach the program through a value of sort [sort]
+     received from outside it, where [pos] says whether the value itself is
+     received ([true]) or supplied ([false]): the datatypes at positions of
+     the polarity that receives (an arrow's domain flips it, a datatype
+     parameter, a reference's or an array's contents, an operation signature
+     and an answer type count at both), closed under the fields of the
+     datatypes collected, looked up in [dtenv]. *)
+  let datatypes_entering dtenv ~pos sort =
+    let rec go pol acc = function
+      | Sort.SArrow (s, c) -> go_triple pol (go (not pol) acc s) c
+      | Sort.SPoly (_, s) -> go pol acc s
+      | T_tuple.STuple ss -> List.fold ss ~init:acc ~f:(go pol)
+      | T_ref.SRef s | T_seq.SSeq s -> go (not pol) (go pol acc s) s
+      | T_array.SArray (s1, s2) ->
+          List.fold [ s1; s2 ] ~init:acc ~f:(fun acc s ->
+              go (not pol) (go pol acc s) s)
+      | T_dt.SDT dt ->
+          let acc = if pol then Set.add acc (Datatype.name_of dt) else acc in
+          List.fold (Datatype.params_of dt) ~init:acc ~f:(fun acc s ->
+              go (not pol) (go pol acc s) s)
+      | T_dt.SUS (name, ss) ->
+          let acc = if pol then Set.add acc name else acc in
+          List.fold ss ~init:acc ~f:(fun acc s -> go (not pol) (go pol acc s) s)
+      | _ -> acc
+    and go_triple pol acc (c : Sort.c) =
+      let acc = go pol acc c.val_type in
+      let acc =
+        match c.op_sig with
+        | Sort.OpSig (map, _) ->
+            List.fold (ALMap.data map) ~init:acc ~f:(fun acc s ->
+                go (not pol) (go pol acc s) s)
+        | _ -> acc
+      in
+      match c.cont_eff with
+      | Sort.Eff (c1, c2) ->
+          List.fold [ c1; c2 ] ~init:acc ~f:(fun acc c ->
+              go_triple (not pol) (go_triple pol acc c) c)
+      | _ -> acc
+    in
+    let rec close names =
+      let names' =
+        Set.fold names ~init:names ~f:(fun acc name ->
+            match DTEnv.look_up_dt dtenv name with
+            | None -> acc
+            | Some dt ->
+                List.fold
+                  (List.concat_map (Datatype.conses_of dt)
+                     ~f:(Datatype.sorts_of_cons dt))
+                  ~init:acc
+                  ~f:(fun acc s -> go true (go false acc s) s))
+      in
+      if Set.length names' = Set.length names then names else close names'
+    in
+    close (go pos Set.Poly.empty sort)
+
+  (* Under [Program_invariant] constructor templates every match assumes the
+     program-wide template of its constructor's fields, which is sound only
+     for values built by a construction of the program (each construction
+     establishes the template).  A value received from outside (an
+     external's result or a value it passes to a callback, the argument of
+     an asserted top-level type) was built by no construction of the
+     program, so a program where such a value can carry a datatype with a
+     field is refused: an external [get : unit -> d] returning [P 0] would
+     otherwise be matched under the template [h = 1] that the program's own
+     constructions [P 1] established.  Refusing is the conservative choice;
+     dropping the templates of the datatypes concerned would keep the
+     program, but the templates are made when the datatype is declared,
+     before the external or the assertion is read. *)
+  let refuse_values_from_outside ~config dtenv ~what ~pos sort =
+    if
+      Stdlib.(
+        config.Rtype.constructor_field_refinement = Rtype.Program_invariant)
+    then
+      match
+        Set.find (datatypes_entering dtenv ~pos sort) ~f:(fun name ->
+            match DTEnv.look_up_dt dtenv name with
+            | None -> false
+            | Some dt ->
+                (* a datatype with field parameters has simple templates and
+                   assumes nothing of a value it did not see built *)
+                (not (Rtype.has_field_parameters ~config dt))
+                && List.exists (Datatype.conses_of dt) ~f:(fun cons ->
+                    not (List.is_empty (Datatype.sorts_of_cons dt cons))))
+      with
+      | Some name ->
+          Common.Refusal.refuse
+            "RCaml refuses %s: a value of datatype %s can come from outside \
+             the program, and the program-wide constructor templates \
+             (constructor_field_refinement = Program_invariant) hold only of \
+             values the \
+             program builds"
+            what name
+      | None -> ()
 
   let rec constr_of ~config ?(depth = 0 (*ToDo*)) (renv, phis) =
     let open Rtype in
@@ -412,8 +824,8 @@ module Make (Config : Config.ConfigType) = struct
                          are ordinary. *)
                       let cty, constrs, _kind_map =
                         let cty = Map.Poly.find_exn !dtrenv cons.name in
-                        instantiate_val_con false ~config dom Map.Poly.empty
-                          (cty, None, ty)
+                        instantiate_val_con false ~config ~cons_name:cons.name
+                          dom Map.Poly.empty (cty, None, ty)
                       in
                       let args, _ret =
                         args_ret_of_val @@ aconv_val Map.Poly.empty cty
@@ -640,15 +1052,55 @@ module Make (Config : Config.ConfigType) = struct
            (Evaluator.simplify phi1_pre)
            (Evaluator.simplify phi2)
     in
+    (* a value of a datatype with no parameters, compared with one with field
+       parameters, has every field at its simple type *)
+    let t1, t2 =
+      (* the datatype without parameters may be named by an [SUS] sort *)
+      let same_name sort dt =
+        match sort with
+        | T_dt.SDT dt' -> String.(Datatype.name_of dt' = Datatype.name_of dt)
+        | T_dt.SUS (name, []) -> String.(name = Datatype.name_of dt)
+        | _ -> false
+      in
+      match (t1, t2) with
+      | RGeneral ([], sort, pred), RGeneral (params, T_dt.SDT dt, _)
+        when are_field_params params dt && same_name sort dt ->
+          (RGeneral (simple_field_params ~config dt, T_dt.SDT dt, pred), t2)
+      | RGeneral (params, T_dt.SDT dt, _), RGeneral ([], sort, pred)
+        when are_field_params params dt && same_name sort dt ->
+          (t1, RGeneral (simple_field_params ~config dt, T_dt.SDT dt, pred))
+      | _ -> (t1, t2)
+    in
     let constrs =
       match (t1, t2) with
-      | RGeneral (params1, _sort1, pred1), RGeneral (params2, _sort2, pred2)
+      | RGeneral (params1, sort1, pred1), RGeneral (params2, _sort2, pred2)
         when List.length params1 = List.length params2 ->
+          (* each type parameter by its polarities in the declaration's
+             fields ([param_polarities]); one that occurs nowhere, or at
+             positive positions only, is compared covariantly; field
+             parameters by [field_param_polarities] *)
+          let polarities =
+            match sort1 with
+            | T_dt.SDT dt when are_field_params params1 dt ->
+                field_param_polarities dt
+            | T_dt.SDT dt
+              when List.length (Datatype.params_of dt) = List.length params1
+              ->
+                param_polarities dt
+            | T_dt.SUS (name, _) ->
+                sus_param_polarities name (List.length params1)
+            | T_dt.SDT dt ->
+                sus_param_polarities (Datatype.name_of dt) (List.length params1)
+            | _ -> List.map params1 ~f:(fun _ -> (true, false))
+          in
           Set.Poly.union_list
           @@ imply pred1 pred2
-             :: (* assume that all type parameters are covariant *)
-                List.map2_exn params1 params2
-                  ~f:(cgen_subtype_val ~first:false ~config ~depth renv)
+             :: List.map3_exn params1 params2 polarities
+                  ~f:(fun t1 t2 (p, n) ->
+                    let sub = cgen_subtype_val ~first:false ~config ~depth renv in
+                    if n && not p then sub t2 t1
+                    else if n then Set.union (sub t1 t2) (sub t2 t1)
+                    else sub t1 t2)
       (*@ List.map2_exn params2 params1 ~f:(cgen_subtype_val ~config ~depth renv)*)
       | RTuple (elems1, pred1), RTuple (elems2, pred2) ->
           Set.Poly.union_list
@@ -1007,7 +1459,7 @@ module Make (Config : Config.ConfigType) = struct
               constrs,
               _kind_map ) =
           let cty = Map.Poly.find_exn !dtrenv cons_name in
-          instantiate_val_con false ~config
+          instantiate_val_con false ~config ~cons_name
             (Rtype.Env.dep_args_of renv)
             Map.Poly.empty
             (cty, Some (List.map pats ~f:Pattern.sort_of), rty)
@@ -1055,10 +1507,22 @@ module Make (Config : Config.ConfigType) = struct
   let cgen_pattern_match ~config (x, c_matched, is_bound) pats (nexts, conts) =
     let open Rtype in
     fun kind_map maps renv_matched c ->
-      let opsig = `Refined c.op_sig in
+      (* The operation signature of a branch is read from [c] after [c] has
+         been renamed for that branch's scope: a pattern variable that
+         shadows a variable of the context renames the outer one, and the
+         refinements of the signature's operations may mention it.  Taking
+         the signature from [c] as given left those refinements pointing at
+         the outer name, which inside the branch denotes the pattern's value
+         (and left the matched value's name, which the branch does not bind),
+         so the operations performed in the branch were typed against other
+         variables than the handler's.  The same holds of the context the
+         renamed types are compared in, below: with both left unrenamed, an
+         unsafe program ([let search e l = handle (fun () -> let rec sel l =
+         match l with ... in sel l)]) got a solvable constraint set. *)
+      let opsig_of (c : Rtype.c) = `Refined c.op_sig in
       match (pats, nexts, conts) with
       | [ Pattern.PVar (x', sort) ], [ next ], [ cont ] ->
-          let renv_branch, c_matched, sort_matched, c =
+          let renv_branch, renv_matched, c_matched, sort_matched, c =
             let sort_matched = sort_of_comp c_matched in
             if true (*ToDo*) || Stdlib.(sort = sort_matched) then
               let renv_branch, map =
@@ -1066,6 +1530,11 @@ module Make (Config : Config.ConfigType) = struct
                   (Env.singleton_ty x' c_matched.val_type)
               in
               ( renv_branch,
+                (* the context in the branch's naming: [c_matched] and [c]
+                   are renamed below, so the context they are compared in
+                   is renamed with them, or a shadowed outer variable's
+                   refinements would be assumed of the pattern variable *)
+                Env.rename_bound_vars ~config map renv_matched,
                 rename_comp ~config map c_matched,
                 sort_matched,
                 rename_comp ~config (Map.Poly.singleton x x')
@@ -1082,7 +1551,7 @@ module Make (Config : Config.ConfigType) = struct
           in
           let c_branch =
             let dom = Env.dep_args_of renv_branch in
-            comp_of_val ~config ~temp:true ~opsig ~cont dom
+            comp_of_val ~config ~temp:true ~opsig:(opsig_of c) ~cont dom
             @@
             if is_impure_pure then
               val_of_sort ~config ~refine:true dom @@ sort_of_comp c
@@ -1156,7 +1625,7 @@ module Make (Config : Config.ConfigType) = struct
                   @@ Formula.rename
                        (Map.Poly.singleton x_tentative x)
                        not_matched,
-                  let renv_branch, c_matched, c =
+                  let renv_branch, renv_matched, x_final, c_matched, c =
                     (* the scrutinee's refinements [outer_phis] are renamed
                        with the outer scope; the pattern's equations are not.
                        Adding both unrenamed read [match (b, a) with (a, c)]'s
@@ -1178,12 +1647,16 @@ module Make (Config : Config.ConfigType) = struct
                     in
                     let map_x = Map.Poly.singleton x_tentative x_final in
                     ( Env.rename ~config map_x renv_branch,
+                      (* as in the single-variable case: the context the
+                         renamed types are compared in is renamed with them *)
+                      Env.rename_bound_vars ~config map renv_matched,
+                      x_final,
                       rename_comp ~config map c_matched,
                       rename_comp ~config map c )
                   in
                   let c_branch =
                     let dom = Env.dep_args_of renv_branch in
-                    comp_of_val ~config ~temp:true ~opsig ~cont dom
+                    comp_of_val ~config ~temp:true ~opsig:(opsig_of c) ~cont dom
                     @@
                     if is_impure_pure || is_pure_in_impures then
                       val_of_sort ~config ~refine:true dom @@ sort_of_comp c
@@ -1194,7 +1667,9 @@ module Make (Config : Config.ConfigType) = struct
                       ( Pattern.PAny (sort_of_comp c_branch),
                         renv_branch,
                         c_branch );
-                      (Pattern.PVar (x, sort_matched), renv_matched, c_matched);
+                      ( Pattern.PVar (x_final, sort_matched),
+                        renv_matched,
+                        c_matched );
                     ]
                   in
                   let constrs', kind_map =
@@ -1257,7 +1732,7 @@ module Make (Config : Config.ConfigType) = struct
     let scalar_only =
       match adm with
       | Kind.Adm_probability | Kind.Adm_liberal -> true
-      | Kind.Adm_expectation | Kind.Adm_conditional -> false
+      | Kind.Adm_expectation | Kind.Adm_conditional | Kind.Adm_finite -> false
     in
     let sort = Rtype.sort_of_val rett in
     let is_answer_sort =
@@ -1619,6 +2094,8 @@ module Make (Config : Config.ConfigType) = struct
             share_determined = Preprocessing.Preprocessor.Config.No_share_determined;
             drop_constant_args = false;
             drop_fn_copy_args = false;
+            split_constant_params =
+              Preprocessing.Preprocessor.Config.No_constant_split;
           };
       }
   end)
@@ -1712,6 +2189,17 @@ module Make (Config : Config.ConfigType) = struct
       @@ lazy
            (sprintf "\n*** original:\n%s"
               (String.concat_map_set ~sep:"\n" constrs ~f:Formula.str_of));
+    (* the ghost sites' selector constants ([GhostInst.rtype] with
+       [selector_constant]): rigid integer unknowns, so they are left free in
+       each constraint and entered in the existential environment below,
+       instead of being quantified universally with the constraint's own
+       variables.  Only the ones whose kind was recorded: a renamed copy has
+       none and stays universal, which only strengthens its constraints *)
+    let is_const x =
+      GhostInst.is_selector_const x
+      && Option.exists (Map.Poly.find envs.kind_map x) ~f:Kind.is_int_fun
+    in
+    let consts = ref Map.Poly.empty in
     let phis =
       Set.Poly.map (Set.union envs.constrs constrs) ~f:(fun phi ->
           let phi = Evaluator.simplify phi in
@@ -1719,6 +2207,9 @@ module Make (Config : Config.ConfigType) = struct
             (*ToDo: use sort_env_of instead?*)
             Formula.term_sort_env_of phi
           in
+          let cs, tvs = Set.partition_tf tvs ~f:(fst >> is_const) in
+          Set.iter cs ~f:(fun (x, s) ->
+              consts := Map.Poly.set !consts ~key:x ~data:s);
           Formula.mk_forall_if_bounded (Set.to_list tvs) phi)
     in
     if false then
@@ -1756,9 +2247,13 @@ module Make (Config : Config.ConfigType) = struct
       in
       let exi_senv, kind_map =
         (* ToDo: given exi_senv and kind_map are incomplete? *)
+        let exi_senv =
+          Map.Poly.fold !consts ~init:envs.exi_senv ~f:(fun ~key ~data acc ->
+              Map.Poly.set acc ~key ~data)
+        in
         List.map phis ~f:Formula.pred_sort_env_of
         |> Set.Poly.union_list
-        |> Set.fold ~init:(envs.exi_senv, kind_map)
+        |> Set.fold ~init:(exi_senv, kind_map)
              ~f:(fun (exi_senv, kind_map) (pvar, sorts) ->
                let tvar = Ident.pvar_to_tvar pvar in
                if Map.Poly.mem exi_senv tvar then (
@@ -1827,6 +2322,17 @@ module Make (Config : Config.ConfigType) = struct
      predicates). *)
   let pp_bound_prefix = "%ppa"
 
+  (* The [P']s (and bound-chain unknowns) of the sort-polymorphic
+     definitions checked once.  A use's interface clause is the only
+     constraint that applies one, at the use's instance; with an empty
+     dependency set the clause has no universal premise by which
+     [is_pp_interface] recognises it, and when one client uses the
+     definition at two sort instances the let-time elimination would see
+     one [P'] at two sorts (ill-sorted), so [fixpoint] sets such a clause
+     aside until [pp_with_sort_instances] renames the [P'] per instance.
+     Reset by [top_level]. *)
+  let pp_sort_primes : Ident.pvar Set.Poly.t ref = ref Set.Poly.empty (* global-ok: per file, as [pp_sort_templates] *)
+
   let rec is_pp_interface = function
     | Formula.Bind (Formula.Forall, (Ident.Tvar x, _) :: _, body, _) ->
         String.is_prefix x ~prefix:pp_bound_prefix || is_pp_interface body
@@ -1840,9 +2346,47 @@ module Make (Config : Config.ConfigType) = struct
     let interfaces, constrs =
       match config.Rtype.pred_poly_encoding with
       | Rtype.Copying -> (Set.Poly.empty, constrs)
-      | Rtype.Universal_interface -> Set.partition_tf constrs ~f:is_pp_interface
+      | Rtype.Universal_interface | Rtype.Full_universal ->
+          (* the sort-polymorphic [P']s applied at two sort instances in
+             this problem: one predicate cannot be eliminated at two sorts,
+             so their interface clauses are set aside too (keeping the
+             use's instance predicate, which an elimination at one sort
+             would inline: both are exact, the first only larger) *)
+          let multi =
+            if Set.is_empty !pp_sort_primes then Set.Poly.empty
+            else
+              Set.Poly.of_list
+              @@ List.filter_map ~f:(fun (pv, l) ->
+                     if List.length (List.dedup_and_sort l ~compare:Stdlib.compare) >= 2
+                     then Some pv
+                     else None)
+              @@ Map.Poly.to_alist
+              @@ Set.fold
+                   (Set.concat_map constrs
+                      ~f:(Formula.pred_sort_env_of ~bpvs:Set.Poly.empty))
+                   ~init:Map.Poly.empty ~f:(fun m (pv, sorts) ->
+                     if Set.mem !pp_sort_primes pv then
+                       Map.Poly.add_multi m ~key:pv ~data:sorts
+                     else m)
+          in
+          Set.partition_tf constrs ~f:(fun phi ->
+              is_pp_interface phi
+              || ((not (Set.is_empty multi))
+                 && not (Set.are_disjoint (Formula.pvs_of phi) multi)))
     in
     let bpvs = Set.union bpvs (Set.concat_map interfaces ~f:Formula.pvs_of) in
+    (* a use's per-instance copy of a shared refinement is read by the
+       definition's constraints at that instance, emitted only later
+       ([pp_with_sort_instances]); the client's elimination must keep it,
+       as it keeps the generic refinement that the environment's types
+       mention -- eliminated, the use's argument requirement (its only
+       clause in the client) was solved by [true] and the definition's
+       clauses at the instance became vacuous (an unsafe program answered
+       valid) *)
+    let bpvs =
+      if Map.Poly.is_empty !Rtype.sort_instance_copies then bpvs
+      else Set.union bpvs (Map.Poly.key_set !Rtype.sort_instance_copies)
+    in
     Debug.print
     @@ lazy (sprintf "\n*** %d constraints generated:" @@ Set.length constrs);
     Debug.print
@@ -1928,8 +2472,8 @@ module Make (Config : Config.ConfigType) = struct
              ]
       in
       (* the following is needed since Z3interface.sort_of invokes RtypeParser *)
-      Rtype.cgen_config := config;
-      Rtype.renv_ref := renv;
+      Rtype.set_cgen_config config;
+      Rtype.set_renv renv;
       set_dtenv dtenv;
       (* not a satisfiability question: the clauses are simplified so that
          the definitions of the (co)inductive predicates can be read off
@@ -2044,7 +2588,16 @@ module Make (Config : Config.ConfigType) = struct
     Debug.print @@ lazy "";
     Set.union constrs interfaces
 
-  let generalize ~config renv pat_renv constrs =
+  (* The bounded predicate-polymorphic type of each name of [pat_renv]: its
+     predicates, and those of [constrs] (the definition's constraints, the
+     bound), that are not the context's ([renv], datatype templates,
+     fixpoint predicates) nor in [shared], over [constrs]; and its sort
+     variables not in the context's, unless [sort_poly] is false.  A
+     non-value binding passes its effect components' predicates as [shared]
+     and [~sort_poly:false]: its effect is fixed at the binding and only its
+     value type may be instantiated per use. *)
+  let generalize ~config ?(shared = Set.Poly.empty) ?(sort_poly = true) renv
+      pat_renv constrs =
     (* ToDo: note that nu_preds and mu_preds can be type-polymorphic as well! *)
     let pvs_preds =
       Set.Poly.of_list @@ Map.Poly.(keys !mu_preds @ keys !nu_preds)
@@ -2063,7 +2616,9 @@ module Make (Config : Config.ConfigType) = struct
           in
           let penv_set =
             Set.filter (Set.union penv_val penv_constrs) ~f:(fun (pvar, _) ->
-                (not (Set.mem pvs_renv pvar)) && not (Set.mem pvs_dtrenv pvar))
+                (not (Set.mem pvs_renv pvar))
+                && (not (Set.mem pvs_dtrenv pvar))
+                && not (Set.mem shared pvar))
           in
           try Map.of_set_exn penv_set
           with exn_ when not (Common.Timer.is_async exn_) ->
@@ -2071,9 +2626,11 @@ module Make (Config : Config.ConfigType) = struct
             @@ str_of_pred_sort_env_set Term.str_of_sort penv_set
         in
         let svs =
-          Set.diff
-            (Term.svs_of_sort @@ Rtype.sort_of_val t)
-            (Rtype.Env.svs_of renv)
+          if not sort_poly then Set.Poly.empty
+          else
+            Set.diff
+              (Term.svs_of_sort @@ Rtype.sort_of_val t)
+              (Rtype.Env.svs_of renv)
         in
         Rtype.mk_type_poly ~config svs
         @@ Rtype.pure_comp_of_val ~config
@@ -2095,7 +2652,13 @@ module Make (Config : Config.ConfigType) = struct
       - a predicate occurring only at negative positions outside the
         functional parameters (the refinement of a first-order argument)
         stays one predicate shared by the definition and all its uses: each
-        use must establish it, and it does not depend on the universals;
+        use must establish it, and it does not depend on the universals.
+        Under [Rtype.Full_universal] it is a universal instead, renamed by
+        each use like the functional parameters' (falling back to sharing
+        when it has no arguments or occurs in a head of a constraint outside
+        the bound), so that the bound
+        may rely on the argument and two uses at different arguments do not
+        constrain each other;
       - every other own predicate [P] (positive in [T], or internal to [C])
         becomes [P'], which takes the universals as leading arguments: its
         dependency set;
@@ -2120,6 +2683,27 @@ module Make (Config : Config.ConfigType) = struct
   let pp_universals : sort_env_list ref = ref []
   let pp_deps : (Ident.pvar, sort_env_list) Map.Poly.t ref = ref Map.Poly.empty
 
+  (* the bound's chain unknowns [G_j] of the definition being checked once,
+     with their dependency sets, registered with its [P']s *)
+  let pp_bound_chain : (Ident.pvar * sort_env_list) list ref = ref [] (* global-ok: emptied before and after each definition's check, in the one domain where RCaml translates a program, as [pp_universals] *)
+
+  (* The sort-polymorphic definitions checked once, each checked once per
+     ground instance of its sort variables that the uses take: its emitted
+     constraints over the sort variables, each [P'] with its argument sorts
+     (dependency arrays first) and its dependency set, its universals, and
+     its shared refinements over a sort variable with their generic sorts
+     (see [Rtype.sort_instance_pvars]).
+     [pp_with_sort_instances] instantiates them when an assertion's problem
+     is built; reset by [top_level]. *)
+  let pp_sort_templates :
+      (Formula.t Set.Poly.t
+      * (Ident.pvar * Sort.t list * sort_env_list) list
+      * Ident.tvar list
+      * (Ident.pvar * Sort.t list) list)
+      list
+      ref =
+    ref []
+
   let rec has_binder = function
     | Formula.Bind ((Formula.Forall | Formula.Exists), _, _, _) -> true
     | Formula.Bind (_, _, body, _) | Formula.UnaryOp (_, body, _) ->
@@ -2129,19 +2713,104 @@ module Make (Config : Config.ConfigType) = struct
 
   exception Pp_refuse of string
 
+  (* the reason [pp_universal_generalize] gives when a definition's own
+     constraints put a universal in a head, and the reason of its last
+     refusal (reset by [cgen_let] before each definition): a recursive
+     definition refused for that reason is tried again with polymorphic
+     recursion *)
+  let pp_required_reason =
+    "a predicate of a functional parameter's result is required by the \
+     definition, not only assumed"
+
+  let pp_last_refusal : string option ref =
+    (* global-ok: written by [pp_universal_generalize] and read by the
+       [cgen_let] that called it, for the same definition, during constraint
+       generation, which runs before any solver domain exists; reset before
+       each definition *)
+    ref None
+
   (* the predicate occurrences of a value type, as (predicate, positive,
-     inside a functional parameter); refuses a shape outside the fragment *)
+     inside a functional parameter); refuses a shape outside the fragment.
+     The polarity of a position is its variance under the subtyping that a
+     use's instantiation is checked by ([cgen_subtype_val], [_comp],
+     [_opsig], [_cont]): an arrow's domain is contravariant and its codomain
+     covariant; a datatype's parameter has the variance of its occurrences
+     in the declaration's fields ([param_polarities]), a field parameter is
+     covariant unless its field mentions the datatype at a negative
+     position, when it is invariant ([field_param_polarities]: the
+     back-reference there carries none of the parameters' predicates, so
+     unfolding it would place them at the opposite polarity as well), a
+     tuple's components are covariant, a reference's contents invariant; in
+     a computation [Sigma |> T / (forall x. C1) => C2] the
+     value type [T] and the final answer type [C2] are covariant, the
+     operation signature [Sigma] is contravariant (the computation assumes
+     what each operation does; the handler guarantees it), and the type [C1]
+     of the continuation's result is contravariant (the computation assumes
+     it of the continuation it is given).  The interface clause relies on
+     this: it places a use's predicate only where this function says
+     "positive", and subsumption is monotone exactly there. *)
   let rec pp_occ_val ~config pos inside acc = function
-    | Rtype.RGeneral ([], _, (_, phi)) -> pp_occ_phi pos inside acc phi
+    | Rtype.RGeneral (params, sort, (_, phi)) ->
+        (* a datatype's parameters are compared by their polarities in its
+           declaration ([param_polarities]) *)
+        let polarities =
+          match sort with
+          | T_dt.SDT dt when Rtype.are_field_params params dt ->
+              Rtype.field_param_polarities dt
+          | T_dt.SDT dt
+            when List.length (Datatype.params_of dt) = List.length params ->
+              param_polarities dt
+          | T_dt.SUS (name, _) ->
+              sus_param_polarities name (List.length params)
+          | T_dt.SDT dt ->
+              sus_param_polarities (Datatype.name_of dt) (List.length params)
+          | _ -> List.map params ~f:(fun _ -> (true, false))
+        in
+        List.fold2_exn params polarities ~init:(pp_occ_phi pos inside acc phi)
+          ~f:(fun acc t (p, n) ->
+            let acc =
+              if p || not n then pp_occ_val ~config pos inside acc t else acc
+            in
+            if n then pp_occ_val ~config (not pos) inside acc t else acc)
+    | Rtype.RTuple (elems, (_, phi)) ->
+        List.fold elems ~init:(pp_occ_phi pos inside acc phi)
+          ~f:(pp_occ_val ~config pos inside)
+    | Rtype.RRef (t, (_, phi)) ->
+        (* a reference's contents are compared both ways, so a predicate
+           there occurs at both polarities *)
+        pp_occ_val ~config (not pos) inside
+          (pp_occ_val ~config pos inside (pp_occ_phi pos inside acc phi) t)
+          t
     | Rtype.RArrow (_, t, c, (_, phi)) ->
-        if not (Rtype.is_pure_comp ~config c) then
-          raise (Pp_refuse "an effectful computation in the type");
         let acc = pp_occ_phi pos inside acc phi in
         let acc =
           pp_occ_val ~config (not pos) (inside || Rtype.is_rarrow t) acc t
         in
-        pp_occ_val ~config pos inside acc c.val_type
-    | _ -> raise (Pp_refuse "a type other than base types and arrows")
+        pp_occ_comp ~config pos inside acc c
+    | _ -> raise (Pp_refuse "a polymorphic type inside the type")
+
+  and pp_occ_comp ~config pos inside acc (c : Rtype.c) =
+    if config.Rtype.enable_temp_eff && not (Rtype.is_trivial_temp c.temp_eff)
+    then raise (Pp_refuse "a temporal effect in the type");
+    let acc = pp_occ_val ~config pos inside acc c.val_type in
+    let acc =
+      match c.op_sig with
+      | ops, None ->
+          List.fold ops ~init:acc ~f:(fun acc (_, t) ->
+              pp_occ_val ~config (not pos) inside acc t)
+      | _, Some _ ->
+          (* a row variable: a use may add operations whose types the
+             definition's constraints do not mention, so what the definition
+             assumes of them is not determined by this type alone *)
+          raise (Pp_refuse "an open operation signature")
+    in
+    match c.cont_eff with
+    | Rtype.Pure -> acc
+    | Rtype.Eff (_, c1, c2) ->
+        pp_occ_comp ~config (not pos) inside
+          (pp_occ_comp ~config pos inside acc c2)
+          c1
+    | Rtype.EVar _ -> raise (Pp_refuse "an answer-type variable")
 
   and pp_occ_phi pos inside acc phi =
     let ps, ns = Formula.atoms_of ~pos phi in
@@ -2159,8 +2828,18 @@ module Make (Config : Config.ConfigType) = struct
 
   (* [Some (ty', emitted)] when the definition [name] of generalised type
      [ty] qualifies: [ty'] is its type with the interface as its bound and
-     [emitted] its constraints, checked once; [None] keeps [ty]. *)
-  let pp_universal_generalize ~config kind_map name ty =
+     [emitted] its constraints, checked once; [None] keeps [ty].  [is_rec]
+     says whether it was written [let rec]; it decides nothing here and is
+     only reported.  Under [verbose] a qualifying definition prints one
+     [[pred_poly] record] line naming its universals, each own predicate
+     with its renamed copy and its role (positive in the type, so carrying
+     an interface clause, or internal), and its shared argument
+     refinements: a check of the emitted problem (whether a solution of the
+     copying problem transfers to it) has to tell the definition's clauses
+     from its interface clauses and its uses' copies, and reads these names
+     rather than guessing them from the naming scheme. *)
+  let rec pp_universal_generalize ~config ?(is_rec = false) ?(rec_calls = [])
+      ?(poly = false) ?(sort_poly = true) kind_map name ty =
     match ty with
     | Rtype.RForall (penv, constrs, c) when Rtype.is_pure_comp ~config c -> (
         try
@@ -2180,6 +2859,25 @@ module Make (Config : Config.ConfigType) = struct
                 `Uni
             | os when List.for_all os ~f:(fun (pos, ins) -> not (pos || ins)) ->
                 `Shared
+            | os
+              when Stdlib.(
+                     config.Rtype.function_field_refinement
+                     = Rtype.Field_parameters)
+                   && (Stdlib.(
+                         config.Rtype.pred_poly_encoding = Rtype.Full_universal)
+                      || List.for_all os ~f:(fun (pos, ins) -> pos || ins)) ->
+                (* positive, and negative inside functional parameters or,
+                   under [Full_universal], anywhere (an invariant field
+                   parameter of a returned value or of a function's result):
+                   the body's constraints that establish it get its [P'], those
+                   that assume it read its universal, and the interface has
+                   one instance on both sides, [forall a. X(a) => K(a)] and
+                   [P'(X, y) => K(y)], so a use at [K] needs [P'(K) <= K];
+                   sound since weakening the established occurrences from
+                   [P'(K)] to [K] keeps every constraint, exact under the
+                   conditions of the one-directional interface because the
+                   universal stays in bodies *)
+                `Both
             | _ ->
                 raise
                   (Pp_refuse
@@ -2191,24 +2889,258 @@ module Make (Config : Config.ConfigType) = struct
             List.filter_map cls ~f:(fun (p, k') ->
                 if Stdlib.(k = k') then Some p else None)
           in
-          let unis_p = of_cls `Uni and shared = of_cls `Shared in
-          let outs = of_cls `Out and internals = of_cls `Internal in
+          let both = of_cls `Both in
+          let unis_p = of_cls `Uni @ both and shared = of_cls `Shared in
+          let outs = of_cls `Out @ both and internals = of_cls `Internal in
+          let is_both p = List.mem both p ~equal:Ident.pvar_equal in
+          (* Recursive calls typed by instantiating the definition's own
+             scheme ([rec_calls], each a renaming [P -> P^c] of the type's
+             predicates; empty for every definition typed monomorphically
+             in its body).  A call's copy of a shared refinement is that
+             refinement itself, which is one predicate for every use; a
+             call's copies of the universals and of the positive predicates
+             occur only in the constraints, so they are internal here and
+             become dependent unknowns of the definition, related to it by
+             the call's interface below.  Under [Full_universal] a
+             first-order refinement is renamed back like a shared one, before
+             the encoding decides which of them become universals: a call
+             instantiates each first-order universal at itself, so the call's
+             requirement on its first-order argument is a constraint on the
+             definition's own refinement (a bound clause when it mentions
+             universals only, which is sound because the bound is the
+             premise of the whole body and asserted at every instance).  The
+             sort instances are not written for calls. *)
+          if not (List.is_empty rec_calls) then (
+            if poly then
+              raise (Pp_refuse "polymorphic recursion at a sort variable");
+            match config.Rtype.pred_poly_encoding with
+            | Rtype.Universal_interface | Rtype.Full_universal -> ()
+            | Rtype.Copying ->
+                raise
+                  (Pp_refuse
+                     "polymorphic recursion outside the universal interface"));
+          let typed = Set.Poly.of_list (unis_p @ outs @ shared) in
+          List.iter rec_calls ~f:(fun call ->
+              if not (Set.is_subset typed ~of_:(Map.Poly.key_set call)) then
+                raise (Pp_refuse "a recursive call without a whole instance"));
+          let shared_copies =
+            Map.Poly.of_alist_reduce ~f:(fun p _ -> p)
+            @@ List.concat_map rec_calls ~f:(fun call ->
+                List.map shared ~f:(fun p -> (Map.Poly.find_exn call p, p)))
+          in
+          let constrs =
+            if Map.Poly.is_empty shared_copies then constrs
+            else Set.Poly.map constrs ~f:(Formula.rename_pvars shared_copies)
+          in
+          let penv =
+            Map.Poly.filter_keys penv ~f:(Fn.non (Map.Poly.mem shared_copies))
+          in
+          let own = Map.Poly.key_set penv in
+          let internals =
+            List.filter internals ~f:(Fn.non (Map.Poly.mem shared_copies))
+          in
           if List.is_empty unis_p then
             raise (Pp_refuse "no predicate of a functional parameter's result");
+          (* An own predicate of a kind other than [Ord] makes the
+             definition copied.  The encoding that would keep it is known
+             (a universal may drop its kind, which only strengthens what is
+             checked; an unknown that becomes [P'] keeps its kind read
+             pointwise in its leading dependency arguments, which is right
+             for a kind whose condition is on the last argument with the
+             others as parameters, as an admissible predicate's is, and
+             wrong for one stated on argument positions or on pairs of
+             argument tuples, which those arguments shift).  It is not taken
+             because the expectation-mode back end does not solve the result:
+             on the recursive admissible definitions it would check once, it
+             answered [unknown] ("no template of this family has result sort
+             (real * real)") or ran out of time where copying answers
+             [valid] within a second. *)
           Set.iter own ~f:(fun p ->
               match Map.Poly.find kind_map (Ident.pvar_to_tvar p) with
               | None | Some Kind.Ord -> ()
               | Some _ -> raise (Pp_refuse "a predicate of a non-ordinary kind"));
           let uset = Set.Poly.of_list unis_p in
+          (* a predicate at both polarities is established through its [P'],
+             so only the others may not occur in a head *)
+          let uset_only = Set.filter uset ~f:(Fn.non is_both) in
           Set.iter constrs ~f:(fun phi ->
               if has_binder phi && not (is_pp_interface phi) then
                 raise (Pp_refuse "a quantified constraint");
               let ps, _ = Formula.atoms_of phi in
-              if not (Set.are_disjoint (pp_pvs_of_atoms ps) uset) then
-                raise
-                  (Pp_refuse
-                     "a predicate of a functional parameter's result is \
-                      required by the definition, not only assumed"));
+              if not (Set.are_disjoint (pp_pvs_of_atoms ps) uset_only) then (
+                Debug.print
+                @@ lazy
+                     (sprintf "[pred_poly] %s requires a universal in: %s" name
+                        (Formula.str_of phi));
+                raise (Pp_refuse pp_required_reason)));
+          (* The bound over the universals [uset]: the constraints whose own
+             predicates are all universals.  A predicate at both polarities
+             counts as a universal in a constraint that only assumes it (it
+             is in no head there): such a constraint is an assertion the body
+             makes of what it receives, so it must hold at the use's instance
+             (the use checks it there) rather than at every array, where
+             [X = true] would break it; a constraint that establishes it is
+             the body's and gets its [P']. *)
+          let in_bound uset phi =
+            let pvs = Set.inter (Formula.pvs_of phi) own in
+            let heads = pp_pvs_of_atoms @@ fst @@ Formula.atoms_of phi in
+            (not (Set.is_empty pvs))
+            && Set.is_subset pvs ~of_:uset
+            && not (Set.exists heads ~f:is_both)
+          in
+          (* [Full_universal]: a first-order argument's refinement becomes a
+             universal as well, renamed by each use, unless it has no
+             arguments (a universal is an array) or it occurs in the head of
+             a constraint outside the bound (the emitted clauses must keep
+             the universals in bodies, so that the least [P'] is monotone in
+             them and the interface is exact); those stay shared, as under
+             [Universal_interface], and are reported in the record's
+             [shared] field.  A universal may occur in a head of the bound:
+             a recursive call's requirement on its first-order argument,
+             [X_S(x) /\ x > 10 => X_S(x - 1)], is a bound clause; the bound
+             is the premise of every emitted clause and is asserted at every
+             use's instance, so the body is typed for every interpretation
+             of the universals that satisfies it, which is what the
+             recursive call (typed at the definition's own universals)
+             assumes.  The set is the greatest one closed under the rule:
+             dropping a refinement moves the constraints that mention it out
+             of the bound, which may put another refinement in a head
+             outside it, so the rule is iterated until nothing changes (each
+             round only removes).  The definitions checked once are the same
+             under both encodings: the refusals above read only the
+             functional parameters' universals. *)
+          let unis_p, shared, uset =
+            match config.Rtype.pred_poly_encoding with
+            | Rtype.Full_universal ->
+                let rec narrow fo =
+                  let uset' = Set.union uset (Set.Poly.of_list fo) in
+                  let required =
+                    Set.concat_map constrs ~f:(fun phi ->
+                        if in_bound uset' phi then Set.Poly.empty
+                        else pp_pvs_of_atoms @@ fst @@ Formula.atoms_of phi)
+                  in
+                  let fo' = List.filter fo ~f:(Fn.non (Set.mem required)) in
+                  if List.length fo' = List.length fo then fo else narrow fo'
+                in
+                let fo =
+                  narrow
+                  @@ List.filter shared ~f:(fun p ->
+                      not (List.is_empty (Map.Poly.find_exn penv p)))
+                in
+                let kept =
+                  List.filter shared ~f:(fun p ->
+                      not (List.mem fo p ~equal:Ident.pvar_equal))
+                in
+                let uset' = Set.union uset (Set.Poly.of_list fo) in
+                Debug.print
+                @@ lazy
+                     (let in_heads =
+                        List.filter fo ~f:(fun p ->
+                            Set.exists constrs ~f:(fun phi ->
+                                in_bound uset' phi
+                                && Set.mem
+                                     (pp_pvs_of_atoms @@ fst
+                                    @@ Formula.atoms_of phi)
+                                     p))
+                      in
+                      sprintf
+                        "[pred_poly] %s: first-order universals in a head of \
+                         the bound: %s"
+                        name
+                        (if List.is_empty in_heads then "none"
+                         else
+                           String.concat_map_list ~sep:" " in_heads
+                             ~f:Ident.name_of_pvar));
+                (unis_p @ fo, kept, uset')
+            | Rtype.Copying | Rtype.Universal_interface -> (unis_p, shared, uset)
+          and unis_fun = unis_p in
+          (* a shared refinement is one predicate for every use, so it
+             cannot be at two sorts: in a sort-polymorphic definition
+             checked once per sort instance, one over a sort variable is
+             copied per instance, [S[key]] shared by the uses at that
+             instance ([Rtype.sort_instance_pvars]) *)
+          let shared_sv =
+            if not poly then []
+            else
+              List.filter_map shared ~f:(fun p ->
+                  let sorts = Map.Poly.find_exn penv p in
+                  if
+                    List.exists sorts ~f:(fun s ->
+                        not (Set.is_empty (Term.svs_of_sort s)))
+                  then Some (p, sorts)
+                  else None)
+          in
+          (* Lemma SortShared is stated for a shared refinement of a
+             first-order argument: the refinement of an argument along the
+             type's arrow spine, read through pure results.  A predicate
+             classified as shared elsewhere -- in an operation signature or
+             a control effect, e.g. the result refinement of an exception
+             handler's answer type, which is a sort variable in every
+             effectful definition -- is a different role: copied per
+             instance it left four unsafe programs answered valid, so such
+             a definition stays copied *)
+          (let rec spine_args = function
+             | Rtype.RArrow (_, t, c, _) ->
+                 Set.union
+                   (match t with
+                   | Rtype.RGeneral (_, _, pred) -> Rtype.pvs_of_pred pred
+                   | _ -> Set.Poly.empty)
+                   (if Rtype.is_pure_comp ~config c then spine_args c.val_type
+                    else Set.Poly.empty)
+             | _ -> Set.Poly.empty
+           in
+           let args = spine_args c.val_type in
+           if List.exists shared_sv ~f:(fun (p, _) -> not (Set.mem args p)) then
+             raise
+               (Pp_refuse
+                  "a shared refinement over a sort variable that is not an \
+                   argument's"));
+          (* Lemma SortShared is argued only for definitions whose type has
+             no effect: every computation in it pure.  In an effectful one
+             (an exception or an effect handler taken as an argument, whose
+             answer types are the sort variables) checking it once with the
+             shared refinement copied per instance answered valid on an
+             unsafe program, a case not diagnosed; such a definition stays
+             copied *)
+          (let rec pure_val = function
+             | Rtype.RArrow (_, t, c, _) ->
+                 pure_val t && Rtype.is_pure_comp ~config c && pure_val c.val_type
+             | Rtype.RGeneral (ts, _, _) | Rtype.RTuple (ts, _) ->
+                 List.for_all ts ~f:pure_val
+             | Rtype.RRef (t, _) -> pure_val t
+             | Rtype.RForall (_, _, c) | Rtype.RPoly (_, c) ->
+                 Rtype.is_pure_comp ~config c && pure_val c.val_type
+           in
+           if (not (List.is_empty shared_sv)) && not (pure_val c.val_type) then
+             raise
+               (Pp_refuse
+                  "a shared refinement over a sort variable in an effectful \
+                   type"));
+          (* an instance is found from a use's applications of the [P']s,
+             so a sort variable of a shared refinement that no positive
+             predicate's sorts mention would be left unfixed at the
+             definition's instance while the use's copy names it ground:
+             the copy would be read by no instance and the use's argument
+             requirement would constrain nothing (an unsafe program was
+             answered valid so: an unused context argument [_ctx] of a
+             handler).  Such a definition stays copied *)
+          (let svs_of ps =
+             Set.Poly.union_list
+             @@ List.concat_map ps ~f:(fun p ->
+                    List.map (Map.Poly.find_exn penv p) ~f:Term.svs_of_sort)
+           in
+           let fixed = svs_of outs in
+           if
+             List.exists shared_sv ~f:(fun (_, sorts) ->
+                 not
+                   (Set.is_subset
+                      (Set.Poly.union_list (List.map sorts ~f:Term.svs_of_sort))
+                      ~of_:fixed))
+           then
+             raise
+               (Pp_refuse
+                  "a shared refinement over a sort variable that no positive \
+                   predicate mentions"));
           let unis =
             List.map unis_p ~f:(fun p ->
                 let sorts = Map.Poly.find_exn penv p in
@@ -2220,11 +3152,9 @@ module Make (Config : Config.ConfigType) = struct
           in
           let uenv = List.map unis ~f:snd in
           let uni_of p = List.Assoc.find unis ~equal:Ident.pvar_equal p in
-          let bound, body =
-            Set.partition_tf constrs ~f:(fun phi ->
-                let pvs = Set.inter (Formula.pvs_of phi) own in
-                (not (Set.is_empty pvs)) && Set.is_subset pvs ~of_:uset)
-          in
+          (* The bound: the constraints that mention only universals
+             ([in_bound]); the others are the body, emitted once *)
+          let bound, body = Set.partition_tf constrs ~f:(in_bound uset) in
           let os = outs @ internals in
           (* The dependency set of each [P']: the universals its derivations
              read, i.e. those in the body of a constraint with it in the head,
@@ -2261,9 +3191,21 @@ module Make (Config : Config.ConfigType) = struct
               let deps' = step deps in
               if Map.Poly.equal Set.equal deps deps' then deps else fix deps'
             in
-            Map.Poly.map (fix init) ~f:(fun d ->
-                List.filter_map unis_p ~f:(fun x ->
-                    if Set.mem d x then Some x else None))
+            (* with recursive calls every unknown reads every universal:
+               the call's instance is a function of the universals, and so
+               is everything that reads the call's result, and a larger
+               dependency set only lets an unknown read more *)
+            if
+              (not (List.is_empty rec_calls))
+              || config.Rtype.dependency_by_scope
+            then
+              (* [dependency_by_scope]: every universal, as each is bound
+                 around the definition's whole body *)
+              Map.Poly.of_alist_exn @@ List.map os ~f:(fun p -> (p, unis_p))
+            else
+              Map.Poly.map (fix init) ~f:(fun d ->
+                  List.filter_map unis_p ~f:(fun x ->
+                      if Set.mem d x then Some x else None))
           in
           let dep_env p =
             List.map (Map.Poly.find_exn deps p) ~f:(fun x ->
@@ -2285,8 +3227,12 @@ module Make (Config : Config.ConfigType) = struct
                  (List.map denv ~f:snd @ sorts)
                  (List.map denv ~f:(fun (x, s) -> Term.mk_var x s) @ args)
           in
-          let rewrite =
-            Formula.map_atom ~f:(function
+          let rewrite phi =
+            Formula.map_atom_polarity phi true ~f:(fun pol -> function
+              | Atom.App (Predicate.Var (p, sorts), args, _)
+                when is_both p && pol ->
+                  (* established: its [P'] *)
+                  app' p sorts args
               | Atom.App (Predicate.Var (p, _), args, _) when Option.is_some (uni_of p)
                 ->
                   sel (Option.value_exn (uni_of p)) args
@@ -2303,50 +3249,378 @@ module Make (Config : Config.ConfigType) = struct
             in
             Formula.mk_forall_if_bounded fvs phi
           in
-          let premise =
-            Formula.and_of @@ List.map (Set.to_list bound) ~f:(rewrite >> close)
+          let bound_fmls = List.map (Set.to_list bound) ~f:(rewrite >> close) in
+          let premise = Formula.and_of bound_fmls in
+          (* The bound as the premise of every emitted constraint: each of
+             its [m] universally closed conjuncts, negated and skolemised,
+             is a conjunction, so a constraint under the premise has as many
+             clausal-form clauses as the product of their sizes, repeated
+             for every emitted constraint.  Under [Full_universal], whose
+             bound collects every assertion on a first-order argument, a
+             bound of two or more conjuncts is instead written once, as a
+             chain of fresh unknowns [G_1 .. G_m] over the bound's
+             universals,
+               [B_1] => G_1(X^),  [B_j] /\ G_(j-1)(X^) => G_j(X^),
+             and each emitted constraint takes [G_m(X^)] as its premise.
+             Equisatisfiable: [G_j] occurs in one head and in bodies only,
+             so its least value is the conjunction of [B_1 .. B_j] at [X^],
+             which makes every emitted constraint exactly as strong as
+             under the premise, and any solution has [G_m] containing that
+             conjunction, so the premise version holds too. *)
+          pp_bound_chain := [];
+          let premise_atom =
+            match (config.Rtype.pred_poly_encoding, bound_fmls) with
+            | Rtype.Full_universal, _ :: _ :: _ ->
+                let buni =
+                  List.filter uenv ~f:(fun (x, _) ->
+                      Set.exists bound ~f:(fun phi ->
+                          Set.exists (Formula.pvs_of phi) ~f:(fun q ->
+                              match uni_of q with
+                              | Some (u, _) -> Ident.tvar_equal u x
+                              | None -> false)))
+                in
+                let gs =
+                  List.mapi bound_fmls ~f:(fun j _ ->
+                      Ident.mk_fresh_pvar
+                        ~prefix:(Some (sprintf "%s^bound%d'" name (j + 1)))
+                        ())
+                in
+                let g pv =
+                  Formula.mk_atom
+                  @@ Atom.mk_pvar_app pv (List.map buni ~f:snd)
+                       (List.map buni ~f:(fun (x, s) -> Term.mk_var x s))
+                in
+                pp_bound_chain := List.map gs ~f:(fun pv -> (pv, buni));
+                let clauses =
+                  List.mapi (List.zip_exn bound_fmls gs) ~f:(fun j (b, pv) ->
+                      if j = 0 then Formula.mk_imply b (g pv)
+                      else
+                        Formula.mk_imply
+                          (Formula.mk_and b (g (List.nth_exn gs (j - 1))))
+                          (g pv))
+                in
+                Some (g (List.last_exn gs), clauses)
+            | _ -> None
           in
           let emitted =
             Set.Poly.map body ~f:(fun phi ->
                 let phi = rewrite phi in
-                if Set.is_empty bound then phi else Formula.mk_imply premise phi)
+                if Set.is_empty bound then phi
+                else
+                  match premise_atom with
+                  | Some (g, _) -> Formula.mk_imply g phi
+                  | None -> Formula.mk_imply premise phi)
           in
+          let emitted =
+            match premise_atom with
+            | Some (_, clauses) -> Set.union emitted (Set.Poly.of_list clauses)
+            | None -> emitted
+          in
+          (* Each recursive call [c] is a use of the definition at the
+             instance [K^c] (its copies of the universals, functions of the
+             universals [X^] of the body it occurs in):
+               [B(K^c)], the bound at the instance, and for each positive
+               [P], [(/\_X forall a. Y_X(a) => K^c_X(X^, a)) /\ P'(Y^, y)
+               => Q^c(X^, y)] with [Y^] fresh array variables quantified by
+               the clause,
+             so [Q^c] contains [P'] at every array no larger than [K^c], in
+             particular at [K^c] itself, which is the call's instance of the
+             scheme.  [P'] is applied here at arrays other than [X^], so it
+             takes the universals as explicit arguments rather than as a
+             dependency set.  Both kinds of clause are emitted under the
+             bound's premise like the body's: they are obligations of the
+             body at every admissible [X^]. *)
+          let emitted =
+            if List.is_empty rec_calls then emitted
+            else
+              let under phi =
+                if Set.is_empty bound then phi
+                else
+                  match premise_atom with
+                  | Some (g, _) -> Formula.mk_imply g phi
+                  | None -> Formula.mk_imply premise phi
+              in
+              Set.union emitted @@ Set.Poly.of_list
+              @@ List.concat_map rec_calls ~f:(fun call ->
+                  (* a call's instance of a first-order universal is that
+                     universal (its copy was renamed back above) *)
+                  let inst =
+                    Map.Poly.of_alist_exn
+                    @@ List.map unis_p ~f:(fun x ->
+                        ( x,
+                          if List.mem unis_fun x ~equal:Ident.pvar_equal then
+                            Map.Poly.find_exn call x
+                          else x ))
+                  in
+                  let bound_at =
+                    List.map (Set.to_list bound) ~f:(fun b ->
+                        under @@ rewrite @@ Formula.rename_pvars inst b)
+                  in
+                  let ys_arr =
+                    List.map uenv ~f:(fun (_, s) -> (Ident.mk_fresh_tvar (), s))
+                  in
+                  let links =
+                    List.map outs ~f:(fun p ->
+                        let sorts = Map.Poly.find_exn penv p in
+                        let ys =
+                          List.map sorts ~f:(fun s ->
+                              (Rtype.mk_fresh_tvar_with "y", s))
+                        in
+                        let yts = Term.of_sort_env ys in
+                        let below_inst x (y, ys_sort) =
+                          let xs =
+                            List.map (Map.Poly.find_exn penv x) ~f:(fun s ->
+                                (Ident.mk_fresh_tvar ~prefix:(Some pp_bound_prefix) (), s))
+                          in
+                          let args = Term.of_sort_env xs in
+                          Formula.mk_forall xs
+                          @@ Formula.mk_imply (sel (y, ys_sort) args)
+                          @@ rewrite @@ Formula.mk_atom
+                          @@ Atom.mk_pvar_app (Map.Poly.find_exn inst x)
+                               (List.map xs ~f:snd) args
+                        in
+                        let p_at =
+                          Formula.mk_atom
+                          @@ Atom.mk_pvar_app (Map.Poly.find_exn pmap p)
+                               (List.map ys_arr ~f:snd @ sorts)
+                               (List.map ys_arr ~f:(fun (y, s) -> Term.mk_var y s)
+                               @ yts)
+                        in
+                        under
+                        @@ Formula.mk_imply
+                             (Formula.and_of
+                                (List.map2_exn unis_p ys_arr ~f:below_inst
+                                @ [ p_at ]))
+                        @@ rewrite @@ Formula.mk_atom
+                        @@ Atom.mk_pvar_app (Map.Poly.find_exn call p) sorts yts)
+                  in
+                  bound_at @ links)
+          in
+          (* the premise conjunct of universal [x]: [forall a. X^(a) => X(a)] *)
+          let below x =
+            (* the leading arguments of a predicate made in an operation's
+               scope are that operation's universals, which are global: they
+               stay themselves here rather than being bound, or skolemising
+               the premise would hand the predicate's dependency position a
+               witness term in place of the universal (the clause then reads
+               one universal through two binders and is not dependency
+               quantified any more).  Binding fewer variables only weakens
+               the premise, so the clause asks no less. *)
+            let unis = Rtype.op_poly_deps_of x in
+            let lead, rest =
+              List.split_n (Map.Poly.find_exn penv x) (List.length unis)
+            in
+            let xs =
+              List.map rest ~f:(fun s ->
+                  (Ident.mk_fresh_tvar ~prefix:(Some pp_bound_prefix) (), s))
+            in
+            let args =
+              List.map2_exn unis lead ~f:(fun (u, _) s -> Term.mk_var u s)
+              @ Term.of_sort_env xs
+            in
+            let xs_all =
+              List.map2_exn unis lead ~f:(fun (u, _) s -> (u, s)) @ xs
+            in
+            Formula.mk_forall xs
+            @@ Formula.mk_imply
+                 (sel (Option.value_exn (uni_of x)) args)
+                 (Formula.mk_atom
+                 @@ Atom.mk_pvar_app x (List.map xs_all ~f:snd) args)
+          in
+          (* The interface of [P] with dependency set [X1 .. Xn].  As one
+             clause, [(/\_i forall a. Xi^(a) => Xi(a)) /\ P'(X^, y) => P(y)],
+             skolemising the premise gives the disjunction
+             [\/_i (Xi^(w_i) /\ not Xi(w_i))] in the body's negation, whose
+             clausal form has 2^n clauses: an instance whose definitions read
+             six first-order refinements grows 64-fold, and under the
+             full-universal encoding, which adds one universal per refined
+             first-order parameter, one interface became 256 clauses, and an
+             instance of 3,650 clauses (58 MB) became one of 234 (336 KB)
+             with this chain and the bound's.
+             Under [Full_universal] an interface with n >= 2 is written as a
+             chain through fresh predicates [I_(n-1) .. I_1], [I_k] taking the
+             universals [X1^ .. Xk^] as leading arguments:
+               [forall a. Xn^(a) => Xn(a)] /\ P'(X^, y) => I_(n-1)(X1^ .. X(n-1)^, y)
+               [forall a. Xk^(a) => Xk(a)] /\ I_k(X1^ .. Xk^, y) => I_(k-1)(.., y)
+               [forall a. X1^(a) => X1(a)] /\ I_1(X1^, y) => P(y)
+             which has 2n clauses after skolemisation.  It is
+             equisatisfiable with the single clause: the [I_k] occur in one
+             head and one body each, so a solution of the chain gives
+             [P] containing [P'] at every [X^ <= X] by transitivity, and
+             from a solution of the single clause [I_k] := the union of
+             [P'(X1^ .. Xk^, X(k+1)^ .. Xn^)] over [X(k+1)^ .. Xn^] below
+             their instances solves the chain.  The [I_k] depend on the
+             instances, so they join the type's predicates and a use renames
+             them like [P].  Only the full-universal encoding takes it, so
+             that the universal-interface instances already generated keep
+             their form. *)
+          let chain_aux = ref [] in
           let interface =
             Set.Poly.of_list
-            @@ List.map outs ~f:(fun p ->
+            @@ List.concat_map outs ~f:(fun p ->
                 let sorts = Map.Poly.find_exn penv p in
+                (* the leading arguments of a predicate made in an
+                   operation's scope are that operation's universals: the
+                   interface names them, as [below] does, so that every
+                   clause reads a universal through one variable *)
+                let unis = Rtype.op_poly_deps_of p in
                 let ys =
-                  List.map sorts ~f:(fun s -> (Rtype.mk_fresh_tvar_with "y", s))
+                  List.mapi sorts ~f:(fun i s ->
+                      match List.nth unis i with
+                      | Some (u, _) -> (u, s)
+                      | None -> (Rtype.mk_fresh_tvar_with "y", s))
                 in
-                let instance_premise =
-                  Formula.and_of
-                  @@ List.map (Map.Poly.find_exn deps p) ~f:(fun x ->
-                      let xs =
-                        List.map (Map.Poly.find_exn penv x) ~f:(fun s ->
-                            ( Ident.mk_fresh_tvar ~prefix:(Some pp_bound_prefix) (),
-                              s ))
-                      in
-                      let args = Term.of_sort_env xs in
-                      Formula.mk_forall xs
-                      @@ Formula.mk_imply
-                           (sel (Option.value_exn (uni_of x)) args)
-                           (Formula.mk_atom
-                           @@ Atom.mk_pvar_app x (List.map xs ~f:snd) args))
-                in
-                Formula.mk_imply
-                  (Formula.mk_and instance_premise
-                     (app' p sorts (Term.of_sort_env ys)))
-                  (Formula.mk_atom
-                  @@ Atom.mk_pvar_app p sorts (Term.of_sort_env ys)))
+                let yts = Term.of_sort_env ys in
+                let head = Formula.mk_atom @@ Atom.mk_pvar_app p sorts yts in
+                let ds = Map.Poly.find_exn deps p in
+                match config.Rtype.pred_poly_encoding with
+                | Rtype.Full_universal when List.length ds >= 2 ->
+                    let uvars = List.map ds ~f:(fun x -> Option.value_exn (uni_of x)) in
+                    let n = List.length ds in
+                    (* [aux k] is [I_k] applied to [X1^ .. Xk^] and [y] *)
+                    let auxs =
+                      List.init (n - 1) ~f:(fun i ->
+                          let k = i + 1 in
+                          let us = List.take uvars k in
+                          let asorts = List.map us ~f:snd @ sorts in
+                          let pv =
+                            Ident.mk_fresh_pvar
+                              ~prefix:
+                                (Some (sprintf "%s^%d'" (Ident.name_of_pvar p) k))
+                              ()
+                          in
+                          chain_aux := (pv, asorts) :: !chain_aux;
+                          Formula.mk_atom
+                          @@ Atom.mk_pvar_app pv asorts
+                               (List.map us ~f:(fun (u, s) -> Term.mk_var u s)
+                               @ yts))
+                    in
+                    let aux k = List.nth_exn auxs (k - 1) in
+                    List.init n ~f:(fun i ->
+                        let k = n - i in
+                        let x = List.nth_exn ds (k - 1) in
+                        let body = if k = n then app' p sorts yts else aux k in
+                        let hd = if k = 1 then head else aux (k - 1) in
+                        Formula.mk_imply (Formula.mk_and (below x) body) hd)
+                | _ ->
+                    [
+                      Formula.mk_imply
+                        (Formula.mk_and
+                           (Formula.and_of @@ List.map ds ~f:below)
+                           (app' p sorts yts))
+                        head;
+                    ])
           in
-          pp_universals := !pp_universals @ uenv;
-          pp_deps :=
-            Map.Poly.fold pmap ~init:!pp_deps ~f:(fun ~key ~data acc ->
-                Map.Poly.set acc ~key:data ~data:(dep_env key));
+          let emitted =
+            if poly then (
+              (* the universals and dependency sets are registered per
+                 ground sort instance, by [pp_with_sort_instances] *)
+              pp_sort_templates :=
+                ( emitted,
+                  List.map !pp_bound_chain ~f:(fun (pv, d) ->
+                      (pv, List.map d ~f:snd, d))
+                  @ Map.Poly.fold pmap ~init:[] ~f:(fun ~key ~data acc ->
+                      let denv = dep_env key in
+                      (data, List.map denv ~f:snd @ Map.Poly.find_exn penv key, denv)
+                      :: acc),
+                  List.map uenv ~f:fst,
+                  shared_sv )
+                :: !pp_sort_templates;
+              (* a use reads a shared refinement at its instance in
+                 ordinary constraints: renamed per instance where it
+                 instantiates the type *)
+              List.iter shared_sv ~f:(fun (p, sorts) ->
+                  Rtype.sort_instance_pvars :=
+                    Map.Poly.set !Rtype.sort_instance_pvars ~key:p ~data:sorts);
+              (* a [P'] is read only by the interface clauses, which the
+                 let-time elimination must set aside, also when the
+                 clause has no universal premise (an empty dependency set)
+                 by which [is_pp_interface] would recognise it *)
+              pp_sort_primes :=
+                List.fold
+                  (List.hd_exn !pp_sort_templates |> fun (_, ps, _, _) -> ps)
+                  ~init:!pp_sort_primes
+                  ~f:(fun acc (p, _, _) -> Set.add acc p);
+              if not (List.is_empty shared_sv) then
+                Debug.print
+                @@ lazy
+                     (sprintf
+                        "[pred_poly] %s: shared refinements per sort instance: %s"
+                        name
+                        (String.concat_map_list ~sep:" " shared_sv
+                           ~f:(fst >> Ident.name_of_pvar)));
+              Set.Poly.empty)
+            else (
+              pp_universals := !pp_universals @ uenv;
+              (* a positive predicate's [P'] applied by a recursive call's
+                 interface at other arrays takes the universals as explicit
+                 arguments: no dependency set; otherwise a [P'] that also
+                 depends on an operation's universal takes it after the
+                 definition's universals, as [app'] prepends those to its
+                 arguments *)
+              let explicit p =
+                (not (List.is_empty rec_calls))
+                && List.mem outs p ~equal:Ident.pvar_equal
+              in
+              pp_deps :=
+                Map.Poly.fold pmap ~init:!pp_deps ~f:(fun ~key ~data acc ->
+                    Map.Poly.set acc ~key:data
+                      ~data:
+                        (if explicit key then []
+                         else dep_env key @ Rtype.op_poly_deps_of key));
+              pp_deps :=
+                List.fold !pp_bound_chain ~init:!pp_deps ~f:(fun acc (pv, d) ->
+                    Map.Poly.set acc ~key:pv ~data:d);
+              emitted)
+          in
+          pp_bound_chain := [];
           let penv' =
-            Map.Poly.filter_keys penv ~f:(fun p ->
-                not (List.mem shared p ~equal:Ident.pvar_equal))
+            List.fold !chain_aux
+              ~init:
+                (Map.Poly.filter_keys penv ~f:(fun p ->
+                     not (List.mem shared p ~equal:Ident.pvar_equal)))
+              ~f:(fun acc (pv, sorts) -> Map.Poly.add_exn acc ~key:pv ~data:sorts)
           in
+          (* a use's instances of them read the use's scope, so that a
+             client's instance may mention the client's own variables *)
+          Rtype.scoped_instance_pvars :=
+            Set.union !Rtype.scoped_instance_pvars (Map.Poly.key_set penv');
+          Debug.print
+          @@ lazy
+               (let names ps =
+                  String.concat_map_list ~sep:" " ps ~f:Ident.name_of_pvar
+                in
+                let primed role ps =
+                  String.concat_map_list ~sep:" " ps ~f:(fun p ->
+                      sprintf "%s=%s=%s" role (Ident.name_of_pvar p)
+                        (Ident.name_of_pvar (Map.Poly.find_exn pmap p)))
+                in
+                (* every constraint emitted once (before the bound's
+                   premise is added) has exactly one positive predicate
+                   atom, a renamed [P']: Horn with its head a [P'], so the
+                   universals occur only in bodies *)
+                let head_ok phi =
+                  let ps, _ = Formula.atoms_of phi in
+                  let pos = pp_pvs_of_atoms ps in
+                  Set.length pos = 1 && Set.for_all pos ~f:(Map.Poly.mem pmap)
+                in
+                let bad = Set.count body ~f:(head_ok >> not) in
+                sprintf
+                  "[pred_poly] record %s; recursive=%s; heads=%s; \
+                   universals=%s; primed=%s; shared=%s"
+                  name
+                  (* [poly]: checked once with polymorphic recursion, which
+                     no label read off the program may rest on *)
+                  (if not (List.is_empty rec_calls) then "poly"
+                   else Bool.to_string is_rec)
+                  (if bad = 0 then "ok"
+                   else sprintf "fail:%d/%d" bad (Set.length body))
+                  (String.concat_map_list ~sep:" " uenv
+                     ~f:(fst >> Ident.name_of_tvar))
+                  (String.concat ~sep:" "
+                  @@ List.filter ~f:(String.is_empty >> not)
+                       [ primed "positive" outs; primed "internal" internals ])
+                  (names shared));
           Debug.print
           @@ lazy
                (sprintf
@@ -2357,10 +3631,361 @@ module Make (Config : Config.ConfigType) = struct
                   (Set.length emitted) (Set.length interface));
           Some (Rtype.RForall (penv', Set.union bound interface, c), emitted)
         with Pp_refuse reason ->
+          pp_last_refusal := Some reason;
           Debug.print
           @@ lazy (sprintf "[pred_poly] %s is copied per use: %s" name reason);
           None)
+    | Rtype.RPoly (svs, c0)
+      when sort_poly
+           && Rtype.is_pure_comp ~config c0
+           && (match c0.val_type with Rtype.RForall _ -> true | _ -> false)
+           && not poly -> (
+        (* A sort-polymorphic definition: its universals would range over
+           a sort variable, and a use at another sort cannot read them, so
+           it is checked once per ground instance of its sort variables
+           that the uses take.  The interface stays in the type, which a
+           use instantiates at its sorts; the emitted constraints are kept
+           as a template, and [pp_with_sort_instances] emits them once per
+           instance found among an assertion's constraints, renaming each
+           [P'] and universal by its instantiated sorts.  Sound per
+           instance by the monomorphic argument, since a sort substitution
+           changes no predicate's polarity and moves no atom between head
+           and body. *)
+        match
+          pp_universal_generalize ~config ~is_rec ~poly:true kind_map name
+            c0.val_type
+        with
+        | Some (ty', _) ->
+            Debug.print
+            @@ lazy
+                 (sprintf
+                    "[pred_poly] %s is sort-polymorphic: checked once per \
+                     ground sort instance"
+                    name);
+            Some (Rtype.RPoly (svs, { c0 with val_type = ty' }), Set.Poly.empty)
+        | None -> None)
+    | Rtype.RPoly _ ->
+        Debug.print
+        @@ lazy
+             (sprintf "[pred_poly] %s is copied per use: a sort-polymorphic type"
+                name);
+        None
     | _ -> None
+
+  (* The constraints of an assertion's problem with every sort-polymorphic
+     checked-once definition instantiated: for each ground sort instance at
+     which an assertion's constraint applies one of its [P'] (through a
+     use's copy of its interface), its emitted constraints at that instance
+     are added; every [P'] and universal is renamed by its instantiated
+     sorts, so that two instances do not share a name; and the universals
+     and dependency sets are registered under the new names.  A universal
+     is renamed by its own sort only, so two instances that agree on it
+     share it, which is the same problem: each instance's constraints hold
+     for every value of it.  Returns the environments without their
+     constraints, the constraints, and the universals. *)
+  let pp_with_sort_instances_aux envs constrs =
+    match !pp_sort_templates with
+    | [] -> (envs, constrs, !pp_universals)
+    | templates ->
+        let all = Set.union envs.constrs constrs in
+        let key_of = Rtype.sort_instance_key in
+        let prims = List.concat_map templates ~f:(fun (_, ps, _, _) -> ps) in
+        let unames =
+          Set.Poly.of_list
+          @@ List.concat_map templates ~f:(fun (_, _, us, _) -> us)
+        in
+        let prim_of pv =
+          List.find prims ~f:(fun (p, _, _) -> Ident.pvar_equal p pv)
+        in
+        (* the shared refinements over a sort variable: renamed per instance
+           like a [P'], with no dependency set (a shared refinement depends on
+           no universal) *)
+        let shared_prims =
+          List.concat_map templates ~f:(fun (_, _, _, ss) -> ss)
+        in
+        let shared_of pv =
+          List.find shared_prims ~f:(fun (p, _) -> Ident.pvar_equal p pv)
+        in
+        (* the sort substitution taking a [P']'s generic argument sorts to
+           those of an application.  An instance may leave a sort variable
+           (a value whose sort no use fixes, which nothing inspects); it
+           stays a sort variable, printed as an uninterpreted sort, as the
+           copying encoding leaves it in its copies. *)
+        let theta_of gsorts sorts =
+          List.fold2_exn gsorts sorts ~init:Map.Poly.empty ~f:(fun m g s ->
+              let _, sm, _ = Term.pat_match_sort g s in
+              Map.Poly.fold sm ~init:m ~f:(fun ~key ~data m ->
+                  Map.Poly.set m ~key ~data))
+        in
+        (* an instantiation's copy [S[key]] of a shared refinement is an
+           occurrence of [S] at its sorts there, so a use that reads only the
+           shared refinement still fixes its instance *)
+        let occ =
+          Set.Poly.map ~f:(fun (pv, sorts) ->
+              match Map.Poly.find !Rtype.sort_instance_copies pv with
+              | Some (origin, sorts') -> (origin, sorts')
+              | None -> (pv, sorts))
+          @@ Set.concat_map all ~f:(Formula.pred_sort_env_of ~bpvs:Set.Poly.empty)
+        in
+        let instances =
+          List.concat_map templates ~f:(fun (emitted, ps, _, ss) ->
+              let ps =
+                ps @ List.map ss ~f:(fun (p, gsorts) -> (p, gsorts, []))
+              in
+              (* the sort variables of the emitted constraints: an instance
+                 is complete when it gives each a sort; one [P'] may mention
+                 only some of them, and its instance is then part of a
+                 complete one found from another [P'] of the same use *)
+              let required =
+                Set.concat_map emitted ~f:(fun phi ->
+                    Set.union
+                      (Set.concat_map (Formula.term_sort_env_of phi)
+                         ~f:(snd >> Term.svs_of_sort))
+                      (Set.concat_map
+                         (Formula.pred_sort_env_of ~bpvs:Set.Poly.empty phi)
+                         ~f:(fun (_, sorts) ->
+                           Set.Poly.union_list (List.map sorts ~f:Term.svs_of_sort))))
+              in
+              let thetas =
+                Set.fold occ ~init:Map.Poly.empty ~f:(fun acc (pv, sorts) ->
+                    match
+                      List.find ps ~f:(fun (p, _, _) -> Ident.pvar_equal p pv)
+                    with
+                    | None -> acc
+                    | Some (_, gsorts, _) ->
+                        Map.Poly.set acc ~key:(key_of sorts)
+                          ~data:(theta_of gsorts sorts))
+              in
+              let complete, partial =
+                List.partition_tf (Map.Poly.data thetas) ~f:(fun th ->
+                    Set.for_all required ~f:(Map.Poly.mem th))
+              in
+              (* a partial instance that no complete one extends leaves the
+                 remaining sort variables free, as an unfixed sort does *)
+              let completed =
+                List.filter_map partial ~f:(fun th ->
+                    if
+                      List.exists complete ~f:(fun th' ->
+                          Map.Poly.for_alli th ~f:(fun ~key ~data ->
+                              match Map.Poly.find th' key with
+                              | Some s -> Stdlib.(s = data)
+                              | None -> false))
+                    then None
+                    else
+                      Some
+                        (Set.fold required ~init:th ~f:(fun th sv ->
+                             if Map.Poly.mem th sv then th
+                             else Map.Poly.set th ~key:sv ~data:(Sort.SVar sv))))
+              in
+              List.map (complete @ completed) ~f:(fun th ->
+                  Set.Poly.map emitted ~f:(Formula.subst_sorts th)))
+        in
+        let new_unis = ref Map.Poly.empty in
+        (* the dependency set of a [P']'s copy [pv'] at [sorts]: its
+           universals renamed by their sorts there *)
+        let register pv' gsorts denv sorts =
+          let th = theta_of gsorts sorts in
+          pp_deps :=
+            Map.Poly.set !pp_deps ~key:pv'
+              ~data:
+                (List.map denv ~f:(fun (x, s) ->
+                     let s = Term.subst_sorts_sort th s in
+                     ( Ident.Tvar (Ident.name_of_tvar x ^ "[" ^ key_of [ s ] ^ "]"),
+                       s )))
+        in
+        let rename phi =
+          let pmap =
+            Set.fold (Formula.pred_sort_env_of ~bpvs:Set.Poly.empty phi)
+              ~init:Map.Poly.empty ~f:(fun m (pv, sorts) ->
+                match prim_of pv with
+                | None -> (
+                    match shared_of pv with
+                    | Some _ ->
+                        Map.Poly.set m ~key:(Ident.name_of_pvar pv, sorts)
+                          ~data:
+                            (Ident.Pvar
+                               (Ident.name_of_pvar pv ^ "[" ^ key_of sorts ^ "]"))
+                    | None -> (
+                        (* a use's copy, made where it instantiated the
+                           type: already named, its dependency set
+                           registered here (the definition may emit no
+                           constraint that applies its [P'] at this
+                           instance) *)
+                        match Map.Poly.find !Rtype.sort_instance_copies pv with
+                        | Some (origin, sorts') -> (
+                            match prim_of origin with
+                            | Some (_, gsorts, denv) ->
+                                register pv gsorts denv sorts';
+                                m
+                            | None -> m)
+                        | None -> m))
+                | Some (_, gsorts, denv) ->
+                    let pv' =
+                      Ident.Pvar
+                        (Ident.name_of_pvar pv ^ "[" ^ key_of sorts ^ "]")
+                    in
+                    register pv' gsorts denv sorts;
+                    Map.Poly.set m ~key:(Ident.name_of_pvar pv, sorts) ~data:pv')
+          in
+          let tmap =
+            Set.fold (Formula.term_sort_env_of phi) ~init:Map.Poly.empty
+              ~f:(fun m (x, s) ->
+                if Set.mem unames x then (
+                  let x' =
+                    Ident.Tvar (Ident.name_of_tvar x ^ "[" ^ key_of [ s ] ^ "]")
+                  in
+                  new_unis := Map.Poly.set !new_unis ~key:x' ~data:s;
+                  Map.Poly.set m ~key:x ~data:x')
+                else m)
+          in
+          Formula.rename tmap @@ Formula.rename_sorted_pvars pmap phi
+        in
+        let constrs =
+          Set.Poly.map ~f:rename @@ Set.Poly.union_list (all :: instances)
+        in
+        ( { envs with constrs = Set.Poly.empty },
+          constrs,
+          !pp_universals @ Map.Poly.to_alist !new_unis )
+
+
+  let pp_with_sort_instances envs constrs =
+    let envs, constrs, unis = pp_with_sort_instances_aux envs constrs in
+    (* the operations' universals ([Rtype.op_universal]), sorted by name *)
+    let ops =
+      List.sort ~compare:(fun (a, _) (b, _) ->
+          String.compare (Ident.name_of_tvar a) (Ident.name_of_tvar b))
+      @@ Hashtbl.data Rtype.op_universals
+    in
+    (envs, constrs, unis @ ops)
+  (* Constructor templates scoped to one top-level definition.
+
+     Contract: [scoped_constructor_templates ~config renv dtenv sorts] is the
+     list of constructors (name and a fresh refinement template, its fields
+     refined by new predicates) of the datatypes [D] of [dtenv] such that
+     (a) [D] has no type parameter and a constructor with a function-typed
+     field; (b) [D] is reachable (through type arguments, function types,
+     operation signatures and the fields of the datatypes reached) neither
+     from [sorts], the definition's own sorts, nor from the sort of any
+     binding of [renv]; (c) no other datatype of [dtenv] has a field from
+     which [D] is reachable; and (d) [renv] binds no sort-polymorphic value
+     but [raise] and the effect primitives [perform], [continue],
+     [try_with] and [match_with].  Empty unless [function_field_refinement]
+     is [Per_definition], and when any
+     sort met is one this reading does not know.
+     Why it is sound to share one template among every construction and
+     every match of the definition's body: by (b)-(d) a value of [D] cannot
+     enter the body from outside (not as an argument, a free variable, a
+     resumed or raised value, or a component of another datatype; and no
+     function in scope can return one it was not given: a monomorphic one's
+     sort would mention [D], and the sort-polymorphic ones, which could
+     include an external of sort [unit -> 'a], are refused but for [raise],
+     which returns nothing, and the effect primitives, whose results the
+     effect rules type from operations and handlers that (b) covers), so every value
+     of [D] a match in the body sees was built by a construction in the
+     body, which established the template's refinements of its fields; a
+     match may therefore assume them.  The templates' predicates are then
+     the definition's own: checked once, they become unknowns depending on
+     its universals; copied, they are copied with it, consistently. *)
+  let scoped_constructor_templates ~config renv dtenv sorts =
+    if
+      Stdlib.(
+        config.Rtype.function_field_refinement <> Rtype.Per_definition)
+    then []
+    else
+      let exception Unknown_sort in
+      let rec dts_of_sort = function
+        | Sort.SVar _ | T_bool.SBool | T_int.SInt | T_real.SReal
+        | T_int.SRefInt | T_string.SString ->
+            Set.Poly.empty
+        | Sort.SArrow (s, c) -> Set.union (dts_of_sort s) (dts_of_triple c)
+        | Sort.SPoly (_, s) | T_seq.SSeq s | T_ref.SRef s -> dts_of_sort s
+        | T_array.SArray (s1, s2) -> Set.union (dts_of_sort s1) (dts_of_sort s2)
+        | T_tuple.STuple ss | T_dt.SUS (_, ss) ->
+            Set.Poly.union_list (List.map ss ~f:dts_of_sort)
+        | T_dt.SDT dt ->
+            Set.add
+              (Set.Poly.union_list
+                 (List.map (Datatype.params_of dt) ~f:dts_of_sort))
+              (Datatype.name_of dt)
+        | _ -> raise Unknown_sort
+      and dts_of_triple c =
+        Set.Poly.union_list
+          [ dts_of_opsig c.Sort.op_sig; dts_of_sort c.val_type; dts_of_cont c.cont_eff ]
+      and dts_of_opsig = function
+        | Sort.OpSig (map, _) ->
+            Set.Poly.union_list (List.map (ALMap.data map) ~f:dts_of_sort)
+        | _ -> raise Unknown_sort
+      and dts_of_cont = function
+        | Sort.EVar _ | Sort.Pure -> Set.Poly.empty
+        | Sort.Eff (c1, c2) -> Set.union (dts_of_triple c1) (dts_of_triple c2)
+        | _ -> raise Unknown_sort
+      in
+      let fields dt =
+        List.concat_map (Datatype.conses_of dt) ~f:(Datatype.sorts_of_cons dt)
+      in
+      let dts_of_fields name =
+        match Map.Poly.find dtenv name with
+        | None -> Set.Poly.empty
+        | Some dt -> Set.Poly.union_list (List.map (fields dt) ~f:dts_of_sort)
+      in
+      let rec close names =
+        let names' =
+          Set.union names (Set.concat_map names ~f:dts_of_fields)
+        in
+        if Set.length names' = Set.length names then names else close names'
+      in
+      (* [raise] returns no value, and the effect primitives' results are
+         typed by the effect rules from the handlers and operations, which
+         (b) already covers *)
+      let primitives =
+        [ "perform"; "continue"; "try_with"; "match_with"; "raise" ]
+      in
+      try
+        let senv, _ = renv in
+        if
+          Map.Poly.existsi senv ~f:(fun ~key ~data ->
+              (not
+                 (List.mem primitives (Ident.name_of_tvar key)
+                    ~equal:String.equal))
+              &&
+              let sort = Rtype.sort_of_val data in
+              (match sort with Sort.SPoly _ -> true | _ -> false)
+              || not (Set.is_empty (Term.svs_of_sort sort)))
+        then []
+        else
+          let outside =
+            close
+            @@ Set.Poly.union_list
+                 (List.map sorts ~f:dts_of_sort
+                 @ List.map (Map.Poly.data senv)
+                     ~f:(Rtype.sort_of_val >> dts_of_sort))
+          in
+          Map.Poly.fold dtenv ~init:[] ~f:(fun ~key:name ~data:dt acc ->
+              let carried_by_another =
+                Map.Poly.existsi dtenv ~f:(fun ~key:name' ~data:_ ->
+                    String.(name' <> name)
+                    && Set.mem (close (dts_of_fields name')) name)
+              in
+              if
+                List.is_empty (Datatype.params_of dt)
+                && List.exists (fields dt) ~f:Sort.is_arrow
+                && (not (Set.mem outside name))
+                && not carried_by_another
+              then
+                let config =
+                  {
+                    config with
+                    Rtype.constructor_field_refinement = Rtype.Program_invariant;
+                    enable_pred_poly_for_constructors = false;
+                  }
+                in
+                List.map (Datatype.conses_of dt) ~f:(fun cons ->
+                    ( Datatype.name_of_cons cons,
+                      constructor_template ~config (Datatype.name_of_cons cons)
+                        dt ))
+                @ acc
+              else acc)
+      with Unknown_sort -> []
 
   let cgen_let ~config mode ~is_top_level ?opsig fenv dtenv is_rec pats
       (is_pures, is_funs, next1s, c1s) kind_map maps renv =
@@ -2402,13 +4027,10 @@ module Make (Config : Config.ConfigType) = struct
           Map.Poly.add_exn acc ~key:(Ident.pvar_to_tvar pv)
             ~data:(Kind.Adm adm))
     in
-    let renv_bound, (constrss, kind_maps) =
-      let renv_bound, map =
-        if is_rec then
-          Env.update_with ~config renv
-          @@ Env.disj_union_list (* assume distinct *) pat_renvs
-        else (renv, Map.Poly.empty)
-      in
+    (* the constraints of the definitions, typed in [renv_bound]; [kept ()]
+       names the predicates made while typing them that elimination must
+       keep (the recursive calls' copies under [gen ~polyrec:true]) *)
+    let gen_body ~kept renv_bound map =
       let cs', pvmap =
         let cs', pvmapss =
           List.unzip
@@ -2457,7 +4079,7 @@ module Make (Config : Config.ConfigType) = struct
                  in
                  let constrs, kind_map = next kind_map maps renv_bound c' in
                  ( fixpoint ~config renv kind_map fenv dtenv penv_dtrenv
-                     pvs_preds bpvs pvmap constrs,
+                     pvs_preds (Set.union bpvs (kept ())) pvmap constrs,
                    kind_map )
                in
                (*if is_top_level then*)
@@ -2465,12 +4087,210 @@ module Make (Config : Config.ConfigType) = struct
                @@ lazy "<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n";
                (constrs, kind_map)) )
     in
-    let generalizable =
-      List.for_all is_pures ~f:Fn.id
-      && List.for_all pats ~f:(Pattern.sort_of >> Sort.is_arrow)
+    (* [gen ~polyrec] generates the definitions' constraints.  With
+       [~polyrec:false] (every definition but the one retried below) a
+       recursive group is typed monomorphically in its own body: an
+       occurrence of a member is the member's template itself.  With
+       [~polyrec:true] (a single recursive definition only) the member is
+       bound in its own body to the scheme [forall P. T] over every
+       predicate of its template [T], with no constraints, so each
+       recursive call instantiates fresh copies [P^c] of them; the third
+       component lists each call's renaming [P -> P^c], in call order.  The
+       copies are kept from elimination like the template's predicates, and
+       nothing constrains them here: the caller must relate them to the
+       definition ([pp_universal_generalize]'s [rec_calls]), or they are
+       free and the constraints say nothing about the call. *)
+    let gen ~polyrec =
+      let pvs_preds0 =
+        Set.Poly.of_list @@ Map.Poly.(keys !mu_preds @ keys !nu_preds)
+      in
+      let pvs_renv0 = Set.diff (Env.pvs_of renv) pvs_preds0 in
+      let template_penvs =
+        if not polyrec then []
+        else
+          List.map pat_renvs ~f:(fun (senv, _) ->
+              Map.Poly.map senv ~f:(fun t ->
+                  Map.of_set_exn
+                  @@ Set.filter
+                       (Rtype.pred_sort_env_of_val ~bpvs:pvs_preds0 t)
+                       ~f:(fun (p, _) -> not (Set.mem pvs_renv0 p))))
+      in
+      let keys =
+        Set.Poly.union_list
+        @@ List.concat_map template_penvs ~f:(fun m ->
+            List.map (Map.Poly.data m) ~f:Map.Poly.key_set)
+      in
+      let recorded = ref [] in
+      let kept () =
+        Set.Poly.of_list
+        @@ List.filter_map !recorded ~f:(fun (p, c) ->
+            if Set.mem keys p then Some c else None)
+      in
+      let outer_recorded = !Rtype.recorded_renamings in
+      let renv_bound, map =
+        if is_rec then
+          Env.update_with ~config renv
+          @@ Env.disj_union_list (* assume distinct *)
+          @@
+          if polyrec then
+            List.map2_exn pat_renvs template_penvs
+              ~f:(fun (senv, phis) penvs ->
+                ( Map.Poly.mapi senv ~f:(fun ~key ~data:t ->
+                      Rtype.mk_pred_poly ~config (Map.Poly.find_exn penvs key)
+                        Set.Poly.empty
+                        (Rtype.pure_comp_of_val ~config t)),
+                  phis ))
+          else pat_renvs
+        else (renv, Map.Poly.empty)
+      in
+      (* constructor templates scoped to this definition (empty unless
+         [function_field_refinement = Per_definition]): installed in [dtrenv] while its
+         body is generated, so that its constructions and matches share
+         them, and removed afterwards; while installed their predicates are
+         constructor predicates, which a nested definition does not
+         generalise and the elimination keeps *)
+      let scoped =
+        match (config.pred_poly_encoding, pats) with
+        | (Universal_interface | Full_universal), [ Pattern.PVar _ ]
+          when is_top_level && not !in_functor_body ->
+            scoped_constructor_templates ~config renv dtenv
+              (List.map c1s ~f:(fun c -> c.Sort.val_type))
+        | _ -> []
+      in
+      if not (List.is_empty scoped) then
+        Debug.print
+        @@ lazy
+             (sprintf "[pred_poly] constructors scoped to the definition: %s"
+                (String.concat_map_list ~sep:" " scoped ~f:fst));
+      let saved =
+        List.map scoped ~f:(fun (n, _) -> (n, Map.Poly.find !dtrenv n))
+      in
+      List.iter scoped ~f:(fun (n, t) ->
+          dtrenv := Map.Poly.set !dtrenv ~key:n ~data:t);
+      if polyrec then Rtype.recorded_renamings := Some recorded;
+      let result =
+        Common.Timer.protect
+          ~finally:(fun () ->
+            List.iter saved ~f:(fun (n, t) ->
+                dtrenv :=
+                  match t with
+                  | Some t -> Map.Poly.set !dtrenv ~key:n ~data:t
+                  | None -> Map.Poly.remove !dtrenv n);
+            Rtype.recorded_renamings := outer_recorded;
+            Option.iter outer_recorded ~f:(fun r -> r := !r @ !recorded))
+          (fun () -> gen_body ~kept renv_bound map)
+      in
+      (* the calls' renamings: each instantiation of the scheme appended
+         its whole renaming at once, so a call's block starts where a key
+         of the scheme recurs *)
+      let calls =
+        List.fold
+          (List.filter !recorded ~f:(fst >> Set.mem keys))
+          ~init:[]
+          ~f:(fun acc (p, c) ->
+            match acc with
+            | cur :: rest when not (Map.Poly.mem cur p) ->
+                Map.Poly.add_exn cur ~key:p ~data:c :: rest
+            | _ -> Map.Poly.singleton p c :: acc)
+        |> List.rev
+      in
+      if polyrec then
+        Debug.print
+        @@ lazy
+             (sprintf
+                "[pred_poly] polymorphic recursion: %d recursive calls, %d \
+                 copies kept (%d renamings recorded, %d scheme predicates)"
+                (List.length calls)
+                (Set.length (kept ()))
+                (List.length !recorded) (Set.length keys));
+      (result, calls)
     in
-    let kind_map_out = Map.force_merge_list kind_maps in
-    let generalized, emitted =
+    let (renv_bound, (constrss, kind_maps)), _ = gen ~polyrec:false in
+    let arrow_pats = List.for_all pats ~f:(Pattern.sort_of >> Sort.is_arrow) in
+    let generalizable = List.for_all is_pures ~f:Fn.id && arrow_pats in
+    (* A non-recursive binding of function sort whose bound expression is not
+       a syntactic value.  Its evaluation, and so its effect, happens once,
+       here; what a use may still instantiate is the value type.  So the
+       predicates of its effect components (signature, control and temporal
+       effects of [cs]) stay shared, no sort variable is generalised (OCaml
+       gives the name a monomorphic type), and the definition's constraints
+       are emitted at the binding as well as copied at each use.  Sound
+       because the typings of the bound expression at the binding's instance
+       and at every use's copy share the signature and the control and
+       temporal effects, so the binding is preserved by evaluation: a step
+       inside the bound expression preserves each typing, a returned value
+       has every instance's value type (and is then substituted as a value
+       is), and a continuation captured through the binding by an enclosing
+       handler is typed again the same way, since the resumed value's type
+       and the answer types of the [perform] come from the shared signature;
+       a use of the name performs nothing.  That last step needs the
+       signature entry of a [perform] inside the bound expression to be
+       monomorphic: with predicate-polymorphic operation signatures each
+       [perform] instantiates its operation's universal at a continuation
+       template of its own, which this generalisation would copy per use
+       while the handler resumes one instance, so the rule is not applied
+       then.
+       "A returned value has every instance's value type" also needs the
+       value to carry no mutable state, and the rule is not applied in a
+       program that may have any ([program_may_have_mutable_state]).  A
+       closure over a cell, as in [let f = let r = ref 0 in fun (w, v) -> if
+       w then (r := v; 0) else !r], has its type only relative to the cell's
+       content invariant, a predicate of the bound expression's typing and so
+       copied per use; but the cell is one, so the copy at the second use
+       [f (false, 0)] never sees what the first use [f (true, n)] stored, and
+       an assertion [f (false, 0) <= 1000] after storing a large [n] is
+       proved without this condition.  The predicates of the cell's invariant cannot be kept shared
+       instead: the constraint generator eliminates the cell's predicate and
+       leaves its content as a relation between the closure's argument and
+       result predicates across calls, so after generation no predicate
+       names the cell.  With no mutable type in the program, every value is
+       immutable, a closure's behaviour is fixed by its code and the values it
+       captured, and the per-premise argument above holds. *)
+    let nonvalue =
+      (not generalizable) && arrow_pats && (not is_rec)
+      (* the expectation modes have their own generalisation of an
+         application's result ([generalize_application_result]), which
+         re-reads the binding's type; the two are not composed *)
+      && (match mode with OCaml -> true | HFL_Bool | HFL_Expectation _ -> false)
+      (* [Rtype.op_universal] is active *)
+      && not
+           (config.Rtype.per_operation_polymorphism
+           &&
+           match config.Rtype.pred_poly_encoding with
+           | Copying -> false
+           | Universal_interface | Full_universal -> true)
+    in
+    if nonvalue then Common.ActCensus.note "rcaml.generalize_nonvalue_bindings";
+    let nonvalue_mutable =
+      nonvalue && config.Rtype.generalize_nonvalue_bindings
+      && !program_may_have_mutable_state
+    in
+    if nonvalue_mutable then
+      Common.ActCensus.note
+        "rcaml.generalize_nonvalue_bindings.refused_mutable_state";
+    if nonvalue then
+      Debug.print
+      @@ lazy
+           (sprintf "[pred_poly] non-value binding %s: %s"
+              (String.concat_map_list ~sep:", " pats ~f:Pattern.str_of)
+              (if not config.Rtype.generalize_nonvalue_bindings then
+                 "not generalised (generalize_nonvalue_bindings off)"
+               else if nonvalue_mutable then
+                 "not generalised (the program may have mutable state)"
+               else "generalised"));
+    let nonvalue_shared =
+      Set.Poly.union_list
+      @@ List.map cs ~f:(fun c ->
+          Set.Poly.union_list
+            [
+              pvs_of_opsig c.op_sig;
+              pvs_of_temp c.temp_eff;
+              pvs_of_cont c.cont_eff;
+            ])
+    in
+    (* the definitions' types: generalised, and checked once where the
+       encoding takes it ([Some] then, with its emitted constraints) *)
+    let generalize_all constrss kind_map_out rec_calls =
       if generalizable then
         let constrs_merged = Set.Poly.union_list constrss in
         let generalized =
@@ -2480,19 +4300,130 @@ module Make (Config : Config.ConfigType) = struct
                   (if is_rec then constrs_merged else constrs),
                 phis ))
         in
+        (* [dependency_by_scope]: a use of these schemes makes copies that
+           take the use's scope arguments ([Rtype.scoped_instance_pvars]),
+           whichever encoding then keeps them; a definition checked once
+           adds its own renamed predicates below as before *)
+        if config.Rtype.dependency_by_scope then
+          List.iter generalized ~f:(fun (pat_renv, _) ->
+              Map.Poly.iter pat_renv ~f:(function
+                | Rtype.RForall (penv, _, _) ->
+                    Rtype.scoped_instance_pvars :=
+                      Set.union !Rtype.scoped_instance_pvars
+                        (Map.Poly.key_set penv)
+                | _ -> ()));
         match (config.pred_poly_encoding, pats, generalized) with
-        | Universal_interface, [ Pattern.PVar (x, _) ], [ (pat_renv, phis) ]
+        | ( (Universal_interface | Full_universal),
+            [ Pattern.PVar (x, _) ],
+            [ (pat_renv, phis) ] )
           when is_top_level && (not !in_functor_body)
                && Map.Poly.length pat_renv = 1 -> (
             match
-              pp_universal_generalize ~config kind_map_out (Ident.name_of_tvar x)
+              pp_universal_generalize ~config ~is_rec ~rec_calls
+                ~sort_poly:
+                  (* in the expectation modes the instantiation of a
+                     sort-polymorphic type checked once failed ("[instantiate_val]
+                     ... does not match", two sort variables) on the programs
+                     that reach it, so it stays copied there *)
+                  (config.Rtype.sort_polymorphic_check_once
+                  && match mode with OCaml -> true | HFL_Bool | HFL_Expectation _ -> false)
+                kind_map_out
+                (Ident.name_of_tvar x)
                 (Map.Poly.find_exn pat_renv x)
             with
             | Some (ty, emitted) ->
-                ([ (Map.Poly.singleton x ty, phis) ], emitted)
-            | None -> (generalized, Set.Poly.empty))
-        | _ -> (generalized, Set.Poly.empty)
-      else (pat_renvs, Set.Poly.empty)
+                (* a sort-polymorphic definition checked once per instance
+                   with shared refinements over a sort variable: its
+                   residual constraints that mention one belong to each
+                   instance, as the copy of the definition at that sort
+                   instance carries them, so they join its template and are
+                   emitted once per instance with the refinement renamed
+                   there; left global they would mention the refinement at
+                   the sort variable only, a predicate no use reads, and the
+                   uses' copies would be unconstrained (an unsafe program
+                   then answered valid) *)
+                let phis =
+                  match (ty, !pp_sort_templates) with
+                  | Rtype.RPoly _, (temp, ps, us, (_ :: _ as ss)) :: rest
+                    when Set.exists phis ~f:(fun phi ->
+                             List.exists ss ~f:(fun (p, _) ->
+                                 Set.mem (Formula.pvs_of phi) p)) ->
+                      let mine, others =
+                        Set.partition_tf phis ~f:(fun phi ->
+                            List.exists ss ~f:(fun (p, _) ->
+                                Set.mem (Formula.pvs_of phi) p))
+                      in
+                      pp_sort_templates := (Set.union temp mine, ps, us, ss) :: rest;
+                      others
+                  | _ -> phis
+                in
+                (([ (Map.Poly.singleton x ty, phis) ], emitted), true)
+            | None -> ((generalized, Set.Poly.empty), false))
+        | _ -> ((generalized, Set.Poly.empty), false)
+      else if
+        nonvalue && config.Rtype.generalize_nonvalue_bindings
+        && not nonvalue_mutable
+      then (
+        let generalized =
+          List.map2_exn pat_renvs constrss ~f:(fun (pat_renv, phis) constrs ->
+              ( generalize ~config ~shared:nonvalue_shared ~sort_poly:false
+                  renv pat_renv constrs,
+                phis ))
+        in
+        (* the census of the bindings that became polymorphic (a binding
+           whose value type has no predicate outside its effect's and the
+           context's keeps its type) *)
+        if
+          List.exists generalized ~f:(fun (pat_renv, _) ->
+              Map.Poly.exists pat_renv ~f:(function
+                | RForall _ -> true
+                | _ -> false))
+        then
+          Common.ActCensus.note "rcaml.generalize_nonvalue_bindings.polymorphic";
+        ((generalized, Set.Poly.empty), false))
+      else ((pat_renvs, Set.Poly.empty), false)
+    in
+    let kind_map_out = Map.force_merge_list kind_maps in
+    pp_last_refusal := None;
+    let (generalized, emitted), _ = generalize_all constrss kind_map_out [] in
+    (* Polymorphic recursion, as a second attempt (with
+       [polymorphic_recursion_check_once]).  A single recursive
+       definition that the universal interface (or the full-universal
+       encoding, whose refusals read the same universals) refused only
+       because its body
+       requires a predicate of a functional parameter's result is generated
+       again with each recursive call instantiating the definition's scheme
+       afresh ([gen ~polyrec:true]), and checked once with those calls as
+       instances ([rec_calls]).  The typical shape is a handler that
+       re-installs itself around a new body built from what the old one
+       performed: with monomorphic recursion the new body must meet the old
+       body's universal contract, which no definition can promise for every
+       contract.  Every other definition, and this one when the second
+       attempt is refused too, keeps the first attempt's constraints, so the
+       instances of the programs the first attempt handles do not change. *)
+    let renv_bound, constrss, kind_map_out, generalized, emitted =
+      let first = (renv_bound, constrss, kind_map_out, generalized, emitted) in
+      let retry =
+        config.Rtype.polymorphic_recursion_check_once && is_rec
+        && generalizable && is_top_level && (not !in_functor_body)
+        && (match config.pred_poly_encoding with
+           | Universal_interface | Full_universal -> true
+           | Copying -> false)
+        && (match pats with [ Pattern.PVar _ ] -> true | _ -> false)
+        && Option.equal String.equal !pp_last_refusal (Some pp_required_reason)
+      in
+      if not retry then first
+      else
+        let (renv_bound', (constrss', kind_maps')), calls =
+          gen ~polyrec:true
+        in
+        if List.is_empty calls then first
+        else
+          let kind_map_out' = Map.force_merge_list kind_maps' in
+          match generalize_all constrss' kind_map_out' calls with
+          | (generalized', emitted'), true ->
+              (renv_bound', constrss', kind_map_out', generalized', emitted')
+          | _, false -> first
     in
     let renv_body, map =
       (* shadowing: the patterns' types are read in the outer scope and are
@@ -2543,11 +4474,11 @@ module Make (Config : Config.ConfigType) = struct
      both).  The refinement on the divisor is a precondition: every
      application must prove its argument non-zero in its environment, exactly
      where a refinement-typed [assert (y <> 0)] would put the obligation, and
-     the result's meaning at a non-zero divisor is unchanged.  This
-     over-approximates the failures of a program that catches the exception
-     with [try ... with Division_by_zero -> ...]: such a handler is not
-     consulted, so a division it guards is still an obligation (a refutation,
-     never a wrong proof).  The total reading (an arbitrary value at a zero
+     the result's meaning at a non-zero divisor is unchanged.  In a program
+     with a handler that can catch [Division_by_zero], the exception rewrite
+     has already turned each division into a test that raises it, so the
+     precondition holds there and the handler runs as in OCaml.  The total
+     reading (an arbitrary value at a zero
      divisor, as SMT-LIB's [div] and [mod]) is not OCaml's meaning. *)
   let is_int_division = function
     | "Stdlib./" | "Stdlib.mod" | "Stdlib.\\#mod" -> true
@@ -2575,6 +4506,23 @@ module Make (Config : Config.ConfigType) = struct
                 ))
            (mk_fresh_trivial_pred ()))
       (mk_fresh_trivial_pred ())
+
+  (* A variable missing from the refinement environment is one of two things.
+     A [Stdlib] value the program calls without defining it (say
+     [invalid_arg]) is a library value: the sort inference reads its sort from
+     OCaml's typing environment, but no refinement type is given to library
+     values other than those interpreted here (arithmetic, comparisons,
+     references, [raise] and the like), so the program is outside what this
+     frontend reads and is refused, naming the value.  Any other unbound name
+     is a defect of the generator, which the caller reports as a failure.
+     Requires: [x] is not bound in the refinement environment. *)
+  let refuse_unmodelled_library_value x =
+    let name = Ident.name_of_tvar x in
+    if String.is_prefix name ~prefix:"Stdlib." then
+      Common.Refusal.refuse
+        "[rcaml] refused: the library value %s is not supported (it has no \
+         refinement type); give the program its own definition of it"
+        name
 
   let sort_of_either = function
     | First (_, _, c) -> c.Sort.val_type
@@ -2614,6 +4562,7 @@ module Make (Config : Config.ConfigType) = struct
               let kind_map = adm_kinds_at_instance mode ~xty0 ~xty kind_map in
               (comp_of_term ~config (Term.mk_var x sort) xty, constrs, kind_map)
           | None ->
+              refuse_unmodelled_library_value x;
               failwith
               @@ sprintf "[cgen_either] unbound variable: %s : %s\nrenv = %s"
                    (name_of_tvar x) (Term.str_of_sort sort)
@@ -2898,11 +4847,20 @@ module Make (Config : Config.ConfigType) = struct
                | Some xty ->
                    let xty0 = xty in
                    let recorder = ref [] in
+                   (* an enclosing recorder (a recursive definition typed
+                      with polymorphic recursion records its calls' copies)
+                      is restored afterwards and also receives this
+                      instantiation's renaming *)
+                   let enclosing = !Rtype.recorded_renamings in
                    if Option.is_some label then
                      Rtype.recorded_renamings := Some recorder;
                    let xty, constrs, kind_map =
                      Exn.protect
-                       ~finally:(fun () -> Rtype.recorded_renamings := None)
+                       ~finally:(fun () ->
+                         Rtype.recorded_renamings := enclosing;
+                         if Option.is_some label then
+                           Option.iter enclosing ~f:(fun r ->
+                               r := !r @ !recorder))
                        ~f:(fun () ->
                          instantiate_val ~print:Debug.print ~config
                            (Env.dep_args_of renv) kind_map
@@ -2919,6 +4877,7 @@ module Make (Config : Config.ConfigType) = struct
                      constrs,
                      kind_map )
                | None ->
+                   refuse_unmodelled_library_value x;
                    failwith
                    @@ sprintf "[rcaml:var] unbound variable: %s : %s\nrenv = %s"
                         (name_of_tvar x) (str_of_comp ~config ty)
@@ -2996,6 +4955,13 @@ module Make (Config : Config.ConfigType) = struct
                      else assert false
                    else if is_int_division (Ident.name_of_tvar x) then
                      rtype_of_int_division ~config (Ident.name_of_tvar x)
+                   else if GhostInst.is_inst_term term then
+                     GhostInst.rtype ~config
+                       ~selector:Config.config.ghost_inst_selector
+                       ~negations:Config.config.ghost_inst_negations
+                       ~selector_constant:
+                         Config.config.ghost_inst_selector_constant
+                       (Env.dep_args_of renv)
                    else of_term ~print:Debug.print ~config term
                  with exn_ when not (Common.Timer.is_async exn_) -> of_term ~print:Debug.print ~config term
                in
@@ -3004,6 +4970,7 @@ module Make (Config : Config.ConfigType) = struct
                  (Map.Poly.empty, Map.Poly.empty)
                  (cty, sort_of_comp ty)
              in
+             let kind_map = GhostInst.add_site_kinds term cty kind_map in
              Debug.print
              @@ lazy
                   (sprintf "[rcaml:const] %s : %s <: %s\n" (Term.str_of term)
@@ -3035,14 +5002,17 @@ module Make (Config : Config.ConfigType) = struct
                   instantiation at [sorts -> sort of ty]; off, the
                   constructor-specific one *)
                if config.Rtype.generic_constructor_instantiation then
-                 instantiate_val ~print:Debug.print ~config
-                   (Env.dep_args_of renv) kind_map
-                   (Map.Poly.empty, Map.Poly.empty)
-                   (cty, LogicOld.Sort.mk_fun @@ sorts @ [ sort_of_comp ty ])
+                 let cty, constrs, kind_map =
+                   instantiate_val ~print:Debug.print ~config
+                     (Env.dep_args_of renv) kind_map
+                     (Map.Poly.empty, Map.Poly.empty)
+                     (cty, LogicOld.Sort.mk_fun @@ sorts @ [ sort_of_comp ty ])
+                 in
+                 (with_field_params cons_name ty.val_type cty, constrs, kind_map)
                else
                  (* can the following lose precision? *)
-                 instantiate_val_con true ~config (Env.dep_args_of renv)
-                   kind_map
+                 instantiate_val_con true ~config ~cons_name
+                   (Env.dep_args_of renv) kind_map
                    (cty, Some sorts, ty.val_type)
              in
              let kind_map = Map.force_merge kind_map kind_map' in
@@ -3439,6 +5409,11 @@ module Make (Config : Config.ConfigType) = struct
                  defs kind_map maps renv
              in
              let ty = rename_comp ~config map ty in
+             (* the body is typed in [renv_body], where a bound name that
+                shadows one of the context has renamed the outer one: its
+                operation signature is the renamed [ty]'s, not the one given
+                to the definitions, which are typed in the outer scope *)
+             let opsig = `Refined ty.op_sig in
              let is_impure_pure =
                List.exists (Quadruple.fth defs) ~f:(fun c ->
                    Fn.non Sort.is_pure c.cont_eff)
@@ -3452,6 +5427,11 @@ module Make (Config : Config.ConfigType) = struct
                  val_of_sort ~config ~refine:true dom @@ sort_of_comp ty
                else ty.val_type
              in
+             (* [cs] and [ty] are renamed for the body's scope (a bound name
+                that shadows one of the context renames the outer one), so
+                the contexts they are compared in are renamed with them *)
+             let renv_bound = Env.rename_bound_vars ~config map renv_bound in
+             let renv_outer = Env.rename_bound_vars ~config map renv in
              let rev_comp_effs =
                (Pattern.PAny (sort_of_comp c_body), renv_body, c_body)
                :: (List.rev
@@ -3466,7 +5446,7 @@ module Make (Config : Config.ConfigType) = struct
                         ty.val_type
                     else Set.Poly.empty);
                    constrs;
-                   cgen_subeff ~config renv rev_comp_effs ty.val_type ty;
+                   cgen_subeff ~config renv_outer rev_comp_effs ty.val_type ty;
                    constrs2;
                  ],
                kind_map )
@@ -3622,6 +5602,9 @@ module Make (Config : Config.ConfigType) = struct
                Map.Poly.of_alist_exn
                @@ List.zip_exn x_args (List.map ~f:fst3 res)
              in
+             (* the perform's continuation variable and answer template,
+                kept for the instantiation of a polymorphic entry *)
+             let pfm_cont = ref None in
              let t_op, c_pfm, t_pfm =
                match op_cont with
                | Sort.Eff (cret1, cret2) ->
@@ -3649,6 +5632,7 @@ module Make (Config : Config.ConfigType) = struct
                      comp_of_sort ~config ~refine ~temp ~opsig ~cont dom
                        cret2.val_type
                    in
+                   pfm_cont := Some (y, c1);
                    let t_pfm = rename_val ~config ren t_y in
                    let c_pfm =
                      {
@@ -3723,6 +5707,119 @@ module Make (Config : Config.ConfigType) = struct
                        Some ty
                    | None -> None)
              in
+             (* A polymorphic entry ([Rtype.op_universal]) is instantiated
+                here, at the predicate [K] this perform's continuation
+                answers within ([c1] over the perform's scope, the
+                arguments and the resumed value): the continuation
+                comparison is [K <= K] and is dropped (its refinement made
+                [true]), and the final answer's refinement [phi(Y)] gets the
+                premise [forall a. Y(a) => K(a)], so the clause comparing it
+                with this perform's final answer holds at [Y := K] (where
+                the premise is true), which is the instantiated entry's
+                comparison.  For every other [Y] it asks more, so the
+                clause is sound; it is exact when [phi]'s least solution is
+                monotone in [Y]. *)
+             let t_op_o =
+               match (op_cont, !pfm_cont) with
+               | Sort.Eff (cret1, cret2), Some (y, c1)
+                 when Option.is_none t_op_annot_opt -> (
+                   let esort =
+                     List.fold_right t_args
+                       ~init:(Sort.SArrow (Sort.SArrow (op_sort, cret1), cret2))
+                       ~f:(fun t acc -> Sort.mk_arrow (sort_of_val t) acc)
+                   in
+                   match Rtype.op_universal ~config op_name esort with
+                   | None -> t_op_o
+                   | Some (yv, ys) ->
+                       let ss, (r_k, phi_k) =
+                         Rtype.answer_binders_result c1.val_type
+                       in
+                       let premise =
+                         let bound s = (Ident.mk_fresh_tvar ~prefix:(Some pp_bound_prefix) (), s) in
+                         let all =
+                           let rec idx s =
+                             if T_array.is_sarray s then
+                               T_array.index_sort_of s :: idx (T_array.elem_sort_of s)
+                             else []
+                           in
+                           List.map ~f:bound (idx ys)
+                         in
+                         Formula.mk_forall all
+                         @@ Formula.mk_imply
+                              (Formula.mk_atom @@ Atom.of_bool_term
+                              @@ T_array.mk_select_app (Term.mk_var yv ys)
+                                   (Term.of_sort_env all))
+                              (Formula.rename
+                                 (Map.Poly.of_alist_exn
+                                 @@ List.map2_exn (x_args @ (y :: ss) @ [ r_k ]) all
+                                      ~f:(fun x (a, _) -> (x, a)))
+                                 phi_k)
+                       in
+                       let rec inst n = function
+                         | RArrow (x, t, c, p) when n > 0 ->
+                             RArrow
+                               (x, t, { c with val_type = inst (n - 1) c.val_type }, p)
+                         | RArrow (k, RArrow (y', t2, c1o, p'), c2o, p) ->
+                             (* the premise goes on the final answer's
+                                result refinement (through the arguments of
+                                a function-typed answer).  An argument
+                                refinement of such an answer is compared in
+                                the other direction, with [Y] in the head;
+                                left universal there, it is asked for every
+                                [Y], which is sound and needs no premise *)
+                             let rec add_premise = function
+                               | RGeneral (a2, s2, (z, phi)) ->
+                                   RGeneral (a2, s2, (z, Formula.mk_and premise phi))
+                               | RArrow (z, t, c, p) ->
+                                   RArrow
+                                     (z, t, { c with val_type = add_premise c.val_type }, p)
+                               | _ -> assert false
+                             in
+                             (* a [T2] that depends on [Y]
+                                ([op_poly_resumed_value_in_scope]) occurs
+                                here only in a body (the perform's value
+                                type is compared with it as its subtype's
+                                premise), so it takes the premise as the
+                                final answer does, at every refinement of
+                                the value's type *)
+                             let rec premise_val = function
+                               | RGeneral (ps, s2, (z, phi)) ->
+                                   RGeneral
+                                     ( List.map ps ~f:premise_val,
+                                       s2,
+                                       (z, Formula.mk_and premise phi) )
+                               | RTuple (ts, (z, phi)) ->
+                                   RTuple
+                                     ( List.map ts ~f:premise_val,
+                                       (z, Formula.mk_and premise phi) )
+                               | t -> t
+                             in
+                             RArrow
+                               ( k,
+                                 RArrow
+                                   ( y',
+                                     (if config.Rtype.op_poly_resumed_value_in_scope
+                                      then premise_val t2
+                                      else t2),
+                                     { c1o with
+                                       val_type =
+                                         (if config.Rtype.op_poly_bound_by_entry
+                                          then Rtype.answer_result_without yv
+                                          else Rtype.answer_result_true)
+                                           c1o.val_type;
+                                     },
+                                     p' ),
+                                 { c2o with val_type = add_premise c2o.val_type },
+                                 p )
+                         | _ -> assert false
+                       in
+                       Debug.print
+                       @@ lazy
+                            (sprintf "[op_poly] %s instantiated at a perform"
+                               op_name);
+                       inst (List.length x_args) t_op_o)
+               | _ -> t_op_o
+             in
              let constr_o =
                match t_op_annot_opt with
                | Some t_op_annot ->
@@ -3782,10 +5879,12 @@ module Make (Config : Config.ConfigType) = struct
              let constr_r, kind_map = next_r kind_map maps renv_r c_r in
 
              let (constrs, kind_map), t_ops =
-               List.fold_right2_exn (List.zip_exn kinds nexts) clauses
+               List.fold_right2_exn
+                 (List.zip3_exn names kinds nexts)
+                 clauses
                  ~init:((Set.Poly.empty, kind_map), [])
                  ~f:(fun
-                     (kind, next)
+                     (op_name, kind, next)
                      (x_args, sort_args, k_opt, sort_k, c0)
                      ((constrs, kind_map), t_ops)
                    ->
@@ -3793,8 +5892,31 @@ module Make (Config : Config.ConfigType) = struct
                      List.map sort_args
                        ~f:(val_of_sort ~config ~refine:true dom)
                    in
-                   let renv' =
-                     List.fold2_exn x_args t_args ~init:renv ~f:Env.set_ty
+                   (* A clause argument that shadows a variable of the
+                      context renames the outer one ([Env.update_with]), as
+                      a pattern variable does: overwriting its entry kept the
+                      context's formulas about the outer variable, which then
+                      constrained the argument (an unsafe [if x = 0 then
+                      ... | Op x -> continue k x] answered valid).  The
+                      clause is typed in the renamed context; its entry in
+                      the operation signature is read in the outer one, so
+                      it is renamed back, its own binders made fresh first so
+                      that the outer name is not captured. *)
+                   let renv', map =
+                     Env.update_with ~config renv
+                       (Env.of_list (List.zip_exn x_args t_args))
+                   in
+                   let x_args_outer, to_outer =
+                     if Map.Poly.is_empty map then (x_args, Fn.id)
+                     else
+                       let zs =
+                         List.map x_args ~f:(fun _ -> Ident.mk_fresh_tvar ())
+                       in
+                       ( zs,
+                         rename_val ~config @@ Map.Poly.of_alist_exn
+                         @@ List.zip_exn x_args zs
+                         @ List.map (Map.Poly.to_alist map) ~f:(fun (x, x') ->
+                             (x', x)) )
                    in
                    match (kind : MBcgen.handler_type) with
                    | ATPHandler ->
@@ -3809,18 +5931,69 @@ module Make (Config : Config.ConfigType) = struct
                        let c =
                          let refine, dom = (true, Env.dep_args_of renv') in
                          comp_of_sort ~config ~refine ~temp:true
-                           ~opsig:(`Refined ty.op_sig) ~cont:Sort.Pure dom
-                           c0.val_type
+                           ~opsig:
+                             (`Refined (rename_opsig ~config map ty.op_sig))
+                           ~cont:Sort.Pure dom c0.val_type
                        in
                        let constrs', kind_map = next kind_map maps renv' c in
                        ( (Set.union constrs constrs', kind_map),
-                         (trd3 @@ of_args_ret ~config [] x_args t_args c.val_type)
+                         (trd3
+                         @@ of_args_ret ~config [] x_args_outer t_args
+                         @@ to_outer c.val_type)
                          :: t_ops )
                    | ATMHandler | ExceptionHandler ->
-                   let t_k =
-                     val_of_sort ~config ~refine:true (Env.dep_args_of renv')
-                       sort_k
+                   (* With a polymorphic entry for this operation
+                      ([Rtype.op_universal]), the clause is typed with the
+                      entry's universal [Y] rigid: the continuation answers
+                      within [Y(x, y, .)] when resumed with [y], and the
+                      clause's result and every template made while its body
+                      is generated depend on [Y], so the clause is checked
+                      once for every [Y], as the handling rule asks of a
+                      polymorphic entry. *)
+                   let y_op =
+                     Rtype.op_universal ~config op_name
+                       (List.fold_right sort_args
+                          ~init:(Sort.SArrow (sort_k, c0))
+                          ~f:(fun s acc -> Sort.mk_arrow s acc))
                    in
+                   let t_k =
+                     match (y_op, sort_k) with
+                     | Some y_op', Sort.SArrow (sy, cret1) ->
+                         let ss, sr =
+                           let rec go = function
+                             | Sort.SArrow (a, c) ->
+                                 let ss, sr = go c.Sort.val_type in
+                                 (a :: ss, sr)
+                             | s -> ([], s)
+                           in
+                           go cret1.val_type
+                         in
+                         let y = mk_fresh_tvar_with "y" in
+                         (* the resumed value's type in [Y]'s scope too
+                            when the entry's [T2] depends on [Y]: the
+                            clause compares it with the entry for every
+                            [Y], and a [T2] independent of [Y] would have
+                            to hold every instance's value *)
+                         let t_y () =
+                           val_of_sort ~config ~refine:true
+                             (Env.dep_args_of renv') sy
+                         in
+                         mk_rarrow y
+                           (if config.Rtype.op_poly_resumed_value_in_scope then
+                              Rtype.with_op_poly_scope [ y_op' ] t_y
+                            else t_y ())
+                           (pure_comp_of_val ~config
+                           @@ Rtype.op_answer_scheme ~config ~bound_dom:dom
+                                y_op'
+                                (List.map2_exn x_args sort_args ~f:Term.mk_var
+                                @ [ Term.mk_var y sy ])
+                                ss sr)
+                           (mk_fresh_trivial_pred ())
+                     | _ ->
+                         val_of_sort ~config ~refine:true
+                           (Env.dep_args_of renv') sort_k
+                   in
+                   let scope = Option.to_list y_op in
                    let renv'', k =
                      match k_opt with
                      | Some k -> (Env.set_ty renv' k t_k, k)
@@ -3828,17 +6001,20 @@ module Make (Config : Config.ConfigType) = struct
                          (renv', mk_fresh_tvar ~prefix:(Some "k") () (*dummy*))
                    in
 
-                   let c =
-                     let refine, dom = (true, Env.dep_args_of renv'') in
-                     let temp, opsig = (true, `Sort c0.op_sig) in
-                     comp_of_sort ~config ~refine ~temp ~opsig ~cont:c0.cont_eff
-                       dom c0.val_type
+                   let c, (constrs', kind_map) =
+                     Rtype.with_op_poly_scope scope (fun () ->
+                         let c =
+                           let refine, dom = (true, Env.dep_args_of renv'') in
+                           let temp, opsig = (true, `Sort c0.op_sig) in
+                           comp_of_sort ~config ~refine ~temp ~opsig
+                             ~cont:c0.cont_eff dom c0.val_type
+                         in
+                         (c, next kind_map maps renv'' c))
                    in
-
-                   let constrs', kind_map = next kind_map maps renv'' c in
                    ( (Set.union constrs constrs', kind_map),
                      ((* ToDo *) trd3
-                     @@ of_args_ret ~config [] x_args t_args
+                     @@ of_args_ret ~config [] x_args_outer t_args
+                     @@ to_outer
                      @@ mk_rarrow k t_k c @@ mk_fresh_trivial_pred ())
                      :: t_ops ))
              in
@@ -3951,14 +6127,84 @@ module Make (Config : Config.ConfigType) = struct
      the OCaml source itself, which reports through
      [LexingHelper.print_error_information].  This names the annotation and its
      position before re-raising. *)
+  (* Refuses a declaration group one of whose constructors stores a reference
+     ([type rlist = RNil | RCons of int * rlist ref]).  No SMT sort represents
+     a reference, so such a field cannot be sent to the solver: before this
+     check every such program stopped later with an internal failure (an
+     unknown sort in the Z3 encoding of the datatype, a unification failure
+     between two copies of the reference sort, or a duplicate sort variable),
+     depending on which pass met the field first.  A reference under a
+     function type in a field is not looked at: a function value inside a
+     datatype is encoded as an uninterpreted sort.  Contract: returns [()]
+     exactly when no selector sort of [datatypes] holds [T_ref.SRef] outside
+     an arrow; raises [Common.Refusal.Refused] otherwise, naming the first
+     such constructor. *)
+  let refuse_references_in_datatypes (datatypes : Datatype.dt list) =
+    let rec holds_ref = function
+      | T_ref.SRef _ -> true
+      | T_tuple.STuple ss | T_dt.SUS (_, ss) -> List.exists ss ~f:holds_ref
+      | T_dt.SDT dt -> List.exists (Datatype.params_of dt) ~f:holds_ref
+      | _ -> false
+    in
+    List.iter datatypes ~f:(fun dt ->
+        List.iter (Datatype.conses_of_dt dt) ~f:(fun cons ->
+            List.iter (Datatype.sels_of_cons cons) ~f:(function
+              | Datatype.Sel (_, sort) when holds_ref sort ->
+                  Common.Refusal.refuse
+                    "a reference stored in a datatype is not supported: the \
+                     constructor %s of %s holds a value of sort %s, and no \
+                     SMT sort represents a reference"
+                    (Datatype.name_of_cons cons) (Datatype.name_of_dt dt)
+                    (Term.str_of_sort sort)
+              | Datatype.InSel (_, _, args) when List.exists args ~f:holds_ref
+                ->
+                  Common.Refusal.refuse
+                    "a reference stored in a datatype is not supported: the \
+                     constructor %s of %s holds a reference"
+                    (Datatype.name_of_cons cons) (Datatype.name_of_dt dt)
+              | _ -> ())))
+
+  (* [Some report] when [exn_] is an error OCaml's own front end reports to
+     its user (a syntax error, a type error, an unbound module or value, an
+     uninterpreted extension node such as [[%syn]]): the compiler libraries
+     register a report for each of those.  [None] for every other exception,
+     the general-purpose ones included, which are this tool's failures. *)
+  let ocaml_error_report exn_ =
+    match exn_ with
+    | Failure _ | Invalid_argument _ | Assert_failure _ | Match_failure _
+    | Stdlib.Not_found | Not_found_s _ ->
+        None
+    | _ when Common.Timer.is_async exn_ -> None
+    | _ -> (
+        match Location.error_of_exn exn_ with
+        | Some (`Ok report) ->
+            Some
+              (String.strip
+              @@ String.map ~f:(function '\n' -> ' ' | c -> c)
+              @@ MBcgen.str_of_stdbuf ~f:Location.print_report report)
+        | Some `Already_displayed | None -> None)
+
   let parse_annotation ~what ~content parse =
     let lexbuf = Lexing.from_string content in
-    try parse RtypeLexer.token lexbuf
-    with e ->
-      Printf.fprintf stderr "%s: syntax error in [@@@%s \"%s\"]\n"
-        (LexingHelper.get_position_string lexbuf)
-        what content;
-      raise e
+    (* a syntax error (the grammar's [Error], the lexer's two failures) is a
+       refusal of the input; anything else raised while the parser's actions
+       ran (they type the formulas) is the tool's own failure and propagates,
+       with the annotation named but not called a syntax error *)
+    try parse RtypeLexer.token lexbuf with
+    | (RtypeParser.Error | Failure _) as e
+      when match e with
+           | Failure msg ->
+               List.mem [ "Lexical error"; "unterminated comment" ] msg
+                 ~equal:String.equal
+           | _ -> true ->
+        Common.Refusal.refuse "%s: syntax error in [@@@%s \"%s\"]"
+          (LexingHelper.get_position_string lexbuf)
+          what content
+    | e when not (Common.Timer.is_async e) ->
+        Printf.fprintf stderr "%s: while reading [@@@%s \"%s\"]\n"
+          (LexingHelper.get_position_string lexbuf)
+          what content;
+        raise e
 
   let compiler_result_svar dtenv vb =
     let visited = Hash_set.Poly.create () in
@@ -4513,6 +6759,9 @@ module Make (Config : Config.ConfigType) = struct
     fc_sorts : Ident.svar list;  (** the universal sorts [X.t] *)
     fc_unis : sort_env_list;  (** the universal members [X/v], in order *)
     fc_contract : Formula.t option;  (** the contract over [fc_unis] *)
+    fc_contract_conjuncts : Formula.t list;
+        (** the top-level conjuncts of every parameter's contract, which say
+            which members a contract couples ([dq_flow_deps]) *)
     fc_svmap : (Ident.svar, Sort.t) Map.Poly.t;
         (** the signature's type names to the universal sorts: an annotation
             in the body names an abstract type as the signature does ([t]),
@@ -4704,7 +6953,50 @@ module Make (Config : Config.ConfigType) = struct
     in
     ( { fc_sorts = Map.Poly.data svmap |> List.map ~f:(function
           | Sort.SVar sv -> sv | _ -> assert false);
-        fc_unis; fc_contract; fc_svmap = svmap },
+        fc_unis; fc_contract;
+        fc_contract_conjuncts =
+          Option.value_map fc_contract ~default:[] ~f:Formula.conjuncts_list_of;
+        fc_svmap = svmap },
+      renv )
+
+  (* The context of a functor body with parameters [params] (in order), each
+     a name and its module type: the universals and contracts of all of
+     them, the body's environment extended with every parameter's members.
+     The parameters' members are distinct universals ([universal_name]
+     carries the parameter's name), and their contracts are separate
+     conjuncts of the premise, so no contract relates two parameters.  An
+     annotation in the body names an abstract type by its signature's name,
+     which two parameters of one module type share: such a name is left out
+     of the map, and an annotation cannot name it. *)
+  let dq_of_functor_params ~config (envs : envs) params =
+    let ctxs, renv =
+      List.fold params ~init:([], envs.renv) ~f:(fun (ctxs, renv) (x, mt) ->
+          let ctx, renv = dq_of_functor ~config { envs with renv } x mt in
+          (ctxs @ [ ctx ], renv))
+    in
+    let svmap =
+      let dup =
+        List.concat_map ctxs ~f:(fun c -> Map.Poly.keys c.fc_svmap)
+        |> List.find_all_dups ~compare:Stdlib.compare
+      in
+      List.fold ctxs ~init:Map.Poly.empty ~f:(fun acc c ->
+          Map.Poly.fold c.fc_svmap ~init:acc ~f:(fun ~key ~data acc ->
+              if List.mem dup key ~equal:Stdlib.( = ) then acc
+              else Map.Poly.set acc ~key ~data))
+    in
+    ( {
+        fc_sorts = List.concat_map ctxs ~f:(fun c -> c.fc_sorts);
+        fc_unis =
+          List.sort ~compare:(fun (a, _) (b, _) -> Stdlib.compare a b)
+          @@ List.concat_map ctxs ~f:(fun c -> c.fc_unis);
+        fc_contract =
+          (match List.filter_map ctxs ~f:(fun c -> c.fc_contract) with
+          | [] -> None
+          | phis -> Some (Formula.and_of phis));
+        fc_contract_conjuncts =
+          List.concat_map ctxs ~f:(fun c -> c.fc_contract_conjuncts);
+        fc_svmap = svmap;
+      },
       renv )
 
   (* The constraints of a functor body's problem in the form the SMT-LIB2
@@ -4727,7 +7019,157 @@ module Make (Config : Config.ConfigType) = struct
      must then hold for an interpretation satisfying it; one that does
      mention a member is required exactly for the bundles the signature
      admits, which is the question asked. *)
-  let dq_constraints ctx bpvs constrs =
+  (* The dependency sets of the flow scheme ([Rtype.Flow]) for the body's
+     constraints [constrs], whose unknowns (the predicate variables not in
+     [bpvs]) take the [k] universals of [ctx] as their leading arguments
+     under the universals' own names and which do not yet carry the
+     contract.  [Ok m] maps each unknown to the universals it keeps, in the
+     order of [ctx.fc_unis]; [Error reason] when a constraint is not Horn in
+     the sense the scheme's exactness needs: every clause of its conjunctive
+     normal form has at most one positive unknown atom (at most one positive
+     unknown atom in the formula), no unknown occurs under a binder, under
+     an equivalence or inside a term, no fixpoint predicate occurs (its
+     meaning is given by equations outside the constraints, which the
+     scheme does not read), and every unknown's leading arguments are the
+     universals.
+
+     A member occurs in a constraint when it occurs other than as an
+     unknown's leading argument; the members occurring in a constraint whose
+     positive unknown atom is [P] are in [N(P)], [N(Q)] is in [N(P)] for an
+     unknown [Q] of its negative atoms, and a constraint with no positive
+     unknown atom (a goal) adds nothing.  [N] is the least such family, then
+     closed under the contract's conjuncts: a conjunct mentioning a member
+     of [N(P)] puts all its members into [N(P)]. *)
+  let dq_flow_deps ctx bpvs constrs =
+    let k = List.length ctx.fc_unis in
+    let unis = Set.Poly.of_list @@ List.map ctx.fc_unis ~f:fst in
+    let is_unknown pvar = not (Set.mem bpvs pvar) in
+    let rec binds_unknown = function
+      | Formula.Atom _ -> false
+      | Formula.UnaryOp (_, phi, _) -> binds_unknown phi
+      | Formula.BinaryOp ((Formula.Iff | Formula.Xor), phi1, phi2, _) ->
+          Set.exists ~f:is_unknown
+            (Set.union (Formula.pvs_of phi1) (Formula.pvs_of phi2))
+      | Formula.BinaryOp (_, phi1, phi2, _) ->
+          binds_unknown phi1 || binds_unknown phi2
+      | (Formula.Bind _ | Formula.LetRec _ | Formula.LetFormula _) as phi ->
+          Set.exists ~f:is_unknown (Formula.pvs_of phi)
+    in
+    (* the formula with every unknown's leading arguments removed: its free
+       term variables are the members the constraint mentions *)
+    let strip phi =
+      Formula.map_atom phi ~f:(function
+        | Atom.App (Predicate.Var (pvar, sorts), args, info) when is_unknown pvar
+          ->
+            Formula.mk_atom
+              (Atom.mk_app ~info
+                 (Predicate.Var (pvar, List.drop sorts k))
+                 (List.drop args k))
+        | atom -> Formula.mk_atom atom)
+    in
+    let leading_ok args =
+      List.length args >= k
+      && List.for_all2_exn (List.take args k) ctx.fc_unis ~f:(fun t (u, _) ->
+             match t with
+             | Term.Var (y, _, _) -> Stdlib.(y = u)
+             | _ -> false)
+    in
+    let clauses =
+      Set.to_list constrs
+      |> List.map ~f:(fun phi ->
+          let pos, neg = Formula.atoms_of phi in
+          let unknown_atoms atoms =
+            Set.to_list atoms
+            |> List.filter_map ~f:(function
+              | Atom.App (Predicate.Var (pvar, _), args, _) when is_unknown pvar
+                ->
+                  Some (pvar, args)
+              | _ -> None)
+          in
+          let heads = unknown_atoms pos and bodies = unknown_atoms neg in
+          let seen =
+            Set.Poly.of_list @@ List.map (heads @ bodies) ~f:fst
+          in
+          let inner_unknown =
+            Set.exists (Set.union pos neg) ~f:(function
+              | Atom.App (_, args, _) ->
+                  List.exists args ~f:(fun t ->
+                      Set.exists (Term.pvs_of t) ~f:(fun p ->
+                          is_unknown p || Set.mem bpvs p))
+              | _ -> false)
+          in
+          if
+            Set.exists (Formula.pvs_of phi) ~f:(fun p -> Set.mem bpvs p)
+          then Error "a fixpoint predicate"
+          else if binds_unknown phi then Error "an unknown under a binder"
+          else if inner_unknown then Error "an unknown inside a term"
+          else if List.length heads > 1 then
+            Error "a clause with two positive unknown atoms"
+          else if
+            Set.exists (Formula.pvs_of phi) ~f:(fun p ->
+                is_unknown p && not (Set.mem seen p))
+          then Error "an unknown inside a term"
+          else if
+            not
+              (List.for_all (heads @ bodies) ~f:(fun (_, args) ->
+                   leading_ok args))
+          then Error "an unknown not applied to the universals"
+          else
+            Ok
+              ( List.hd heads |> Option.map ~f:fst,
+                List.map bodies ~f:fst,
+                Set.inter unis (Formula.tvs_of (strip phi)) ))
+      |> Result.all
+    in
+    match clauses with
+    | Error reason -> Error reason
+    | Ok clauses ->
+        let unknowns =
+          Set.Poly.union_list
+          @@ List.map (Set.to_list constrs) ~f:(fun phi ->
+              Set.filter (Formula.pvs_of phi) ~f:is_unknown)
+        in
+        let n =
+          ref
+            (Map.of_set_exn
+            @@ Set.Poly.map unknowns ~f:(fun p -> (p, Set.Poly.empty)))
+        in
+        let get p = Map.Poly.find !n p |> Option.value ~default:Set.Poly.empty in
+        let grow p xs =
+          let old = get p in
+          let nw = Set.union old xs in
+          if Set.length nw > Set.length old then (
+            n := Map.Poly.set !n ~key:p ~data:nw;
+            true)
+          else false
+        in
+        let conjuncts =
+          List.map ctx.fc_contract_conjuncts ~f:(fun c ->
+              Set.inter unis (Formula.tvs_of c))
+        in
+        let changed = ref true in
+        while !changed do
+          changed := false;
+          List.iter clauses ~f:(fun (head, bodies, members) ->
+              match head with
+              | None -> ()
+              | Some h ->
+                  let xs =
+                    List.fold bodies ~init:members ~f:(fun acc q ->
+                        Set.union acc (get q))
+                  in
+                  if grow h xs then changed := true);
+          Set.iter unknowns ~f:(fun p ->
+              let np = get p in
+              List.iter conjuncts ~f:(fun c ->
+                  if (not (Set.is_empty (Set.inter c np))) && grow p c then
+                    changed := true))
+        done;
+        Ok
+          (Map.Poly.map !n ~f:(fun np ->
+               List.filter ctx.fc_unis ~f:(fun (u, _) -> Set.mem np u)))
+
+  let dq_constraints ~config ctx bpvs constrs =
     let k = List.length ctx.fc_unis in
     let unis = Array.of_list ctx.fc_unis in
     let is_unknown pvar = not (Set.mem bpvs pvar) in
@@ -4764,7 +7206,56 @@ module Make (Config : Config.ConfigType) = struct
                 | _ -> ren)
           in
           let ren = Map.Poly.filteri ren ~f:(fun ~key ~data -> Stdlib.(key <> data)) in
-          let phi = if Map.Poly.is_empty ren then phi else Formula.rename ren phi in
+          if Map.Poly.is_empty ren then phi else Formula.rename ren phi)
+    in
+    (* each unknown's dependency set, and the constraints with every
+       unknown applied to exactly its set's universals *)
+    let deps_of, constrs =
+      let whole = (fun _ -> ctx.fc_unis), constrs in
+      match config.Rtype.functor_dependency_sets with
+      | Rtype.Whole_signature -> whole
+      | Rtype.Flow -> (
+          match dq_flow_deps ctx bpvs constrs with
+          | Error reason ->
+              Debug.print
+              @@ lazy
+                   (sprintf
+                      "[functor] dependency sets: the whole signature (%s)"
+                      reason);
+              whole
+          | Ok sel ->
+              let deps_of p =
+                Map.Poly.find sel p |> Option.value ~default:[]
+              in
+              let keep p =
+                let d = deps_of p in
+                List.map ctx.fc_unis ~f:(fun (u, _) ->
+                    List.exists d ~f:(fun (u', _) -> Stdlib.(u = u')))
+              in
+              let restrict pvar xs =
+                List.filteri xs ~f:(fun i _ ->
+                    i >= k || List.nth_exn (keep pvar) i)
+              in
+              Map.Poly.iteri sel ~f:(fun ~key ~data ->
+                  Debug.print
+                  @@ lazy
+                       (sprintf "[functor] dependency set (flow) of %s: {%s}"
+                          (Ident.name_of_pvar key)
+                          (String.concat_map_list ~sep:", " data ~f:(fun (u, _) ->
+                               Ident.name_of_tvar u))));
+              ( deps_of,
+                Set.Poly.map constrs ~f:(fun phi ->
+                    Formula.map_atom phi ~f:(function
+                      | Atom.App (Predicate.Var (pvar, sorts), args, info)
+                        when is_unknown pvar ->
+                          Formula.mk_atom
+                            (Atom.mk_app ~info
+                               (Predicate.Var (pvar, restrict pvar sorts))
+                               (restrict pvar args))
+                      | atom -> Formula.mk_atom atom)) ))
+    in
+    let constrs =
+      Set.Poly.map constrs ~f:(fun phi ->
           match ctx.fc_contract with
           | None -> phi
           | Some a -> Formula.mk_imply a phi)
@@ -4776,7 +7267,7 @@ module Make (Config : Config.ConfigType) = struct
     let dep_map =
       Map.of_set_exn
       @@ Set.Poly.map penv ~f:(fun (pvar, _) ->
-          (Ident.pvar_to_tvar pvar, ctx.fc_unis))
+          (Ident.pvar_to_tvar pvar, deps_of pvar))
     in
     (constrs, dep_map)
 
@@ -5058,9 +7549,52 @@ module Make (Config : Config.ConfigType) = struct
 
   let wrap_impure_toplevel = ref false
 
+  (* Raised by [top_level_aux], only while [wrap_impure_toplevel] is set, at
+     an assertion [typeof(f) <: T] where [f]'s type performs operations
+     after [n] arguments and [T] performs none there (and nothing before):
+     the assertion item's location, [f], [n], the operations, and the
+     refusal to give if the assertion cannot be wrapped.  Caught by
+     [of_parsed_structure] alone, which reads an exception escaping there as
+     a failure, as OCaml's run of [f] reports it. *)
+  exception Escaping_assertion of
+    Location.t * string * int * string list * string
+
+  (* the constructors of the program's [exn] type, set by
+     [of_parsed_structure] before translating: [Escaping_assertion] is
+     raised only when every escaping operation is one of them, so an
+     escaping effect operation takes the path it took before *)
+  let exn_constructor_names : string list ref = ref [] (* global-ok: set once per file in the front end, before any solver domain *)
+
+  (* [Some (n, ops)] when, following the arrows of the asserted type [rty]
+     and of the definition's type [rty_def], the first [n - 1] computations
+     perform nothing in both and the [n]-th performs the operations [ops] in
+     [rty_def] and none in [rty], whose continuation effect is pure there *)
+  let rec escape_depth rty_def rty =
+    let strip = function
+      | (Rtype.RPoly (_, c) | Rtype.RForall (_, _, c))
+        when List.is_empty (fst c.Rtype.op_sig) ->
+          Some c.val_type
+      | _ -> None
+    in
+    match (rty_def, rty) with
+    | Rtype.RArrow (_, _, c, _), Rtype.RArrow (_, _, c', _) -> (
+        let ops = fst c.op_sig and ops' = fst c'.op_sig in
+        match c'.cont_eff with
+        | Rtype.Pure when List.is_empty ops' && not (List.is_empty ops) ->
+            Some (1, List.map ops ~f:fst)
+        | _ when List.is_empty ops && List.is_empty ops' ->
+            Option.map (escape_depth c.val_type c'.val_type) ~f:(fun (n, ops) ->
+                (n + 1, ops))
+        | _ -> None)
+    | _ -> (
+        match strip rty_def with
+        | Some t -> escape_depth t rty
+        | None -> None)
+
   let of_struct_item ~config (envs : envs) item =
     match item.str_desc with
-    | Tstr_eval (_expr, _) -> failwith "expression not supported"
+    | Tstr_eval (_expr, _) ->
+        Common.Refusal.refuse "a top-level expression is not supported"
     | Tstr_value (is_rec, vbs) -> (
         let is_rec =
           let defs =
@@ -5207,7 +7741,7 @@ module Make (Config : Config.ConfigType) = struct
               let ref_id =
                 Map.Poly.map !MBcgen.ref_id ~f:(Term.subst_sorts_sort stheta)
               in
-              try Map.force_merge ref_id stheta
+              try MBcsol.merge_sort_substs ref_id stheta
               with exn_ when not (Common.Timer.is_async exn_) ->
                 failwith
                 @@ sprintf "fail to force merge:\nref_id: %s\nstheta: %s"
@@ -5477,6 +8011,9 @@ module Make (Config : Config.ConfigType) = struct
           let sort =
             MBcgen.sort_of_type_expr envs.dtenv vd.val_desc.ctyp_type
           in
+          refuse_values_from_outside ~config envs.dtenv
+            ~what:(sprintf "the external %s" vd.val_name.txt)
+            ~pos:true sort;
           Sort.mk_poly (Term.svs_of_sort sort) sort
         in
         Debug.print
@@ -5564,9 +8101,11 @@ module Make (Config : Config.ConfigType) = struct
                 (*ToDo: empty definition*)
                 (*failwith "unsupported type_declaration kind: Ttype_record"*))
           in
+          refuse_references_in_datatypes datatypes;
           List.map datatypes ~f:(fun dt ->
               Datatype.make (Datatype.name_of_dt dt) datatypes Datatype.FDt)
         in
+        List.iter types ~f:record_declared_variances;
         let dtenv' = List.fold_left dts ~init:dtenv ~f:DTEnv.update_dt in
         Debug.print
         @@ lazy
@@ -5575,15 +8114,17 @@ module Make (Config : Config.ConfigType) = struct
         shadow_dtenv declared dtenv';
         update_dtrenv_with_dts ~config dts;
         ({ envs with dtenv = dtenv' }, Skip)
-    | Tstr_typext _ -> failwith "type extension not supported"
-    | Tstr_exception _ -> failwith "exception not supported"
-    | Tstr_module _ -> failwith "module not supported"
-    | Tstr_recmodule _ -> failwith "recursive module not supported"
-    | Tstr_modtype _ -> failwith "module type not supported"
-    | Tstr_open _ -> failwith "open not supported"
-    | Tstr_class _ -> failwith "class not supported"
-    | Tstr_class_type _ -> failwith "class type not supported"
-    | Tstr_include _ -> failwith "include not supported"
+    (* a structure item RCaml has no translation for is a refusal by name, not
+       an internal failure: the input is legal OCaml outside RCaml's language *)
+    | Tstr_typext _ -> Common.Refusal.refuse "type extension not supported"
+    | Tstr_exception _ -> Common.Refusal.refuse "exception not supported"
+    | Tstr_module _ -> Common.Refusal.refuse "module not supported"
+    | Tstr_recmodule _ -> Common.Refusal.refuse "recursive module not supported"
+    | Tstr_modtype _ -> Common.Refusal.refuse "module type not supported"
+    | Tstr_open _ -> Common.Refusal.refuse "open not supported"
+    | Tstr_class _ -> Common.Refusal.refuse "class not supported"
+    | Tstr_class_type _ -> Common.Refusal.refuse "class type not supported"
+    | Tstr_include _ -> Common.Refusal.refuse "include not supported"
     | Tstr_attribute attr -> (
         print_load_info "attribute";
         let content = attr_string_content attr        in
@@ -5642,8 +8183,8 @@ module Make (Config : Config.ConfigType) = struct
               Skip )
         | "constraints" ->
             let constrs' =
-              Rtype.cgen_config := config;
-              Rtype.renv_ref := envs.renv;
+              Rtype.set_cgen_config config;
+              Rtype.set_renv envs.renv;
               set_dtenv envs.dtenv;
               Set.Poly.map
                 ~f:(Typeinf.typeinf_formula ~print:Debug.print ~default:None)
@@ -5655,8 +8196,8 @@ module Make (Config : Config.ConfigType) = struct
         | "rtype" ->
             (* e.g. [@@@rtype "main :: (x:{v : int | v > 0}) -> unit"] *)
             let renv0 =
-              Rtype.cgen_config := config;
-              Rtype.renv_ref := envs.renv;
+              Rtype.set_cgen_config config;
+              Rtype.set_renv envs.renv;
               set_dtenv envs.dtenv;
               parse_annotation ~what:"rtype" ~content RtypeParser.val_ty_env
             in
@@ -5671,6 +8212,8 @@ module Make (Config : Config.ConfigType) = struct
                 ~f:(name_of_tvar >> Option.return)
                 renv_cons
             in
+            Map.Poly.iteri renv_vars ~f:(fun ~key:(Ident.Tvar name) ~data ->
+                Hashtbl.set rtype_annotations ~key:name ~data);
             let renv' = Rtype.Env.set_with envs.renv (renv_vars, snd renv0) in
             update_dtrenv_with_renv renv_cons;
             ({ envs with renv = renv' }, Skip)
@@ -5678,11 +8221,18 @@ module Make (Config : Config.ConfigType) = struct
             (* e.g., [@@@assert "type_of(main) <: int -> unit "] *)
             Debug.print @@ lazy ("[check] " ^ content);
             let assertions =
-              Rtype.cgen_config := config;
-              Rtype.renv_ref := envs.renv;
+              Rtype.set_cgen_config config;
+              Rtype.set_renv envs.renv;
               set_dtenv envs.dtenv;
               parse_annotation ~what:"assert" ~content RtypeParser.assertions
             in
+            List.iter assertions ~f:(function
+              | name, Rtype.Assertion.Type t ->
+                  refuse_values_from_outside ~config envs.dtenv
+                    ~what:
+                      (sprintf "the assertion on %s" (Ident.name_of_tvar name))
+                    ~pos:false (Rtype.sort_of_val t)
+              | _ -> ());
             (envs, Check assertions)
         | "lemma" ->
             (* collected by [top_level] before the items are read *)
@@ -5693,11 +8243,22 @@ module Make (Config : Config.ConfigType) = struct
         | "infer" | "optimize" | "infer_optimized_type" ->
             Debug.print @@ lazy ("[infer] " ^ content);
             let problems =
-              Rtype.cgen_config := config;
-              Rtype.renv_ref := envs.renv;
+              Rtype.set_cgen_config config;
+              Rtype.set_renv envs.renv;
               set_dtenv envs.dtenv;
               parse_annotation ~what:"infer" ~content RtypeParser.opt_problems
             in
+            (* an inferred type is a type for every caller, so its arguments
+               come from outside the program as an asserted type's do *)
+            List.iter problems ~f:(fun (tvar, _, _) ->
+                match Rtype.Env.look_up envs.renv tvar with
+                | Some rty ->
+                    refuse_values_from_outside ~config envs.dtenv
+                      ~what:
+                        (sprintf "the inference problem on %s"
+                           (Ident.name_of_tvar tvar))
+                      ~pos:false (Rtype.sort_of_val rty)
+                | None -> ());
             (envs, Infer problems)
         | name ->
             (* An attribute RCaml does not read is ignored, but said once per
@@ -5730,6 +8291,23 @@ module Make (Config : Config.ConfigType) = struct
      to them is meant for the witness of a head existential (none occurs
      here: a definition with a quantified constraint is copied). *)
   let pp_pcsp_of envs unis constrs =
+    (* how many copies the uses made of each checked-once definition's
+       predicates so far in this file, as [L/P]: the copies not copied
+       again, and those occurring in this problem's constraints
+       ([Rtype.scoped_copy_counts]); with the [[pred_poly] record] lines this
+       tells a reader of the problem how many uses each definition has *)
+    Debug.print
+    @@ lazy
+         (let present =
+            Set.Poly.map ~f:Ident.name_of_pvar
+            @@ Set.concat_map (Set.union envs.constrs constrs)
+                 ~f:Formula.pvs_of
+          in
+          sprintf "[pred_poly] copies %s"
+            (String.concat ~sep:" "
+            @@ List.map ~f:(fun (k, (l, h)) -> sprintf "%s=%d/%d" k l h)
+            @@ Map.Poly.to_alist
+            @@ Rtype.scoped_copy_counts present));
     let constrs = Set.union envs.constrs constrs in
     let bpvs = Set.Poly.of_list @@ Map.Poly.(keys !mu_preds @ keys !nu_preds) in
     let dep_map =
@@ -5738,7 +8316,10 @@ module Make (Config : Config.ConfigType) = struct
         ~init:Map.Poly.empty
         ~f:(fun acc (pv, _) ->
           Map.Poly.set acc ~key:(Ident.pvar_to_tvar pv)
-            ~data:(Option.value ~default:[] (Map.Poly.find !pp_deps pv)))
+            ~data:
+              (match Map.Poly.find !pp_deps pv with
+              | Some d -> d
+              | None -> Rtype.op_poly_deps_of pv))
     in
     pcsp_of ~skolem_pred:true ~witness_deps:false
       ~dq:(Some ([], unis, dep_map))
@@ -6630,7 +9211,7 @@ module Make (Config : Config.ConfigType) = struct
      universal, the instance choosing each name's first predicate first; or
      the reason it cannot be read. *)
   let rec instances_of_notation ?(preds = []) ~is_property envs penv gmap content =
-    Rtype.renv_ref := envs.renv;
+    Rtype.set_renv envs.renv;
     set_dtenv envs.dtenv;
     match formula_of_notation ~preds ~is_property envs.renv content with
     | Error why -> Error why
@@ -6688,7 +9269,7 @@ module Make (Config : Config.ConfigType) = struct
      top-level bindings containing the labelled calls it names; [] when it
      cannot be read (its refusal is reported where it is resolved) *)
   let rec graph_functions ?(preds = []) ~is_property envs content =
-    Rtype.renv_ref := envs.renv;
+    Rtype.set_renv envs.renv;
     set_dtenv envs.dtenv;
     match formula_of_notation ~preds ~is_property envs.renv content with
     | Error _ -> ([], [])
@@ -6764,7 +9345,7 @@ module Make (Config : Config.ConfigType) = struct
       in
       let lemmas =
         List.concat_map !lemma_annotations ~f:(fun content ->
-            Rtype.cgen_config := config;
+            Rtype.set_cgen_config config;
             match
               instances_of_notation ~preds ~is_property:false envs penv gmap content
             with
@@ -6823,10 +9404,13 @@ module Make (Config : Config.ConfigType) = struct
               in
               let dom = Rtype.Env.dep_args_of envs.renv in
               let recorder = ref [] in
+              let enclosing = !Rtype.recorded_renamings in
               Rtype.recorded_renamings := Some recorder;
               let rty_def, constrs_def, kind_map_def =
                 Exn.protect
-                  ~finally:(fun () -> Rtype.recorded_renamings := None)
+                  ~finally:(fun () ->
+                    Rtype.recorded_renamings := enclosing;
+                    Option.iter enclosing ~f:(fun r -> r := !r @ !recorder))
                   ~f:(fun () ->
                     Rtype.instantiate_val ~print:Debug.print ~config dom
                       kind_map
@@ -6919,21 +9503,34 @@ module Make (Config : Config.ConfigType) = struct
         top_level_aux ~functor_ctx ~config envs tl
     | ({ str_desc = Tstr_module mb; _ } as _item) :: tl -> (
         print_load_info "module";
-        match (functor_ctx, mb.mb_expr.mod_desc) with
-        | ( None,
-            Tmod_functor
-              ( Named (Some id, _, { mty_desc = Tmty_ident (path, _); _ }),
-                { mod_desc = Tmod_structure body; _ } ) ) ->
-            let x = Path.name (Path.Pident id) in
-            let mt =
-              match Map.Poly.find !modtypes (Path.name path) with
-              | Some mt -> mt
-              | None ->
-                  failwith
-                  @@ sprintf "module type %s not declared in this file"
-                       (Path.name path)
+        (* the parameters of a functor [F (X1 : S1) ... (Xn : Sn)] whose
+           body is a structure, in order, and the body *)
+        let rec params_of acc (me : module_expr) =
+          match me.mod_desc with
+          | Tmod_functor
+              (Named (Some id, _, { mty_desc = Tmty_ident (path, _); _ }), me')
+            ->
+              params_of ((Path.name (Path.Pident id), Path.name path) :: acc) me'
+          | Tmod_structure body when not (List.is_empty acc) ->
+              Some (List.rev acc, body)
+          | _ -> None
+        in
+        match (functor_ctx, params_of [] mb.mb_expr) with
+        | None, Some (params, body) ->
+            let params =
+              List.map params ~f:(fun (x, mtname) ->
+                  match Map.Poly.find !modtypes mtname with
+                  | Some mt -> (x, mt)
+                  | None ->
+                      failwith
+                      @@ sprintf "module type %s not declared in this file"
+                           mtname)
             in
-            let ctx, renv = dq_of_functor ~config envs x mt in
+            if
+              List.contains_dup ~compare:String.compare
+                (List.map params ~f:fst)
+            then failwith "functor parameters of one name";
+            let ctx, renv = dq_of_functor_params ~config envs params in
             let fname =
               Option.value ~default:"_" mb.mb_name.txt
             in
@@ -6949,9 +9546,9 @@ module Make (Config : Config.ConfigType) = struct
             @ top_level_aux ~functor_ctx ~config envs tl
         | _ ->
             failwith
-              "module not supported: only a top-level functor of one \
-               parameter, typed by a module type declared in the file, whose \
-               body is a structure")
+              "module not supported: only a top-level functor whose \
+               parameters are typed by module types declared in the file and \
+               whose body is a structure")
     | { str_desc = Tstr_attribute attr; _ } :: tl
       when String.equal attr.Parsetree.attr_name.txt "property" ->
         print_load_info "attribute";
@@ -6973,8 +9570,18 @@ module Make (Config : Config.ConfigType) = struct
         | envs, Skip -> top_level_aux ~functor_ctx ~config envs tl
         | envs, Check asserts ->
             has_assertion := true;
-            problems_of_check ~functor_ctx ~config envs asserts
-            @ top_level_aux ~functor_ctx ~config envs tl
+            let problems =
+              try problems_of_check ~functor_ctx ~config envs asserts
+              with Escaping_assertion (_, name, n, ops, msg) ->
+                raise (Escaping_assertion (item.str_loc, name, n, ops, msg))
+            in
+            (if Option.is_none functor_ctx then
+               let offset = item.str_loc.loc_start.pos_cnum in
+               List.iter problems ~f:(fun (info, _) ->
+                   Hashtbl.update assertion_offsets info ~f:(function
+                     | Some o -> min o offset
+                     | None -> offset)));
+            problems @ top_level_aux ~functor_ctx ~config envs tl
         | _, Infer _ when Option.is_some functor_ctx ->
             failwith "[@@@infer] inside a functor body is not supported"
         | _, Infer _ when !eff_scheme_instances_made ->
@@ -7051,11 +9658,42 @@ module Make (Config : Config.ConfigType) = struct
             | Some rty_def ->
                 let dom = Rtype.Env.dep_args_of envs.renv in
                 let rty_def0 = rty_def in
+                (if !wrap_impure_toplevel && Option.is_none functor_ctx then
+                   match escape_depth rty_def0 rty with
+                   | Some (n, ops)
+                     when List.for_all ops
+                            ~f:(List.mem !exn_constructor_names ~equal:String.equal)
+                     ->
+                       raise
+                         (Escaping_assertion
+                            ( Location.none (* set by the caller *),
+                              Ident.name_of_tvar tvar,
+                              n,
+                              ops,
+                              sprintf
+                                "the operations (raised exceptions included) \
+                                 %s of %s are not in the operation signature \
+                                 of its asserted type"
+                                (String.concat ~sep:", " ops)
+                                (Ident.name_of_tvar tvar) ))
+                   | Some _ | None -> ());
                 let rty_def, constrs_def, kind_map_def =
-                  Rtype.instantiate_val ~print:Debug.print ~config dom
-                    envs.kind_map
-                    (Map.Poly.empty, Map.Poly.empty)
-                    (rty_def0, Rtype.sort_of_val rty)
+                  try
+                    Rtype.instantiate_val ~print:Debug.print ~config dom
+                      envs.kind_map
+                      (Map.Poly.empty, Map.Poly.empty)
+                      (rty_def0, Rtype.sort_of_val rty)
+                  with Failure msg
+                  when String.is_prefix msg ~prefix:"[instantiate_val]" ->
+                    (* the asserted type is not an instance of the
+                       definition's simple type: the assertion, not the
+                       program, is ill-typed *)
+                    Common.Refusal.refuse
+                      "the asserted type of %s, %s, does not have the simple \
+                       type of its definition (%s)"
+                      (Ident.name_of_tvar tvar)
+                      (Rtype.str_of_val ~config rty)
+                      msg
                 in
                 (* An assertion is a use of the generalised value too:
                    only this instance may reveal its answer sort. *)
@@ -7084,8 +9722,9 @@ module Make (Config : Config.ConfigType) = struct
           in
           let envs = { envs with kind_map } in
           let constrs = Set.union constrs gconstrs in
+          let envs, constrs, unis = pp_with_sort_instances envs constrs in
           let pcsp =
-            match (functor_ctx, !pp_universals) with
+            match (functor_ctx, unis) with
             | None, [] -> pcsp_of envs constrs
             | None, unis -> pp_pcsp_of envs unis constrs
             | Some ctx, _ ->
@@ -7094,7 +9733,8 @@ module Make (Config : Config.ConfigType) = struct
                   @@ Map.Poly.(keys !mu_preds @ keys !nu_preds)
                 in
                 let constrs, dep_map =
-                  dq_constraints ctx bpvs (Set.union envs.constrs constrs)
+                  dq_constraints ~config ctx bpvs
+                    (Set.union envs.constrs constrs)
                 in
                 (* a positive existential with an unknown in scope
                    becomes a functional predicate (an FN unknown, as on
@@ -7102,12 +9742,25 @@ module Make (Config : Config.ConfigType) = struct
                    the dump can state the former and not the latter *)
                 pcsp_of ~skolem_pred:true
                   ~dq:(Some (ctx.fc_sorts, ctx.fc_unis, dep_map))
-                  { envs with constrs = Set.Poly.empty }
+                  {
+                    envs with
+                    constrs = Set.Poly.empty;
+                    (* an unknown's sort is the one its restricted
+                       applications give it *)
+                    exi_senv =
+                      Map.Poly.filter_keys envs.exi_senv ~f:(fun x ->
+                          not (Map.Poly.mem dep_map x));
+                  }
                   constrs
           in
           Debug.print @@ lazy "\n*** constraints generated:\n";
-          ( sprintf "type_of(%s) <: %s" (name_of_tvar tvar)
-              (Rtype.str_of_val ~config rty),
+          let info =
+            sprintf "type_of(%s) <: %s" (name_of_tvar tvar)
+              (Rtype.str_of_val ~config rty)
+          in
+          if Option.is_none functor_ctx then
+            Hashtbl.set assertion_specs ~key:info ~data:(tvar, rty);
+          ( info,
             Problem.PAssertion
               ( !mu_preds,
                 !nu_preds,
@@ -7145,8 +9798,8 @@ module Make (Config : Config.ConfigType) = struct
      A property that cannot be read stops the translation, since it is the
      file's question. *)
   and problems_of_property ~config envs content =
-    Rtype.cgen_config := config;
-    Rtype.renv_ref := envs.renv;
+    Rtype.set_cgen_config config;
+    Rtype.set_renv envs.renv;
     set_dtenv envs.dtenv;
     let fail why =
       failwith (sprintf "[@@@property %S] refused: %s" content why)
@@ -7163,8 +9816,8 @@ module Make (Config : Config.ConfigType) = struct
      instantiated over the copies like a goal and added to the problem as the
      definition of its auxiliary predicate, and each query a goal. *)
   and problems_of_chc ~config envs content =
-    Rtype.cgen_config := config;
-    Rtype.renv_ref := envs.renv;
+    Rtype.set_cgen_config config;
+    Rtype.set_renv envs.renv;
     set_dtenv envs.dtenv;
     let fail why = failwith (sprintf "[@@@chc %S] refused: %s" content why) in
     match formulas_of_chc envs.renv content with
@@ -7242,8 +9895,9 @@ module Make (Config : Config.ConfigType) = struct
     | Ok goals ->
         let goals = List.concat goals in
         let constrs = Set.union constrs (Set.Poly.of_list goals) in
+        let envs, constrs, unis = pp_with_sort_instances envs constrs in
         let pcsp =
-          match !pp_universals with
+          match unis with
           | [] -> pcsp_of envs constrs
           | unis -> pp_pcsp_of envs unis constrs
         in
@@ -7544,7 +10198,8 @@ module Make (Config : Config.ConfigType) = struct
     let is_bool_mode =
       Option.equal String.equal mode_of_file (Some "hfl_prop_as_bool")
     in
-    Typeinf.prop_sort := if is_bool_mode then T_bool.SBool else T_real.SReal;
+    Typeinf.set_prop_sort
+      (if is_bool_mode then T_bool.SBool else T_real.SReal);
     (match mode_of_file with
     | Some
         (("hfl_prop_as_probability" | "hfl_prop_as_liberal_probability") as
@@ -7712,11 +10367,36 @@ module Make (Config : Config.ConfigType) = struct
     Hashtbl.iteri copy_label_sites ~f:(fun ~key ~data ->
         match data with Error why -> refuse key why | Ok _ -> ())
 
+  (* whether the program last read is in the first-order fragment
+     ([FirstOrderFragment.check]), in which a program with no refinement
+     typing is unsafe; the reason when it is not.  Set by [top_level] for
+     every program it reads, so it describes the problems of the last
+     translation; before any, no program is admitted. *)
+  let first_order_fragment : (unit, string) Result.t ref =
+    ref (Error "no program has been read")
+
   let top_level ~config ps =
+    first_order_fragment := Error "the program was not read";
+    typed_program := None;
+    program_may_have_mutable_state := true;
+    Hashtbl.clear declared_variances;
+    Hashtbl.clear assertion_specs;
+    Hashtbl.clear assertion_offsets;
+    Hashtbl.clear rtype_annotations;
     try
       let ts, _, _, _, _ =
         Typemod.type_structure (Compmisc.initial_env ()) ps
       in
+      typed_program := Some ts;
+      program_may_have_mutable_state := MutableState.may_have_mutable_state ts;
+      first_order_fragment := FirstOrderFragment.check ts;
+      Debug.print
+      @@ lazy
+           (match !first_order_fragment with
+           | Ok () -> "[rcaml:fragment] the program is in the first-order fragment"
+           | Error why ->
+               "[rcaml:fragment] the program is outside the first-order \
+                fragment: " ^ why);
       (* the module [MBcgen] here is the functor instance; the alias rewrite
          is a function of the typed tree alone, outside the functor *)
       let ts = RCaml__MBcgen.desugar_case_aliases ts in
@@ -7729,7 +10409,15 @@ module Make (Config : Config.ConfigType) = struct
       nu_preds := Map.Poly.empty;
       modtypes := Map.Poly.empty;
       pp_universals := [];
+      Rtype.reset_op_poly ();
       pp_deps := Map.Poly.empty;
+      pp_sort_templates := [];
+      pp_sort_primes := Set.Poly.empty;
+      Rtype.scoped_instance_pvars := Set.Poly.empty;
+      Rtype.sort_instance_pvars := Map.Poly.empty;
+      Rtype.sort_instance_copies := Map.Poly.empty;
+      Hashtbl.clear Rtype.scoped_copy_origin;
+      Hash_set.clear Rtype.scoped_copy_parents;
       has_assertion := false;
       Hash_set.clear noticed_attributes;
       pending_copy_label := None;
@@ -7745,7 +10433,7 @@ module Make (Config : Config.ConfigType) = struct
               String.equal attr.Parsetree.attr_name.txt "chc"
           | _ -> false)
         > 1
-      then failwith "[@@@chc] refused: a file states at most one [@@@chc] block";
+      then Common.Refusal.refuse "[@@@chc] refused: a file states at most one [@@@chc] block";
       lemma_annotations :=
         List.filter_map ts.str_items ~f:(function
           | { str_desc = Tstr_attribute attr; _ }
@@ -7762,8 +10450,8 @@ module Make (Config : Config.ConfigType) = struct
       (* which operations are answer-type polymorphic is decided once per
          file, before its first item *)
       MBcgen.set_atp_operations ts;
-      Rtype.cgen_config := config;
-      Rtype.renv_ref := Rtype.Env.mk_empty ();
+      Rtype.set_cgen_config config;
+      Rtype.set_renv (Rtype.Env.mk_empty ());
       let envs =
         {
           mode = OCaml;
@@ -7773,23 +10461,51 @@ module Make (Config : Config.ConfigType) = struct
           fenv = get_fenv ();
           lifted_universals = Map.Poly.empty;
           dtenv = get_dtenv ();
-          renv = !Rtype.renv_ref;
+          renv = Rtype.get_renv ();
           eff_schemes = Map.Poly.empty;
         }
       in
       Result.return @@ top_level_aux ~config envs ts.str_items
-    with
-    | Typemod.Error (loc, env, err) ->
-        failwith @@ "Typemod.Error:\n"
-        ^ MBcgen.str_of_stdbuf ~f:Location.print_report
-        @@ Typemod.report_error ~loc env err
-    | Env.Error _err ->
-        failwith
-        @@ "Env.Error:" (*^ MBcgen.str_of_stdbuf ~f:Env.report_error err*)
-    | Typecore.Error (loc, env, err) ->
-        failwith @@ "Typecore.Error:\n"
-        ^ MBcgen.str_of_stdbuf ~f:Location.print_report
-        @@ Typecore.report_error ~loc env err
+    with exn_ when Option.is_some (ocaml_error_report exn_) ->
+      (* the program is not one OCaml's type checker accepts (an unbound
+         module of a multi-file program, an uninterpreted [[%syn]] hole, a
+         type error): a refusal of the input with OCaml's own report, not an
+         internal failure *)
+      Common.Refusal.refuse "the input is not accepted by OCaml: %s"
+        (Option.value_exn (ocaml_error_report exn_))
+
+  (* how many ghost parameters [with_ghost_params] inserted into the program
+     last read (0 when the option is off or the program was refused) *)
+  let ghost_params_inserted =
+    ref 0 (* global-ok: set by [with_ghost_params] for each program, which RCaml translates and solves one at a time in one domain, as [first_order_fragment] *)
+
+  (* [ps] with ghost integer parameters inserted ([GhostParams.insert]) when
+     [ghost_params] is on; [ps] itself when it is off, when the program has
+     no function-typed parameter, or when the pass refuses it (the reason
+     goes to [Debug.print], and the program is then translated as without
+     the option, so the option never loses a program it cannot transform) *)
+  let with_ghost_params ps =
+    ghost_params_inserted := 0;
+    if not Config.config.ghost_params then ps
+    else
+      match
+        GhostParams.insert ~effects:Config.config.ghost_effects
+          ~from_context:Config.config.ghost_op_from_context
+          ~skip_handlers:Config.config.ghost_skip_handler_sites ps
+      with
+      | Ok (ps', n) ->
+          ghost_params_inserted := n;
+          Debug.print
+          @@ lazy
+               (sprintf
+                  "[rcaml:ghost] %d ghost parameter(s) inserted, %d operation \
+                   ghost(s) from the performing context"
+                  n !GhostParams.context_sites);
+          ps'
+      | Error why ->
+          Debug.print
+          @@ lazy (sprintf "[rcaml:ghost] no ghost parameters: %s" why);
+          ps
 
   (* Translates a parsed structure (a file's or a string's).  With [toplevel_effects = Fail_on_escape] (RCaml's
      configuration), an operation or
@@ -7805,22 +10521,36 @@ module Make (Config : Config.ConfigType) = struct
      by the reason. *)
   let of_parsed_structure config res =
     let ps =
-      GuardSyntax.desugar @@ EffectSyntax.desugar ~print:Debug.print res
+      (* exceptions after the native effects (whose handlers it may
+         complete with exception clauses) and before the guards (which the
+         handlers it builds may carry) *)
+      GuardSyntax.desugar
+      @@ ExnSyntax.desugar ~print:Debug.print
+           ~native_effects:(EffectSyntax.uses_native res)
+      @@ EffectSyntax.desugar ~print:Debug.print res
     in
+    let ps = with_ghost_params ps in
+    exn_constructor_names :=
+      List.map ~f:(fun cd -> cd.Parsetree.pcd_name.txt)
+      @@ Option.value ~default:[]
+      @@ ToplevelHandler.constructors_of "exn" ps;
     match Config.config.toplevel_effects with
     | ToplevelHandler.Refuse -> top_level ~config ps
     | ToplevelHandler.Fail_on_escape ->
-        let rec pass wrapped =
+        let rec pass wrapped awraps =
           (* A pooled Z3 context keeps the datatypes an earlier pass declared,
              and the rewritten program redeclares [eff] and [exn] with the
              parameters [ToplevelHandler.wrap] gives their parameterless
              constructors: a re-read starts from contexts that declare
              nothing. *)
-          if not (List.is_empty wrapped) then
+          if not (List.is_empty wrapped && List.is_empty awraps) then
             Z3Smt.Z3interface.clear_instance_pool ();
           let ps' =
             match ToplevelHandler.wrap wrapped ps with
-            | Ok ps' -> ps'
+            | Ok ps' -> (
+                match ToplevelHandler.wrap_assertions awraps ps' with
+                | Ok ps' -> ps'
+                | Error why -> failwith ("[from_ml_file] " ^ why))
             | Error why ->
                 (* [pass] wraps only items [wrap] accepted alone *)
                 failwith ("[from_ml_file] " ^ why)
@@ -7833,6 +10563,42 @@ module Make (Config : Config.ConfigType) = struct
                 top_level ~config ps')
           with
           | res -> res
+          | exception Escaping_assertion (loc, name, arity, ops, msg) ->
+              (* an exception that escapes the asserted function is a
+                 failure, as OCaml's uncaught exception: the assertion is
+                 read of the function under a handler whose every clause
+                 fails (only for raised exceptions; an escaping effect
+                 operation keeps the refusal) *)
+              let exn_ctors =
+                List.map ~f:(fun cd -> cd.Parsetree.pcd_name.txt)
+                @@ Option.value ~default:[]
+                @@ ToplevelHandler.constructors_of "exn" ps'
+              in
+              if
+                List.exists awraps ~f:(fun (l, n, _) ->
+                    Stdlib.( = ) l.Location.loc_start loc.Location.loc_start
+                    && String.equal n name)
+              then
+                Common.Refusal.refuse
+                  "%s (it stays impure under a handler that fails on every \
+                   exception)"
+                  msg
+              else if
+                not (List.for_all ops ~f:(List.mem exn_ctors ~equal:String.equal))
+              then Common.Refusal.refuse "%s" msg
+              else (
+                (match
+                   ToplevelHandler.wrap_assertions [ (loc, name, arity) ] ps'
+                 with
+                | Ok _ -> ()
+                | Error why -> Common.Refusal.refuse "%s (%s)" msg why);
+                Debug.print
+                @@ lazy
+                     (sprintf
+                        "the assertion on %s is read under a handler that \
+                         fails on every exception escaping %d argument(s)"
+                        name arity);
+                pass wrapped ((loc, name, arity) :: awraps))
           | exception Impure_toplevel (loc, msg) -> (
               let same_loc (si : Parsetree.structure_item) =
                 (not loc.Location.loc_ghost)
@@ -7860,19 +10626,26 @@ module Make (Config : Config.ConfigType) = struct
                                read under a handler that fails on every \
                                operation"
                               i);
-                      pass (i :: wrapped)
+                      pass (i :: wrapped) awraps
                   | Error why -> Common.Refusal.refuse "%s (%s)" msg why))
         in
-        pass []
+        pass [] []
 
   let from_ml_file config filename =
     In_channel.with_file filename ~f:(fun ic ->
         let lexbuf = Lexing.from_channel ic in
         Lexing.set_filename lexbuf filename;
         try Parse.implementation lexbuf
-        with e ->
+        with e -> (
           LexingHelper.print_error_information lexbuf;
-          raise e)
+          (* a file OCaml's parser rejects is refused with OCaml's report;
+             [from_ml_string] below keeps the exception, since the text it
+             reads is generated by this tool *)
+          match ocaml_error_report e with
+          | Some report ->
+              Common.Refusal.refuse "the input is not accepted by OCaml: %s"
+                report
+          | None -> raise e))
     |> of_parsed_structure config
 
   (* [from_ml_file] on a structure given as text; [filename] names it in

@@ -1,0 +1,17 @@
+/* Additive uniform noise followed by an adversarial push: after seeing the draw, an adversary adds w in [0, 1/8].
+   x advances by 1/2 + z per step with z drawn on [0, 1/2]; landing in the gap [1, 5/4) is failure and reaching
+   x >= 5/4 a safe exit.  Start x = 0.  Every step advances by at least 1/2, so from 0 every run ends within two
+   steps (the first lands in [1/2, 9/8], the second at 1 or more), and the least fixed point at 0 is the
+   two-step value computed below.
+   Exact value: from x1 in [1/2, 1) the second step's pre-push point y = x1 + 1/2 + z is at least 1, and the
+   adversary keeps the run in the gap (w = 0) iff y < 5/4, with probability V(x1) = max(0, 3/2 - 2 x1), which
+   decreases in x1.  From 0 the first step's pre-push point is y1 = 1/2 + z1: for y1 >= 7/8 (probability 1/4)
+   the adversary pushes into the gap; otherwise every reachable x1 lies in [1/2, 1) and w = 0 is best, worth
+   the integral over z1 in [0, 1/4] of 2 (1/2 - 2 z1) = 1/8.  The value is 1/4 + 1/8 = 3/8. */
+/* The bound 37/100 fails; the sibling gap_jump_push_after_noise_three_eighths_valid.qhes asks 3/8. */
+P 0.0 <= 0.37
+s.t.
+P (x : real) : real =mu
+  if x >= 1.25 then 0.0
+  else if x >= 1.0 then 1.0
+  else (rnd z in [0.0, 0.5]. sup w. if 0.0 <= w and w <= 0.125 then P (x + 0.5 + z + w) else 0.0);

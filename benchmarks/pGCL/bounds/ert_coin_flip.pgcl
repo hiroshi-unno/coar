@@ -1,0 +1,15 @@
+# Source: Kura, Unno and Tsukada, PLDI 2026, https://doi.org/10.1145/3808348, Section 5.3's "simple coin flip
+# program". Written from the .qhes, not from the paper's text: the paper does not print the program. The .qhes P = 0.5
+# * 0 + 0.5 * (1 + P) has least solution 1: a tick is paid only on the flip that does not stop the loop (a tick before
+# the choice would pay every flip, runtime 2); x is the loop's flag, the .qhes being this loop's equation at x = 0.
+# Renders QFL/bounds/pldi2026/ert_coin_flip_{lb,ub}.qhes as expected-runtime bounds.
+real x;
+
+x := 0.0;
+
+while (x = 0.0) {
+	{ x := 1.0 }[0.5]{ tick(1.0) }
+}
+
+?Ert [0] >= 1
+?Ert [0] <= 1

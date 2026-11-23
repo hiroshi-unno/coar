@@ -1,0 +1,8 @@
+; a sensitive existential copy blocked at its start when x <= 0, beside a
+; universal copy that never stops (shape C1 of the relational encoding's theory,
+; section on blocked states): the property holds (copy 1 never terminates), but
+; the encoding demands that copy 2 can move at every start.  -p ltsrel assumes
+; that no copy other than an insensitive universal one has a blocked state and
+; declines this specification ("not supported").
+(copies (P1 "Diverge.t2" forall insensitive)
+        (P2 "PositiveOrBlocked.t2" exists sensitive))

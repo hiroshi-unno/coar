@@ -441,7 +441,29 @@ let ranking_lines (received : MuCLP.Problem.t) (ev : evidence) =
                           let rel =
                             Formula.subst to_rel (PCSatCommon.KindCert.dec_of [ r ])
                           in
-                          `Ranking (pred, q.args, pieces, prev, rel))
+                          (* the same ranking with its discriminator [true],
+                             for [holds ~ranking_repair]: one piece only,
+                             since with several the discriminators choose
+                             the piece *)
+                          let undiscriminated =
+                            match r.levels with
+                            | [ ([ (_, rx) ], [ (_, ry) ]) ] ->
+                                let tt = Formula.mk_true () in
+                                let r' =
+                                  {
+                                    r with
+                                    levels = [ ([ (tt, rx) ], [ (tt, ry) ]) ];
+                                  }
+                                in
+                                Some
+                                  ( List.map pieces ~f:(fun (_, ranks) ->
+                                        (tt, ranks)),
+                                    Formula.subst to_rel
+                                      (PCSatCommon.KindCert.dec_of [ r' ]) )
+                            | _ -> None
+                          in
+                          `Ranking
+                            (pred, q.args, pieces, prev, rel, undiscriminated))
                 | Some _ ->
                     skip "not-a-ranking"
                       "the certificate is a union or a parity ranking, not one lexicographic ranking")))
@@ -521,6 +543,44 @@ let skip subject reason detail =
    invariants (see [invariants ?max_nodes]) *)
 let ground_max_nodes = 20_000
 
+(* the bound on the size of a weakened assignment (see [weaken]) *)
+let repair_max_nodes = 20_000
+
+(* [weaken invs]: the assignment [I'] with [I'(P) = I(P) \/ body_P[I]]
+   for every predicate [P] of [invs] (one step of the bodies' operator [F]
+   joined to [I]), or [None] when it would exceed [repair_max_nodes] formula
+   nodes.
+
+   Why: the optimizer may rewrite the query side so that the solved problem
+   reaches a predicate only at some of the states the received problem
+   reaches it at -- e.g. it replaces the query's application [P(0, a)], for
+   every array [a], by one step of [P]'s body, [P(1, store a 0 42)], and the
+   solution of [P] then states [a[0] = 42], true of every state the solved
+   problem reaches at [P] and false at [P(0, a)].  Such an assignment fails
+   the check on the received problem although every predicate's own equation
+   is closed under it.  The weakening adds the states one step before [I].
+
+   Guarantees: [I(P) => I'(P)] for every [P]; every obligation
+   [I(P) => body_P[I]] that holds also holds for [I'] ([body_P] is monotone in
+   the applications, so [I(P) \/ body_P[I] => body_P[I] => body_P[I']]); and
+   the query obligation holds for [I'] when it does for [I].  So a round never
+   loses an obligation and may gain the ones that failed only because some
+   state the received problem reaches was missing; [I'] is written only after
+   [check] passes on it, so nothing here bears on what is claimed. *)
+let weaken invs =
+  let psub =
+    Map.Poly.of_alist_exn
+    @@ List.map invs ~f:(fun ((p : MuCLP.Pred.t), phi) -> (p.name, (p.args, phi)))
+  in
+  let weaker =
+    List.map invs ~f:(fun ((p : MuCLP.Pred.t), phi) ->
+        (p, Formula.or_of [ phi; Formula.subst_preds psub p.body ]))
+  in
+  let nodes =
+    List.fold weaker ~init:0 ~f:(fun n (_, phi) -> n + Formula.ast_size phi)
+  in
+  if nodes > repair_max_nodes then None else Some weaker
+
 (* [holds ~id ?read ~check_inductive ~erased received ev]: the value for a
    valid answer, the invariants read with [read] (see [invariants]) and
    checked as a whole when [check_inductive], and a ranking line per
@@ -535,8 +595,9 @@ let ground_max_nodes = 20_000
    the atom budget's states per obligation would cost Z3 time after the
    verdict, inside the competition's limit.  No ranking is written for a
    ground answer, which synthesises none. *)
-let holds ~id ?read ~check_inductive ~erased (received : MuCLP.Problem.t)
-    (ev : evidence) : Witness.t =
+let holds ~id ?read ?(repair_rounds = 0) ?(ranking_repair = false)
+    ~check_inductive ~erased
+    (received : MuCLP.Problem.t) (ev : evidence) : Witness.t =
       let is_ground = match ev.side with Ground -> true | _ -> false in
       let invs =
         invariants ?read
@@ -548,17 +609,44 @@ let holds ~id ?read ~check_inductive ~erased (received : MuCLP.Problem.t)
             match o with Formula phi -> Some (p, phi) | Skip _ -> None)
       in
       let complete = List.length all_found = List.length invs in
-      let status =
-        if is_ground || not check_inductive then Ok Witness.Unchecked_invariant
+      (* [all_found] may be replaced by its weakening (see [weaken]) when the
+         assignment as read back is refuted and [repair_rounds] allows it *)
+      let status, all_found =
+        if is_ground || not check_inductive then
+          (Ok Witness.Unchecked_invariant, all_found)
         else if not complete then
-          Error
-            "some predicate has no invariant, so the assignment cannot be \
-             checked"
+          ( Error
+              "some predicate has no invariant, so the assignment cannot be \
+               checked",
+            all_found )
         else
-          match check ~id received all_found with
-          | Ok () -> Ok Witness.Inductive
-          | Error (`Open _) -> Ok Witness.Unchecked_invariant
-          | Error (`Failed why) | Error (`Undecided why) -> Error why
+          let rec attempt round assignment =
+            match check ~id received assignment with
+            | Ok () -> (Ok Witness.Inductive, assignment)
+            | Error (`Open _) -> (Ok Witness.Unchecked_invariant, assignment)
+            | Error (`Failed why) when round < repair_rounds -> (
+                match weaken assignment with
+                | Some weaker -> (
+                    match attempt (round + 1) weaker with
+                    | (Ok _, _) as passed -> passed
+                    | Error _, _ -> (Error why, all_found))
+                | None -> (Error why, all_found))
+            | Error (`Failed why) | Error (`Undecided why) ->
+                (Error why, all_found)
+          in
+          attempt 0 all_found
+      in
+      let invs =
+        List.map invs ~f:(fun ((p : MuCLP.Pred.t), o) ->
+            match o with
+            | Skip _ -> (p, o)
+            | Formula _ -> (
+                match
+                  List.find all_found ~f:(fun ((q : MuCLP.Pred.t), _) ->
+                      Ident.pvar_equal q.name p.name)
+                with
+                | Some (_, phi) -> (p, Formula phi)
+                | None -> (p, o)))
       in
       let erased_of (p : MuCLP.Pred.t) =
         List.filter_map erased ~f:(fun (q, x, c) ->
@@ -598,19 +686,32 @@ let holds ~id ?read ~check_inductive ~erased (received : MuCLP.Problem.t)
           ~f:(function
           | `Skip (name, reason, detail) ->
               skip (Some (Ident.Pvar name)) reason detail
-          | `Ranking ((p : MuCLP.Pred.t), params, pieces, prev, rel) -> (
-              let rstatus =
+          | `Ranking ((p : MuCLP.Pred.t), params, pieces, prev, rel, undiscriminated)
+            -> (
+              let check rel =
+                try check_ranking ~id received all_found p params prev rel
+                with exn_ when not (Common.Timer.is_async exn_) ->
+                  `Failed (Exn.to_string exn_)
+              in
+              let rstatus, pieces, rel =
                 match status with
                 | Ok Witness.Inductive when check_inductive -> (
-                    match
-                      try check_ranking ~id received all_found p params prev rel
-                      with exn_ when not (Common.Timer.is_async exn_) ->
-                        `Failed (Exn.to_string exn_)
-                    with
-                    | `Checked -> Ok Witness.Direct_returns_checked
-                    | `Not_direct why -> Ok (Witness.Ranking_unchecked (Some why))
-                    | `Failed why -> Error why)
-                | _ -> Ok (Witness.Ranking_unchecked None)
+                    match check rel with
+                    | `Checked -> (Ok Witness.Direct_returns_checked, pieces, rel)
+                    | `Not_direct why ->
+                        (Ok (Witness.Ranking_unchecked (Some why)), pieces, rel)
+                    | `Failed why -> (
+                        (* [ranking_repair]: the relation without its
+                           discriminator, written only when its own check
+                           passes (see the field) *)
+                        match undiscriminated with
+                        | Some (pieces', rel') when ranking_repair -> (
+                            match check rel' with
+                            | `Checked ->
+                                (Ok Witness.Direct_returns_checked, pieces', rel')
+                            | `Not_direct _ | `Failed _ -> (Error why, pieces, rel))
+                        | _ -> (Error why, pieces, rel)))
+                | _ -> (Ok (Witness.Ranking_unchecked None), pieces, rel)
               in
               match rstatus with
               | Error why -> skip (Some p.name) "check-failed" why
@@ -636,16 +737,19 @@ let holds ~id ?read ~check_inductive ~erased (received : MuCLP.Problem.t)
         invariants;
         entries = inv_entries @ rank_entries;
         violation = None;
+        error_reached = None;
       }
 
-(* [witness ~id ~check_inductive ~erased received ev]: the value of
+(* [witness_core ~id ~check_inductive ~erased received ev]: the value of
    [Witness] for the answer [ev] records, over [received].  Asks Z3 only
    when [check_inductive], and calls [Violation] (ground evaluation, plus Z3
    per depth of the path search) only on a primal refutation, on a ground
-   answer with [ground_paths], and on every invalid verdict of a termination
-   problem (a lasso, or the cycle head of a single-cut-point problem). *)
-let witness ~id ?print ?(ground_paths = false) ?ground_budget ~invalid
-    ~check_inductive ~erased
+   answer with [ground_paths], on an invalid answer of the dual with
+   [dual_paths], and on every invalid verdict of a termination problem (a
+   lasso, or the cycle head of a single-cut-point problem). *)
+let witness_core ?skipped_depths ?repair_rounds ?ranking_repair ~id ?print
+    ?(ground_paths = false) ?(dual_paths = false)
+    ?ground_budget ?(ground_finite_combos = 0) ~invalid ~check_inductive ~erased
     (received : MuCLP.Problem.t) (ev : evidence) : Witness.t =
   match (ev.side, ev.solution) with
   | _ when invalid && Violation.is_nontermination_shape received -> (
@@ -662,7 +766,8 @@ let witness ~id ?print ?(ground_paths = false) ?ground_budget ~invalid
       match
         Common.PhaseTime.with_phase "muval-violation" @@ fun () ->
         try
-          Nontermination.witness ~id ?print ~received ~solved:ev.solved
+          Nontermination.witness ?skipped_depths ~id ?print ~received
+            ~solved:ev.solved
             ~refutation:r ~solution ()
         with exn_ when not (Common.Timer.is_async exn_) ->
           Error ("no-path-found", "the extraction raised " ^ Exn.to_string exn_)
@@ -693,7 +798,8 @@ let witness ~id ?print ?(ground_paths = false) ?ground_budget ~invalid
           }
       | Error (reason, detail) -> Witness.skipped_whole ev.side reason detail)
   | (Primal | Primal_ad), Some (PCSP.Problem.Sat _) ->
-      holds ~id ~check_inductive ~erased received ev
+      holds ~id ?repair_rounds ?ranking_repair ~check_inductive ~erased received
+        ev
   | Ground, _ when not invalid -> (
       (* the reached atoms that are true, as each predicate's invariant: the
          disjunction of [args = values] over its true atoms ([false] for a
@@ -704,7 +810,8 @@ let witness ~id ?print ?(ground_paths = false) ?ground_budget ~invalid
       | Some solved, Some atom_budget -> (
           match
             Common.PhaseTime.with_phase "muval-ground-invariants" @@ fun () ->
-            MuCLP.GroundSolve.true_atoms ~atom_budget solved
+            MuCLP.GroundSolve.true_atoms ~finite_combos:ground_finite_combos
+              ~atom_budget solved
           with
           | Error why ->
               Witness.skipped_whole ev.side "ground-answer"
@@ -733,7 +840,9 @@ let witness ~id ?print ?(ground_paths = false) ?ground_budget ~invalid
   | (Primal | Primal_ad), Some (PCSP.Problem.Unsat r) -> (
       match
         Common.PhaseTime.with_phase "muval-violation" @@ fun () ->
-        try Violation.of_refutation ~id ?print ~received ~solved:ev.solved r
+        try
+          Violation.of_refutation ?skipped_depths ~id ?print ~received
+            ~solved:ev.solved r
         with exn_ when not (Common.Timer.is_async exn_) ->
           (* the verdict is already decided: an extraction that fails costs
              the path, never the answer *)
@@ -741,6 +850,25 @@ let witness ~id ?print ?(ground_paths = false) ?ground_budget ~invalid
       with
       | Ok v -> { (Witness.empty ev.side) with violation = Some v }
       | Error (reason, detail) -> Witness.skipped_whole ev.side reason detail)
+  | Dual, _ when dual_paths && invalid -> (
+      (* the dual's solution proves that the negated query holds, so an
+         error is reachable, but names no execution reaching it; the path is
+         searched for on the received problem without guidance, as for a
+         ground answer.  [ev.solved] is the dual problem, not one a path of
+         the received problem can be replayed on, so it is not given *)
+      match
+        Common.PhaseTime.with_phase "muval-violation" @@ fun () ->
+        try
+          Violation.of_ground ?skipped_depths ~id ?print
+            ~source:"dual-unrolling"
+              ?atom_budget:ground_budget ~received ()
+        with exn_ when not (Common.Timer.is_async exn_) ->
+          Error ("no-path-found", "the extraction raised " ^ Exn.to_string exn_)
+      with
+      | Ok v -> { (Witness.empty ev.side) with violation = Some v }
+      | Error (reason, detail) ->
+          Witness.skipped_whole ev.side reason
+            ("the verdict came from the dual (the negated query): " ^ detail))
   | Dual, _ ->
       Witness.skipped_whole ev.side "dual-answer"
         "the verdict came from the dual (the negated query); its solution is \
@@ -748,7 +876,9 @@ let witness ~id ?print ?(ground_paths = false) ?ground_budget ~invalid
   | Ground, _ when ground_paths && invalid -> (
       match
         Common.PhaseTime.with_phase "muval-violation" @@ fun () ->
-        try Violation.of_ground ~id ?print ~received ()
+        try
+          Violation.of_ground ?skipped_depths ~id ?print
+            ?atom_budget:ground_budget ?solved:ev.solved ~received ()
         with exn_ when not (Common.Timer.is_async exn_) ->
           Error ("no-path-found", "the extraction raised " ^ Exn.to_string exn_)
       with
@@ -761,3 +891,161 @@ let witness ~id ?print ?(ground_paths = false) ?ground_budget ~invalid
   | _, _ ->
       Witness.skipped_whole ev.side "no-solution"
         "the deciding side left no solution"
+
+(* -- The error event reached ---------------------------------------------- *)
+
+(* an error-event predicate: the front end's encoding of one occurrence of
+   one kind of error, [Error_event_<label>__<n>], nullary with body [false] *)
+let is_error_event pv =
+  String.is_prefix (Ident.name_of_pvar pv) ~prefix:"Error_event_"
+
+(* [error_of_path v]: the error event a replayed safety path [v] ends in, as
+   [Replayed] evidence; [None] for a lasso or a path ending elsewhere *)
+let error_of_path (v : Witness.violation) : Witness.error_reached option =
+  if Option.is_some v.cycle_from then None
+  else
+    match List.nth v.steps v.error.estep with
+    | Some step when is_error_event step.pred ->
+        Some { Witness.event = step.pred; evidence = Witness.Replayed }
+    | _ -> None
+
+(* [error_reached ~received ev w]: the error event an invalid verdict
+   reached, read, in this order, from the error step of [w]'s replayed path
+   ([Replayed]); from a childless node of the ground decision's refutation
+   tree of [received], else of the problem the answer was decided on
+   ([Ground_leaf], given [ground_budget]); from the received error-event
+   predicates whose ground atoms the primal's refutation mentions, when they
+   all share one label ([Refutation_leaf]; the first in received order).
+   [None] when [received] has no error-event predicate, when a replayed path
+   ends somewhere else (that path is an execution reaching another error, so
+   no reading of the other sources is preferred to it), and when no source
+   names one.  The first two are exact: a replayed path is an execution, and
+   every node of a ground refutation tree is false in the problem's solution
+   and reached from the query, a childless one by its own body.  The third is
+   a hint.  Costs at most one ground decision per problem tried (bounded by
+   [ground_budget] atoms); raises only asynchronous exceptions. *)
+let error_reached ?(print = fun _ -> ()) ?ground_budget
+    ?(ground_finite_combos = 0) ~(received : MuCLP.Problem.t) (ev : evidence)
+    (w : Witness.t) : Witness.error_reached option =
+  let events =
+    List.filter_map received.preds ~f:(fun (p : MuCLP.Pred.t) ->
+        if is_error_event p.name then Some p.name else None)
+  in
+  if List.is_empty events then None
+  else
+    let label pv =
+      (* [Error_event_<label>__<n>] without its occurrence number *)
+      let name = Ident.name_of_pvar pv in
+      match String.rsplit2 name ~on:'_' with
+      | Some (pre, n)
+        when (not (String.is_empty n))
+             && String.for_all n ~f:Char.is_digit
+             && String.is_suffix pre ~suffix:"_" ->
+          String.drop_suffix pre 1
+      | _ -> name
+    in
+    match w.violation with
+    | Some v when Option.is_none v.cycle_from -> error_of_path v
+    | _ -> (
+        let ground () =
+          match ground_budget with
+          | None -> None
+          | Some atom_budget ->
+              let leaf (p : MuCLP.Problem.t) =
+                match
+                  try
+                    MuCLP.GroundSolve.false_tree
+                      ~finite_combos:ground_finite_combos ~atom_budget p
+                  with exn_ when not (Common.Timer.is_async exn_) ->
+                    Error (Exn.to_string exn_)
+                with
+                | Error why ->
+                    print
+                    @@ lazy ("error-reached: no ground refutation tree: " ^ why);
+                    None
+                | Ok roots ->
+                    let rec first = function
+                      | [] -> None
+                      | MuCLP.GroundSolve.Refuted ((pv, _), []) :: rest ->
+                          if is_error_event pv then Some pv else first rest
+                      | MuCLP.GroundSolve.Refuted (_, kids) :: rest -> (
+                          match first kids with
+                          | Some pv -> Some pv
+                          | None -> first rest)
+                    in
+                    first roots
+              in
+              let tried =
+                match leaf received with
+                | Some pv -> Some pv
+                | None -> Option.bind ev.solved ~f:leaf
+              in
+              Option.map tried ~f:(fun pv ->
+                  { Witness.event = pv; evidence = Witness.Ground_leaf })
+        in
+        let refutation () =
+          match (ev.side, ev.solution) with
+          | (Primal | Primal_ad), Some (PCSP.Problem.Unsat (Some (PCSP.Problem.Proof rf)))
+            -> (
+              let named =
+                try
+                  Hashtbl.Poly.keys (Violation.hints received ev.solved rf)
+                  |> List.filter ~f:is_error_event
+                with exn_ when not (Common.Timer.is_async exn_) -> []
+              in
+              match
+                List.dedup_and_sort ~compare:String.compare
+                  (List.map named ~f:label)
+              with
+              | [ _ ] ->
+                  List.find events ~f:(fun e ->
+                      List.mem named e ~equal:Ident.pvar_equal)
+                  |> Option.map ~f:(fun pv ->
+                      { Witness.event = pv; evidence = Witness.Refutation_leaf })
+              | _ -> None)
+          | _ -> None
+        in
+        match ground () with Some r -> Some r | None -> refutation ())
+
+(* [witness ~id ... received ev]: [witness_core]'s value, with
+   [error_reached] filled in when [error_events] and [invalid] (see
+   [error_reached]); with [error_events] false it is [witness_core]'s value
+   unchanged *)
+let witness ?skipped_depths ?repair_rounds ?ranking_repair ~id ?print
+    ?ground_paths ?dual_paths ?ground_budget ?ground_finite_combos
+    ?(error_events = false) ~invalid ~check_inductive ~erased
+    (received : MuCLP.Problem.t) (ev : evidence) : Witness.t =
+  let w =
+    witness_core ?skipped_depths ?repair_rounds ?ranking_repair ~id ?print
+      ?ground_paths ?dual_paths ?ground_budget ?ground_finite_combos ~invalid
+      ~check_inductive ~erased received ev
+  in
+  if error_events && invalid then
+    {
+      w with
+      error_reached =
+        Common.PhaseTime.with_phase "muval-error-reached" @@ fun () ->
+        error_reached ?print ?ground_budget ?ground_finite_combos ~received ev
+          w;
+    }
+  else w
+
+(* [head_only ~invalid received ev]: the cycle-head witness of an invalid
+   verdict on a termination problem whose query reaches exactly one least
+   fixpoint (Violation.cycle_head), built without any search; [None]
+   otherwise.  It is the fallback when the certificate's budget runs out in
+   the searches that come before the cycle head: the cycle head is
+   syntactic, so it costs nothing, and its witness is valid whenever the
+   verdict is (the cut point that every infinite execution passes infinitely
+   often). *)
+let head_only ~invalid (received : MuCLP.Problem.t) (ev : evidence) =
+  if invalid && Violation.is_nontermination_shape received then
+    match Violation.cycle_head received with
+    | Ok (w : MuCLP.Pred.t) ->
+        Some
+          {
+            (Witness.empty ev.side) with
+            entries = [ Witness.Cycle_head { head = w.name; hparams = w.args } ];
+          }
+    | Error _ -> None
+  else None

@@ -1,0 +1,16 @@
+HOA: v1
+name: "G(F\"x > 0\" & FG!\"y > 0\")"
+States: 2
+Start: 0
+AP: 2 "x > 0" "y > 0"
+acc-name: Buchi
+Acceptance: 1 Inf(0)
+properties: trans-labels explicit-labels trans-acc stutter-invariant
+--BODY--
+State: 0
+[t] 0
+[0&!1] 1
+State: 1
+[!0&!1] 1
+[0&!1] 1 {0}
+--END--

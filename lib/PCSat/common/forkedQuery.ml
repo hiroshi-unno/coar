@@ -53,8 +53,10 @@ let kill_live = Common.ForkGuard.kill_live
    it fails the refusal is counted ([Common.ForkGuard.refused]) and shown in
    the phase account as the event [fork-refused/memory], so that a question
    not asked for want of memory is never silent *)
-let fits_or_count ?growth () =
-  Common.ForkGuard.fits ?growth ()
+let fits_or_count ?growth ?need () =
+  (match need with
+   | Some n -> Common.ForkGuard.fits_need n
+   | None -> Common.ForkGuard.fits ?growth ())
   || begin
        Atomic.incr Common.ForkGuard.refused;
        Common.PhaseTime.event_here "fork-refused/memory";
@@ -69,13 +71,17 @@ let fits_or_count ?growth () =
    one while other domains run, or a copy that does not fit the memory
    budget: [Common.ForkGuard.fits ?growth ()] fails, [growth] being the
    caller's estimate of what the copy allocates beyond its duplicate heap, 0
-   by default), in which case [f] has not run anywhere and a caller may run
+   by default; or, with [need], [Common.ForkGuard.fits_need need], for a
+   short-lived copy whose own holding its caller bounds), in which case [f]
+   has not run anywhere and a caller may run
    it in this process instead.  A copy that is forked reserves its expected
-   size in the budget for as long as it lives. *)
-let run_forked ?growth ~ms (f : unit -> 'a) :
+   size in the budget for as long as it lives, and runs [f] with
+   [Common.ForkGuard.in_question_copy] set, so that a question [f] asks is not
+   forked again by a caller that reads it. *)
+let run_forked ?growth ?need ~ms (f : unit -> 'a) :
     [ `Value of 'a | `Lost | `Not_forked ] =
   Stdlib.flush_all ();
-  if not (fits_or_count ?growth ()) then `Not_forked
+  if not (fits_or_count ?growth ?need ()) then `Not_forked
   else
   match Core_unix.pipe () with
   | exception exn when not (Common.Timer.is_async exn) -> `Not_forked
@@ -83,7 +89,11 @@ let run_forked ?growth ~ms (f : unit -> 'a) :
       (* the fork's own cost, charged in the parent only: the child leaves the
          frame open in an account that is off there *)
       let fork_tok = Common.PhaseTime.start "fork" in
-      let bytes = Common.ForkGuard.copy_need ?growth () in
+      let bytes =
+        match need with
+        | Some n -> n
+        | None -> Common.ForkGuard.copy_need ?growth ()
+      in
       match
         Common.PhaseTime.around_fork
           (Common.ForkGuard.fork_reserving ~bytes)
@@ -95,6 +105,7 @@ let run_forked ?growth ~ms (f : unit -> 'a) :
           `Not_forked
       | `In_the_child ->
           let started = Common.PhaseTime.now () in
+          Atomic.set Common.ForkGuard.in_question_copy true;
           Core_unix.close rd;
           (try
              let payload =
@@ -298,35 +309,63 @@ let valid_within ~ms ask =
   | Some `T | None -> `Timeout
   | Some (`K r) -> `Unknown r
 
-(* [race ~ms ~decisive fs] runs every [f] of [fs] in a forked copy of its own,
-   all at once, and returns [Some v] for the first value [v] a copy sends back
-   with [decisive v], or [None] when every copy has sent back an undecisive
-   value, died, raised, or not finished within [ms] milliseconds.  Copies
-   share the memory budget ([Common.ForkGuard.fits]): each is forked only if
-   it fits beside the copies already forked; one that does not is asked after
-   the race, in a copy of its own ([run_forked]) within what is left of [ms],
-   once the racing copies are gone, and is not asked at all only when it does
-   not fit then either (counted, [fits_or_count]).  So memory changes only
-   when a question is asked, never which values it may return.  Contract:
-   when [race] returns or raises, every copy it forked has been killed and
-   reaped -- the losers at the moment a decisive value arrives -- so no copy
-   outlives the call; and each copy also dies with this process whatever
-   kills it ([Common.ForkGuard.fork]).  The values cross [Marshal] as in [run], with the same
-   restriction (no extensible-variant value). *)
-let race ~ms ~decisive (fs : (unit -> 'a) list) : 'a option =
+(* [race_all ?tree ~ms ~decisive fs] runs every [f] of [fs] in a forked copy
+   of its own, all at once, and returns [`First (k, v)] for the first value [v]
+   a copy sends back with [decisive v], [k] being its [f]'s position in [fs];
+   when no copy sends a decisive value -- every one sent an undecisive value,
+   died, raised, or did not finish within [ms] milliseconds -- it returns
+   [`None_decisive got], where [got.(k)] is [Some v] for the undecisive value
+   [v] the [k]-th copy sent back and [None] when it sent nothing (it died,
+   raised, ran out, or was never forked).  Copies share the memory budget
+   ([Common.ForkGuard.fits]): each is forked only if it fits beside the copies
+   already forked; one that does not is asked after the race, in a copy of its
+   own ([run_forked]) within what is left of [ms], once the racing copies are
+   gone, and is not asked at all only when it does not fit then either
+   (counted, [fits_or_count]).  So memory changes only when a question is
+   asked, never which values it may return.  Contract: when [race_all] returns
+   or raises, every copy it forked has been killed and reaped -- the losers at
+   the moment a decisive value arrives -- so no copy outlives the call; and
+   each copy also dies with this process whatever kills it
+   ([Common.ForkGuard.fork]).  With [tree] (default [false]) a copy is killed
+   with every process descending from it ([Common.ForkGuard.kill_tree]): an
+   external solver a copy runs through a shell, or under GNU [timeout] in a
+   process group of its own, would otherwise go on after its copy is gone.
+   The values cross [Marshal] as in [run], with the same restriction (no
+   extensible-variant value).  [on_start k pid] (default: nothing) is called
+   in this process right after the [k]-th copy is forked as [pid], before the
+   next copy is forked, so a later copy inherits what it records (a copy
+   asked after the race, in [run_forked], is not reported). *)
+(* diagnostic instrument, off unless the environment sets COAR_RACE_LOG:
+   one line on standard error per race event (a copy forked, a copy's value
+   back, the race's outcome), stamped with the wall clock and the pid *)
+let race_log_on = lazy (Option.is_some (Sys.getenv "COAR_RACE_LOG"))
+
+let race_log msg =
+  if Lazy.force race_log_on then
+    Stdlib.Printf.eprintf "[race-log] t=%.3f pid=%d %s\n%!"
+      (Core_unix.gettimeofday ())
+      (Pid.to_int (Core_unix.getpid ()))
+      msg
+
+let race_all ?(tree = false) ?(on_start = fun (_ : int) (_ : int) -> ()) ~ms
+    ~decisive (fs : (unit -> 'a) list) :
+    [ `First of int * 'a | `None_decisive of 'a option array ] =
   Stdlib.flush_all ();
+  let got = Array.create ~len:(List.length fs) None in
   let started_kids = ref [] in
   let quietly g = try g () with exn when not (Common.Timer.is_async exn) -> () in
   let kill_all () =
     (* under COAR_COPY_REPORT the copies still running are first given their
        grace to report, all at once; nothing otherwise *)
     Common.ForkGuard.term_first
-      (List.filter_map !started_kids ~f:(fun (pid, _, reaped) ->
+      (List.filter_map !started_kids ~f:(fun (_, pid, _, reaped) ->
            if !reaped then None else Some (Pid.to_int pid)));
-    List.iter !started_kids ~f:(fun (pid, rd, reaped) ->
+    List.iter !started_kids ~f:(fun (_, pid, rd, reaped) ->
         quietly (fun () -> Core_unix.close rd);
         if not !reaped then (
-          quietly (fun () -> Signal_unix.send_i Signal.kill (`Pid pid));
+          quietly (fun () ->
+              if tree then Common.ForkGuard.kill_tree (Pid.to_int pid)
+              else Signal_unix.send_i Signal.kill (`Pid pid));
           quietly (fun () ->
               ignore (Core_unix.waitpid pid : Core_unix.Exit_or_signal.t));
           reaped := true);
@@ -337,8 +376,8 @@ let race ~ms ~decisive (fs : (unit -> 'a) list) : 'a option =
   let deferred = ref [] in
   let raced =
   Exn.protect ~finally:kill_all ~f:(fun () ->
-      List.iter fs ~f:(fun f ->
-          if not (Common.ForkGuard.fits ()) then deferred := f :: !deferred
+      List.iteri fs ~f:(fun k f ->
+          if not (Common.ForkGuard.fits ()) then deferred := (k, f) :: !deferred
           else
           match Core_unix.pipe () with
           | exception exn when not (Common.Timer.is_async exn) -> ()
@@ -367,8 +406,12 @@ let race ~ms ~decisive (fs : (unit -> 'a) list) : 'a option =
               | `In_the_parent pid ->
                   Common.ForkGuard.register (Pid.to_int pid);
                   Core_unix.close wr;
+                  on_start k (Pid.to_int pid);
+                  race_log
+                    (sprintf "fork k=%d child=%d of %d" k (Pid.to_int pid)
+                       (List.length fs));
                   started_kids :=
-                    (pid, rd, ref false) :: !started_kids));
+                    (k, pid, rd, ref false) :: !started_kids));
       let deadline =
         Time_float.add (Common.Clock.now_float ()) (Time_float.Span.of_ms (Float.of_int ms))
       in
@@ -381,7 +424,7 @@ let race ~ms ~decisive (fs : (unit -> 'a) list) : 'a option =
         else
           let ready =
             Core_unix.select ~restart:true
-              ~read:(List.map open_ ~f:(fun (_, rd, _) -> rd))
+              ~read:(List.map open_ ~f:(fun (_, _, rd, _) -> rd))
               ~write:[] ~except:[]
               ~timeout:(`After (Time_ns.Span.of_sec (Time_float.Span.to_sec left)))
               ()
@@ -389,8 +432,8 @@ let race ~ms ~decisive (fs : (unit -> 'a) list) : 'a option =
           let rec take open_ = function
             | [] -> loop open_
             | rd :: rest -> (
-                let ((pid, _, reaped) as kid) =
-                  List.find_exn open_ ~f:(fun (_, r, _) ->
+                let ((k, pid, _, reaped) as kid) =
+                  List.find_exn open_ ~f:(fun (_, _, r, _) ->
                       Core_unix.File_descr.equal r rd)
                 in
                 let buf =
@@ -404,33 +447,57 @@ let race ~ms ~decisive (fs : (unit -> 'a) list) : 'a option =
                   ignore (Core_unix.waitpid pid : Core_unix.Exit_or_signal.t);
                   reaped := true;
                   let open_ =
-                    List.filter open_ ~f:(fun k -> not (phys_equal k kid))
+                    List.filter open_ ~f:(fun x -> not (phys_equal x kid))
                   in
-                  if Buffer.length buf = 0 then take open_ rest
+                  if Buffer.length buf = 0 then (
+                    race_log (sprintf "back k=%d child=%d nothing" k (Pid.to_int pid));
+                    take open_ rest)
                   else
                     let v = Stdlib.Marshal.from_string (Buffer.contents buf) 0 in
-                    if decisive v then Some v else take open_ rest))
+                    race_log
+                      (sprintf "back k=%d child=%d %s" k (Pid.to_int pid)
+                         (if decisive v then "decisive" else "undecisive"));
+                    if decisive v then Some (k, v)
+                    else (
+                      got.(k) <- Some v;
+                      take open_ rest)))
           in
           take open_ ready.read
       in
       Common.PhaseTime.with_phase "race-wait" (fun () -> loop !started_kids))
   in
   match raced with
-  | Some _ -> raced
-  | None ->
+  | Some (k, v) -> `First (k, v)
+  | None -> (
       (* one at a time, in their order, each within what is left of [ms] *)
-      List.fold (List.rev !deferred) ~init:None ~f:(fun acc f ->
-          match acc with
-          | Some _ -> acc
-          | None -> (
-              let left =
-                ms
-                - Float.iround_down_exn
-                    (Time_float.Span.to_ms
-                       (Time_float.diff (Common.Clock.now_float ()) started_at))
-              in
-              if left <= 0 then None
-              else
-                match run_forked ~ms:left f with
-                | `Value v when decisive v -> Some v
-                | `Value _ | `Lost | `Not_forked -> None))
+      let first =
+        List.fold (List.rev !deferred) ~init:None ~f:(fun acc (k, f) ->
+            match acc with
+            | Some _ -> acc
+            | None -> (
+                let left =
+                  ms
+                  - Float.iround_down_exn
+                      (Time_float.Span.to_ms
+                         (Time_float.diff (Common.Clock.now_float ()) started_at))
+                in
+                if left <= 0 then None
+                else
+                  match run_forked ~ms:left f with
+                  | `Value v when decisive v -> Some (k, v)
+                  | `Value v ->
+                      got.(k) <- Some v;
+                      None
+                  | `Lost | `Not_forked -> None))
+      in
+      match first with
+      | Some (k, v) -> `First (k, v)
+      | None -> `None_decisive got)
+
+(* [race ~ms ~decisive fs]: [Some v] for the first decisive value [v] of
+   [race_all ~ms ~decisive fs], [None] when there is none; the same copies,
+   kills and memory budget *)
+let race ~ms ~decisive (fs : (unit -> 'a) list) : 'a option =
+  match race_all ~ms ~decisive fs with
+  | `First (_, v) -> Some v
+  | `None_decisive _ -> None

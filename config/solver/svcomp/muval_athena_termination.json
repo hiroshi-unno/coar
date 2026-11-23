@@ -1,0 +1,24 @@
+[
+    "MuVal",
+    {
+        "havoc_summaries": true,
+        "optimizer": [
+            "Filename",
+            "./config/muclp/optimizer/enable_passthrough_cap_100.json"
+        ],
+        "output_iteration": false,
+        "output_yes_no": true,
+        "var_refinement": [
+            "Shared_and_main_first"
+        ],
+        "pcsp_solver_primal": [
+            "Filename",
+            "./config/solver/pcsat_muval_mod2_readback.json"
+        ],
+        "pcsp_solver_dual": [
+            "Filename",
+            "./config/solver/pcsat_muval_mod2_readback.json"
+        ],
+        "ground_query_solve": ["Ground_solve", {"finite_binder_combos": 16}]
+    }
+]

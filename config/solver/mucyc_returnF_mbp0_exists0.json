@@ -1,0 +1,10 @@
+[
+    "MuCyc",
+    {
+        "pcsp_solver": [
+            "Filename",
+            "./config/solver/spacer_sol_exists0.json"
+        ],
+        "interpolant_prefer_quantifier_free": true
+    }
+]

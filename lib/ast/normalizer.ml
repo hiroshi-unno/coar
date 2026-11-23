@@ -19,6 +19,18 @@ open LogicOld
    the scope, value for value and draw for draw, only more shared. *)
 let share_normalize = Atomic.make false
 
+let normalize_policy_key : bool option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_normalize_policy enabled f =
+  let previous = Domain.DLS.get normalize_policy_key in
+  Domain.DLS.set normalize_policy_key (Some enabled);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set normalize_policy_key previous)
+
+let normalize_policy () =
+  Option.value (Domain.DLS.get normalize_policy_key)
+    ~default:(Atomic.get share_normalize)
+
 module PhysFml = Stdlib.Hashtbl.Make (struct
   type t = Formula.t
 
@@ -39,7 +51,7 @@ let normalize_scope : normalize_tables option Stdlib.Domain.DLS.key =
   Stdlib.Domain.DLS.new_key (fun () -> None)
 
 let with_shared_normalize f =
-  if not (Atomic.get share_normalize) then f ()
+  if not (normalize_policy ()) then f ()
   else
     match Stdlib.Domain.DLS.get normalize_scope with
     | Some _ -> f ()
@@ -220,6 +232,18 @@ and real_monomials_of (coeff : Value.t) = function
   | FunApp (T_irb.IntToReal, [ t1 ], _) ->
       Map.Poly.singleton
         (Map.Poly.singleton (T_irb.mk_int_to_real (normalize_term t1)) 1)
+        coeff
+  (* [fp.to_real x] is an opaque real atom: the real arithmetic above says
+     nothing about it, and its argument is normalised as a float (by the
+     simplifier: there is no normal form for floating-point terms) *)
+  | FunApp
+      ( (T_fp.FPConv (IeeeFloat.ToReal _ | IeeeFloat.ToRealOrZero _) as fsym),
+        [ t1 ],
+        info ) ->
+      Map.Poly.singleton
+        (Map.Poly.singleton
+           (Term.mk_fsym_app ~info fsym [ normalize_term t1 ])
+           1)
         coeff
   | FunApp (FVar (x, sargs, sret), ts, _) ->
       Map.Poly.singleton

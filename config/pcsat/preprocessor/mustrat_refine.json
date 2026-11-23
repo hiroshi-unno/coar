@@ -7,5 +7,10 @@
         "reduce": [
             "No_arg_reduction"
         ]
+    },
+    "clauses": {
+        "split_single_cons": [
+            "No_single_cons_split"
+        ]
     }
 }

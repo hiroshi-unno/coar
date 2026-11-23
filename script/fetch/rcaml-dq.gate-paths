@@ -1,0 +1,31 @@
+# The paths whose change can change what RCaml's DQ dump prints, and so make the tracked RCaml DQ caches stale
+# (benchmarks/{DQpCSP,DQpfwCSP}/rcaml_generated, benchmarks/*/rcaml_small, benchmarks/{CHC,pfwnCSP}/rcaml_ghost).
+# A push whose diff touches one of them runs script/check_rcaml_dq_cache.sh and script/check_rcaml_dq_derived.sh on the
+# manifests' programs before it is accepted; a daily run over every program covers what this list misses.
+# One extended regular expression per line, matched against each changed path; `#` starts a comment.  The reason is
+# the part of the dump each path takes part in (the dump is main.exe -c config/solver/rcaml_*printer*.json -p ml FILE,
+# then script/rcaml_dq_small.py for the small forms).
+#
+# constraint generation, handler and ghost encodings, the elimination it drives, the call of the printer
+^lib/RCaml/
+# the refinement types the generator builds the constraints from
+^lib/ast/rtype\.ml$
+# RCaml's predicate elimination runs this preprocessor (Preprocessor.Make in lib/RCaml/cgen.ml)
+^lib/preprocessing/
+# the problem's NNF/CNF conversion and accessors the printer calls
+^lib/pCSP/problem\.ml$
+# the SMT-LIB printer of a pCSP problem and the Z3 term encoding it prints through
+^lib/Printer/
+^lib/Z3Smt/z3interface\.ml$
+# reading an OCaml program (-p ml)
+^main\.ml$
+# the dump configurations and the printer configuration they name
+^config/solver/rcaml_[a-z_]*printer\.json$
+^config/solver/printer_smt2(_wopp)?\.json$
+# the generator, the cache tools and the per-program option lists
+^script/gen_rcaml_dq
+^script/rcaml_dq_
+^script/check_rcaml_dq_
+^script/fetch/rcaml-dq\.
+# the caches themselves (a hand edit)
+^benchmarks/[A-Za-z]+/rcaml_(generated|small|ghost)/

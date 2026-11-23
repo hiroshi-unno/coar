@@ -1,0 +1,5 @@
+/* The expected runtime of a walk that steps down with probability 1/2 and stays otherwise is 2x from x >= 0:
+   finite at every state (the finiteness query), certified by a real-valued pre-fixpoint. */
+forall (x : real). x >= 0.0 => X x < oo
+where
+X (x : real) : real =mu if x > 0.0 then 1.0 + 0.5 * X (x - 1.0) + 0.5 * X x else 0.0;

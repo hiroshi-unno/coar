@@ -1,0 +1,23 @@
+/* Source: A. Abate, M. Giacobbe, D. Roy, "Quantitative Supermartingale Certificates", CAV 2025
+   (arXiv:2504.05065v1); artifact doi:10.5281/zenodo.15315525, MIT licence, (c) 2024 Diptarko Sur Roy
+   (see README.md in this directory).
+   Chain: Reactivity 2 (App. I.7, eqs. (169)-(170); Table 1, row Reactivity2).
+     x := 5; x := 0 if x = 0, x := x + 1 or x - 1 w.p. 1/2 each if 1 <= x < 20, x := x + 1 if x >= 20
+   Specification: GF(x <= 10) -> GF(x >= 100).
+   Reduction: 0 is absorbing, where GF(x <= 10) holds and GF(x >= 100) does not; at x >= 20 the walk increases by 1
+   forever, so x <= 10 holds only finitely often and the implication holds; in 1 <= x < 20 it moves +-1 and
+   leaves almost surely, at 0 or at 20.  So the value is the probability of reaching 20 before 0: the
+   probability of [x >= 20] after while (0 < x < 20) { x := x + 1 [1/2] x := x - 1 }.
+   Exact value 1/4 = 5/20.  The fair walk's hitting probabilities are affine: h(x) = x/20 on
+   0 <= x <= 20.  The loop terminates almost surely.
+   Certificates (derived by hand): the affine function x/20 proves both exact bounds.  The paper prints
+   [0.250, 0.250], the exact value, so its bounds are the at-value queries.
+
+   This file: start 5, value ~ 0.2500000; asked: 101/100 of the exact value as a lower bound, >= ~ 0.2525000.
+   Expected: invalid. */
+P 5.0 >= 101.0 / 400.0
+s.t.
+P (x : real) : real =mu
+  if x >= 20.0 then 1.0
+  else if x <= 0.0 then 0.0
+  else (1.0 / 2.0) * P (x + 1.0) + (1.0 / 2.0) * P (x - 1.0);

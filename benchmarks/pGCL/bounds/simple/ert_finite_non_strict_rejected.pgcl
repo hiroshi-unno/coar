@@ -1,0 +1,8 @@
+# <= \infty holds of every expectation: refused, finiteness is asked as < \infty.
+nat x;
+x := 1;
+while (x > 0) {
+	tick(1);
+	{x := x - 1}[1/2]{skip}
+}
+?Ert [0] <= \infty

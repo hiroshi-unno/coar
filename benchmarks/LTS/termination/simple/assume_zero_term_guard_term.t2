@@ -1,0 +1,8 @@
+// A term guard is read as T2 reads it, assume(t) = assume(t != 0): x - x is
+// 0, so the loop at 1 is never entered (read as true or as a nondet branch,
+// it would loop for ever).
+// expected: -p ltsterm YES, -p ltsnterm NO
+START: 0;
+FROM: 0; x := nondet(); TO: 1;
+FROM: 1; assume(x - x); TO: 1;
+FROM: 1; TO: 2;

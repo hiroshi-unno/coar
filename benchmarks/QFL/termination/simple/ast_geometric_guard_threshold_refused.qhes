@@ -1,0 +1,7 @@
+/* Not almost-surely terminating: from x > 0 every step adds a geometric sample z >= 0, so x never
+   falls to 0.  The ranking condition asks the expectation of a piecewise template whose piece
+   boundary x + z > 0 has a threshold depending on the state, whose geometric tail is exponential
+   in x: the checker refuses (no verdict); valid would be wrong. */
+forall (x : real). X x >= 1.0 s.t.
+X (x : real) : real =mu if x > 0.0 then draw z ~ geometric(0.5). X (x + z) else Y;
+Y : real =nu Y;

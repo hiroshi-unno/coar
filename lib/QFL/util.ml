@@ -17,17 +17,13 @@ open Problem
 
 (* [arg_sorts]: the parameter sorts of the function a bound query applies, when
    the problem declares it; an argument of an undeclared one is [real] *)
-let typeinf_query ~print ?(arg_sorts = []) = function
-  | ASAT (init, param_senv, param_constr) ->
-      let senv = Map.Poly.of_alist_exn param_senv in
-      ASAT
-        ( Option.map init ~f:(fun (var, args) ->
-              ( var,
-                List.map
-                  ~f:(Typeinf.typeinf_term ~print ~default:None ~senv)
-                  args )),
-          param_senv,
-          Typeinf.typeinf_formula ~print ~default:None ~senv param_constr )
+let rec typeinf_query ~print ?(arg_sorts = []) = function
+  | Finite f -> (
+      (* the arguments are typed as a bound query's are; the placeholder
+         bound of [check_of_finite] is a real constant *)
+      match typeinf_query ~print ~arg_sorts (Check (check_of_finite f)) with
+      | Check c -> Finite (finite_of_check c)
+      | _ -> assert false (* a [Check] is typed into a [Check] *))
   | Check query ->
       (* a variable the query quantifies has the sort it is declared with, and
          any other is [real]: reading every variable as [real] typed [x] in
@@ -41,7 +37,10 @@ let typeinf_query ~print ?(arg_sorts = []) = function
         Map.of_set_exn
           (Set.Poly.map vs ~f:(fun v ->
                ( v,
-                 match List.Assoc.find query.params ~equal:Ident.tvar_equal v with
+                 match
+                   List.Assoc.find (query.params @ query.eparams)
+                     ~equal:Ident.tvar_equal v
+                 with
                  | Some s -> s
                  | None -> T_real.SReal (*ToDo*) )))
       in
@@ -132,11 +131,17 @@ let typeinf ~print qfl =
                 ~f:
                   (Typeinf.typeinf_formula ~print
                      ~default:(Some T_real.SReal (*ToDo*)) ~senv);
+            cert =
+              Option.map pred.cert
+                ~f:
+                  (Typeinf.typeinf_term ~print
+                     ~default:(Some T_real.SReal (*ToDo*)) ~senv
+                     ~sort_opt:(Some T_real.SReal));
           });
     query =
       (let arg_sorts =
          match qfl.query with
-         | Check { name; args; _ } -> (
+         | Check { name; args; _ } | Finite { name; args; _ } -> (
              match Map.Poly.find params name with
              | Some sorts when List.length sorts = List.length args -> sorts
              | _ -> [])
@@ -202,12 +207,11 @@ let ill_formed qfl =
       match qfl.query with
       | Check { name; args; _ }
       | DistCheck { name; args; _ }
-      | ASAT (Some (name, args), _, _) ->
+      | Finite { name; args; _ } ->
           arity_error ~where
             (Term.mk_fvar_app name
                (List.map args ~f:(fun _ -> T_real.SReal))
-               T_real.SReal args)
-      | ASAT (None, _, _) -> None)
+               T_real.SReal args))
 
 (* [orient_query qfl] makes the head of a bound query a function of the
    problem.  The reader takes the left side of a comparison as the head when it
@@ -241,6 +245,10 @@ let orient_query qfl =
           Common.Refusal.refuse
             "the query bounds %s, which is not a function of the problem"
             (Ident.name_of_tvar name))
+  | Finite { name; _ } when not (is_fun name) ->
+      Common.Refusal.refuse
+        "the finiteness query names %s, which is not a function of the problem"
+        (Ident.name_of_tvar name)
   | _ -> qfl
 
 (* A bound may compare the head with another function application
@@ -302,19 +310,14 @@ let from_string ~print = Lexing.from_string >> parse_from_lexbuf ~print
 let query_from_string ~print =
   Lexing.from_string >> parse_query_from_lexbuf ~print
 
-let get_dual _qfl = assert false
-(*let pvars = List.map qfl.preds ~f:(fun pred -> pred.name) in
-  let subst formula =
-    Formula.subst_negs (Set.Poly.of_list pvars) formula
-  in
-  make
-    (List.map qfl.preds ~f:(fun pred ->
-         {
-           pred with
-           kind = Predicate.flip_fop pred.kind;
-           body = Evaluator.simplify_neg (subst pred.body);
-         }))
-    (Evaluator.simplify_neg (subst qfl.query))*)
+(* [get_dual qfl]: the dual of a system whose values lie in [0, 1] (each
+   function [X] of the result denotes [1 - X] of the input, every fixpoint
+   flipped, a bound query reflected); a system outside that fragment is
+   refused with the reason.  See [UnitInterval]. *)
+let get_dual qfl =
+  match UnitInterval.dual_problem qfl with
+  | Ok dual -> dual
+  | Error reason -> Common.Refusal.refuse "no [0,1] dual: %s" reason
 
 let get_greatest_approx qfl =
   make

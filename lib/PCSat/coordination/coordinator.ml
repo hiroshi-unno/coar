@@ -122,10 +122,18 @@ module Config = struct
             the fork, and the copy builds its own only if it runs a synthesis.
             The synthesizer is the same module either way; only when it is
             built, and so the order of fresh-name draws, changes *)
+    eliminate_fn_preds : bool; [@default true]
+        (** solve away, before the loop, every [FN] predicate occurring only in
+            clauses [P(t) => phi] (see [eliminate_fn_preds] below).  Off leaves
+            every [FN] predicate to the templates; the switch exists so that the
+            elimination can be measured against the loop alone, and turning it
+            off changes no verdict's soundness, only which predicates the
+            templates must find *)
     eliminate_tot_preds : bool; [@default false]
         (** also solve away, before the loop, a [Tot u] predicate occurring
             only in clauses [P(t) => phi] (see [eliminate_fn_preds]); when
-            off, a [Tot] predicate is always left to the templates *)
+            off, a [Tot] predicate is always left to the templates.  Read only
+            while [eliminate_fn_preds] is on *)
     zero_unknown : ZeroUnknownConfig.t;
         [@default Common.Util.config_default ZeroUnknownConfig.of_yojson "{}"]
         (** the zero-unknown verdict's ladder ([ZeroUnknownConfig]): the
@@ -335,20 +343,15 @@ end
    use it too. *)
 module NoUnknownSeqInst = SeqInstantiation
 
-(* The ladder's process-wide switches, set from a coordinator configuration.
-   [SeqInstantiation] and [Ast.Evaluator] keep them in refs whose module
-   defaults are [false] (or [None]) whatever the configuration's default is,
-   so a reader that runs before any setter sees a different instantiation
-   from the configured one.  Every reader therefore runs the setters first: the
-   zero-unknown verdict, the validator's Houdini pre-pass, and the solution
-   checker's instance stage (which, without it, checked with whatever the
-   last setter in the process -- or none -- had left).  Setting a switch
-   changes which forms are built and which questions can be answered, never
-   what an answer means.  The refs are process-wide: two instances with
-   different configurations in one process still see the last setter's
-   values. *)
+(* The ladder's domain-local policies, set from a coordinator configuration.
+   Direct helper callers outside a configured operation retain the modules'
+   legacy ref defaults. Every public reader therefore installs the complete
+   policy first: the zero-unknown verdict, the validator's Houdini pre-pass,
+   and the solution checker's instance stage. Setting a choice changes which
+   forms are built and which questions can be answered, never what an answer
+   means. Child solver domains inherit the complete policy. *)
 module LadderSwitches = struct
-  (* The process-wide switches of [Ast.Evaluator.elim_onepoint_and_split_binders]
+  (* The complete policy of [Ast.Evaluator.elim_onepoint_and_split_binders]
      (and the contextual-ite extra form of [SeqInstantiation]), set from the
      ladder's configuration [z]; returns whether the
      contextual rule is applied in place and whether as an extra form, which
@@ -356,24 +359,29 @@ module LadderSwitches = struct
      changes which questions a solver can answer, never what an answer
      means.  The head of this module says who calls it. *)
   let set_onepoint_rewrite_switches (z : ZeroUnknownConfig.t) =
-    Ast.Evaluator.split_constructor_equations :=
-      z.rewrites.split_constructor_equations;
-    Ast.Evaluator.onepoint_array_reads :=
-      z.rewrites.onepoint.array_reads;
     let contextual_in_place, contextual_extra =
       match z.rewrites.contextual_ite with
       | No_contextual_ite -> (false, false)
       | In_place -> (true, false)
       | As_extra_form -> (false, true)
     in
-    Ast.Evaluator.contextual_ite := contextual_in_place;
-    SeqInstantiation.contextual_ite_extra_form := contextual_extra;
-    Ast.Evaluator.surjective_pairing :=
-      (ZeroUnknownConfig.Switch.surjective_pairing z);
-    Ast.Evaluator.surjective_pairing_nested :=
-      (ZeroUnknownConfig.Switch.surjective_pairing_nested z);
-    Ast.Evaluator.lift_spine_blocks := z.rewrites.lift_spine_blocks;
+    Ast.Evaluator.set_onepoint_policy
+      {
+        split_constructor_equations = z.rewrites.split_constructor_equations;
+        onepoint_array_reads = z.rewrites.onepoint.array_reads;
+        contextual_ite = contextual_in_place;
+        surjective_pairing = ZeroUnknownConfig.Switch.surjective_pairing z;
+        surjective_pairing_nested =
+          ZeroUnknownConfig.Switch.surjective_pairing_nested z;
+        lift_spine_blocks = z.rewrites.lift_spine_blocks;
+      };
     (contextual_in_place, contextual_extra)
+
+  (* whether the zero-unknown verdict reads a strict deadline: its own
+     [zero_unknown.budgets.reads_strict_deadline], or a caller's
+     [PCSatCommon.SolveDeadline.with_every_read] around the solve *)
+  let ladder_reads_deadline (z : ZeroUnknownConfig.t) =
+    z.budgets.reads_strict_deadline || PCSatCommon.SolveDeadline.ladder_reads ()
 
   (* [zero_unknown.budgets.reads_strict_deadline] for the two routes the ladder
      hands a sequence piece it left undecided (the cvc5 retry and the lemma
@@ -382,11 +390,10 @@ module LadderSwitches = struct
      try's budget [ms] cut to the time left.  With the field off they are
      [false] and [ms], so nothing changes *)
   let strict_deadline_passed (z : ZeroUnknownConfig.t) =
-    z.budgets.reads_strict_deadline
-    && PCSatCommon.SolveDeadline.expired_strict ()
+    ladder_reads_deadline z && PCSatCommon.SolveDeadline.expired_strict ()
 
   let cap_by_strict_deadline (z : ZeroUnknownConfig.t) ms =
-    if z.budgets.reads_strict_deadline then
+    if ladder_reads_deadline z then
       Option.value ~default:ms (PCSatCommon.SolveDeadline.cap_ms_strict (Some ms))
     else ms
 
@@ -402,161 +409,137 @@ module LadderSwitches = struct
        plain run's output stays the answer *)
     if z.rewrites.split_int_binders_at_ite && verbose then
       Ast.IntBinderSplit.report_tallies ();
-    SeqInstantiation.onepoint_split_forms :=
-      z.rewrites.onepoint.split;
-    SeqInstantiation.instantiate_element_binders :=
-      z.seq_instantiation.element_binders;
-    SeqInstantiation.instantiate_index_map_binders :=
-      z.seq_instantiation.index_map_binders;
-    SeqInstantiation.seq_array_view_candidates :=
-      z.candidates.seq_array_view;
-    SeqInstantiation.pointwise_array_witnesses :=
-      z.candidates.pointwise_array;
-    SeqInstantiation.pointwise_seq_literals :=
-      z.candidates.pointwise_seq_literal;
-    SeqInstantiation.witness_forms :=
-      z.seq_instantiation.witness_forms;
-    SeqInstantiation.single_index_map_witness_forms
-    := z.seq_instantiation.single_index_map_witness_forms;
-    SeqInstantiation.drop_array_hypotheses :=
-      z.seq_instantiation.drop_array_hypotheses;
-    SeqInstantiation.unwrap_embedded_formulas_before_instantiation
-    := z.rewrites.unwrap_embedded_formulas;
-    SeqInstantiation.skolemize_positive_universals_before_instantiation
-    := z.rewrites.skolemize_positive_universals;
-    SeqInstantiation.cancel_forced_sequence_binders_before_instantiation
-    := z.rewrites.cancel_forced_sequence_binders;
-    SeqInstantiation.offset_int_candidates
-    := (ZeroUnknownConfig.Switch.offset_int_candidates z);
-    SeqInstantiation.array_read_int_candidates
-    := z.candidates.array_read_int;
-    SeqInstantiation.index_map_shift_candidates
-    := z.candidates.index_map.shift;
-    SeqInstantiation.index_map_join_candidates
-    := z.candidates.index_map.join;
-    SeqInstantiation.literal_range_int_candidates
-    := z.candidates.literal_range_int;
-    SeqInstantiation.recfun_predecessor_int_candidates
-    := z.candidates.recfun_predecessor_int;
-    SeqInstantiation.nested_focus_forms
-    := z.candidates.nested_focus_forms;
-    SeqInstantiation.element_candidates_through_constructors
-    := z.candidates.through_constructors;
-    SeqInstantiation.bool_binder_candidates
-    := z.candidates.bool_binder;
-    SeqInstantiation.split_seq_prefix_over_concat
-    := (ZeroUnknownConfig.Switch.split_seq_prefix_over_concat z);
-    SeqInstantiation.split_seq_prefix_focus_only
-    := (ZeroUnknownConfig.Switch.split_seq_prefix_focus_only z);
-    SeqInstantiation.offset_int_candidates_chain_only
-    := (ZeroUnknownConfig.Switch.offset_int_candidates_chain_only z);
-    SeqInstantiation.chain_candidates_free_only
-    := z.candidates.chain_free_only;
-    SeqInstantiation.chain_concat_candidates
-    := z.candidates.chain_concat;
-    SeqInstantiation.chain_focus_forms
-    := z.chains.focus.form;
-    SeqInstantiation.chain_focus_push_witnesses
-    := z.chains.focus.push_witnesses;
-    SeqInstantiation.case_split_index_forms
-    := (ZeroUnknownConfig.Switch.case_split_index_forms z);
+    SeqInstantiation.set_candidate_policy
+      {
+        cfg_onepoint_split_forms = z.rewrites.onepoint.split;
+        cfg_contextual_ite_extra_form =
+          (match z.rewrites.contextual_ite with
+          | As_extra_form -> true
+          | No_contextual_ite | In_place -> false);
+        cfg_instantiate_element_binders = z.seq_instantiation.element_binders;
+        cfg_instantiate_index_map_binders = z.seq_instantiation.index_map_binders;
+        cfg_seq_array_view_candidates = z.candidates.seq_array_view;
+        cfg_pointwise_array_witnesses = z.candidates.pointwise_array;
+        cfg_pointwise_seq_literals = z.candidates.pointwise_seq_literal;
+        cfg_witness_forms = z.seq_instantiation.witness_forms;
+        cfg_single_index_map_witness_forms = z.seq_instantiation.single_index_map_witness_forms;
+        cfg_drop_array_hypotheses = z.seq_instantiation.drop_array_hypotheses;
+        cfg_unwrap_embedded_formulas_before_instantiation = z.rewrites.unwrap_embedded_formulas;
+        cfg_skolemize_positive_universals_before_instantiation = z.rewrites.skolemize_positive_universals;
+        cfg_cancel_forced_sequence_binders_before_instantiation = z.rewrites.cancel_forced_sequence_binders;
+        cfg_offset_int_candidates = (ZeroUnknownConfig.Switch.offset_int_candidates z);
+        cfg_array_read_int_candidates = z.candidates.array_read_int;
+        cfg_index_map_shift_candidates = z.candidates.index_map.shift;
+        cfg_index_map_join_candidates = z.candidates.index_map.join;
+        cfg_literal_range_int_candidates = z.candidates.literal_range_int;
+        cfg_recfun_predecessor_int_candidates = z.candidates.recfun_predecessor_int;
+        cfg_nested_focus_forms = z.candidates.nested_focus_forms;
+        cfg_element_candidates_through_constructors = z.candidates.through_constructors;
+        cfg_bool_binder_candidates = z.candidates.bool_binder;
+        cfg_split_seq_prefix_over_concat = (ZeroUnknownConfig.Switch.split_seq_prefix_over_concat z);
+        cfg_split_seq_prefix_focus_only = (ZeroUnknownConfig.Switch.split_seq_prefix_focus_only z);
+        cfg_offset_int_candidates_chain_only = (ZeroUnknownConfig.Switch.offset_int_candidates_chain_only z);
+        cfg_chain_candidates_free_only = z.candidates.chain_free_only;
+        cfg_chain_concat_candidates = z.candidates.chain_concat;
+        cfg_chain_focus_forms = z.chains.focus.form;
+        cfg_chain_focus_push_witnesses = z.chains.focus.push_witnesses;
+        cfg_case_split_index_forms = (ZeroUnknownConfig.Switch.case_split_index_forms z);
+        cfg_index_case_max_size_ratio = (ZeroUnknownConfig.Switch.case_split_index_max_size_ratio z);
+        cfg_lazy_plain_form = z.seq_instantiation.lazy_plain_form;
+        cfg_piece_max_nodes = z.seq_instantiation.max_nodes;
+        cfg_piece_max_int_input_nodes = z.seq_instantiation.max_int_input_nodes;
+        cfg_chain_assoc_match_forms = z.chains.assoc_match;
+        cfg_prepend_unit_candidates = z.candidates.prepend_unit;
+        cfg_pointwise_concat_candidates = z.candidates.pointwise_concat;
+        cfg_singleton_extension_candidates = z.candidates.singleton_extension;
+        cfg_uncapped_conjunction_pieces = z.pieces.uncapped_conjunctions;
+      };
     (* set only around the coordinator's own sequence instantiation, where
        its short-budget asker exists *)
-    SeqInstantiation.index_case_ask := None;
-    SeqInstantiation.index_case_max_size_ratio
-    := (ZeroUnknownConfig.Switch.case_split_index_max_size_ratio z);
-    SeqInstantiation.lazy_plain_form
-    := z.seq_instantiation.lazy_plain_form;
-    SeqInstantiation.matched_instance_forms
-    := z.matched_instances.forms;
-    SeqInstantiation.matched_instance_hyp_budget
-    := z.matched_instances.hyp_budget;
-    SeqInstantiation.matched_instance_aligned_hyps
-    := z.matched_instances.aligned_hyps;
-    SeqInstantiation.matched_instance_element_candidates
-    := z.matched_instances.element;
-    SeqInstantiation.matched_instance_chain_join_candidates
-    := z.matched_instances.chain_join;
-    SeqInstantiation.chain_join_direct_reads
-    := z.chains.join.direct_reads;
-    SeqInstantiation.chain_join_forms_first
-    := z.chains.join.forms_first;
-    SeqInstantiation.matched_instance_last_index_candidates
-    := z.matched_instances.last_index;
-    SeqInstantiation.matched_instance_collections_only
-    := z.matched_instances.collections_only;
-    SeqInstantiation.chain_join_focused
-    := z.chains.join.focused;
-    SeqInstantiation.assoc_concat_matching
-    := z.matched_instances.assoc_open;
-    SeqInstantiation.open_scalar_matches
-    := z.matched_instances.assoc_open;
-    SeqInstantiation.max_matched_form_size
-    := z.matched_instances.max_form_size;
-    SeqInstantiation.max_chain_join_focus_size
-    := z.chains.join.max_focus_size;
-    SeqInstantiation.ground_funapps_linear
-    := z.seq_instantiation.ground_funapps_linear;
-    SeqInstantiation.matched_bound_before_ranking
-    := z.matched_instances.bound_before_ranking;
-    SeqInstantiation.goal_directed_instances
-    := z.matched_instances.goal_directed;
-    SeqInstantiation.piece_max_nodes
-    := z.seq_instantiation.max_nodes;
-    SeqInstantiation.piece_max_int_input_nodes
-    := z.seq_instantiation.max_int_input_nodes;
-    SeqInstantiation.chain_assoc_match_forms
-    := z.chains.assoc_match;
-    SeqInstantiation.prepend_unit_candidates
-    := z.candidates.prepend_unit;
-    SeqInstantiation.pointwise_concat_candidates
-    := z.candidates.pointwise_concat;
-    SeqInstantiation.singleton_extension_candidates
-    := z.candidates.singleton_extension;
-    SeqInstantiation.uncapped_conjunction_pieces
-    := z.pieces.uncapped_conjunctions;
-    SeqInstantiation.share_premise_instances
-    := z.pieces.share.premise_instances;
-    SeqInstantiation.replay_piece_names
-    := (ZeroUnknownConfig.Switch.replay_piece_fresh_names z);
-    SeqInstantiation.group_open_pieces
-    := (ZeroUnknownConfig.Switch.group_open_pieces z);
-    SeqInstantiation.group_piece_forms
-    := (ZeroUnknownConfig.Switch.group_piece_forms z);
-    SeqInstantiation.lead_forms_before_grouping
-    := (ZeroUnknownConfig.Switch.lead_forms_before_grouping z);
-    SeqInstantiation.lead_forms_under_open_grouping
-    := (ZeroUnknownConfig.Switch.lead_forms_under_open_grouping z);
-    SeqInstantiation.lead_forms_for_unasked_groups
-    := (ZeroUnknownConfig.Switch.lead_forms_for_unasked_groups z);
-    SeqInstantiation.lead_forms_open_min_nodes
-    := (ZeroUnknownConfig.Switch.lead_forms_under_open_grouping_min_nodes z);
-    SeqInstantiation.share_piece_simplify
-    := (ZeroUnknownConfig.Switch.share_piece_simplify z);
-    SeqInstantiation.share_replayed_int_instances
-    := z.pieces.share.replayed_int_instances;
-    SeqInstantiation.share_deep_shapes
-    := z.pieces.share.deep_shapes;
-    SeqInstantiation.group_question_max_nodes
-    := (ZeroUnknownConfig.Switch.group_question_max_nodes z);
-    PCSatCommon.LemmaApplication.extended
-    := (ZeroUnknownConfig.Switch.lemma_application_extended z);
-    PCSatCommon.LemmaApplication.goal_first_probe
-    := (ZeroUnknownConfig.Switch.lemma_goal_first_probe z);
-    PCSatCommon.LemmaApplication.offer_read_maps
-    := (ZeroUnknownConfig.Switch.lemma_read_maps z);
-    PCSatCommon.LemmaApplication.offer_map_lengths
-    := (ZeroUnknownConfig.Switch.lemma_map_lengths z);
-    PCSatCommon.LemmaApplication.retry_with_laws
-    := (ZeroUnknownConfig.Switch.lemma_law_retry z);
-    PCSatCommon.LemmaApplication.keep_after_fact
-    := (ZeroUnknownConfig.Switch.lemma_keep_hypotheses z);
-    SeqInstantiation.lemma_before_retry
-    := (ZeroUnknownConfig.Switch.lemma_application_before_cvc5 z);
-    SeqInstantiation.lemma_after_form_timeout
-    := (ZeroUnknownConfig.Switch.lemma_application_after_form_timeout z);
-    SeqInstantiation.lemma_application_prover
-    := Option.map (ZeroUnknownConfig.Switch.lemma_application_ms z) ~f:(fun ms piece ->
+    SeqInstantiation.set_index_case_ask None;
+    SeqInstantiation.set_matched_policy
+      {
+        forms = z.matched_instances.forms;
+        hyp_budget = z.matched_instances.hyp_budget;
+        aligned_hyps = z.matched_instances.aligned_hyps;
+        element_candidates = z.matched_instances.element;
+        chain_join_candidates = z.matched_instances.chain_join;
+        chain_join_direct_reads = z.chains.join.direct_reads;
+        chain_join_forms_first = z.chains.join.forms_first;
+        last_index_candidates = z.matched_instances.last_index;
+        collections_only = z.matched_instances.collections_only;
+        chain_join_focused = z.chains.join.focused;
+        assoc_open = z.matched_instances.assoc_open;
+        max_form_size = z.matched_instances.max_form_size;
+        max_chain_join_focus_size = z.chains.join.max_focus_size;
+        bound_before_ranking = z.matched_instances.bound_before_ranking;
+        goal_directed = z.matched_instances.goal_directed;
+      };
+    SeqInstantiation.set_ground_funapps_linear
+      z.seq_instantiation.ground_funapps_linear;
+    SeqInstantiation.set_relational_pointwise_candidates
+      z.candidates.relational_pointwise;
+    RelationPin.set_policy
+      ~functional_witnesses:z.pins.relation_functional_witnesses
+      ~fixed_length_binders:z.pins.relation_fixed_length_binders;
+    SeqInstantiation.set_sharing_policy
+      {
+        premise_instances = z.pieces.share.premise_instances;
+        replayed_int_instances = z.pieces.share.replayed_int_instances;
+        deep_shapes = z.pieces.share.deep_shapes;
+      };
+    SeqInstantiation.set_grouping_policy
+      {
+        group_forms = ZeroUnknownConfig.Switch.group_piece_forms z;
+        share_simplify = ZeroUnknownConfig.Switch.share_piece_simplify z;
+        max_nodes = ZeroUnknownConfig.Switch.group_question_max_nodes z;
+        replay_names = ZeroUnknownConfig.Switch.replay_piece_fresh_names z;
+        open_groups = ZeroUnknownConfig.Switch.group_open_pieces z;
+        lead_before = ZeroUnknownConfig.Switch.lead_forms_before_grouping z;
+        lead_under_open =
+          ZeroUnknownConfig.Switch.lead_forms_under_open_grouping z;
+        lead_unasked = ZeroUnknownConfig.Switch.lead_forms_for_unasked_groups z;
+        lead_open_min_nodes =
+          ZeroUnknownConfig.Switch.lead_forms_under_open_grouping_min_nodes z;
+      };
+    PCSatCommon.LemmaApplication.set_policy
+      PCSatCommon.LemmaApplication.
+        {
+          extended = ZeroUnknownConfig.Switch.lemma_application_extended z;
+          goal_first_probe = ZeroUnknownConfig.Switch.lemma_goal_first_probe z;
+          offer_read_maps = ZeroUnknownConfig.Switch.lemma_read_maps z;
+          offer_map_lengths = ZeroUnknownConfig.Switch.lemma_map_lengths z;
+          retry_with_laws = ZeroUnknownConfig.Switch.lemma_law_retry z;
+          keep_after_fact = ZeroUnknownConfig.Switch.lemma_keep_hypotheses z;
+          index_universals = ZeroUnknownConfig.Switch.lemma_index_universals z;
+          partial_index_instances =
+            ZeroUnknownConfig.Switch.lemma_partial_index_instances z;
+          extract_reads = ZeroUnknownConfig.Switch.lemma_extract_reads z;
+          trace_disjuncts = ZeroUnknownConfig.Switch.lemma_trace_disjuncts z;
+          fork_unreturning = ZeroUnknownConfig.Switch.lemma_fork_unreturning z;
+          skip_redundant =
+            ZeroUnknownConfig.Switch.lemma_skip_redundant_questions z;
+          remember_outcomes = ZeroUnknownConfig.Switch.lemma_remember_outcomes z;
+        };
+    let lemma_first =
+      if ZeroUnknownConfig.Switch.lemma_route_first_on_partial z then
+        Some PCSatCommon.LemmaApplication.partial_index_shape
+      else None
+    in
+    (* the early attempt is bounded to a few questions: the route proved
+       each field piece of a Rust layout goal within 8, and asked first on
+       every matching piece without a bound it spent 207 of 300 s *)
+    let lemma_first_bounded f =
+      PCSatCommon.LemmaApplication.with_question_cap_override (Some 8) f
+    in
+    let lemma_before_retry =
+      ZeroUnknownConfig.Switch.lemma_application_before_cvc5 z
+    in
+    let lemma_after_form_timeout =
+      ZeroUnknownConfig.Switch.lemma_application_after_form_timeout z
+    in
+    let lemma_application_prover =
+      Option.map (ZeroUnknownConfig.Switch.lemma_application_ms z) ~f:(fun ms piece ->
            (* at most the budget left to a caller that set one
               ([SeqInstantiation.with_last_attempt_budget]) *)
            match SeqInstantiation.last_attempt_ms ms with
@@ -574,34 +557,36 @@ module LadderSwitches = struct
            let ms = cap_by_strict_deadline z ms in
            Common.PhaseTime.with_phase "lemma-application" (fun () ->
                let outcome =
-                 PCSatCommon.LemmaApplication.z3_outcome ~ms
+                 PCSatCommon.LemmaApplication.z3_outcome_remembered ~ms
                    ?rlimits:(ZeroUnknownConfig.Switch.lemma_application_rlimits z)
                in
                let law_outcome =
                  Option.map (ZeroUnknownConfig.Switch.lemma_law_retry_rlimits z)
                    ~f:(fun rl ->
-                     PCSatCommon.LemmaApplication.z3_outcome ~ms ~rlimits:rl)
+                     PCSatCommon.LemmaApplication.z3_outcome_remembered ~ms
+                       ~rlimits:rl)
                in
                PCSatCommon.LemmaApplication.prove ~outcome ?law_outcome
                  ~trace:(fun r -> print @@ lazy ("[no-unknown verdict] " ^ Lazy.force r))
                  ~usable:(fun fact -> not (Z3Smt.Z3interface.may_not_return fact))
                  ~valid:(fun psi ->
                    match outcome psi with `Valid -> true | _ -> false)
-                 piece));
-    SeqInstantiation.true_forms_proved
-    := z.external_.proof_shortcuts;
-    PCSatCommon.Cvc5Proof.shortcuts
-    := z.external_.proof_shortcuts;
-    PCSatCommon.Cvc5Proof.rename_reserved
-    := z.external_.cvc5_spelling.rename_reserved_symbols;
-    PCSatCommon.Cvc5Proof.unindex_recursive
-    := z.external_.cvc5_spelling.unindex_recursive_functions;
-    SeqInstantiation.cvc5_on_undecided_form
-    := (ZeroUnknownConfig.Switch.ladder_cvc5_on_undecided_form z);
-    PCSatCommon.ScalarPin.binder_free_chain_bound
-    := (ZeroUnknownConfig.Switch.pin_scalars_binder_free_chain_bound z);
-    SeqInstantiation.undecided_piece_prover
-    := Option.map (ZeroUnknownConfig.Switch.ladder_cvc5_retry_ms z) ~f:(fun ms phi ->
+                 piece))
+    in
+    SeqInstantiation.set_true_forms_proved z.external_.proof_shortcuts;
+    PCSatCommon.Cvc5Proof.set_policy
+      {
+        shortcuts = z.external_.proof_shortcuts;
+        rename_reserved = z.external_.cvc5_spelling.rename_reserved_symbols;
+        unindex_recursive = z.external_.cvc5_spelling.unindex_recursive_functions;
+      };
+    let cvc5_on_undecided_form =
+      ZeroUnknownConfig.Switch.ladder_cvc5_on_undecided_form z
+    in
+    PCSatCommon.ScalarPin.set_binder_free_chain_bound
+      (ZeroUnknownConfig.Switch.pin_scalars_binder_free_chain_bound z);
+    let undecided_piece_prover =
+      Option.map (ZeroUnknownConfig.Switch.ladder_cvc5_retry_ms z) ~f:(fun ms phi ->
            (* the piece as the ladder's Z3 checks ask it: where
               [Z3interface.with_split_int_binders] is in force in this domain
               ([zero_unknown.rewrites.split_int_binders_at_ite]), its integer
@@ -634,6 +619,17 @@ module LadderSwitches = struct
              ~id:None
              (Z3Smt.Z3interface.fenv_reached_by (Ast.LogicOld.get_fenv ()) phi)
              phi)
+    in
+    SeqInstantiation.set_proof_route_policy
+      {
+        lemma_first;
+        lemma_first_bounded;
+        lemma_before_retry;
+        lemma_after_form_timeout;
+        lemma_application_prover;
+        undecided_piece_prover;
+        cvc5_on_undecided_form;
+      }
 
   (* both setters, for a reader that does not need the contextual-ite pair *)
   let set ?print (config : Config.t) =
@@ -651,11 +647,17 @@ module type CoordinatorType = sig
 end
 
 (* raised by the zero-unknown verdict's ladder when
-   [zero_unknown.budgets.reads_strict_deadline] is on and a strict solve deadline has
+   [zero_unknown.budgets.reads_strict_deadline] is on (or a caller asked for
+   every read, [SolveDeadline.with_every_read]) and a strict solve deadline has
    passed; caught where the verdict starts, which answers [unknown] *)
 exception Zero_unknown_deadline_passed
 
-module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
+module Make
+    (Cfg : Config.ConfigType)
+    (MContext : Context.ContextType)
+    (TruthTablePolicy : sig
+      val policy : PCSatCommon.TruthTable.policy
+    end) :
   CoordinatorType = struct
   module type MUS = sig
     val run_phase : int -> State.u -> State.s Or_error.t
@@ -672,6 +674,11 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
     val houdini_at_round_boundary : elapsed_s:float -> State.u -> State.u option
     val houdini_in_parallel : bool
     val houdini_parallel_prepass : State.u -> State.u option
+    val houdini_parallel_prepass_in_process : State.u -> State.u option
+    val houdini_restricted_race : bool
+    val houdini_restricted_prepass : State.u -> State.u option
+    val houdini_restricted_raced_prepass : (State.u -> State.u option) option
+    val houdini_restricted_only : bool
     val houdini_seq_instantiation : bool
   end
 
@@ -710,7 +717,8 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
     LadderSwitches.set_seq_instantiation_switches ~print:Debug.print
       ~verbose:config.verbose config.zero_unknown
 
-  let build_phase pcsp rl_config phase =
+  let build_phase ~wf_region_state ~cell_witness_state ~goal_reads_state pcsp rl_config
+      phase =
     let open Config in
     let open Or_error in
     match phase with
@@ -718,12 +726,14 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
         ExtFile.unwrap cfg >>= fun cfg ->
         Ok
           (Common.PhaseTime.with_phase "build-V" (fun () ->
-               SU (Validator.make rl_config cfg pcsp)))
+               SU
+                 (Validator.make ~wf_region_state ~cell_witness_state ~goal_reads_state
+                    rl_config cfg pcsp)))
     | R cfg ->
         ExtFile.unwrap cfg >>= fun cfg ->
         Ok
           (Common.PhaseTime.with_phase "build-R" (fun () ->
-               UU (Resolver.make rl_config cfg pcsp)))
+               UU (Resolver.make ~goal_reads_state rl_config cfg pcsp)))
     | S cfg when config.build_synthesizer_on_first_use ->
         ExtFile.unwrap cfg >>= fun cfg ->
         (* the module the loop holds forces the build at its first use; the
@@ -732,7 +742,10 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
         let built =
           lazy
             (Common.PhaseTime.with_phase "build-S" (fun () ->
-                 let (module M : MUS) = Synthesizer.make rl_config cfg pcsp in
+                 let (module M : MUS) =
+                   Synthesizer.make ~wf_region_state ~cell_witness_state
+                     ~goal_reads_state rl_config cfg pcsp
+                 in
                  Common.PhaseTime.with_phase "init-S" M.init;
                  (module M : MUS)))
         in
@@ -749,12 +762,16 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
         ExtFile.unwrap cfg >>= fun cfg ->
         Ok
           (Common.PhaseTime.with_phase "build-S" (fun () ->
-               US (Synthesizer.make rl_config cfg pcsp)))
+               US
+                 (Synthesizer.make ~wf_region_state ~cell_witness_state
+                    ~goal_reads_state rl_config cfg pcsp)))
     | L cfg ->
         ExtFile.unwrap cfg >>= fun cfg ->
         Ok
           (Common.PhaseTime.with_phase "build-L" (fun () ->
-               UU (Labeler.make rl_config cfg pcsp)))
+               UU
+                 (Labeler.make ~truth_table_policy:TruthTablePolicy.policy
+                    rl_config cfg pcsp)))
     | P (_phase1, _phase2) -> Or_error.unimplemented "build_phase"
 
   let last_version_space = ref None
@@ -978,7 +995,58 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                Set.exists cl.Ast.ExClause.positive ~f:Ast.ExAtom.is_vacuous)
          in
          PCSatCommon.GeneralityMonitor.version_space ~pos:(Set.length pos)
-           ~neg:(Set.length neg) ~und:(Set.length und) ~vacuous);
+           ~neg:(Set.length neg) ~und:(Set.length und) ~vacuous;
+         (* [COAR_HEAP_CENSUS] set (a diagnostic, read by nothing): after a
+            full collection, the words each part of the version space keeps
+            reachable (parts that share structure are each counted whole), the
+            example counts, and the distribution of one example's reachable
+            words; a run that grows its heap round after round says here which
+            part holds it.  Costs a walk of the live heap per round. *)
+         if Option.is_some (Sys.getenv "COAR_HEAP_CENSUS") then
+           try
+             let t0 = Common.Clock.now_s () in
+             Stdlib.Gc.full_major ();
+             let st = Stdlib.Gc.quick_stat () in
+             let mb w =
+               float_of_int w *. float_of_int (Stdlib.Sys.word_size / 8) /. 1048576.
+             in
+             let rw x = Stdlib.Obj.reachable_words (Stdlib.Obj.repr x) in
+             let g = vs.VersionSpace.examples in
+             let exs = Set.union pos (Set.union neg und) in
+             let sizes =
+               Set.to_list exs |> List.map ~f:rw
+               |> List.sort ~compare:Int.compare |> Array.of_list
+             in
+             let n = Array.length sizes in
+             let q p = if n = 0 then 0 else sizes.(Int.min (n - 1) (n * p / 100)) in
+             let sum = Array.fold sizes ~init:0 ~f:( + ) in
+             eprintf
+               "[heap-census] id=%s round=%d heap_after_major=%.0fMB vs=%.0fMB \
+                examples=%.0fMB graph=%.0fMB derivations=%.0fMB(%d) \
+                norm_index=%.0fMB truth_table=%.0fMB hspaces=%.0fMB \
+                learned=%.0fMB uenv=%.0fMB labelings=%.0fMB \
+                pos=%d neg=%d und=%d vertices=%d edges=%d ex_words: sum=%.0fMB \
+                p50=%d p90=%d p99=%d max=%d secs=%.1f\n%!"
+               (match !id with Some i -> Int.to_string i | None -> "-")
+               num_iters
+               (mb st.Stdlib.Gc.heap_words)
+               (mb (rw vs)) (mb (rw g)) (mb (rw g.Ast.ClauseGraph.graph))
+               (mb (rw g.Ast.ClauseGraph.derivations))
+               (Hashtbl.length g.Ast.ClauseGraph.derivations)
+               (mb (rw g.Ast.ClauseGraph.norm_index))
+               (mb (rw vs.VersionSpace.truth_table))
+               (mb (rw vs.VersionSpace.hspaces))
+               (mb (rw vs.VersionSpace.learned_clauses))
+               (mb (rw vs.VersionSpace.uenv))
+               (mb (rw vs.VersionSpace.labelings))
+               (Set.length pos) (Set.length neg) (Set.length und)
+               (Ast.ClauseGraph.G.nb_vertex g.Ast.ClauseGraph.graph)
+               (Ast.ClauseGraph.G.nb_edges g.Ast.ClauseGraph.graph)
+               (mb sum) (q 50) (q 90) (q 99)
+               (if n = 0 then 0 else sizes.(n - 1))
+               (Common.Clock.now_s () -. t0)
+           with exn_ when not (Common.Timer.is_async exn_) ->
+             eprintf "[heap-census] failed: %s\n%!" (Exn.to_string exn_));
         PCSatCommon.GeneralityMonitor.report ~round:num_iters (fun l ->
             Debug.print_stdout l);
         PCSatCommon.GeneralityMonitor.reset ();
@@ -1430,8 +1498,9 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
     let clauses = PCSP.Problem.clauses_of pcsp in
     let unknowns = Map.key_set (PCSP.Problem.senv_of pcsp) in
     let eliminable p =
-      PCSP.Problem.is_fn_pred pcsp p
-      || (config.eliminate_tot_preds && PCSP.Problem.is_tot_pred pcsp p)
+      config.eliminate_fn_preds
+      && (PCSP.Problem.is_fn_pred pcsp p
+         || (config.eliminate_tot_preds && PCSP.Problem.is_tot_pred pcsp p))
     in
     let cls1, cls2 =
       Set.partition_tf clauses ~f:(fun (_uni_senv, ps, ns, _phi) ->
@@ -1898,6 +1967,12 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
             | _ -> `Rest pcsp)
 
   and solve_aux ~witness ~oracle pcsp =
+    (* A [Coordinator.Make] module may serve more than one public solve.  The
+       suppression table belongs to one CEGIS invocation, including all of its
+       phases, so allocate it here rather than at functor-instantiation time. *)
+    let wf_region_state = WfRegion.create () in
+    let cell_witness_state = CellQual.WitnessState.create () in
+    let goal_reads_state = GoalReads.create () in
     let senv = PCSP.Problem.senv_of pcsp in
     let if_witness w = if WitnessConfig.records_unsat witness then Some w else None in
     match
@@ -1906,10 +1981,37 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
         ~f:(snd >> Ast.Logic.BoolTerm.is_false)
     with
     | Some (uni_senv, term) ->
+        (* when the preprocessing step that left the [false] kept the
+           formula it refuted (and its countermodel, if any), the witness is
+           that countermodel refutation rather than the bare literal, which
+           carries nothing a reader could use; no query is asked here (the
+           witness terms are searched for only when a checker forces them) *)
+        let body () =
+          match (PCSP.Problem.params_of pcsp).PCSP.Params.refuted_leaf with
+          | Some (formula, model) ->
+              let model =
+                Ast.LogicOld.Formula.and_of
+                @@ List.filter_map model ~f:(fun ((x, sort), t) ->
+                    Option.map t ~f:(fun t ->
+                        Ast.LogicOld.Formula.eq
+                          (Ast.LogicOld.Term.mk_var x sort)
+                          t))
+              in
+              UnsatWitness.Countermodel
+                {
+                  formula;
+                  model;
+                  witnesses =
+                    lazy_witnesses
+                      ~timeout:(Some config.zero_unknown.budgets.query_ms)
+                      formula model;
+                }
+          | None -> UnsatWitness.FalseConstraint (uni_senv, term)
+        in
         let unsat_witness =
-          if_witness
-            (UnsatWitness.make ~problem:(Some pcsp) senv
-               (UnsatWitness.FalseConstraint (uni_senv, term)))
+          if WitnessConfig.records_unsat witness then
+            Some (UnsatWitness.make ~problem:(Some pcsp) senv (body ()))
+          else None
         in
         Ok
           ( PCSP.Problem.Unsat (Option.map unsat_witness ~f:payload_of),
@@ -1922,10 +2024,14 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
         if Map.Poly.is_empty senv then
           Common.PhaseTime.with_phase "zero-unknown" @@ fun () ->
           (fun body ->
-            if not config.zero_unknown.budgets.reads_strict_deadline then body ()
+            if not (LadderSwitches.ladder_reads_deadline config.zero_unknown)
+            then body ()
             else
               try body ()
-              with Zero_unknown_deadline_passed ->
+              with
+              | Zero_unknown_deadline_passed
+              | PCSatCommon.SolveDeadline.Ladder_deadline_passed
+              ->
                 Debug.print
                 @@ lazy
                      "[no-unknown verdict] the strict solve deadline has \
@@ -1958,41 +2064,73 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
              [rejoin-single-cons-fields] when a group was folded,
              [rejoin-single-cons-fields-none] when the fold ran and folded
              nothing *)
+          (* [zero_unknown.rewrites.project_opaque_fields]: in the same pass
+             over the clauses as the fold, after it, so that switching it on
+             beside the fold (the default) adds no round trip through the old
+             representation (each draws
+             fresh names, and a name drawn changes every later name and so
+             the path of every later stage); a clause with nothing projected
+             comes back physically untouched and its test draws no name.  The
+             event [opaque-fields-projected] counts the clauses changed *)
+          let rejoin = config.zero_unknown.rewrites.rejoin_single_cons_fields in
+          let project = config.zero_unknown.rewrites.project_opaque_fields in
           let pcsp =
-            if not config.zero_unknown.rewrites.rejoin_single_cons_fields then
-              pcsp
+            if not (rejoin || project) then pcsp
             else
               let count_before = Atomic.get Ast.Ident.tvar_count in
               let folded = ref 0 in
+              let projected = ref 0 in
               let pcsp' =
                 PCSP.Problem.map_old pcsp ~f:(fun (uni_senv, phi) ->
-                    let uni_senv, phi, n =
-                      Ast.Evaluator.rejoin_single_cons_fields_in uni_senv phi
+                    let uni_senv, phi =
+                      if not rejoin then (uni_senv, phi)
+                      else
+                        let uni_senv, phi, n =
+                          Ast.Evaluator.rejoin_single_cons_fields_in uni_senv phi
+                        in
+                        folded := !folded + n;
+                        (uni_senv, phi)
                     in
-                    folded := !folded + n;
-                    (uni_senv, phi))
+                    if not project then (uni_senv, phi)
+                    else
+                      let uni_senv, phi, n =
+                        Common.PhaseTime.with_phase "project-opaque-fields"
+                        @@ fun () ->
+                        Ast.Evaluator.project_opaque_fields uni_senv phi
+                      in
+                      if n > 0 then (
+                        incr projected;
+                        Common.PhaseTime.event_here "opaque-fields-projected");
+                      (uni_senv, phi))
               in
               (* other domains draw from the same counter, so this is an
                  upper bound on the names the fold drew; 0 inside a replay *)
               let drawn = Atomic.get Ast.Ident.tvar_count - count_before in
-              if !folded = 0 then (
-                Common.PhaseTime.event_here "rejoin-single-cons-fields-none";
+              if rejoin then
+                if !folded = 0 then (
+                  Common.PhaseTime.event_here "rejoin-single-cons-fields-none";
+                  Debug.print
+                  @@ lazy
+                       (sprintf
+                          "[no-unknown verdict] single-constructor field groups \
+                           folded back: none (fresh names drawn meanwhile: %d)"
+                          drawn))
+                else (
+                  Common.PhaseTime.event_here "rejoin-single-cons-fields";
+                  Debug.print
+                  @@ lazy
+                       (sprintf
+                          "[no-unknown verdict] single-constructor field groups \
+                           folded back: %d (fresh names drawn meanwhile: %d)"
+                          !folded drawn));
+              if project then
                 Debug.print
                 @@ lazy
                      (sprintf
-                        "[no-unknown verdict] single-constructor field groups \
-                         folded back: none (fresh names drawn meanwhile: %d)"
-                        drawn);
-                pcsp)
-              else (
-                Common.PhaseTime.event_here "rejoin-single-cons-fields";
-                Debug.print
-                @@ lazy
-                     (sprintf
-                        "[no-unknown verdict] single-constructor field groups \
-                         folded back: %d (fresh names drawn meanwhile: %d)"
-                        !folded drawn);
-                pcsp')
+                        "[no-unknown verdict] clauses with opaque relation \
+                         fields projected: %d"
+                        !projected);
+              if !folded = 0 && !projected = 0 then pcsp else pcsp'
           in
           let phi =
             Ast.ClauseSetOld.to_formula
@@ -2100,6 +2238,15 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                 Ast.Evaluator.subst_seq_projection_definitions phi
               else phi
             in
+            (* exact: each added instance implies its quantifier *)
+            let phi =
+              if config.zero_unknown.rewrites.equation_instances then (
+                let phi' = Ast.Evaluator.equation_instance_disjuncts phi in
+                if not (phys_equal phi' phi) then
+                  Common.PhaseTime.event_here "equation-instances";
+                phi')
+              else phi
+            in
             (* the read split, then the prefix split where [rewrites] asks
                for it, untimed as before *)
             Ast.QuestionRewrites.formula_rewrites ~phases:false rewrites phi
@@ -2110,15 +2257,19 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
             @@ PCSP.Problem.clauses_of pcsp
           in
           (* [COAR_DUMP_UNKNOWN_FREE_CLAUSES=dir] (instrument only): each clause
-             the verdict is about to decide is written as [dir/cN-PID_native.smt2],
-             its negation, before anything is asked; nothing is written and
-             nothing changes without the variable. *)
+             the verdict is about to decide is written as
+             [dir/cN-READING-PID_native.smt2], its negation, before anything is
+             asked; READING is "main" for the problem as given and the probe's
+             name inside a probe ([Common.ForkGuard.reading]), since a raced
+             probe writes the same names and its clauses are not the main
+             reading's.  Nothing is written and nothing changes without the
+             variable. *)
           Option.iter (Sys.getenv "COAR_DUMP_UNKNOWN_FREE_CLAUSES")
             ~f:(fun dir ->
               let fenv = Ast.LogicOld.get_fenv () in
               List.iteri per_clause ~f:(fun i c ->
                   Z3Smt.Z3interface.with_query_dump
-                    (sprintf "%s/c%d-%d" dir i (Common.ForkGuard.self_pid ()))
+                    (sprintf "%s/c%d-%s" dir i (Common.ForkGuard.dump_tag ()))
                     (fun () ->
                       Z3Smt.Z3interface.dump_native_question ~id:None fenv c)));
           let asked = Ast.LogicOld.Formula.and_of per_clause in
@@ -2198,7 +2349,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
           let ladder_t0 = Common.Clock.now_s () in
           let ladder_stage, _ = Common.PhaseTime.stages () in
           let deadline_passed () =
-            config.zero_unknown.budgets.reads_strict_deadline
+            LadderSwitches.ladder_reads_deadline config.zero_unknown
             && PCSatCommon.SolveDeadline.expired_strict ()
           in
           let enter_phase name =
@@ -2387,16 +2538,36 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
             budgeted @@ fun () ->
             pointwise_refute ~timeout phi
             @@ axioms_first phi @@ fun phi ->
-            (if config.zero_unknown.rewrites.seq_as_array then
-               Z3Smt.Z3interface.check_valid_seq_as_array
-             else Z3Smt.Z3interface.check_valid)
-              ~timeout:(Some timeout)
-              ~fresh_solver:fresh ~id:None
-              (if fresh then
-                 Z3Smt.Z3interface.fenv_reached_by (Ast.LogicOld.get_fenv ())
-                   phi
-               else Ast.LogicOld.get_fenv ())
-              phi
+            let ask ~fresh fenv =
+              (if config.zero_unknown.rewrites.seq_as_array then
+                 Z3Smt.Z3interface.check_valid_seq_as_array
+               else Z3Smt.Z3interface.check_valid)
+                ~timeout:(Some timeout) ~fresh_solver:fresh ~id:None fenv phi
+            in
+            if fresh then (
+              (* a fresh question is told only the definitions it reaches;
+                 a countermodel read from it is counted as at [fenv_used_by]
+                 below when the omission is not certified *)
+              let full = Ast.LogicOld.get_fenv () in
+              let reached = Z3Smt.Z3interface.fenv_reached_by full phi in
+              match ask ~fresh reached with
+              | `Invalid _ as r ->
+                  if
+                    Map.Poly.length reached < Map.Poly.length full
+                    && not (!Z3Smt.Z3interface.omission_certified full)
+                  then
+                    Common.PhaseTime.event_here
+                      "ladder/reduced-countermodel-uncertified";
+                  r
+              | r -> r)
+            else
+              (* a pooled question is asked first in a fresh context told only
+                 the definitions it reaches, read only when that proves it,
+                 under PCSat's [reached_first_validity]
+                 ([valid_reached_first]); as before otherwise *)
+              Z3Smt.Z3interface.valid_reached_first (Ast.LogicOld.get_fenv ())
+                phi
+              @@ fun ~reduced fenv -> ask ~fresh:reduced fenv
           in
           let ask = ask_within config.zero_unknown.budgets.query_ms in
           (* [conj_within timeout phi] asks the pooled whole-conjunction
@@ -2460,6 +2631,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                   else
                     match
                       PCSatCommon.ParallelRace.decide_in_copy
+                        ~site:"conj-seqbinder"
                         ~ms:(timeout + Int.max margin_ms 0)
                         ~decisive:(function
                           | `Valid | `Invalid _ -> true | _ -> false)
@@ -2494,9 +2666,30 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
              every definition is registered as one, used or not -- and in a
              pooled context that has been in a scope before.  Leaving out a
              definition the goal does not reach, directly or through another
-             definition, does not change what the goal means. *)
+             definition, keeps every proof (fewer axioms), but a countermodel
+             of the goal asked without it is a countermodel of the full
+             question only when it extends to the omitted definitions: an
+             unused [b x = (b x xor p)] forces [p] false, so [not p] is valid
+             with it and refuted without it.  The extension holds when the
+             environment is certified ([Z3interface.omission_certified]: no
+             nullary definition, every definition total).  [native_check]
+             below reads a countermodel as [`Invalid], which the ladder
+             answers as [unsat]; such a reading from a reduced context whose
+             omission is not certified is counted as the answer-neutral event
+             [ladder/reduced-countermodel-uncertified], so that a run shows
+             whether a verdict rests on it. *)
           let fenv_used_by phi =
             Z3Smt.Z3interface.fenv_reached_by (Ast.LogicOld.get_fenv ()) phi
+          in
+          let note_reduced_countermodel phi =
+            let full = Ast.LogicOld.get_fenv () in
+            let reached = fenv_used_by phi in
+            if
+              Map.Poly.length reached < Map.Poly.length full
+              && not (!Z3Smt.Z3interface.omission_certified full)
+            then
+              Common.PhaseTime.event_here
+                "ladder/reduced-countermodel-uncertified"
           in
           (* The negation is put in negation normal form before it is asked,
              which the pooled path does as a side effect of expanding defined
@@ -2547,7 +2740,9 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                 [ Formula.nnf_of (Formula.negate phi) ]
             with
             | `Unsat -> `Valid
-            | `Sat model -> `Invalid model
+            | `Sat model ->
+                note_reduced_countermodel phi;
+                `Invalid model
             | res -> res
           in
           (* [native_check] in a forked copy killed after [ms], asked there
@@ -2939,7 +3134,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
              the match (a formula [nnf_of] does not take) proves nothing. *)
           if
             config.zero_unknown.congruence_match
-            && not !PCSatCommon.ShapeProof.refutation_only
+            && not (PCSatCommon.ShapeProof.refutation_only_here ())
           then
             Common.PhaseTime.with_phase "congruence-match" (fun () ->
                 List.iteri per_clause ~f:(fun i c ->
@@ -2958,10 +3153,154 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                                congruence match"
                               i);
                       mark_valid i)));
+          (* [zero_unknown.lemmas (Lemmas instanced_clauses)]: each clause
+             asked once whole with the partial instances of its per-item
+             premises and its extraction reads read through
+             ([LemmaApplication.instanced_clause_question], whose validity
+             implies the clause's); only a proof is read, so it is skipped
+             where only a refutation is read *)
+          (match ZeroUnknownConfig.Switch.lemma_application_ms config.zero_unknown with
+           | Some ms
+             when ZeroUnknownConfig.Switch.lemma_instanced_clauses
+                    config.zero_unknown
+                  && not (PCSatCommon.ShapeProof.refutation_only_here ()) ->
+               Common.PhaseTime.with_phase "instanced-clauses" (fun () ->
+                   List.iteri per_clause ~f:(fun i c ->
+                       if not clause_valid.(i) then
+                         match
+                           PCSatCommon.LemmaApplication.instanced_clause_question
+                             ~usable:(fun _ -> true)
+                             c
+                         with
+                         | None -> ()
+                         | Some q ->
+                             (* one question per clause, whole: given ten
+                                times a route question's budget and a count
+                                of 5 million units, since a route question's
+                                300,000 units (sized for one disjunct) ran
+                                out on every clause of a Rust layout goal
+                                in about 0.2 s each;
+                                [instanced_clauses_ms] replaces the ten
+                                times, [instanced_clauses_rlimit] the count,
+                                and [instanced_clauses_once] skips a
+                                question this process asked before without
+                                a proof (only a proof is read, so a skip
+                                loses only a proof the same question and
+                                budget did not give) *)
+                             let qms =
+                               Option.value ~default:(10 * ms)
+                                 (ZeroUnknownConfig.Switch
+                                  .lemma_instanced_clauses_ms
+                                    config.zero_unknown)
+                             in
+                             let qrl =
+                               Option.value ~default:5_000_000
+                                 (ZeroUnknownConfig.Switch
+                                  .lemma_instanced_clauses_rlimit
+                                    config.zero_unknown)
+                             in
+                             let once =
+                               ZeroUnknownConfig.Switch
+                               .lemma_instanced_clauses_once
+                                 config.zero_unknown
+                             in
+                             let over_total =
+                               match
+                                 ZeroUnknownConfig.Switch
+                                 .lemma_instanced_clauses_total_ms
+                                   config.zero_unknown
+                               with
+                               | Some total ->
+                                   Float.(
+                                     PCSatCommon.LemmaApplication
+                                     .instanced_spent_s ()
+                                     *. 1000.
+                                     >= of_int total)
+                               | None -> false
+                             in
+                             if over_total then
+                               Common.PhaseTime.event
+                                 "instanced-clause/skipped-total-spent"
+                             else if
+                               once
+                               && PCSatCommon.LemmaApplication
+                                  .instanced_unproved_before ~ms:qms q
+                             then
+                               Common.PhaseTime.event
+                                 "instanced-clause/skipped-unproved-before"
+                             else
+                             let t0 = Common.Clock.now_s () in
+                             Common.Timer.protect
+                               ~finally:(fun () ->
+                                 PCSatCommon.LemmaApplication
+                                 .add_instanced_spent_s
+                                   (Common.Clock.now_s () -. t0))
+                             @@ fun () ->
+                             (
+                             match
+                               (* every conjunct is kept: a premise binding
+                                  a value that reaches a sequence (a
+                                  layout's functionality) is what refutes
+                                  one of the violations, and leaving it out
+                                  made the question invalid; so the question
+                                  is asked although the solver may not
+                                  return, in a killed copy *)
+                               PCSatCommon.LemmaApplication.z3_outcome_with
+                                 ~refuse_unreturning:false
+                                 ~ms:qms
+                                 ~rlimits:(qrl, qrl) q
+                             with
+                             | `Valid ->
+                                 Common.PhaseTime.event "instanced-clause/proved";
+                                 Debug.print
+                                 @@ lazy
+                                      (sprintf
+                                         "[no-unknown verdict] clause %d: \
+                                          proved with its premises' instances"
+                                         i);
+                                 mark_valid i
+                             | _ ->
+                                 Common.PhaseTime.event
+                                   "instanced-clause/unproved";
+                                 if once then
+                                   PCSatCommon.LemmaApplication
+                                   .remember_instanced_unproved ~ms:qms q)))
+           | _ -> ());
+          (* [zero_unknown.fp_relaxation_ms]: a clause with a floating-point
+             symbol proved through its rounding-error relaxation, which reads
+             only proofs; skipped where only a refutation is read *)
+          Option.iter
+            (if PCSatCommon.ShapeProof.refutation_only_here () then None
+             else config.zero_unknown.fp_relaxation_ms) ~f:(fun ms ->
+              Common.PhaseTime.with_phase "fp-relaxation" @@ fun () ->
+              List.iteri per_clause ~f:(fun i c ->
+                  if
+                    (not clause_valid.(i))
+                    && (Set.exists (Ast.LogicOld.Formula.funsyms_of c)
+                          ~f:Ast.LogicOld.T_fp.is_fp_fsym
+                       || Set.exists (Ast.LogicOld.Formula.predsyms_of c)
+                            ~f:Ast.LogicOld.T_fp.is_fp_psym)
+                  then (
+                    let outcome =
+                      PCSatCommon.FpRelaxProof.valid ~ms ~id:!id
+                        (Ast.LogicOld.get_fenv ()) c
+                    in
+                    Common.PhaseTime.event
+                      (match outcome with
+                      | PCSatCommon.FpRelaxProof.Proved -> "fp-relaxation/proved"
+                      | Declined _ -> "fp-relaxation/declined"
+                      | Not_proved _ -> "fp-relaxation/not-proved");
+                    Debug.print
+                    @@ lazy
+                         (sprintf "[no-unknown verdict] clause %d: floating-point relaxation %s" i
+                            (PCSatCommon.FpRelaxProof.str_of_outcome outcome));
+                    match outcome with
+                    | PCSatCommon.FpRelaxProof.Proved -> mark_valid i
+                    | _ -> ())));
           (* skipped where only a refutation is read: a proof of validity
              refutes nothing (see [ShapeProof.with_refutation_only]) *)
           Option.iter
-            (if !PCSatCommon.ShapeProof.refutation_only then None
+            (if PCSatCommon.ShapeProof.refutation_only_here () then None
              else (ZeroUnknownConfig.Switch.shape_proof_ms config.zero_unknown)) ~f:(fun ms ->
               Common.PhaseTime.with_phase "shape-proof" @@ fun () ->
               List.iteri per_clause ~f:(fun i c ->
@@ -3036,6 +3375,20 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
               let c =
                 if config.zero_unknown.rewrites.onepoint.split then
                   Ast.Evaluator.elim_onepoint_and_split_binders c
+                else c
+              in
+              (* [rewrites.prefix_frame_facts]: the form under the prefix
+                 frame facts of its counted recursive functions, each valid
+                 in every model, so the answer is the form's *)
+              let c =
+                if config.zero_unknown.rewrites.prefix_frame_facts then (
+                  let c' =
+                    PCSatCommon.RecFunFrame.with_prefix_facts
+                      ~fenv:(Ast.LogicOld.get_fenv ()) c
+                  in
+                  if not (phys_equal c' c) then
+                    Common.PhaseTime.event "prefix-frame-facts";
+                  c')
                 else c
               in
               let r = ask_fresh c in
@@ -3113,33 +3466,38 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                         ask_form (fresh_within config.zero_unknown.budgets.query_ms)
                       ) )
             in
-            SeqInstantiation.form_built_trace :=
-              (fun secs form ->
-                Debug.print
-                @@ lazy
-                     (sprintf
-                        "[no-unknown verdict] form built in %.2f s: %s, at \
-                         %.2f s"
-                        secs
-                        (match form with
-                        | None -> "none"
-                        | Some f ->
-                            sprintf "size %d"
-                              (Ast.LogicOld.Formula.ast_size f))
-                        (Common.Clock.now_s () -. ladder_t0)));
-            SeqInstantiation.clause_trace :=
-              (fun msg ->
-                Debug.print
-                @@ lazy
-                     (sprintf "[no-unknown verdict] seqinst %s, at %.2f s"
-                        (Lazy.force msg)
-                        (Common.Clock.now_s () -. ladder_t0)));
+            let trace_policy : SeqInstantiation.trace_policy =
+              {
+                form_built =
+                  (fun secs form ->
+                    Debug.print
+                    @@ lazy
+                         (sprintf
+                            "[no-unknown verdict] form built in %.2f s: %s, at \
+                             %.2f s"
+                            secs
+                            (match form with
+                            | None -> "none"
+                            | Some f ->
+                                sprintf "size %d"
+                                  (Ast.LogicOld.Formula.ast_size f))
+                            (Common.Clock.now_s () -. ladder_t0)));
+                clause =
+                  (fun msg ->
+                    Debug.print
+                    @@ lazy
+                         (sprintf
+                            "[no-unknown verdict] seqinst %s, at %.2f s"
+                            (Lazy.force msg)
+                            (Common.Clock.now_s () -. ladder_t0)));
+              }
+            in
             (* With [zero_unknown.case_split_index (Index_cases budget_ms)], the index-case
                questions are asked at that budget (never above the form's own),
                so that a case the solver decides only slowly counts as
                undecided and the form is then asked whole; reset on the way
                out, so that no later ladder asks with this one's solver *)
-            SeqInstantiation.index_case_ask :=
+            let index_case_ask =
               Option.map (ZeroUnknownConfig.Switch.case_split_index_budget config.zero_unknown)
                 ~f:(fun ms ->
                   let ask_case =
@@ -3151,23 +3509,23 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                     match ask_case phi with
                     | `Valid -> `Valid
                     | `Invalid _ -> `Invalid ()
-                    | _ -> `Undecided);
+                    | _ -> `Undecided)
+            in
             let result =
-              Exn.protect
-                ~finally:(fun () -> SeqInstantiation.index_case_ask := None)
-                ~f:(fun () ->
-                  NoUnknownSeqInst.prove_valid ?second_pass
-                    ~schedule:remember
-                    ~proved:mark_valid
-                    ~enabled:
-                      config.zero_unknown.seq_instantiation.premises
-                    ~already_valid:(fun i -> clause_valid.(i))
-                    ~ask
-                    (match per_clause_rewritten with
-                    | Some rewritten when remember ->
-                        List.mapi rewritten ~f:left_of
-                    | Some rewritten -> rewritten
-                    | None -> per_clause))
+              SeqInstantiation.with_trace_policy trace_policy (fun () ->
+                  SeqInstantiation.with_index_case_ask index_case_ask (fun () ->
+                      NoUnknownSeqInst.prove_valid ?second_pass
+                        ~schedule:remember
+                        ~proved:mark_valid
+                        ~enabled:
+                          config.zero_unknown.seq_instantiation.premises
+                        ~already_valid:(fun i -> clause_valid.(i))
+                        ~ask
+                        (match per_clause_rewritten with
+                        | Some rewritten when remember ->
+                            List.mapi rewritten ~f:left_of
+                        | Some rewritten -> rewritten
+                        | None -> per_clause)))
             in
             GroupDebug.print
               @@ lazy
@@ -3191,12 +3549,17 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
              clause, piece by piece, at a short budget, stopping at the first
              refutation; a clause whose pieces are all shown valid is recorded.
              Asked exactly as the long questions below ask ([ask]), only with a
-             smaller budget, so an answer here is one of theirs. *)
-          let quick_sweep () =
+             smaller budget, so an answer here is one of theirs.
+             [~clauses], [~mark] and [~phase] (default: the clauses of the
+             verdict, [mark_valid], "quick") let the law-pin sweep below run
+             the same sweep over instances of some clauses, recording
+             nothing as valid. *)
+          let quick_sweep ?(clauses = per_clause) ?(mark = mark_valid)
+              ?(phase = "quick") () =
             match (ZeroUnknownConfig.Switch.quick_sweep config.zero_unknown) with
             | None -> None
             | Some (per_query, whole) ->
-                enter_phase "quick";
+                enter_phase phase;
                 let deadline =
                   Common.Clock.now_s () +. (Float.of_int whole /. 1000.)
                 in
@@ -3207,15 +3570,82 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                    included); nothing is written and nothing changes without
                    the variable. *)
                 let quick_dumped = ref 0 in
-                let ask_short_body ?(fresh = false) phi = budgeted @@ fun () ->
-                  pointwise_refute ~timeout:per_query phi
+                let ask_short_body ?(fresh = false) ?(timeout = per_query) phi =
+                  budgeted @@ fun () ->
+                  pointwise_refute ~timeout phi
                   @@ axioms_first phi @@ fun phi ->
-                  let phi = factor_eqs ~timeout:per_query phi in
+                  let phi = factor_eqs ~timeout phi in
+                  (* as [ask_within]'s pooled questions: reached definitions
+                     first under [reached_first_validity] *)
+                  Z3Smt.Z3interface.valid_reached_first
+                    (Ast.LogicOld.get_fenv ()) phi
+                  @@ fun ~reduced fenv ->
                   (if config.zero_unknown.rewrites.seq_as_array then
                      Z3Smt.Z3interface.check_valid_seq_as_array
                    else Z3Smt.Z3interface.check_valid)
-                    ~timeout:(Some per_query) ~fresh_solver:fresh ~id:None
-                    (Ast.LogicOld.get_fenv ()) phi
+                    ~timeout:(Some timeout) ~fresh_solver:(fresh || reduced)
+                    ~id:None fenv phi
+                in
+                (* the sweep's first route, kept for [undecided_retry_ms] below *)
+                let ask_first_route = ask_short_body in
+                (* [budgets.quick_sweep.seed_retry]: the plain route above,
+                   asked once per seed in a fresh solver context under the
+                   seed budget, until one ask proves the piece.  Assumes:
+                   [phi] is the piece's validity question.  Guarantees: [true]
+                   only when an ask answered [`Valid] about [phi]; a seed
+                   changes Z3's search order and nothing else, so that is a
+                   proof of [phi].  Any other answer, a countermodel
+                   included, is not read.  The questions are asked under the
+                   stage name [quick-seed], so a [budgets.stage_rlimits]
+                   entry for [quick] (calibrated on 500 ms questions) does
+                   not cut them.  Each ask is one phase-report event
+                   [quick-seed-retry:valid|undecided|error]. *)
+                let seed_retry =
+                  match
+                    ZeroUnknownConfig.Switch.quick_sweep_seed_retry
+                      config.zero_unknown
+                  with
+                  | None -> fun _ -> false
+                  | Some (seeds, ms) ->
+                      fun phi ->
+                        List.exists seeds ~f:(fun seed ->
+                            let saved_phase = !ladder_phase in
+                            ladder_phase := "quick-seed";
+                            let r =
+                              try
+                                Common.Timer.protect
+                                  ~finally:(fun () ->
+                                    ladder_phase := saved_phase)
+                                  (fun () ->
+                                    Z3Smt.Z3interface.with_random_seed
+                                      (Some seed) (fun () ->
+                                        match
+                                          ask_short_body ~fresh:true
+                                            ~timeout:ms phi
+                                        with
+                                        | `Valid -> `Valid
+                                        | _ -> `Undecided))
+                              with
+                              | exn when not (Common.Timer.is_async exn) ->
+                                  `Error
+                            in
+                            Common.PhaseTime.event_here
+                              (match r with
+                              | `Valid -> "quick-seed-retry:valid"
+                              | `Undecided -> "quick-seed-retry:undecided"
+                              | `Error -> "quick-seed-retry:error");
+                            Debug.print
+                            @@ lazy
+                                 (sprintf
+                                    "[no-unknown verdict] quick sweep: seed \
+                                     %d retry of a piece of size %d: %s"
+                                    seed
+                                    (Ast.LogicOld.Formula.ast_size phi)
+                                    (match r with
+                                    | `Valid -> "valid"
+                                    | `Undecided -> "undecided"
+                                    | `Error -> "error"));
+                            match r with `Valid -> true | _ -> false)
                 in
                 (* [budgets.quick_sweep.plain_retry]: a piece [phi] left
                    undecided above, whose question the integer-binder split
@@ -3267,6 +3697,184 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                         | _ -> "quick-plain-retry:undecided");
                       match r' with (`Valid | `Invalid _) -> r' | _ -> r)
                 in
+                (* [rewrites.equation_instances_retry]: a piece [phi] left
+                   undecided above is asked once more, by the same route and
+                   budget, with [Evaluator.equation_instance_disjuncts]
+                   applied, when that changes it.  Assumes: [phi] is the
+                   piece's validity question.  Guarantees: [`Valid] or
+                   [`Invalid m] only when an ask returned it about [phi] or
+                   about the rewritten form, which is equivalent to [phi] in
+                   every model with the same free variables (each added
+                   instance implies its quantifier), so its proof is one of
+                   [phi] and its countermodel is one of [phi]; the first
+                   answer otherwise.  The asked clause is not changed: a
+                   piece the plain question decides is decided as before, and
+                   only an undecided one gets the extra question.  Each retry
+                   is one phase-report event
+                   [quick-equation-instances:valid|invalid|undecided].  Why: a
+                   goal whose witness is a tuple nested k + 1 deep was proved
+                   by Z3 only after it found the witness itself, adding about
+                   2^(k+1) datatype axioms (4 s a piece at k = 16, past the
+                   budget); with the instance the body's equation names, the
+                   same piece is unsat in 0.01 s.  Replacing the clause by its
+                   rewritten form instead lost answers elsewhere: the larger
+                   pieces slowed the sequence instantiation of other inputs. *)
+                let ask_plain_chain = ask_short_body in
+                let ask_short_body phi =
+                  match ask_short_body phi with
+                  | (`Valid | `Invalid _) as r -> r
+                  | r
+                    when not config.zero_unknown.rewrites.equation_instances_retry
+                    ->
+                      r
+                  | r -> (
+                      let phi' = Ast.Evaluator.equation_instance_disjuncts phi in
+                      if phys_equal phi' phi then r
+                      else
+                        let r' = ask_short_body phi' in
+                        Common.PhaseTime.event_here
+                          (match r' with
+                          | `Valid -> "quick-equation-instances:valid"
+                          | `Invalid _ -> "quick-equation-instances:invalid"
+                          | _ -> "quick-equation-instances:undecided");
+                        match r' with (`Valid | `Invalid _) -> r' | _ -> r)
+                in
+                (* [rewrites.equation_instances_first]: a piece [phi] that
+                   [Evaluator.equation_instance_disjuncts] changes is asked
+                   first in its rewritten form [phi'], by the plain route and
+                   its retry ([ask_plain_chain]) under the same budget but
+                   with the sequence-axiom fallback off; only when that is
+                   undecided is [phi] asked as without the field.  Assumes:
+                   [phi] is the piece's validity question.  Guarantees:
+                   [`Valid] or [`Invalid m] only when an ask returned it about
+                   [phi'] (equivalent to [phi] in every model with the same
+                   free variables, each added instance implying its
+                   quantifier) or about [phi]; otherwise exactly the answer
+                   the asks without the field give.  So it adds one short
+                   native question per changed piece and removes none.  Each
+                   first ask is one phase-report event
+                   [quick-equation-instances-first:valid|invalid|undecided].
+                   Why: a slow piece whose witness is a tuple nested k + 1
+                   deep spent its plain ask, the plain retry and two
+                   sequence-axiom fallbacks (about 7 s at k = 16) before the
+                   re-ask with the instances proved it in 0.01 s. *)
+                let ask_short_body phi =
+                  if not config.zero_unknown.rewrites.equation_instances_first
+                  then ask_short_body phi
+                  else
+                    let phi' = Ast.Evaluator.equation_instance_disjuncts phi in
+                    if phys_equal phi' phi then ask_short_body phi
+                    else
+                      let r' =
+                        Z3Smt.Z3interface.with_seq_axiom_fallback_cap (Some 0)
+                          (fun () -> ask_plain_chain phi')
+                      in
+                      Common.PhaseTime.event_here
+                        (match r' with
+                        | `Valid -> "quick-equation-instances-first:valid"
+                        | `Invalid _ -> "quick-equation-instances-first:invalid"
+                        | _ -> "quick-equation-instances-first:undecided");
+                      match r' with
+                      | (`Valid | `Invalid _) as r -> r
+                      | _ -> ask_short_body phi
+                in
+                (* [budgets.quick_sweep.onepoint_retry]: a piece [phi] left
+                   undecided by every ask above is asked once more by the
+                   same chain and budget in its one-point form
+                   ([Evaluator.elim_onepoint_and_split_binders]), when that
+                   changes it.  Assumes: [phi] is the piece's validity
+                   question.  Guarantees: [`Valid] or [`Invalid m] only when
+                   an ask returned it about [phi] or about the rewritten
+                   form, which is equivalent to [phi] in every model and has
+                   no free variable [phi] lacks, so its proof is one of [phi]
+                   and its countermodel is one of [phi]; the first answer
+                   otherwise.  Each retry is one phase-report event
+                   [quick-onepoint-retry:valid|invalid|undecided].  Why: a
+                   quantified premise whose bound variables an equation
+                   defines ([i <> i'] as a disjunct of a universal) gives the
+                   solver no trigger binding them, and whether Z3 found the
+                   instance within the budget then depended on what the
+                   pooled context had been asked before; the one-point form
+                   is decided at once whatever the context. *)
+                let ask_short_body phi =
+                  match ask_short_body phi with
+                  | (`Valid | `Invalid _) as r -> r
+                  | r
+                    when not
+                           (ZeroUnknownConfig.Switch.quick_sweep_onepoint_retry
+                              config.zero_unknown) ->
+                      r
+                  | r -> (
+                      let phi' =
+                        Ast.Evaluator.elim_onepoint_and_split_binders phi
+                      in
+                      if phys_equal phi' phi then r
+                      else
+                        let r' = ask_short_body phi' in
+                        Common.PhaseTime.event_here
+                          (match r' with
+                          | `Valid -> "quick-onepoint-retry:valid"
+                          | `Invalid _ -> "quick-onepoint-retry:invalid"
+                          | _ -> "quick-onepoint-retry:undecided");
+                        Debug.print
+                        @@ lazy
+                             (sprintf
+                                "[no-unknown verdict] quick sweep: one-point \
+                                 retry of a piece of size %d (rewritten size \
+                                 %d): %s"
+                                (Ast.LogicOld.Formula.ast_size phi)
+                                (Ast.LogicOld.Formula.ast_size phi')
+                                (match r' with
+                                | `Valid -> "valid"
+                                | `Invalid _ -> "invalid"
+                                | _ -> "undecided"));
+                        match r' with (`Valid | `Invalid _) -> r' | _ -> r)
+                in
+                (* [budgets.quick_sweep.undecided_retry_ms]: a piece [phi]
+                   left undecided by every ask above is asked once more by
+                   the first route ([ask_first_route]), in the same pooled
+                   context, under the longer budget.  Assumes: [phi] is the
+                   piece's validity question.  Guarantees: the answer of that
+                   ask when it is decided (the same question, asked with more
+                   time, so its proof or countermodel is one of [phi]), the
+                   first answer otherwise.  Each retry is one phase-report
+                   event [quick-undecided-retry:valid|invalid|undecided].
+                   Why: one piece was proved in the pooled context in
+                   0.34-0.49 s under one history of that context and ran out
+                   of 500 ms under another, and from a fresh process it ran
+                   out of 10 s under five seeds, so no fresh-context retry
+                   decides it; asked again with 1.5 s it was proved. *)
+                let ask_short_body =
+                  match
+                    ZeroUnknownConfig.Switch.quick_sweep_undecided_retry
+                      config.zero_unknown
+                  with
+                  | None -> ask_short_body
+                  | Some ms -> (
+                      fun phi ->
+                        match ask_short_body phi with
+                        | (`Valid | `Invalid _) as r -> r
+                        | r -> (
+                            (* under the stage name [quick-undecided], so a
+                               [budgets.stage_rlimits] entry for [quick]
+                               (calibrated on the short questions) does not
+                               cut the longer one *)
+                            let saved_phase = !ladder_phase in
+                            ladder_phase := "quick-undecided";
+                            let r' =
+                              Common.Timer.protect
+                                ~finally:(fun () -> ladder_phase := saved_phase)
+                                (fun () -> ask_first_route ~timeout:ms phi)
+                            in
+                            Common.PhaseTime.event_here
+                              (match r' with
+                              | `Valid -> "quick-undecided-retry:valid"
+                              | `Invalid _ -> "quick-undecided-retry:invalid"
+                              | _ -> "quick-undecided-retry:undecided");
+                            match r' with
+                            | (`Valid | `Invalid _) -> r'
+                            | _ -> r))
+                in
                 let ask_short phi =
                   match Sys.getenv "COAR_DUMP_QUICK_SWEEP" with
                   | None -> ask_short_body phi
@@ -3281,7 +3889,137 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                             (Ast.LogicOld.get_fenv ()) phi;
                           ask_short_body phi)
                 in
+                (* [budgets.quick_sweep.witness_instances_ms]: the piece
+                   asked once more through the questions
+                   [CongruenceMatch.witness_questions] gives (implications
+                   from the instances of its witness-giving premises at its
+                   existential conclusions' free variables), each in a fresh
+                   context under that budget by the sweep's first route
+                   ([ask_first_route]), until one is proved.  Assumes:
+                   [phi] is the piece's validity question.  Guarantees:
+                   [true] only when one was answered [`Valid], which by the
+                   function's contract proves [phi].  One phase-report event per ask,
+                   [quick-witness-retry:valid|undecided|error], and
+                   [quick-witness-retry:none] where no instance exists *)
+                let witness_dumped = Atomic.make 0 in
+                let witness_retry =
+                  match
+                    ZeroUnknownConfig.Switch.quick_sweep_witness_instances
+                      config.zero_unknown
+                  with
+                  | None -> fun _ -> false
+                  | Some ms -> (
+                      fun phi ->
+                        match
+                          PCSatCommon.CongruenceMatch.witness_questions phi
+                        with
+                        | exception exn when not (Common.Timer.is_async exn)
+                          ->
+                            Common.PhaseTime.event_here
+                              "quick-witness-retry:error";
+                            false
+                        | [] ->
+                            Common.PhaseTime.event_here
+                              "quick-witness-retry:none";
+                            false
+                        | questions ->
+                            let saved_phase = !ladder_phase in
+                            ladder_phase := "quick-witness";
+                            let r =
+                              try
+                                Common.Timer.protect
+                                  ~finally:(fun () ->
+                                    ladder_phase := saved_phase)
+                                  (fun () ->
+                                    if
+                                      List.exists questions ~f:(fun q ->
+                                          let ask () =
+                                            match
+                                              ask_first_route ~fresh:true
+                                                ~timeout:ms q
+                                            with
+                                            | `Valid -> true
+                                            | _ -> false
+                                          in
+                                          (* under [COAR_DUMP_QUICK_SWEEP]
+                                             each question is written as
+                                             [dir/wN-PID_native.smt2], its
+                                             negation, and its outcome
+                                             appended to [dir/witness.tsv];
+                                             nothing changes otherwise *)
+                                          match
+                                            Sys.getenv "COAR_DUMP_QUICK_SWEEP"
+                                          with
+                                          | None -> ask ()
+                                          | Some dir ->
+                                              let name =
+                                                sprintf "w%d-%d"
+                                                  (Atomic.fetch_and_add
+                                                     witness_dumped 1)
+                                                  (Common.ForkGuard.self_pid ())
+                                              in
+                                              let r =
+                                                Z3Smt.Z3interface
+                                                .with_query_dump
+                                                  (sprintf "%s/%s" dir name)
+                                                  (fun () ->
+                                                    Z3Smt.Z3interface
+                                                    .dump_native_question
+                                                      ~id:None
+                                                      (Ast.LogicOld.get_fenv ())
+                                                      q;
+                                                    ask ())
+                                              in
+                                              Out_channel.with_file
+                                                (dir ^ "/witness.tsv")
+                                                ~append:true ~f:(fun oc ->
+                                                  Out_channel.output_string oc
+                                                    (sprintf "%s\t%b\t%d\t%d\n"
+                                                       name r
+                                                       (List.length questions)
+                                                       (Ast.LogicOld.Formula
+                                                        .ast_size phi)));
+                                              r)
+                                    then `Valid
+                                    else `Undecided)
+                              with
+                              | exn when not (Common.Timer.is_async exn) ->
+                                  `Error
+                            in
+                            Common.PhaseTime.event_here
+                              (match r with
+                              | `Valid -> "quick-witness-retry:valid"
+                              | `Undecided -> "quick-witness-retry:undecided"
+                              | `Error -> "quick-witness-retry:error");
+                            Debug.print
+                            @@ lazy
+                                 (sprintf
+                                    "[no-unknown verdict] quick sweep: witness-instance retry \
+                                     of a piece of size %d with %d \
+                                     questions: %s"
+                                    (Ast.LogicOld.Formula.ast_size phi)
+                                    (List.length questions)
+                                    (match r with
+                                    | `Valid -> "valid"
+                                    | `Undecided -> "undecided"
+                                    | `Error -> "error"));
+                            (match r with `Valid -> true | _ -> false))
+                in
                 NoUnknownLadder.quick_sweep
+                  ~retry_undecided:(fun phi ->
+                    witness_retry phi || seed_retry phi)
+                  ?with_premises:
+                    (if
+                       ZeroUnknownConfig.Switch
+                       .quick_sweep_sibling_premises_retry config.zero_unknown
+                     then
+                       Some
+                         (fun proved p ->
+                           Common.PhaseTime.event_here
+                             "quick-sibling-premises-retry";
+                           Ast.LogicOld.Formula.mk_imply
+                             (Ast.LogicOld.Formula.and_of proved) p)
+                     else None)
                   ~finish_started_clause:
                     (ZeroUnknownConfig.Switch.quick_sweep_finish_clause config.zero_unknown)
                   ~past_deadline:(fun () ->
@@ -3292,7 +4030,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                       | [] -> [ c ]
                       | ps -> ps
                     else [ c ])
-                  ~ask:(guarded_first ask_short) ~mark_valid
+                  ~ask:(guarded_first ask_short) ~mark_valid:mark
                   ~on_piece:(fun i p ->
                     Debug.print
                     @@ lazy
@@ -3307,7 +4045,88 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                             "[no-unknown verdict] quick sweep: clause %d \
                              refuted"
                             i))
-                  per_clause
+                  clauses
+          in
+          (* [zero_unknown.pins.law_relations]: the quick sweep once more, over
+             the instances ([LawPinInstance.instance]) of the clauses with a
+             free relation over [S] and [Int] and a single free function over
+             [S] to [Int], at that function's reading; [None] when the switch
+             is off, when the reader recorded no law that pins a relation to a
+             function (the input has none of the shape this is for), when the
+             caller reads only a proof, or when no clause has such a pair.  Only a
+             refutation is read: [mark] records nothing, and a model is
+             returned with each instantiated relation's lambda added, which
+             makes it a countermodel of the clause itself. *)
+          let law_pin_sweep () =
+            (* [COAR_LAW_PIN_TRACE] set (instrument only): one stderr line per
+               call saying whether the sweep is on, how many pairs the reader
+               recorded and what each clause's free relation-sorted variables
+               are, so that a run in which it never fires says why; nothing
+               changes without the variable *)
+            if Option.is_some (Sys.getenv "COAR_LAW_PIN_TRACE") then (
+              eprintf "[law-pin-trace] on=%b pairs=%d proof_only=%b clauses=%d\n%!"
+                config.zero_unknown.pins.law_relations
+                (List.length !SMT.Smtlib2.law_pin_candidates)
+                (match !NoUnknownLadder.read with
+                | NoUnknownLadder.Proof_only -> true
+                | _ -> false)
+                (List.length per_clause);
+              List.iteri (List.take !SMT.Smtlib2.law_pin_candidates 3)
+                ~f:(fun k (r, f) -> eprintf "[law-pin-trace] pair %d: %s -> %s\n%!" k r f);
+              List.iteri per_clause ~f:(fun k c ->
+                  let arrays =
+                    Set.to_list (Ast.LogicOld.Formula.term_sort_env_of c)
+                    |> List.filter ~f:(fun (_, s) ->
+                           match s with Ast.LogicOld.T_array.SArray _ -> true | _ -> false)
+                  in
+                  eprintf "[law-pin-trace] clause %d: instance %b; free arrays %s\n%!" k
+                    (Option.is_some (LawPinInstance.instance c))
+                    (String.concat ~sep:", "
+                       (List.map (List.take arrays 8) ~f:(fun (x, s) ->
+                            Ast.Ident.name_of_tvar x ^ ":"
+                            ^ Ast.LogicOld.Term.str_of_sort s)))));
+            if
+              (not config.zero_unknown.pins.law_relations)
+              || List.is_empty !SMT.Smtlib2.law_pin_candidates
+              || (match !NoUnknownLadder.read with
+                 | NoUnknownLadder.Proof_only -> true
+                 | _ -> false)
+            then None
+            else
+              let instances = List.filter_map per_clause ~f:LawPinInstance.instance
+              in
+              if List.is_empty instances then None
+              else (
+                Common.PhaseTime.event_here "law-pin-instances";
+                Debug.print
+                @@ lazy
+                     (sprintf
+                        "[no-unknown verdict] law-pin sweep: %d of %d \
+                         clause(s) instantiated"
+                        (List.length instances) (List.length per_clause));
+                let defs =
+                  List.concat_map instances ~f:snd
+                  |> List.dedup_and_sort ~compare:(fun ((x, _), _) ((y, _), _) ->
+                         Ast.Ident.tvar_compare x y)
+                in
+                match
+                  quick_sweep ~clauses:(List.map instances ~f:fst)
+                    ~mark:(fun _ -> ()) ~phase:"law-pin-quick" ()
+                with
+                | Some (`Invalid model) ->
+                    Common.PhaseTime.event_here "law-pin-refuted";
+                    (* a relation the model already gives a value (none: the
+                       instance has no such free variable) keeps it *)
+                    let given (x, _) =
+                      List.exists model ~f:(fun ((y, _), _) ->
+                          Ast.Ident.tvar_equal x y)
+                    in
+                    Some
+                      (`Invalid
+                        (model
+                        @ List.filter_map defs ~f:(fun (xs, t) ->
+                              if given xs then None else Some (xs, Some t))))
+                | _ -> None)
           in
           let pieces_first () =
             match (ZeroUnknownConfig.Switch.pieces_first config.zero_unknown) with
@@ -3608,7 +4427,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
               | None
                 when not
                        (PCSatCommon.NoUnknownLadder.seq_instantiation_read
-                          !PCSatCommon.NoUnknownLadder.read) ->
+                          (PCSatCommon.NoUnknownLadder.read_here ())) ->
                   (* a proof only, and the caller reads only a refutation *)
                   Common.PhaseTime.event_here "early-seqinst-not-read";
                   None
@@ -3632,6 +4451,14 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
              of the ladder always have [zero_unknown.budgets.refutation_ms]; the
              early pins ([zero_unknown.early_stage.pins]) have a smaller one and
              a deadline. *)
+          (* the replay scope of each polarity round of the sequence pin
+             ([pins.seq_lengths_polarity]) *)
+          let polarity_pin_scope =
+            let n = ref 0 in
+            fun () ->
+              incr n;
+              sprintf "#polpin%dr" !n
+          in
           let seq_pin_refutation ~within ?expired:_ ?(early = false) () =
             let applicable =
               early && (ZeroUnknownConfig.Switch.early_pins_require_applicable config.zero_unknown)
@@ -3662,7 +4489,76 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                   | `Unsat -> `Unsat
                   | _ -> `Undecided)
             in
-            NoUnknownSeqPin.refute
+            (* the problem's clauses, in order *)
+            let clauses =
+              Set.to_list @@ Ast.ClauseSetOld.to_formulas
+              @@ Ast.ClauseSet.to_old_clause_set Map.Poly.empty
+              @@ PCSP.Problem.clauses_of pcsp
+            in
+            (* [pins.seq_lengths_polarity]: when the sequence-length pin finds
+               nothing on the clauses as they stand, it is asked again with
+               each clause's one-polarity relations pinned (valid exactly when
+               the clause is, its countermodels the clause's at the pinned
+               values; the list keeps its order, so [already_valid]'s indices
+               still name the same clauses), and then the pinned clauses'
+               length shapes are searched shortest first
+               ([PolarityPin.refute]).  Both read only a model of a
+               strengthened negation.  The second round draws its fresh names
+               in a replay scope of its own and asks on contexts set aside
+               from this domain's pools, as the unsplit relation pin does, so
+               that every stage after it meets the names and pooled contexts
+               it meets without the switch: with the pinned questions asked
+               in place, a later pooled proof stage of a zero-unknown file
+               went from 2.5 s to 29-36 s and the file turned from [sat] 3/3
+               to [unknown] 2/3.  Where: among the early pins of the
+               unknown-free-first copy of the recursive-function graph step,
+               whose purpose is to decide the unknown-free goals before graph
+               unknowns are made, and nowhere else: asked early in a
+               zero-unknown verdict, the round's 7 s pushed that file's slow
+               (bimodal, 24-26 s on the base too) pooled proof stage past the
+               ladder's budget, and asked inside the late sequence pin it
+               spent the late pins' shared budget before the point and
+               relation pins that refute other unsat files (3/3 -> 1/3) *)
+            let polarity =
+              config.zero_unknown.pins.seq_lengths_polarity
+              && early && NoUnknownLadder.refute_first_here ()
+            in
+            let seq_refute ?stated ?fixed_per_clause ?askable ~enabled
+                ?already_valid ?classify ?guess ~ask clauses_given =
+              match
+                NoUnknownSeqPin.refute ?stated ?fixed_per_clause ?askable
+                  ~enabled ?already_valid ?classify ?guess ~ask clauses_given
+              with
+              | Some _ as r -> r
+              | None when enabled && polarity -> (
+                  Ast.Ident.with_replayed_fresh_names
+                    ~scope:(polarity_pin_scope ())
+                  @@ fun () ->
+                  Z3Smt.Z3interface.with_isolated_pools @@ fun () ->
+                  let pinned =
+                    List.map clauses ~f:PCSatCommon.PolarityPin.pinned_or_same
+                  in
+                  if List.for_all2_exn pinned clauses ~f:phys_equal then None
+                  else
+                    match
+                      NoUnknownSeqPin.refute ?stated ?fixed_per_clause ?askable
+                        ~enabled ?already_valid ?classify ?guess ~ask pinned
+                    with
+                    | Some _ as r -> r
+                    | None ->
+                        PCSatCommon.PolarityPin.refute ?already_valid
+                          ~int_arrays:
+                            config.zero_unknown.pins
+                              .seq_lengths_polarity_int_arrays
+                          ~guess:(fun q ->
+                            match guess_question q with
+                            | `Model m -> Some m
+                            | _ -> None)
+                          ~ask clauses)
+              | None -> None
+            in
+            seq_refute
+              ~stated:(ZeroUnknownConfig.Switch.pin_seq_lengths_stated config.zero_unknown)
               ~fixed_per_clause:
                 (ZeroUnknownConfig.Switch.seq_pin_fixed_lengths_per_clause config.zero_unknown)
               ?askable:
@@ -3790,9 +4686,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                         | `Timeout -> "timeout"
                         | `Unknown reason -> "unknown: " ^ reason));
                 match r with `Sat model -> Some model | _ -> None)
-              (Set.to_list @@ Ast.ClauseSetOld.to_formulas
-              @@ Ast.ClauseSet.to_old_clause_set Map.Poly.empty
-              @@ PCSP.Problem.clauses_of pcsp)
+              clauses
           in
           (* The point pin (see [NoUnknownScalarPin]), tried after the
              sequence-length pin.  Like it, it is given the clauses as they
@@ -3816,6 +4710,54 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                budgets: on a Rust-derived bit-set input, seven such retries
                made the early point pin take 32-38 s against its 10 s.  The
                late pins keep them unbounded, as before *)
+            (* [sat_within timeout psi]: the point pin's satisfiability
+               questions (the applicability precheck, the residual premises
+               and the guesses), each asked of a fresh solver under
+               [timeout] ms.  With [pins.scalars (Point_pin fork_unreturning)]
+               a question that reads a sequence
+               ([Z3interface.may_ignore_timeout_quantifier_free]) is asked
+               first in a forked copy, with the same Z3 [timeout], killed one
+               second after it ([ForkedQuery.first_in_copy]); a [sat] is asked
+               again here for its model, from the state the copy was forked
+               from, so a model is always an in-process one, and a copy that
+               runs out, dies or raises gives [`Timeout], which every caller
+               below reads as it reads a timeout.  So every answer is one the
+               in-process call gives, except that a call that would not have
+               returned is cut off.  Why: Z3 5.1.0 ignored its 5 s [timeout]
+               on a guess of a Rust-derived coroutine input -- a
+               quantifier-free relaxation over sequences of a datatype, with
+               [seq.len] and [seq.nth] -- and grew past the 6 GB memory cap
+               (the z3 5.1.0 binary given the same formula with [-t:5000]
+               alone also ran out of memory after 66 s, and with its one
+               recursive function made uninterpreted still ran past 60 s), so
+               the run died with no answer where a later question could have
+               refuted it.  A WORKAROUND for that Z3; remove it with the field
+               once the Z3 that opam installs keeps its timeout on such a
+               question. *)
+            let sat_within timeout psi =
+              let in_process ~timeout =
+                Z3Smt.Z3interface.with_rlimit ~label:"ladder"
+                  config.zero_unknown.budgets.query_rlimit
+                @@ fun () ->
+                Z3Smt.Z3interface.check_sat ~timeout ~fresh_solver:true
+                  ~id:None (fenv_used_by psi) [ psi ]
+              in
+              if
+                ZeroUnknownConfig.Switch.pin_scalars_fork_unreturning
+                  config.zero_unknown
+                && Z3Smt.Z3interface.may_ignore_timeout_quantifier_free psi
+              then
+                PCSatCommon.ForkedQuery.first_in_copy
+                  ~copy_timeout:(Some timeout) ~ms:(timeout + 1000)
+                  ~event:"pointpin-fork" ~ask:in_process ~lost:`Timeout
+                  ~here_for:(function `Sat _ -> true | _ -> false)
+                  ~label:(function
+                    | `Sat _ -> "sat"
+                    | `Unsat -> "unsat"
+                    | `Unknown _ -> "unknown"
+                    | `Timeout -> "timeout")
+              else in_process ~timeout:(Some timeout)
+            in
             (if early then SeqInstantiation.with_last_attempt_budget within
              else fun f -> f ())
             @@ fun () ->
@@ -3828,14 +4770,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                        match within () with
                        | None -> false
                        | Some timeout -> (
-                           let r =
-                             Z3Smt.Z3interface.with_rlimit ~label:"ladder"
-                               config.zero_unknown.budgets.query_rlimit
-                             @@ fun () ->
-                             Z3Smt.Z3interface.check_sat
-                               ~timeout:(Some timeout) ~fresh_solver:true
-                               ~id:None (fenv_used_by psi) [ psi ]
-                           in
+                           let r = sat_within timeout psi in
                            Debug.print
                            @@ lazy
                                 (sprintf
@@ -3855,15 +4790,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                        match within () with
                        | None -> None
                        | Some timeout -> (
-                           let r =
-                             Z3Smt.Z3interface.with_rlimit
-                               ~label:"ladder"
-                               config.zero_unknown.budgets.query_rlimit
-                             @@ fun () ->
-                             Z3Smt.Z3interface.check_sat
-                               ~timeout:(Some timeout) ~fresh_solver:true
-                               ~id:None (fenv_used_by psi) [ psi ]
-                           in
+                           let r = sat_within timeout psi in
                            Debug.print
                            @@ lazy
                                 (sprintf
@@ -3878,6 +4805,10 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                  else None)
               ~enabled:(ZeroUnknownConfig.Switch.pin_scalars config.zero_unknown)
               ~default_compound:(ZeroUnknownConfig.Switch.pin_scalars_default_compound_values config.zero_unknown)
+              ~open_values:(ZeroUnknownConfig.Switch.pin_scalars_open_values config.zero_unknown)
+              ~open_relations:(ZeroUnknownConfig.Switch.pin_scalars_open_relations config.zero_unknown)
+              ~choose_relations:(ZeroUnknownConfig.Switch.pin_scalars_choose_relations config.zero_unknown)
+              ~closed_pieces:(ZeroUnknownConfig.Switch.pin_scalars_closed_pieces config.zero_unknown)
               ~binder_free_relaxation:
                 (ZeroUnknownConfig.Switch.pin_scalars_binder_free_relaxation config.zero_unknown)
               ~already_valid:(fun i ->
@@ -3886,13 +4817,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                 match within () with
                 | None -> None
                 | Some timeout ->
-                let r =
-                  Z3Smt.Z3interface.with_rlimit ~label:"ladder" config.zero_unknown.budgets.query_rlimit
-                  @@ fun () ->
-                  Z3Smt.Z3interface.check_sat
-                    ~timeout:(Some timeout)
-                    ~fresh_solver:true ~id:None (fenv_used_by psi) [ psi ]
-                in
+                let r = sat_within timeout psi in
                 Debug.print
                 @@ lazy
                      (sprintf "[no-unknown verdict] point guess: %s"
@@ -4035,7 +4960,11 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                 ~enabled:config.zero_unknown.pins.relations
                 ~already_valid
                 ~guess:(sat "shape guess")
-                ~ask:(sat "pinned negation (sat is a refutation)")
+                ~ask:(fun psi ->
+                  match ask_sat "pinned negation (sat is a refutation)" psi with
+                  | Some (`Sat model) -> `Sat model
+                  | Some `Unsat -> `Unsat
+                  | Some (`Timeout | `Unknown _) | None -> `Undecided)
                 clauses
             in
             let gc_every =
@@ -4256,11 +5185,11 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                 && NoUnknownRelationPin.mentions_relation c)
           in
           let pin_refutation () =
-            if not (NoUnknownLadder.late_pins_read !NoUnknownLadder.read) then (
+            if not (NoUnknownLadder.late_pins_read (NoUnknownLadder.read_here ())) then (
               (* a refutation only, and the caller reads only a proof *)
               Common.PhaseTime.event_here "late-pins-not-read";
               None)
-            else if !NoUnknownLadder.early_only then
+            else if NoUnknownLadder.early_only_here () then
               (* the caller asked for the early stages only *)
               None
             else
@@ -4487,7 +5416,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
              caller reads only a refutation *)
           let late_seq_instantiation undecided =
             if
-              NoUnknownLadder.seq_instantiation_read !NoUnknownLadder.read
+              NoUnknownLadder.seq_instantiation_read (NoUnknownLadder.read_here ())
             then (
               enter_phase "late-seqinst";
               seq_instantiation undecided)
@@ -4502,17 +5431,29 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                 pins_race := None)
               ~f:(fun () ->
             match
-              (* every clause already proved (by the congruence match or the
-                 shape proof, both of which read only proofs): nothing is
-                 left to ask *)
+              (* every clause already proved (by the congruence match, the
+                 floating-point relaxation or the shape proof, each of which
+                 reads only proofs): nothing is left to ask *)
               if
-                config.zero_unknown.congruence_match
+                (config.zero_unknown.congruence_match
+                || Option.is_some config.zero_unknown.fp_relaxation_ms)
                 && Array.for_all clause_valid ~f:Fn.id
               then None
               else
               match pieces_first () with
               | Some verdict -> Some verdict
-              | None -> quick_sweep ()
+              | None ->
+                  (* [z3.runaway_fork_scopes]' "quick-sweep": its quantified
+                     sequence questions in killed copies *)
+                  match
+                    Z3Smt.Z3interface.with_runaway_scope "quick-sweep"
+                      (fun () -> quick_sweep ())
+                  with
+                  | Some verdict -> Some verdict
+                  | None when Array.for_all clause_valid ~f:Fn.id -> None
+                  | None ->
+                      Z3Smt.Z3interface.with_runaway_scope "quick-sweep"
+                        law_pin_sweep
             with
             | Some verdict -> verdict
             | None when Array.for_all clause_valid ~f:Fn.id -> `Valid
@@ -4538,7 +5479,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                 (List.filter
                    ~f:(fun stage ->
                      let r =
-                       NoUnknownLadder.stage_read !NoUnknownLadder.read stage
+                       NoUnknownLadder.stage_read (NoUnknownLadder.read_here ()) stage
                      in
                      if not r then
                        Common.PhaseTime.event_here "early-pins-not-read";
@@ -4566,7 +5507,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                         match
                           Common.PhaseTime.with_phase "early-pins-fork"
                             (fun () ->
-                              PCSatCommon.ParallelRace.start
+                              PCSatCommon.ParallelRace.start ~site:"early-pins"
                                 ~report:(fun () ->
                                   Common.PhaseTime.report
                                     ~reason:"early-pins-copy-answered")
@@ -4656,7 +5597,7 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
             with
             | Some verdict -> verdict
             | None when Array.for_all clause_valid ~f:Fn.id -> `Valid
-            | None when !NoUnknownLadder.early_only ->
+            | None when NoUnknownLadder.early_only_here () ->
                 (* the caller asked for the early stages only (see
                    [NoUnknownLadder.early_only]): undecided, and the late pins
                    are not run either *)
@@ -4900,7 +5841,9 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
               let refutation =
                 if
                   Set.is_empty bounds
-                  || not (NoUnknownLadder.late_pins_read !NoUnknownLadder.read)
+                  || not
+                       (NoUnknownLadder.late_pins_read
+                          (NoUnknownLadder.read_here ()))
                 then None
                 else
                   List.find_map [ 0; 1; 2 ] ~f:(fun v ->
@@ -4997,7 +5940,8 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                 config.phase_list
                 |> List.map ~f:(fun phase ->
                     SolveDeadline.check_at_stage ();
-                    build_phase pcsp rl_config phase)
+                    build_phase ~wf_region_state ~cell_witness_state ~goal_reads_state
+                      pcsp rl_config phase)
                 |> Result.all
                 >>| fun phase_list ->
                 List.iter phase_list ~f:(function
@@ -5042,12 +5986,23 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                once. *)
             let loop_started = Common.Clock.now_ns () in
             let race = ref None in
+            (* the restricted run's copy, raced beside the pre-pass's
+               ([houdini.goal_witnesses_race]) *)
+            let race2 = ref None in
+            (* the restricted clause-conjunct copy's race, beside [race]
+               ([houdini.clause_conjuncts_raced]) *)
+            let race3 = ref None in
             (* after a raced copy was given the right to answer -- this
                loop's pre-pass copy or a probe raced before the loop -- the loop
                stops at its next phase rather than compete with the copy *)
             let park_if_lost () =
+              (* also where a domain of a decided MuVal race parks: between
+                 two phases nothing is locked *)
+              Common.ForkGuard.park_if_stopped ();
               PCSatCommon.ParallelRace.park_if_handed ();
-              Option.iter !race ~f:PCSatCommon.ParallelRace.park_if_lost
+              Option.iter !race ~f:PCSatCommon.ParallelRace.park_if_lost;
+              Option.iter !race2 ~f:PCSatCommon.ParallelRace.park_if_lost;
+              Option.iter !race3 ~f:PCSatCommon.ParallelRace.park_if_lost
             in
             let pre_round iter e =
               match
@@ -5086,6 +6041,34 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                          by a deadline, in parallel or not *)
                       None
                   | Some prepass -> (
+                      (* [houdini.goal_witnesses_race]: the restricted run
+                         raced first, in a copy of its own beside the
+                         pre-pass's (a race started inside the pre-pass's
+                         copy could not hand its winner on); a solution of
+                         it is handed the run as the pre-pass copy's is *)
+                      let restricted_won =
+                        match List.nth_exn phase_list i with
+                        | SU (module V : MSU) when V.houdini_restricted_race -> (
+                            match
+                              Common.PhaseTime.with_phase
+                                "houdini-restricted-fork" (fun () ->
+                                  PCSatCommon.ParallelRace.start
+                                    ~site:"houdini-goal-witnesses-restricted"
+                                    ~final:(function
+                                      | State.Continue _ -> false
+                                      | _ -> true)
+                                    (fun () -> V.houdini_restricted_prepass e))
+                            with
+                            | `Won e' -> Some e'
+                            | `Racing t ->
+                                race2 := Some t;
+                                None
+                            | `Not_started -> None)
+                        | _ -> None
+                      in
+                      match restricted_won with
+                      | Some e' -> Some (i, e')
+                      | None ->
                       (* [houdini.schedule = Parallel _]: the copy that finds a solution
                          returns it here as the sequential pre-pass would and
                          runs the rest of the program; the process goes on as
@@ -5093,7 +6076,10 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                       match
                         Common.PhaseTime.with_phase "houdini-parallel-fork"
                           (fun () ->
+                            (* [skips]: the process goes on as if the
+                               pre-pass had found nothing, without running it *)
                             PCSatCommon.ParallelRace.start
+                              ~site:"houdini-parallel" ~skips:true
                               ~final:(function
                                 | State.Continue _ -> false
                                 | _ -> true)
@@ -5115,13 +6101,71 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                               (fun () -> prepass e))
                       with
                       | `Won e' -> Some (i, e')
-                      | `Racing t ->
+                      | `Racing t -> (
                           race := Some t;
-                          None
+                          (* [houdini.clause_conjuncts_raced]: the restricted
+                             clause-conjunct run in a copy of its own, raced
+                             beside the pre-pass copy; it answers only with a
+                             solution *)
+                          match List.nth_exn phase_list i with
+                          | SU (module V : MSU) -> (
+                              match V.houdini_restricted_raced_prepass with
+                              | None -> None
+                              | Some restricted -> (
+                                  match
+                                    Common.PhaseTime.with_phase
+                                      "houdini-restricted-fork" (fun () ->
+                                        (* [skips] under
+                                           [houdini.clause_conjuncts_restricted_only]:
+                                           the pre-pass copy then offers the
+                                           clause conjuncts nowhere else, so
+                                           a raised copy leaves the family
+                                           unsearched in the whole run *)
+                                        PCSatCommon.ParallelRace.start
+                                          ~site:
+                                            "houdini-clause-conjuncts-restricted"
+                                          ~skips:V.houdini_restricted_only
+                                          ~final:(function
+                                            | State.Continue _ -> false
+                                            | _ -> true)
+                                          ~report:(fun () ->
+                                            Common.PhaseTime.report
+                                              ~reason:
+                                                "houdini-restricted-copy-answered")
+                                          ~log:(fun msg ->
+                                            if
+                                              !Common.PhaseTime.on
+                                              || !Common.PhaseTime.in_child
+                                            then (
+                                              prerr_endline
+                                                (sprintf
+                                                   "phase-time-race: at=%.3f \
+                                                    restricted %s"
+                                                   (Common.PhaseTime.now ()
+                                                   -. Common.PhaseTime.t0)
+                                                   msg);
+                                              Out_channel.flush stderr))
+                                          (fun () -> restricted e))
+                                  with
+                                  | `Won e' -> Some (i, e')
+                                  | `Racing t2 ->
+                                      race3 := Some t2;
+                                      None
+                                  | `Not_started -> None))
+                          | _ -> None)
                       | `Not_started ->
+                          (* the copy was not started: its pre-pass in the
+                             process, under [houdini.in_process_budget_ms]
+                             when that is set *)
+                          let in_process =
+                            match List.nth_exn phase_list i with
+                            | SU (module V : MSU) ->
+                                V.houdini_parallel_prepass_in_process
+                            | _ -> prepass
+                          in
                           Option.map
                             (Common.PhaseTime.with_phase "houdini" (fun () ->
-                                 prepass e))
+                                 in_process e))
                             ~f:(fun e' -> (i, e')))
                   | None ->
                   Option.map
@@ -5134,7 +6178,11 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                    killed before the answer leaves, and if the copy has
                    already been given the right to answer this never returns *)
                 Option.iter !race ~f:PCSatCommon.ParallelRace.finish;
-                race := None)
+                race := None;
+                Option.iter !race2 ~f:PCSatCommon.ParallelRace.finish;
+                race2 := None;
+                Option.iter !race3 ~f:PCSatCommon.ParallelRace.finish;
+                race3 := None)
               ~f:(fun () ->
             main_loop ~pcsp sol_eliminated messenger
               (fun iter e ->
@@ -5238,11 +6286,14 @@ module Make (Cfg : Config.ConfigType) (MContext : Context.ContextType) :
                 } ))
 end
 
-let make (config : Config.t) (context : Context.t) =
+let make ~truth_table_policy (config : Config.t) (context : Context.t) =
   (module Make
             (struct
               let config = config
             end)
             (struct
               let context = context
+            end)
+            (struct
+              let policy = truth_table_policy
             end) : CoordinatorType)

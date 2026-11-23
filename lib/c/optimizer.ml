@@ -2,11 +2,13 @@
    into fixpoint logic, so that the translation has fewer statements and
    fewer variables per predicate.
 
-   [optimize spec_fv decls inits stmt] runs three passes: [RemoveAssign]
+   [optimize spec_fv decls inits stmt] runs four passes: [RemoveAssign]
    substitutes an assignment's value into the statements that read it and
    drops assignments nothing reads, computing reads by a whole-program
    dataflow fixpoint ([ReadGraph]) and repeating until a round changes
-   nothing; [RemoveNop] removes no-op statements; and
+   nothing; [RemoveNop] removes no-op statements; [RemoveSameBranch] removes
+   an [if] or a nondeterministic choice whose branches meet at once, and the
+   three repeat while it removes something; and
    [RemoveTrailingNoValueChanged] cuts to the exit every statement after which
    no assumption and no write to a specification variable can follow.
 
@@ -792,7 +794,12 @@ module ReadGraph = struct
 end
 
 module RemoveAssign : sig
-  val optimize : print:(string lazy_t -> unit) -> target -> target
+  val optimize :
+    print:(string lazy_t -> unit) ->
+    initial_reads_fresh:bool ->
+    body_reads_fresh:bool ->
+    target ->
+    target
 end = struct
   let remove_stmt stmt_key stmt_keys (query_stmt_key, new_stmts) =
     match get_next_statements stmt_key with
@@ -1027,6 +1034,38 @@ end = struct
 
   let check_nondet ~has_init_def rc = ReadGraph.is_once rc && not has_init_def
 
+  (* [initial_reads_fresh]: whether the single read of a variable's initial
+     value, when the initialisation gives it none, may become a fresh choice
+     at the read.  The initial value is a parameter of the initial state, which
+     the query quantifies (over every initial state by default); a choice at
+     the read is a branch of the run instead.  The two agree only when every
+     path quantifier is universal and so is the initial-state quantifier (an
+     LTL property under every initial state): under an existential path
+     quantifier the path then picks the branch, so `EG` over `if (r > 0)` with
+     `r` unconstrained held for every `r` although it fails for some (a CTL
+     conjunction of two `EG`s whose second conjunct read `r` once after the
+     first stopped reading it), and under some initial state the reverse.
+     The caller decides from the property ([HesOf]).
+
+     [body_reads_fresh]: whether the single read of a value drawn in the body
+     may become a fresh choice at the read, the draw being removed.  The
+     rewrite moves a branching point later, past the states between the draw
+     and the read, which hold the drawn value in a variable nothing observed
+     reads.  Every run keeps its observed word up to stuttering, and so does
+     every run from each state outside that stretch, so a property decided by
+     the set of words of the runs from the initial states keeps its value: any
+     LTL property without next-time, under either quantification of the initial
+     states, and a CTL property that is a boolean combination of formulas each
+     equivalent to one path quantifier over such a property
+     ([Ctl.is_path_linear]).  The states inside the stretch change: after the
+     rewrite one state stands for all the values the draw could give, and can
+     still reach every outcome of the read.  So a CTL property that asks of one
+     state both what some path and what all paths do there, or two existential
+     (two universal) things at once, can change: [AF(b && EF(c == 2))] over
+     [x = nondet(); b = 1; if (x > 0) c = 1; else c = 2;] fails, since every
+     state with [b] lies after the draw, and held after the rewrite, at the
+     state before the choice.  The caller decides from the property. *)
+
   (* [assumed] holds the variables an [assume] of the initialisation section
      constrains.  A read of such a variable must never be replaced by a fresh
      nondeterministic value: the assumption stays behind on the old variable
@@ -1071,7 +1110,8 @@ end = struct
       List.map ~f:( ! )
         (try Stdlib.Hashtbl.find assigns_to name with Stdlib.Not_found -> [])
 
-  let sub_assign_one ~assumed ~assigning init_state rgenv stmt_key _stmt_keys
+  let sub_assign_one ~print ~initial_reads_fresh ~body_reads_fresh ~assumed
+      ~assigning init_state rgenv stmt_key _stmt_keys
       (query_stmt_key, new_stmts) =
     let may_be_nondet varname = not (Set.mem assumed (fst varname)) in
     if StatementEnv.exists stmt_key new_stmts then (
@@ -1099,11 +1139,15 @@ end = struct
                      if Term.tvs_of term |> Set.is_empty then T_LIT term
                      else T_INVALID
                    else if
-                     may_be_nondet varname && check_nondet ~has_init_def rc_init
+                     initial_reads_fresh && may_be_nondet varname
+                     && check_nondet ~has_init_def rc_init
                    then T_NONDET
                    else T_INVALID
                  else T_VALID
                in
+               (* whether a draw in the body is among the values reaching
+                  the read: [T_NONDET] then needs [body_reads_fresh] *)
+               let from_body = ref false in
                let value =
                  List.fold ~init:init_value
                    (assigning (fst varname))
@@ -1142,7 +1186,9 @@ end = struct
                            if
                              may_be_nondet varname
                              && check_nondet ~has_init_def rc
-                           then update T_NONDET
+                           then (
+                             from_body := true;
+                             update T_NONDET)
                            else T_INVALID
                          else value
                        else if is_nondet_real_assign stmt' then
@@ -1159,10 +1205,39 @@ end = struct
                            if
                              may_be_nondet varname
                              && check_nondet ~has_init_def rc
-                           then update T_NONDET
+                           then (
+                             from_body := true;
+                             update T_NONDET)
                            else T_INVALID
                          else value
                        else value)
+               in
+               let rewritable () =
+                 check_nondet_if tvar stmt || check_nondet_assign tvar stmt
+               in
+               let value =
+                 match value with
+                 | T_NONDET when !from_body && not body_reads_fresh ->
+                     if rewritable () then
+                       print
+                       @@ lazy
+                            (sprintf
+                               "optimizer: kept the single read of %s (a draw \
+                                in the body; the property is not path-linear)"
+                               (fst varname));
+                     T_INVALID
+                 | T_NONDET ->
+                     if rewritable () then
+                       print
+                       @@ lazy
+                            (sprintf
+                               "optimizer: the single read of %s became a fresh \
+                                choice (from %s)"
+                               (fst varname)
+                               (if !from_body then "a draw in the body"
+                                else "the initial state"));
+                     value
+                 | _ -> value
                in
                match value with
                | T_VALID ->
@@ -1249,7 +1324,9 @@ end = struct
   let rg_of ~reuse build =
     match reuse with Some rgenv -> rgenv | None -> build ()
 
-  let sub_assign ~print ?rgenv is_print_for_debug stmts inits spec_fv query_stmt
+  let sub_assign ~print ~initial_reads_fresh ~body_reads_fresh ?rgenv
+      is_print_for_debug stmts inits
+      spec_fv query_stmt
       =
     let new_stmts = StmtGraph.mk_replacer stmts in
     let prev_env = StmtGraph.get_prev_env query_stmt in
@@ -1283,7 +1360,7 @@ end = struct
     in
     List.fold ~init:(query_stmt, new_stmts) stmts
       ~f:(fun (query_stmt, new_stmts) stmt ->
-        sub_assign_one ~assumed
+        sub_assign_one ~print ~initial_reads_fresh ~body_reads_fresh ~assumed
           ~assigning:(assigning_for new_stmts)
           init_state rgenv stmt stmts (query_stmt, new_stmts))
     |> fun (query_stmt, new_stmts) ->
@@ -1314,7 +1391,8 @@ end = struct
     in
     (StmtGraph.replace_stmt ~query:query_stmt new_stmts, changed, rgenv)
 
-  let optimize_stmt ~print inits spec_fv stmt =
+  let optimize_stmt ~print ~initial_reads_fresh ~body_reads_fresh inits spec_fv
+      stmt =
     (* Each round is a function of the graph it is given, so once a round leaves
        the graph alone every later round would too: stop there rather than
        running out the count. Both passes cost a whole-program dataflow fixpoint
@@ -1327,7 +1405,8 @@ end = struct
       else
         let stmts = get_all_statements stmt in
         let stmt, changed1, rgenv =
-          sub_assign ~print ?rgenv:reusable is_first stmts inits spec_fv stmt
+          sub_assign ~print ~initial_reads_fresh ~body_reads_fresh
+            ?rgenv:reusable is_first stmts inits spec_fv stmt
         in
         let stmts = get_all_statements stmt in
         let stmt, changed2, rgenv =
@@ -1345,8 +1424,13 @@ end = struct
     rep false 10 None stmt
   (* rep true 10 stmt *)
 
-  let optimize ~print (spec_fv, decls, inits, stmt) =
-    (spec_fv, decls, inits, optimize_stmt ~print inits spec_fv stmt)
+  let optimize ~print ~initial_reads_fresh ~body_reads_fresh
+      (spec_fv, decls, inits, stmt) =
+    ( spec_fv,
+      decls,
+      inits,
+      optimize_stmt ~print ~initial_reads_fresh ~body_reads_fresh inits spec_fv
+        stmt )
 end
 
 module RemoveNop : sig
@@ -1360,6 +1444,51 @@ end = struct
 
   let optimize (spec_fv, decls, inits, stmt) =
     (spec_fv, decls, inits, optimize_stmt stmt)
+end
+
+(* A two-way statement whose two successors are one statement -- an [if] or a
+   nondeterministic choice whose branches were both emptied by the passes
+   above, or were empty in the source (`if (c) { } else { }`) -- is a no-op
+   step and is removed, its predecessors pointed at that successor.  Assumes
+   an [if]'s condition is a pure formula (the statement language has no other
+   kind), so the step reads its variables and changes nothing; preserves the
+   program's runs up to stuttering, as removing a no-op does, and never
+   creates a blocked state, since such a step always has an enabled
+   successor.  A statement whose successor is itself (a two-way self-loop) is
+   kept, as removing it would leave no statement for the loop.
+
+   Why: a variable that only such a condition reads stays a variable of every
+   predicate on every path through the step, and a dead flag that decides
+   only empty branches did the same; on a 120-line driver loop three such
+   variables kept the fixpoint solver from a ranking proof it found in about
+   a second once they were gone.  Removing the step can leave the variable
+   unread, so [RemoveAssign] runs again after any removal ([optimize]). *)
+module RemoveSameBranch : sig
+  val optimize : target -> target * int
+end = struct
+  let same_successor stmt =
+    if is_if stmt || is_nondet stmt then
+      match get_next_statements stmt with
+      | [ s1; s2 ] when phys_equal s1 s2 && not (phys_equal s1 stmt) -> Some s1
+      | _ -> None
+    else None
+
+  let optimize_stmt query_stmt =
+    let stmts = get_all_statements query_stmt in
+    List.fold stmts ~init:(query_stmt, 0)
+      ~f:(fun (query_stmt, removed) stmt ->
+        match same_successor stmt with
+        | None -> (query_stmt, removed)
+        | Some nxt_stmt ->
+            List.iter stmts ~f:(fun stmt' ->
+                List.iter (get_next_statements_ref stmt') ~f:(fun stmt_ref ->
+                    if phys_equal !stmt_ref stmt then stmt_ref := nxt_stmt));
+            ( (if phys_equal query_stmt stmt then nxt_stmt else query_stmt),
+              removed + 1 ))
+
+  let optimize (spec_fv, decls, inits, stmt) =
+    let stmt, removed = optimize_stmt stmt in
+    ((spec_fv, decls, inits, stmt), removed)
 end
 
 (*
@@ -1398,8 +1527,39 @@ end = struct
     (spec_fv, decls, inits, optimize_stmt spec_fv stmt)
 end
 
-let optimize ~print spec_fv decls inits stmt =
-  (spec_fv, decls, inits, stmt)
-  |> RemoveAssign.optimize ~print
-  |> RemoveNop.optimize |> RemoveTrailingNoValueChanged.optimize
+(* [optimize ~print ?trailing spec_fv decls inits stmt]: the statement graph
+   with assignments nothing observed reads removed (and, when
+   [initial_reads_fresh], a single read of an initial value the
+   initialisation leaves unconstrained turned into a fresh choice, and, when
+   [body_reads_fresh], a single read of a value drawn in the body turned into
+   a fresh choice at the read), no-ops and
+   two-way
+   statements whose branches meet removed (to a fixpoint) and, when
+   [trailing] (the default), every statement after which no [assume] and no
+   write to a variable of [spec_fv] can follow replaced by [exit].  The last
+   step preserves a property only where a run's final state repeats for ever:
+   it turns a suffix that never changes an observed variable -- an infinite
+   loop among them -- into the stutter at [exit], so a caller that reads
+   [exit] otherwise (no run, or a state where every modality fails) passes
+   [~trailing:false]. *)
+let optimize ~print ?(trailing = true) ~initial_reads_fresh ~body_reads_fresh
+    spec_fv decls inits stmt =
+  (* terminates: each round that repeats removed at least one statement *)
+  let rec simplify target =
+    let target, removed =
+      target
+      |> RemoveAssign.optimize ~print ~initial_reads_fresh ~body_reads_fresh
+      |> RemoveNop.optimize
+      |> RemoveSameBranch.optimize
+    in
+    if removed > 0 then (
+      print
+      @@ lazy
+           (sprintf "optimizer: removed %d two-way statements whose branches meet"
+              removed);
+      simplify target)
+    else target
+  in
+  simplify (spec_fv, decls, inits, stmt)
+  |> if trailing then RemoveTrailingNoValueChanged.optimize else Fn.id
 (* TODO: for assumes *)

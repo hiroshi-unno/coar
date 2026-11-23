@@ -2,7 +2,7 @@
 ; a **ghost parameter**.  The client passes its local `c` to `Lookup` and `Update`, so the one
 ; answer refinement may be indexed by it: `A(c, z, s)` instead of `A(z, s)`, with the annotations
 ; `{z | z = ctx + s}` and `{z | z = ctx2 + 1 + s'}` of
-; benchmarks/OCaml/popl24/arm/state-SAT.ml spelling out the instance.
+; benchmarks/OCaml/safety/popl24/arm/state-SAT.ml spelling out the instance.
 ;
 ; The dependence on the context is now carried by an ordinary first-order argument, so the
 ; system stays in CHC -- and it is satisfiable (`A(c,z,s) := (z = c + s)`), which is why the

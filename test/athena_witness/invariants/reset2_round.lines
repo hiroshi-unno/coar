@@ -1,0 +1,5 @@
+(state (loc 3 3) (function "main") (vars (i signed 32)) (= i 0))
+(state (loc 5 5) (function "main") (vars (i signed 32) (j signed 32)) (and (= i 0) (= j 0)))
+(cycle (loc 5 5) (function "main") (vars) true)
+(round-loop (loc 3 3) (function "main"))
+(round-loop (loc 5 5) (function "main"))

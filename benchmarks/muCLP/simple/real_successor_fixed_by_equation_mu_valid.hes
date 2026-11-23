@@ -1,0 +1,9 @@
+/* A reachability game over the reals whose successor t2 is fixed by an
+   equation t2 = t + 1 + i under the environment's universal over i.  The
+   one-point rule over the reals removes the existential over t2, which
+   brings the query into the UCHC printer's syntax (muclp_format UCHC;
+   printed directly, satisfiable iff the query is invalid).
+   Verdict: VALID (t grows by at least 1 per round until t >= 10). */
+forall (t: real). Run t
+s.t.
+Run (t: real): bool =mu t >= 10.0 \/ (forall (i: real). i < 0.0 \/ (exists (t2: real). t2 = t + 1.0 + i /\ Run t2));

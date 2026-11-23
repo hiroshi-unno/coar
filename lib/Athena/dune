@@ -17,7 +17,7 @@
   core_unix.sys_unix
   yojson
   CoAR.common
-  CoAR.MuVal
+  CoAR.FixpointSolver
   (select
    p2aEntry.ml
    from
@@ -26,6 +26,6 @@
   (select
    llvm2ltsEntry.ml
    from
-   (llvm2lts -> llvm2ltsEntry.llvm.ml)
+   (CoAR.llvm2lts -> llvm2ltsEntry.llvm.ml)
    (-> llvm2ltsEntry.none.ml)))
  (synopsis "C programs to MuVal through Frama-C and LLVM IR"))

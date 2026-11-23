@@ -1,0 +1,5 @@
+/* No randomness: x increases by one each step and the run stops safely once x >= 1, so no run fails and the
+   value is 0 everywhere; the bound 0 holds. */
+Q 0.0 <= 0.0
+s.t.
+Q (x : real) : real =mu if x >= 1.0 then 0.0 else Q (x + 1.0);

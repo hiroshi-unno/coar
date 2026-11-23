@@ -1,0 +1,12 @@
+# Java/safety/esop2013: nine Featherweight Java programs of Kobayashi and Igarashi, ESOP 2013, each downloaded from
+# https://www-kb.is.s.u-tokyo.ac.jp/~koba/fjmc/exp/<name> (the paper's page, http://www-kb.is.s.u-tokyo.ac.jp/~koba/fjmc/).
+# Upstream's bytes; no licence stated.  source (relative to the URL) <TAB> destination <TAB> sha256.
+filter.java	benchmarks/Java/safety/esop2013/filter.java	6485455cbf8bf06eb2b0ac0a7689a0e2b1c72cef1a79f89707e054e990fa8cd7
+list_app_map.java	benchmarks/Java/safety/esop2013/list_app_map.java	aa17839bbbd29cd1ecade1851441825d9fe5dce938739283734f44a5c48a340a
+list_append.java	benchmarks/Java/safety/esop2013/list_append.java	6154a6045d3bc180215c4dea993c5968fc0aa7c8922a3f8189e41e228f826780
+list_map.java	benchmarks/Java/safety/esop2013/list_map.java	f938312f1b14e0e0842273f4074b14b339f3905bd062b8e4ff25e85b8b71a40d
+random-pred.java	benchmarks/Java/safety/esop2013/random-pred.java	7cb852b0e3b44d1387c138717190fc1f646321cb09d9cb724f90c789b59432ab
+risers.java	benchmarks/Java/safety/esop2013/risers.java	04da52929cf5ac05893aed8c0e766a4d63caa5a29660501c2fec774709e9d9a9
+ski1.java	benchmarks/Java/safety/esop2013/ski1.java	1b24dd5567c73ba53dee7d0fb435c7fb1a9d64864d96d9061b58fae98e439f27
+ski2.java	benchmarks/Java/safety/esop2013/ski2.java	41cb9cf0998e0abc578a01f5ab0ccbd5f90e87c07188a06cee2e311563bbf7f9
+twofiles.java	benchmarks/Java/safety/esop2013/twofiles.java	b860ef42276d6f47494502fda9f5b291872f54ec89f90df269a3c201f09d5adf

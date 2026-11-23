@@ -22,12 +22,19 @@ by `<dir>/<stem>` (a stem may occur in several directories: `ctlstar-cav13`, `ct
 
 *Name against the source paper.*
 
-- `28-pimpEF-succeed`, `27-pimpEF-succeed` (`ehsf/cav13/template`), `54-pandEG-succeed`, `56-pandAG-succeed` -- CAV
-  2013's Table 1 reports for the Software Updates programs P26-P28 that neither the property nor its negation holds
-  (each holds from some initial states only), so over all initial states every file numbered 26-28 or 54-56 is
-  unsatisfiable, whatever its suffix. For 28 the C program of the same number (PLDI 2013 industrial program 28,
-  Cook and Koskinen, https://doi.org/10.1145/2491956.2491969) fails as well: from `c = 6` its loop is skipped and
-  `resp` stays 0.
+- `28-pimpEF-succeed`, `27-pimpEF-succeed` (`ehsf/cav13/template`) -- CAV 2013's Table 1 reports for the Software
+  Updates programs P26-P28 that neither the property nor its negation holds (each holds from some initial states
+  only), so over all initial states these programs fail, whatever the suffix. For 28 the C program of the same number
+  (PLDI 2013 industrial program 28, Cook and Koskinen, https://doi.org/10.1145/2491956.2491969) fails as well: from
+  `c = 6` its loop is skipped and `resp` stays 0.
+- `54-pandEG-succeed`, `56-pandAG-succeed` -- the C programs of the same numbers (`c > 5 /\ EG(resp <= 5)`,
+  `c > 5 /\ AG(resp <= 5)`, with `c` any positive initial value) fail at every initial state, because the conjunct
+  `c > 5` fails from `c = 1..5`. They hold from every `c > 5`. **These files ask the other question, and `sat` is
+  right for them**: each chooses the state that must satisfy `c > 5` existentially
+  (`exists([Cp,Rp,CSp,PCp],mid(Cp,Rp,CSp,PCp)) :- init(C,R,CS,PC).`, then `C>5:-mid(C,R,CS,PC).`; the template versions use
+  `init_witness`). That witness is not tied to the initial `c`, and `c = 8` satisfies the clauses. Their `-fail` twins
+  53 and 55 state `C>5:-init(C,R,CS,PC).` and are unsatisfiable. Every copy of 54 and 56 is refused by the converter
+  (a witness constrained only through unknowns under a `skolem_template`, or a template on `init_witness`).
 - `ehsf/cav13/erics/25-EGimpAF-succeed` -- Figure 6 of PLDI 2013 (row 25, `EG(q => AF p)`) expects "fail", and the
   C program embedded in the file is the small benchmark `egimpafp-fail.c`.
 

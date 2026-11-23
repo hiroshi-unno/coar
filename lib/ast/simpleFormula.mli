@@ -55,6 +55,12 @@ val let_bind : t -> Formula.binder * sort_env_list * t
 val simplify : t -> t
 val of_formula : Formula.t -> t
 val formula_of : t -> Formula.t
+
+(* [of_formula] and [formula_of], each node converted once per call (by
+   physical identity), so a shared input gives a shared output; the same
+   values *)
+val of_formula_shared : Formula.t -> t
+val formula_of_shared : t -> Formula.t
 val get_ftv : t -> Ident.tvar_set
 val get_fpv : t -> Ident.pvar_set
 val mk_branch_with_simplification_one : Formula.binop -> t list -> t

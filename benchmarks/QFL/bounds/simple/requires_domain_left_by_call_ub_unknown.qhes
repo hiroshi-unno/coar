@@ -1,0 +1,14 @@
+/* A domain that a call leaves, under an upper bound.  X declares `requires x >= 0.0`, but from 0 <= x < 5
+   its call X (x - 5.0) goes below 0, outside the domain.  `requires` says the equation is read only inside
+   the domain, so the value at x - 5.0 < 0, which X 0.0 reads, is not determined by the system: the bound
+   holds for some of its values (0, say) and fails for others (1, the least fixpoint of the else branch
+   X (x) = 1/2 + 1/2 X (2x - 1), which a reading of the equation at every state would give).  So the bound is
+   neither valid nor refuted.  T (x) = x is non-negative at x >= 0 and satisfies the pre-fixpoint condition
+   at every real, with T (0) = 0 <= 1/2; so a checker that asked the template's non-negativity only inside a
+   domain it has not shown closed would accept a certificate that is negative at a state the query reaches,
+   and one that read the equation everywhere would refute the bound; neither is the question asked.
+   Expected: unknown. */
+X 0.0 <= 0.5
+s.t.
+X (x : real) : real requires x >= 0.0 =mu
+  if x >= 0.0 then X (x - 5.0) else 0.5 + 0.5 * X (2.0 * x - 1.0);

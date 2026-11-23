@@ -1,0 +1,6 @@
+; the C form of ../CotermIntro2_sat.rel (copies written in C, translated by clang and llvm2lts)
+; if f terminates then g does, from equal inputs: the reference is
+; benchmarks/pfwnCSP/cav2021rel/CotermIntro2_sat.clp (WF_R2 only)
+(property coterm)
+(copies (f "CotermIntro_f.c") (g "CotermIntro_g.c"))
+(pre (and (= x_1 x_2) (= y_1 y_2)))

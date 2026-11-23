@@ -1,0 +1,7 @@
+[
+    "Graph",
+    {
+        "only_diff": true,
+        "diversify_stored_values": true
+    }
+]

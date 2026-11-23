@@ -1,0 +1,10 @@
+# Each round draws n ~ Poisson(2) (finite with probability 1), emits a n times, then b.
+# By hand: every round ends with probability 1, so every a is followed by a b: Pr(G (a -> F b)) = 1.
+# Query Pr(G (a -> F b)) >= 0.9 (value 1). Expected: valid.
+int n
+while (true) {
+  n := poisson(2)
+  while (n > 0) { event(a); n := n - 1 }
+  event(b)
+}
+?Omega["G (a -> F b)"] >= 0.9

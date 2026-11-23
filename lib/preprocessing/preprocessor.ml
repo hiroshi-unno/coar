@@ -213,6 +213,29 @@ module Config = struct
                 and kept with the same clause set otherwise; what it saves is
                 the validity questions of the resolvents after the bound is
                 crossed *)
+        early_exit_while_normalising : bool; [@default true]
+            (** with [early_exit] (and no [invalid_first_ms]), simplify each
+                resolvent's clauses as soon as that resolvent is normalised and
+                tell the early exit the size of the clause set built so far
+                then, rather than normalising every resolvent of the step
+                first.  Exact in outcome: each clause is simplified once, by the
+                same function, and the later pass over the step's clauses reads
+                the remembered result, so the clause set built is the union of
+                the same simplifications; since that set only grows, the bound
+                is crossed while normalising only if it is crossed in the end,
+                and the attempt is abandoned exactly when it is abandoned
+                without the switch.  What moves is the order of the
+                simplifications relative to the normalisations (so fresh-name
+                numbering and the solver's timing), and the time: a step
+                abandoned this way stops normalising.  What it buys: on a
+                Rust-derived input one step of an attempt that ends abandoned
+                built 2,352 resolvents, each normalised in 0.3-0.5 s (most of
+                it pure-part condensation and the elimination of free
+                universals), and the whole build ran past a 300 s budget in
+                every process before the bound was read once.  On by default
+                (exact in outcome; no verdict lost on any default
+                configuration's corpora).  Off: every resolvent of a step is
+                normalised before the first is simplified *)
         budget_ms : int option; [@default None]
             (** a wall-clock budget, in milliseconds, for one attempt, read
                 before each step and before each resolvent's simplification;
@@ -243,6 +266,25 @@ module Config = struct
                 input whose complete attempt asked 76 questions of 5-11 s before
                 its early exit fired the step can end after the short pass.
                 Off (the default): every step built as before *)
+        max_resolvents : int option; [@default None]
+            (** [Some n] abandons the attempt as soon as one of its steps has
+                built more than [n] resolvents: counted once when they are
+                built, before any is normalised, and again as the clauses
+                their normalisation yields accumulate.  Abandoning is the same
+                as past [max_clauses] (the clause set and the recorded
+                definitions put back), so what preprocessing returns is still
+                either the complete elimination or the ordinary path's result,
+                and the answer cannot change; only which of the two the rest of
+                the run is asked about.  Unlike [budget_ms] the count does not
+                depend on time or load.  What it buys: [max_clauses] counts
+                the clauses a step keeps, and a step whose resolvents
+                simplification mostly drops or subsumes stays under it while
+                normalising every one; on Rust-derived inputs one such step built
+                2,700-18,600 resolvents and was still normalising them at the end
+                of a 300 s budget.  It decides nothing on its own: on 796
+                Rust-derived inputs it fired on 6, none of them answered
+                differently in repeated runs.
+                [None] (the default): no such bound *)
         skip_recursive : bool; [@default false]
             (** do not try when some unknown occurs on both sides of one clause
                 (as an invariant does in its step clause).  Resolving another
@@ -257,6 +299,24 @@ module Config = struct
                 resolvents, each carrying a copy of the step relation) and was
                 then abandoned with the invariant left, twice per run.  Off: the
                 attempt is made whatever the clauses *)
+        skip_self_loop : bool; [@default false]
+            (** do not try when some clause applies one unknown both among its
+                premises and in its head and applies no other unknown (an
+                invariant's step clause once the threshold stage has removed
+                the other unknowns it mentioned).  Such a clause is passed
+                through every step unchanged and its unknown is never resolved
+                away, so the attempt ends with that unknown and is given up,
+                unless subsumption drops the clause after some step (a
+                resolvent whose literals are a subset of its own, applying the
+                unknown on at most one side) or the derived-premise drop
+                removes its premise (a definite clause of the unknown whose
+                instance's literals are all the clause's).  Not exact for those
+                two cases only, and narrower than [skip_recursive], which gives up
+                whenever any clause applies some unknown on both sides.  What it
+                buys: on Rust-derived inputs each such attempt resolved one
+                unknown (20 resolvents), spent 38-60 s condensing their pure
+                parts and was given up, twice per run and in every forked
+                probe copy.  Off: the attempt is made whatever the clauses *)
       }
   [@@deriving yojson]
 
@@ -387,6 +447,18 @@ module Config = struct
             disjuncts, and their free variables were recomputed per clause,
             the largest part of a 24-31 s conversion on a Thrust closure
             input.  On by default (an exact speedup). *)
+    resolution_avoid_seen : bool; [@default true]
+        (** the renaming of each resolution step avoids the predicate
+            signature's keys and every name a clause of the elimination chain
+            has spelled, kept along the chain, instead of the names of the
+            current clause set collected at every step
+            ([PvarEliminator.resolution_avoid_seen]): a superset, so every
+            name drawn is still fresh, and the same names are drawn unless an
+            input clause spells a fresh-counter name before the counter draws
+            it.  Why: the per-step collection made a step cost the size of
+            the clause set; on a game's counter-play it took 30-75 s of
+            300.  Process-global once set.  On by default: only a renaming
+            can differ, and no default configuration lost a verdict. *)
     resolution_atom_pvs_memo : bool; [@default true]
         (** the resolution rounds of predicate elimination read each atom's
             predicate variables ([Atom.pvs_of]) through a table keyed by
@@ -396,6 +468,24 @@ module Config = struct
             atom's argument terms once per round was most of the rounds'
             candidate choice on a Thrust closure input.  On by default (an
             exact speedup). *)
+    shared_resolvent_normalise : bool; [@default true]
+        (** each resolvent of predicate elimination is normalised (simplified,
+            normalised, its determined universals eliminated and the result
+            simplified, each with the conversions between the two term
+            representations) inside one scope of the passes' memos keyed by
+            physical identity: the simplifier's for formulas and terms, the
+            normaliser's, the let passes' and the exact term conversion's,
+            each storing a result only when computing it drew no fresh name
+            ([PvarEliminator.shared_resolvent_normalise]).  The same clauses,
+            value for value and draw for draw; only their sharing differs.
+            Why: eliminating a variable a disjunct determines substitutes its
+            solved term at every occurrence, one physical value each time, so a
+            resolvent stays small as a DAG while its tree grows many times
+            (42 times on one resolvent of an SV-COMP device-driver task), and
+            every pass after the substitution walked and rebuilt the tree.
+            [false]: each pass rebuilds the tree.  On by default (an exact
+            speedup; no verdict changed where it acts).  Process-global once
+            set *)
     reuse_unassigned_cnf : bool; [@default true]
         (** when the bounds step of predicate elimination assigns constants
             ([elimination.assign_before_cnf]) and builds the clausal form again from
@@ -407,6 +497,15 @@ module Config = struct
             unknowns the second clausal form cost as much as the first
             (21-28 s), and the substitution touched few of the formulas.  On
             by default (an exact speedup). *)
+    resolvent_cnf_clause_tree : bool; [@default true]
+        (** each resolvent of a resolution step is put in clausal form by
+            [Formula.cnf_of_clause_tree] ([PvarEliminator.resolvent_cnf_clause_tree]):
+            the same clauses as [Formula.cnf_of], in one pass when the
+            resolvent is one clause.  Why: on a game's counter-play the
+            resolvents carry hundreds of leaves and the normal form walked
+            each pure disjunct once per disjunction above it (90-140 s of
+            300).  Process-global once set.  On by default (the same clauses;
+            no default configuration lost a verdict). *)
     cnf_clause_tree : bool; [@default true]
         (** the clausal form of predicate elimination reads an input formula
             that is already one clause (a tree of disjunctions over
@@ -619,6 +718,20 @@ module Config = struct
             elimination's cvc5 retry ([elimination.questions.cvc5.retry_ms]); with
             [elimination.questions.kill_factor] set too, the retry's wall clock is
             that multiple of its budget.  [None] sets none *)
+    when_no_unknown_left : bool; [@default false]
+        (** with [retry_ms] set: the retry is asked only for a question asked
+            while the problem has no unknown left -- the simplification of the
+            resolvents of a resolution step after which no clause applies an
+            unknown, and the last simplification of a round whose clauses apply
+            none.  Such a question decides whether the problem as a whole holds;
+            every earlier one only decides whether one clause is kept beside
+            unknowns the solver still has to find.  Sound for the same reason
+            as the retry (only cvc5's proof is read), and it asks a subset of
+            the retry's questions.  Why: unrestricted, the retry costs about
+            5 s of cvc5 per undecided question on every such clause; the one
+            question that answered an inductive lemma's step was asked when its
+            three unknowns had all been resolved away (Z3 5.1.0 undecided at
+            60 s, cvc5 proving it in 0.2 s). *)
   }
   [@@deriving yojson]
 
@@ -739,7 +852,7 @@ module Config = struct
             cannot build a long one; the integer question is linear.  Off by
             default: a question decided that was not changes the clause set
             every later phase sees, so it is measured as an arm first *)
-    split_seq_prefix_over_concat : bool; [@default false]
+    split_seq_prefix_over_concat : bool; [@default true]
         (** during predicate elimination, ask each validity question with every
             prefix extraction of a concatenation rewritten by the identity
             [extract (a ++ b) 0 k = ite (k <= len a) (extract a 0 k)
@@ -752,7 +865,9 @@ module Config = struct
             the clause.  Why: a quantifier-free question that z3 left undecided
             for 10 s under five seeds in a process of its own is a disjunction
             of two instances of this identity, and rewritten it is answered in
-            under half a second under every seed. *)
+            under half a second under every seed.  On by default:
+            the identity holds in every model, and on every input
+            where it acted no answer was lost. *)
     split_int_binders_at_ite : bool; [@default true]
         (** during predicate elimination, ask each validity question with
             every [forall x] / [exists x] over an integer whose body holds an
@@ -977,9 +1092,12 @@ module Config = struct
               max_clauses = 100;
               prebound = false;
               early_exit = true;
+              early_exit_while_normalising = true;
               budget_ms = None;
               invalid_first_ms = None;
+              max_resolvents = None;
               skip_recursive = false;
+              skip_self_loop = false;
             }]
         (** whether predicate elimination tries to resolve every unknown away
             when its threshold stops it (see [resolution_complete]) *)
@@ -1015,6 +1133,38 @@ module Config = struct
             nothing.  Such clauses are generated as obligations restating a
             body conjunct, and each is a negative occurrence of every predicate
             of its body. *)
+    factor_shared_rests : bool; [@default true]
+        (** before predicate elimination puts a formula in clausal form, when
+            that form is predicted above 10,000 clauses, the disjuncts of each
+            disjunction that carry the same unknown-mentioning conjuncts [Y]
+            are merged into one, [(P_1 \/ ... \/ P_m) /\ Y]
+            ([PvarEliminator.factor_shared_rests]).  Exact (distributivity):
+            an equivalent formula over the same atoms, no new symbol; its
+            clause set leaves out distributed clauses the kept ones subsume,
+            so it is not the same clause set.  Why: in the dual of a
+            nondeterministic program many paths of an inlined body end in the
+            same successor, [guard /\ WF(s, s') /\ U(s')] dozens of times in
+            one disjunction, and the distributed form of one such formula on
+            an SV-COMP memory-model task was predicted at 2^40 clauses and
+            took the whole run.  [false]: the formula is distributed as
+            written.  Process-global once set *)
+    exclusive_guards : bool; [@default true]
+        (** before predicate elimination puts a formula in clausal form, when
+            that form is predicted above 10,000 clauses, each disjunction whose
+            guarded disjuncts have pairwise exclusive guards (a test and its
+            complement, also through a Boolean if-then-else compared with
+            [true]) becomes the guards' disjunction and one [not guard \/ rest]
+            per disjunct ([PvarEliminator.exclusive_guards_on],
+            [ExclusiveGuards.factor]).  Exact: an equivalent formula over the
+            same atoms, no new symbol; its clause set is another one, so the
+            elimination after it can take other steps.  Why: the dual of a
+            program nests one two-way disjunction per if-then-else, and its
+            distributed form doubles at each; on an SV-COMP memory-safety
+            task one formula was predicted at 2 x 10^8 clauses.  On by
+            default because it is exact: no answer can change, only the
+            elimination's path.  [false]: the formula is distributed as
+            written (or as [factor_shared_rests] leaves it).  Process-global
+            once set *)
     assign_before_cnf : bool; [@default true]
         (** during predicate elimination, substitute the constants the one-sided
             and bound steps assign (no positive or no negative occurrence, a
@@ -1099,6 +1249,20 @@ module Config = struct
             a new positive *)
     set_aside : elimination_set_aside;
         [@default Common.Util.config_default elimination_set_aside_of_yojson "{}"]
+    unsat_kinds_in_place : bool; [@default true]
+        (** the rewrite of a well-founded, non-well-founded or parity
+            application whose two argument halves are equal (no admissible
+            interpretation makes it true) into [false], done in place
+            ([PCSP.Problem.map_atoms_in_place]) by the preprocessor's
+            [elim-unsat-kinds] stage and by every round of the predicate
+            eliminator.  The same problem up to the atoms replaced (a superset
+            of the default's, each false under every admissible
+            interpretation), with each formula kept in its own shape.
+            [false]: through the clausal form of every formula, which is also
+            what the problem is left as; on the non-termination side of a
+            path-composed transition system that clausal form is a product of
+            the transitions' clause sets and every later pass walks it.  On by default
+            (no verdict changed where it acts) *)
     dedup_alpha_disjuncts : bool; [@default true]
         (** in the predicate eliminator, drop from each resolvent the
             disjuncts that repeat an earlier one up to the names of their
@@ -1314,6 +1478,55 @@ module Config = struct
             every combination of bindings of unrelated variables chosen before
             it, for minutes (26,709 search calls become 6,434 with the same
             result).  On by default (an exact speedup) *)
+    memo_fruitless : bool; [@default false]
+        (** remember, in this process and up to a renaming of variables,
+            every resolvent whose condensation search used at least
+            [memo_fruitless_min_checks] normalisations and dropped nothing,
+            and return a later resolvent equal to one of them up to renaming
+            unchanged, without searching
+            ([PvarEliminator.condense_fruitless_memo]).  The key is the
+            resolvent's renaming class.  Sound but not complete: a hit returns
+            the resolvent unchanged, which is always a correct condensation
+            (dropping nothing is an equivalence), but not necessarily what the
+            search would compute on this copy, since the search visits
+            variables in the order of their names and stops at its budgets,
+            so a renamed copy whose names sort differently could have found a
+            condensation the remembered one did not.  Nothing invalidates an
+            entry: the table lives for the process, per domain.  Why: on a
+            Thrust input the resolvents of one predicate arrived as renamed
+            copies of eight clauses (124 calls, 8 classes up to renaming), each
+            searched for 3-8 s and condensed nothing, 473 s summed over the
+            main process and its probe copies *)
+    private_copies : bool; [@default true]
+        (** with [condensation.pure.resolvents], before the condensation search
+            of a resolvent, drop each group of disjuncts of its pure part that
+            is a copy of an earlier group up to a renaming of the variables
+            private to it ([ClauseOld.condense_private_copies]).  An
+            equivalence of the clause, so no answer can become wrong; the
+            search then starts from the smaller clause, so which further
+            condensations a budget-cut search finds can differ.  Why: on Thrust
+            inputs the search found such copies one seed at a time inside its
+            normalisation budget: the condensations of a predicate elimination
+            took 72-168 s of the run on four inputs and about 1.5-2.5 s with
+            this pass, and on three inputs of 6 MB about a quarter less.  On by
+            default (an exact speed-up) *)
+    memo_fruitless_min_checks : int; [@default 1_000]
+        (** with [memo_fruitless], the normalisations a fruitless search must
+            have used to be remembered: a cheaper one is repeated rather than
+            paying for its key *)
+    memo_group_prefix : bool; [@default true]
+        (** with [memo_state_cache], the hit test passes a remembered group
+            none of whose vectors starts as the current state does, without
+            building its vector ([ClauseOld.condense_memo_group_prefix]).
+            Exact: the same group hits.  Process-wide (the last value set
+            wins).  On by default, as [memo_state_cache] *)
+    memo_state_cache : bool; [@default true]
+        (** with [memo_failures], the failure memo's hit test reads each
+            variable's state once per test instead of once per remembered
+            group ([ClauseOld.condense_memo_state_cache]).  Exact: the same
+            vectors, the same scan order, the same hit.  Process-wide (the last
+            value set wins).  On by default: the condensed clauses are the same,
+            and no default configuration lost a verdict *)
     cbag_memo : bool; [@default true]
         (** with [condensation.pure.merge_pattern.prune], compute the bags of the
             prune's pattern images and disjuncts through a per-call table
@@ -1377,6 +1590,16 @@ module Config = struct
             never see one premise twice.  It changes the clause set every
             later phase sees, which is why it waited for a corpus sweep
             before becoming a default *)
+    resolvents_by_predicate : bool; [@default true]
+        (** with [resolvents], condense each resolvent by
+            [ClauseOld.condense_by_pvar]: the same result, computed by trying
+            only literals whose predicate variable occurs twice on their side
+            and reading the rest of the clause's free variables once per side.
+            An exact speed-up.  Why: on a game's counter-play, whose
+            resolvents carry hundreds of literals of distinct predicates, the
+            plain condensation was quadratic in the resolvent and took most of
+            the elimination's time.  On by default (the same result; no
+            default configuration lost a verdict) *)
     final_clauses : bool; [@default false]
         (** after the other passes, condense every clause once more
             ([ClauseOld.condense]: drop a literal of which another literal of
@@ -1415,7 +1638,7 @@ module Config = struct
             invariant skolemized once per copy, the copies tied only by
             [p ++ x = p ++ y]; each copy brings its own case splits, so the
             ladder split the step into four times as many pieces *)
-    unknown_free_resolvents : bool; [@default false]
+    unknown_free_resolvents : bool; [@default true]
         (** the rewriting of [condensation.final_unknown_free], applied
             by the predicate eliminator to each resolvent that applies no
             unknown as soon as it is built, before the resolvent's
@@ -1423,15 +1646,17 @@ module Config = struct
             clause in every model, as there.  Why: a loop step whose context
             is stated twice reaches the eliminator's validity questions with
             every skolemized fact of its invariant once per copy, so each
-            question carries both copies; condensed first, it carries one *)
-    up_to_linear : bool; [@default false]
+            question carries both copies; condensed first, it carries one.
+            On by default, being an equivalence *)
+    up_to_linear : bool; [@default true]
         (** let condensation compare integer subterms up to their linear
             normal form, also inside constructor applications
             ([ClauseOld.condense_up_to_linear]); off, they must be
             syntactically equal.  Exact either way.  Wanted with
             [clauses.split_single_cons], whose resolvents keep a premise
             copy whose only difference from the kept premise is [-1 + x]
-            against [-(1 - x)].  Set process-wide when a solve starts *)
+            against [-(1 - x)].  On by default, being exact.  Set
+            process-wide when a solve starts *)
     unify_negated_linear : bool; [@default false]
         (** let the unifier that resolution and the clause graph use solve a
             negated linear term ([-(1 - x)] and its siblings) for its
@@ -1685,6 +1910,43 @@ module Config = struct
             are *)
   [@@deriving yojson]
 
+  type branch_closure =
+    | No_branch_closure  (** no forward closure *)
+    | Branch_closure of {
+        rounds : int; [@default 4]
+            (** the closure's rounds per seeding (one round matches every
+                clause's body atoms against the atoms of earlier rounds).
+                Every refutation measured closed at round 2 (the relational
+                targets after preprocessing merges a scheduler's choice into
+                its steps), while a closure that refutes nothing grows about
+                threefold per round *)
+        max_instances : int; [@default 6000]
+            (** the most clause instances one seeding builds; on reaching it
+                the closure asks its question once and stops.  Every
+                refutation measured needed at most 4,511 instances (in 2.5 s);
+                at 20,000 a closure that refuted nothing took a median of 14 s
+                and up to 111 s per problem, and three [sat] answers of a
+                one-run screen were missing beside it *)
+        literal_seeds : int; [@default 64]
+            (** the literal seeding (before the symbolic one) builds at most
+                this many seed instances per disjunct of a fact, each open
+                integer variable of a fact taking the clauses' integer
+                literals, their neighbours and 0; [0]: no literal seeding *)
+        rlimit : int; [@default 20_000_000]
+            (** Z3's resource limit for each question of the closure, an
+                exhausted limit reading "not refuted"; the questions are
+                quantifier-free, so the limit bounds their size rather than
+                cutting an instantiation that does not stop *)
+      }
+        (** [PCSatCommon.BranchClosure.refute]: the clauses' instances along a
+            forward closure, unknowns read as uninterpreted symbols
+            (functional ones as functions, well-founded ones with a rank
+            function), asked as one quantifier-free question per round; its
+            [unsat] refutes the problem (the argument is in the module).  It
+            reads disjunctive heads and branches over a functional unknown's
+            values, which neither the ground run nor the unfolding does *)
+  [@@deriving yojson]
+
   type refute_by_unfolding =
     | No_unfolding  (** no refutation by unfolding *)
     | Unfold of {
@@ -1846,6 +2108,46 @@ module Config = struct
                 by default: it reached 11 of 901 inputs, refuted a Rust-derived
                 iterator's unsatisfiable input the CEGIS loop never answered,
                 and moved the solves of the other ten by under 2 s *)
+        fn_skolem : bool; [@default false]
+            (** before the first unfolding pass, read every body atom
+                [F(a, v)] of a functional unknown whose result [v] is a
+                variable that is no input of a functional atom of its clause
+                as [v := f_F(a)], [f_F] a fresh function symbol per unknown
+                ([UnfoldRefute.skolemize_fn_bodies]), so that a fact or step
+                whose head carries a witness's result is unfolded; a goal
+                resolvent that still applies such a symbol is refuted only
+                when [forall X. psi] is unsatisfiable with the symbols free
+                ([UnfoldRefute.ask_uniform]), i.e. for every function the
+                unknown may be.  Sound by totality and single-valuedness.
+                Why: a relational encoding's lag bound [b] comes from
+                [FN_DB(x, b) => Inv(0, b, x)], and a refutation that never
+                reads [b] was otherwise one ground example per value of [b],
+                labelled false one value at a time.  [false]: such clauses
+                are not unfolded (or only through [fn_steps]) *)
+        fn_skolem_rlimit : int option; [@default Some 2_000_000]
+            (** with [fn_skolem], Z3's resource limit for each uniform question
+                ([UnfoldRefute.ask_uniform]); an exhausted limit is "not
+                refuted".  Why: the question is refuted by finitely many
+                instances of its variables, which Z3 finds quickly when they
+                exist (every refutation measured took at most 186,090 units,
+                in at most 0.2 s), while a question with no refutation has no
+                answer Z3 can reach: a function symbol applied at shifted
+                arguments ([f(x - 1)], [f(x - 2)], ...) under nested
+                quantifiers makes the instantiation loop, and a sequence-valued
+                one never returned within 60 s, so the whole pass budget went
+                to one question and an [unknown] run waited for it.  At
+                2,000,000 units such a question returns in 0.7-1.5 s (three
+                measured, two of them sequence-valued).
+                [None]: bounded by the pass's time budget only *)
+        wf_goals : bool; [@default false]
+            (** add to the clauses the pass reads, for each clause whose only
+                head atom applies a well-founded unknown [R(t1, t2)], the goal
+                with [t1 != t2] added to its pure part
+                ([UnfoldRefute.wf_irreflexivity_goals]): a well-founded
+                relation is irreflexive, so the goal follows from the problem.
+                Why: a non-terminating copy's self-loop puts a reflexive pair
+                into [R], which no goal of the problem reads.  [false]: no
+                derived goal *)
         parallel : bool; [@default true]
             (* run the unfolding refutation ([refute_by_unfolding], with its doubling
                pass) in a forked copy raced against the rest of the run, as
@@ -1870,6 +2172,40 @@ module Config = struct
         contexts : unfold_contexts; [@default Inherited_contexts]
             (** which Z3 contexts each resolvent's questions are asked in (see
                 [unfold_contexts]) *)
+        ground_run : int option; [@default Some 10000]
+            (** with [Some n], before the symbolic unfolding, the clauses are run
+                forward on literal values ([PCSatCommon.GroundRun.refute]):
+                from the facts whose guards fix every argument, each rule is
+                instantiated at the tuples derived so far, evaluating at most
+                [n] instances, and a goal instance that fires refutes the
+                problem once Z3 proves the conjunction of the instances on its
+                derivation valid.  Sound for the reason the unfolding is (the
+                derivation holds in every model); it never concludes [sat].
+                What it reaches that the unfolding does not: a deterministic
+                loop with a constant initial state whose violation lies deeper
+                than the unfolding's levels, such as a binary32 value divided
+                by 1.6 until it stops moving, which leaves the loop at its
+                219th iteration.  Its cost is one evaluation per instance and
+                nothing where no fact's arguments are literals; [None] runs
+                nothing. *)
+        ground_run_check_rlimit : int; [@default 10_000_000]
+            (** the Z3 resource budget ([rlimit], a count of the solver's own
+                work, the same whatever the host's load) of [ground_run]'s one
+                validity question about a derivation.  The question is ground,
+                so Z3 decides it by evaluation and propagation, at about ten
+                units per instance: every derivation checked on the tracked
+                CHC corpus was decided within 20,013 units (2,002 instances),
+                so the budget is about 100 times what a derivation of the
+                default 10,000 instances would use.  No wall-clock timeout is
+                set *)
+        branch_closure : branch_closure; [@default No_branch_closure]
+            (** with [Branch_closure], after the ground run and before the
+                unfolding, the forward closure of [branch_closure] (above) is
+                asked; its refutation answers as the ground run's does.  Why:
+                a relational product's refutation can need the scheduler's
+                head disjunction and a functional unknown's value split into
+                branches, each closed by a goal, which no single derivation
+                the ground run or the unfolding builds covers.  Off by default *)
       }  (** the refutation by unfolding, with these parameters *)
   [@@deriving yojson]
 
@@ -1906,6 +2242,30 @@ module Config = struct
                 unbounded.  Measured on a Thrust input whose clauses are tens of
                 kilobytes each: the pass asked 130 questions and nine fallbacks over
                 56 s and was still running when the run was killed. *)
+        rlimit : int option; [@default None]
+            (** a Z3 resource limit ([rlimit]) on each solver check the pass
+                above asks, beside the per-question time limit
+                ([Z3interface.with_rlimit], label [share_determined]).  A
+                check that exhausts it is undecided, which keeps no candidate
+                equality, so the limit changes what the pass keeps only where
+                a check would have decided past it: cost and completeness,
+                never soundness.  Why: Z3 5.1.0 runs past the 2 s time limit on
+                some of these questions -- in process it held one check for
+                94-101 s and grew to a 6 GB memory cap on two Rust-derived
+                loop inputs, and from the command line 9 of 132 askings
+                (7 of 44 questions, seeds 0-2) ran past a 20 s kill at
+                1.1-2.2 GB -- while under an rlimit of 100,000 every one of
+                the 44 returned within 0.24 s and 46 MB.  The limit is not
+                free: of those 132 askings one was decided ([sat], seed 0,
+                0.47 s) and that question is undecided under the limit, as
+                it is at seeds 1 and 2.  And in whole runs of three such
+                inputs, the checks of this pass that decided advanced the
+                counter by at most 131,034 (a [sat]; [unsat] at most 12,038),
+                while undecided ones reached 0.67-1.53 million: a limit of
+                100,000 would cut decided checks, 200,000 keeps every one
+                seen there.  [None]: no limit;
+                with [COAR_Z3_RLIMIT_LOG] set the checks are logged under the
+                label either way, to choose a value from. *)
         seq_axiom_fallback_ms : int option; [@default None]
             (** the cap on the sequence-axiom fallback (the second attempt at an
                 undecided validity question over sequences) inside the pass above,
@@ -1989,6 +2349,27 @@ module Config = struct
                 whose premises it drops) and going on as above otherwise.  On the
                 Thrust input it was built for the slices kept 58% of the premises
                 and none was proved, so each cost one question more. *)
+        slice_refute : bool; [@default false]
+            (** with [syntactic_first], where the candidates left are asked one
+                by one (the conjunction undecided, or a countermodel that
+                refutes none), first ask each one on the premises connected to
+                its variables only ([ClauseCone.slice], when that drops a
+                premise): proved, it is kept (a proof of the slice is a proof
+                of the whole question); refuted, it is kept only if the whole
+                premises are proved unsatisfiable, a question asked once per
+                clause and round, and dropped otherwise, without its own
+                question; undecided, it is asked as before.  The slice's
+                countermodel is never read as one of the whole premises.  Every
+                kept candidate is proved, so the pass's result is as sound as
+                before; what can differ is only where the solver would have
+                decided the whole question but not the unsatisfiability of the
+                premises, the undecided direction [syntactic_first] already
+                has.  Why: on Rust-derived inputs whose premises hold quantified
+                sequence and array laws unrelated to the candidate, each such
+                question ran to its 2 s undecided (45 per process) while its
+                slice, two equalities, is refuted at once; the pass in one probe
+                copy went from 165 s to 42 s.
+                Off: every candidate left is asked whole *)
         unseen_vacuity : bool; [@default true]
             (** in the pass above, a candidate equality one of whose sides is a
                 variable (or a field of a record variable) the clause's premises
@@ -2025,12 +2406,113 @@ module Config = struct
                 save, and there the pass only asks its questions and changes the
                 signature the learner sees.  [false]: every ordinary unknown of
                 two or more arguments is a candidate, as before *)
+        reuse_models : bool; [@default true]
+            (** with [syntactic_first], keep each clause's countermodels for
+                the later rounds of the pass's fixpoint, and drop a candidate
+                that one of them refutes ([refutes]) before any question of
+                that round.  Sound and, wherever the solver decides, exact: a
+                countermodel of a round's question satisfies the clause's
+                premises with that round's hypotheses, the hypotheses of a
+                later round are a subset of those conjuncts (the candidate
+                lists only shrink, by filtering), so the model satisfies the
+                later premises too and the later question about a candidate
+                it falsifies is not valid -- the solver could only answer
+                [Invalid] or nothing, and either drops the candidate.  What
+                can differ is only where the solver leaves a question
+                undecided: the conjunction asked after the pre-filter holds
+                fewer candidates and can be decided [Valid] where the larger
+                one was not, keeping a candidate it proves (every kept
+                equality is proved either way).  On by default, being exact
+                where the solver decides (on two Rust-derived inputs whose
+                pass asks about 150-170 questions in about 100 s it never
+                fired: no earlier countermodel refuted a later round's
+                candidate).  [false]: countermodels are kept within one
+                atom's questions of one round only. *)
+        stop_after_undecided : int option; [@default None]
+            (** with [Some k], the pass gives up once [k] of its questions in a
+                row are left undecided by the solver, and returns the problem
+                unchanged, as it does when [budget_ms] is spent (the same exit,
+                for the same reason: a partial fixpoint is not kept).  Sound and
+                answer-preserving: the pass only removes arguments it proves
+                determined, and returning the problem unchanged is what it
+                returns when it finds nothing.  What it loses is the arguments a
+                later question would have proved shared.  Why: on inputs whose
+                inductiveness questions the solver does not decide, the pass
+                spends its whole time asking them -- on four Rust-derived
+                bit-set inputs every one of 19-25 questions per file ran to its
+                2 s limit, undecided, for 45-64 s, and preprocessing never
+                ended within 300 s; stopped after three undecided questions in
+                a row, the pass took 10 s.  A question decided resets the count.
+                [None]: no such stop. *)
+        reached_fresh : bool; [@default false]
+            (** ask each question of the pass in a context of its own that is
+                given only the defined functions the question reaches, in
+                place of the pooled context, which carries every defined
+                function of the problem.  Why: in Z3 5.1.0 a recursive function
+                definition anywhere in a context -- used by the question or
+                not -- stops the elimination of unconstrained terms, and the
+                pass's questions are mostly invalid equalities between an
+                argument and a term the premises do not constrain, which that
+                elimination answers at once: on a Rust-derived loop body one
+                such question, asked 55 times, ran out its 2 s every time in
+                the pooled context (and in a fresh one given every definition)
+                and was answered [sat] in 0.03 s from its own printed text.
+                Sound: a definition left out is an axiom fewer, so a question
+                proved valid without it is valid with it, and an invalid
+                answer, or a countermodel read without it, only drops a
+                candidate, which keeps the argument.  So the kept set holds
+                only proved equalities, as without the switch; it can differ
+                where one context decides a question the other leaves
+                undecided.  [false]: the pooled context, as before *)
+        invalid_first_reached_ms : int option; [@default None]
+            (** with [Some ms], each question whose problem defines functions
+                the question does not reach, every one of them conservative
+                over any structure (not recursive, a datatype's size function,
+                or a recursion that lowers an integer parameter under a lower
+                bound, a recorded property being a proved consequence of the
+                definition and so no further constraint:
+                [Ast.FiniteSortExpansion.conservative_unreached]), is first
+                asked for at most [ms] in a context of its own given only the
+                definitions it reaches; an [Invalid] answer there (with its
+                countermodel) is the answer, and any other answer is dropped
+                and the question asked as without the switch.  Exact for the
+                kept set: the left-out definitions each have a solution over
+                any interpretation of the others, so the countermodel extends
+                to one with them and the question is not valid in the full
+                context either; a sound solver never proves it valid there, and
+                the pass keeps only proved equalities, so the kept set is the
+                one the pass computes without the switch (a countermodel also
+                feeds [reuse_models] and the atom's own refutation filter,
+                which drop only candidates that are not valid either).  What
+                changes is the time: on place_fields_body_part18 (Rust-derived)
+                the 30 slowest questions, each out of its 2 s in the pooled
+                context, were all answered [sat] in the reached context against
+                16 of 30 with every definition (60 s, three Z3 5.1.0 seeds).
+                [None]: every question asked as before. *)
       }  (** the arguments other arguments determine shared, with these parameters *)
   [@@deriving yojson]
 
   (** The reduction of the unknowns' arguments: unused arguments dropped,
       arguments determined by others shared, constant and copied arguments
       dropped. *)
+  type split_constant_params =
+    | No_constant_split
+    | Constant_split of {
+        ints : bool; [@default true]
+            (** integer classes too, on the literals they are compared with *)
+        max_literals : int; [@default 3]
+            (** an integer class compared with more literals is not split *)
+        max_copies : int; [@default 8]
+            (** a split that gives one unknown more copies is declined *)
+        max_growth : int; [@default 16]
+            (** a split that multiplies the clauses by more is declined *)
+        before_elimination : bool; [@default false]
+            (** split before the predicate elimination (the unknowns the
+                elimination would resolve away are split too, and it then
+                works on the instances) instead of after it *)
+      }
+  [@@deriving yojson]
+
   type argument_reduction = {
     reduce : argument_reduce;
         [@default Common.Util.config_default argument_reduce_of_yojson {|["Reduce", {}]|}]
@@ -2078,6 +2560,28 @@ module Config = struct
             clause: on a Thrust input whose 36 witnesses had 1,402 arguments,
             990 were dropped, and the template initialisation went from 93 s
             to 9 s.  Asks no solver.  [false]: no such reduction *)
+    split_constant_params : split_constant_params;
+        [@default Common.Util.config_default split_constant_params_of_yojson {|["No_constant_split"]|}]
+        (** after the predicate elimination and before [drop_constant_args]
+            (before the elimination with [before_elimination]), split the
+            problem on its constant parameters
+            ([DimReducer.split_constant_params], where the equisatisfiability
+            is argued): a class of argument positions that every clause
+            applies to one and the same variable or literal is a value no
+            derivation changes; a Boolean class is split on its two values and
+            an integer class on each literal it is compared with or carries
+            and the rest.  Each ordinary, functional or well-founded unknown
+            with positions in such classes is replaced by one copy per
+            assignment of its classes (without the positions given a literal),
+            and each clause is instantiated at every assignment of the classes
+            it mentions.  An unknown whose solution differs per value of such a
+            parameter then needs no template that tells the values apart.  The
+            answer reads the original unknown back as the disjunction over the
+            assignments of its copies guarded by the values.  Phase events
+            [const-split/fired], [const-split/classes=N],
+            [const-split/unknowns=N] when it acts, [const-split/declined-size]
+            when declined for size.  Asks no solver.  [No_constant_split]: no
+            split *)
   }
   [@@deriving yojson]
 
@@ -2203,6 +2707,13 @@ module Config = struct
             kind [FN] (an existential-witness encoding, equisatisfiable), so
             that a run measures what encoding the disjunction costs against
             keeping it; off, the disjunction is kept *)
+    decode_fn_choices : bool; [@default false]
+        (** replace each functional unknown whose result the clauses read only
+            through comparisons with integer literals by one ordinary choice
+            unknown per cell of its result and a totality constraint
+            ([PCSP.Problem.decode_finite_fn_choices]; equisatisfiable, the
+            unknown's definition recorded for the answer), so that the choice
+            is made by labelling instead of by a function template *)
     instantiate_quantified_premises : bool; [@default false]
         (** add to each clause the instances, at the terms it hands its
             unknowns, of the premises it states with a quantifier *)
@@ -2219,7 +2730,35 @@ module Config = struct
             [[start, ..., start + c - 1]] as a witness, which no clause term
             denotes, no answer at 300 s with the sequence and [sat] with its
             length *)
-    merge_concatenated_sequence_existentials : bool; [@default false]
+    merge_pointwise_universals : bool; [@default false]
+        (** with the rewrite above: (1) every read [nth s i] of a sequence
+            whose element sort is a datatype of one field-less constructor is
+            replaced by that constructor ([Evaluator.read_singleton_elements];
+            such a sort has one value), and (2) a sequence read through
+            several guarded universals, each reached from the existential
+            block's body through [and] and existentials alone, is accepted:
+            the universals are merged into one and the side condition is
+            asked under the body's quantifier-free [and]-spine conjuncts
+            ([Evaluator.eliminate_pointwise_defined_sequences
+            ~merge_universals]).  Exact in every model, so sound for both
+            answers.  What it is for: an iterator adapter's [produces] whose
+            existential witnesses (the inner items, read through the inner
+            iterator's own pointwise definition and the adapter's per-position
+            condition; the stateless closure's states, read at index 0 and at
+            the length) left a sequence-valued Skolem function no template
+            family covers.  (3) A universal reading a concatenation whose
+            leftmost part is the existential sequence ([s ++ [e1] ++ [e2]])
+            is split by position into one universal per part, when outside
+            the concatenation's range its condition holds whatever is read
+            (proved by Z3 under a resource limit): an iterator's preservation
+            obligation reads its produced prefix only that way.  (4) PCSat
+            also applies (1)-(3) and the length-only elimination to each
+            clause before the reader skolemises it
+            ([PCSP.Problem.pointwise_before_skolem], set with
+            [reader.laws.read_once]), since an existential with an unknown
+            under it becomes a witness predicate there, before this
+            preprocessor runs.  [false]: one universal only, as before *)
+    merge_concatenated_sequence_existentials : bool; [@default true]
         (** on a clause in which a sequence binder survives the rewrite
             above and the length-only elimination after it, merge two
             existential sequences, at positive polarity, that are read only
@@ -2232,12 +2771,13 @@ module Config = struct
             buys: the sequence a nested adapter's [produces] reads only behind
             its inner prefix ([q ++ s]) becomes one the rewrite above can
             replace by its length; that rewrite is run again on a merged
-            clause.  Off by default *)
+            clause.  On by default (an equivalence; no default configuration
+            lost a verdict) *)
     dedup_alpha_equivalent_disjuncts : bool; [@default true]
         (** drop disjuncts of a clause that differ only in the names of their
             bound variables, which merging clauses that share a premise
             produces; runs before the instantiation above *)
-    dedup_alpha_equivalent_clauses : bool; [@default false]
+    dedup_alpha_equivalent_clauses : bool; [@default true]
         (** as the last step of the preprocessing, drop a clause that differs
             from another only in the names of its bound variables
             ([PCSP.Problem.dedup_alpha_equivalent_clauses]); exact, the
@@ -2246,8 +2786,9 @@ module Config = struct
             binder names each time, and each copy is then validated, labelled
             and resolved on its own: on a Rust-derived loop entry, seven copies
             of a goal clause made every validation round ask one undecided
-            quantified question seven times at the full budget.  Off: the
-            copies are kept. *)
+            quantified question seven times at the full budget.  On by
+            default (the constraint set is the same; no default configuration
+            lost a verdict).  Off: the copies are kept. *)
     cell_abstraction : int; [@default 0]
         (** replace each array argument of an unknown by this many (index,
             value) pairs, so that a solution which has to speak about every
@@ -2332,6 +2873,20 @@ module Config = struct
             quotient *)
     elim_ite : bool; [@default false]
     propagate_lb_ub : bool; [@default false]
+    fp_arith_bound_questions : bool; [@default false]
+        (** whether predicate elimination asks its three shortcut questions
+            about an unknown's bounds (the lower bound valid, the upper bound
+            unsatisfiable, the two equivalent) when a bound has a rounded
+            floating-point operation ([+ - * /], [fma], [sqrt]).  Each
+            question only looks for a shortcut: declining it leaves the
+            unknown to the rest of the elimination, which resolves it away as
+            before.  Why [false] can matter: the questions are asked
+            bit-precisely and without a budget, and on a binary32 polynomial
+            range property the equivalence did not return within 60 s, so the
+            problem never reached the checker (where the rounding-error
+            relaxation can prove such a clause).  [true]: asked as for any
+            other bound.  Default [false]: on the floating-point CHC inputs
+            no answer was lost (3 runs each) *)
     simplification_with_smt : bool; [@default false]
   }
   [@@deriving yojson]
@@ -2387,6 +2942,44 @@ module Config = struct
             in-process answer that overran its budget is not waited for.  A
             refutation from a copy carries no model, which the sweep does not
             read. *)
+    sweep_fresh_context : bool; [@default false]
+        (** ask each quantified clause of every sweep above in a Z3 context
+            of its own (never pushed, told only the definitions the clause
+            reaches, the clause in negation normal form) instead of a pooled
+            one, in this process and in a copy alike; a quantifier-free
+            clause is asked as without the switch.  Why: every pooled context
+            has been pushed, and Z3 (5.1.0 and 5.4.1) stops reading the
+            timeout of a question asserted in a context that has ever been pushed on at
+            least one quantified sweep question over [seq.nth]: as dumped
+            (unpushed) it is [unknown] within a second at a 500 ms budget,
+            after a [push] it ran to a 6 GB memory cap in about 34 s, which
+            ends the run.  The question and the reading of its answer are
+            the same; the price is a new context (and the collection before
+            it) per clause unless the clean pool serves one. *)
+    sweep_fork_seq_unreturning : bool; [@default false]
+        (** a clause of every sweep above that is asked in this process (not
+            in a copy under [sweep_fork_margin_ms]) and that has a quantifier
+            and reads a sequence ([Z3interface.may_ignore_timeout]) has its
+            native check asked first in a forked copy with the same 500 ms Z3
+            budget, killed a second after it
+            ([PCSatCommon.ForkedQuery.first_in_copy]), as the elimination's
+            [questions.fork.seq_unreturning] asks its own: a proof comes back
+            as it is, a refutation is asked again in process for its
+            countermodel, a kill reads as the budget's timeout, and the
+            sequence-axiom fallback then runs in process as before.  So every
+            answer is one the in-process question gives whenever that call
+            honours its budget; only a call that would not have returned is
+            cut off.  Why: Z3 5.1.0 does not always honour the timeout of
+            such a question -- a sweep question with one universal over an
+            integer index read by [seq.nth], undecided at 500 ms in the runs
+            where it returns, grew the process from 0.45 GB to a 6 GB memory
+            cap in about 25 s in the others, in a pushed context and (with
+            [sweep_fresh_context]) in a never-pushed one alike, depending on
+            the spelling of its bound variables.  A WORKAROUND for Z3 5.1.0,
+            removed with the elimination's when the reproducer row for
+            [benchmarks/SMT/simple/z3_seq_pin_scoped_timeout_unsat.smt2] in
+            [script/rerun_external_reproducers.sh] reports GONE for the Z3
+            that opam installs.  [false]: asked in process *)
   }
   [@@deriving yojson]
 
@@ -2736,6 +3329,15 @@ module type PreprocessorType = sig
        [unknown_free_clauses.sweep_before_finite_instances] does), and a
        refutation replaces the problem by [false] without applying it *)
     ?post_elim:(PCSP.Problem.t -> PCSP.Problem.t) ->
+    (* with the preprocessor disabled ([enable] false): a check called on the
+       problem exactly as the clausal form receives it, just before that form
+       is built; it may raise to refuse the problem, which then leaves this
+       function.  For a caller that can decide from the formulas, in linear
+       time, a question it would otherwise read off a clausal form that can
+       be exponential in them (the printer's disjunctive-head refusal).  Not
+       called when the preprocessor is enabled, where the clauses returned are
+       those of an eliminated problem and not of this one *)
+    ?before_cnf:(PCSP.Problem.t -> unit) ->
     PCSP.Problem.t ->
     (sort_env_map * (Ident.pvar * (sort_env_list * Formula.t)) Set.Poly.t)
     option
@@ -2754,11 +3356,12 @@ let share_memo_hits = Atomic.make 0
    ([refute_by_unfolding.parallel]); read by the tests *)
 let unfold_races_started = Atomic.make 0
 
-(* Ids for the finite-instantiation queries, taken from above the range a solving
-   run uses so that each query gets a solver instance of its own.  The pass runs
-   before any solving domain is started, which is what makes an ordinary ref safe
-   here. *)
-let fresh_finite_query_id = ref 1_000_000
+(* Ids for finite-instantiation queries, taken from above the range a solving
+   run uses so that each query gets a solver instance of its own.  Separate
+   solve operations may preprocess in separate domains, so allocation is
+   process-wide and linearizable. *)
+let finite_query_id = Atomic.make 1_000_000 (* global-ok: process-wide unique Z3 pool identities *)
+let fresh_finite_query_id () = Atomic.fetch_and_add finite_query_id 1 + 1
 
 (* A census instrument for [share_determined_pvar_args], read by nothing:
    with [COAR_SHARE_CENSUS] set, one line per round of the pass's fixpoint on
@@ -2876,8 +3479,9 @@ module Census = struct
       (Common.Clock.now_s () -. st.start)
 end
 
-(* raised inside [share_determined_pvar_args] when its budget is spent, and
-   caught at its entry, which then returns the problem unchanged *)
+(* raised inside [share_determined_pvar_args] when its budget is spent or its
+   [stop_after_undecided] count is reached, and caught at its entry, which then
+   returns the problem unchanged *)
 exception Share_budget_spent
 
 (* raised while building a finite instance when the size's budget is spent
@@ -3402,6 +4006,51 @@ let share_census label pcsp =
       | Some cls -> Common.DagCensus.report ~items:(Set.length cls) label cls);
       if String.equal v ("exit:" ^ label) then Common.ProcessExit.exit 0
 
+(* An instrument: with COAR_CNF_CENSUS set, at each point it is called with,
+   one stderr line giving the problem's formula count, the sum over its
+   formulas of their tree sizes (each read up to 10^7 nodes) and of the
+   number of clauses their clausal form is built with
+   ([Logic.ExtTerm.cnf_clause_bound], an upper bound on the clauses kept,
+   saturating at 2^40), and the three formulas of the largest bound with
+   their tree sizes.  It decides nothing, and unset it does nothing.  Read
+   at start-up, not through a [lazy]. *)
+let cnf_census_env = Stdlib.Sys.getenv_opt "COAR_CNF_CENSUS"
+
+let cnf_census label pcsp =
+  match cnf_census_env with
+  | None -> ()
+  | Some _ -> (
+      try
+        let exi_senv = PCSP.Problem.senv_of pcsp in
+        let cap = 10_000_000 in
+        let rows =
+          Set.to_list (PCSP.Problem.formulas_of ~full_clauses:false pcsp)
+          |> List.map ~f:(fun (uni_senv, phi) ->
+                 let size = Logic.Term.ast_size_up_to cap phi in
+                 let bound =
+                   Logic.ExtTerm.cnf_clause_bound exi_senv uni_senv
+                     (Logic.ExtTerm.nnf_of phi)
+                 in
+                 (bound, size))
+        in
+        let sat_sum = List.fold ~init:0 ~f:(fun a b -> Int.min (1 lsl 40) (a + b)) in
+        let top =
+          List.sort rows ~compare:(fun (b1, _) (b2, _) -> Int.compare b2 b1)
+          |> Fn.flip List.take 3
+          |> List.map ~f:(fun (b, n) -> sprintf "%d/%d" b n)
+        in
+        Stdlib.Printf.eprintf
+          "[cnf-census] %s domain=%d formulas=%d tree=%d clauses<=%d top(clauses/tree)=%s\n%!"
+          label
+          (Domain.self () :> int)
+          (List.length rows)
+          (sat_sum (List.map rows ~f:snd))
+          (sat_sum (List.map rows ~f:fst))
+          (String.concat ~sep:"," top)
+      with exn_ when not (Common.Timer.is_async exn_) ->
+        Stdlib.Printf.eprintf "[cnf-census] %s failed: %s\n%!" label
+          (Exn.to_string exn_))
+
 (* An instrument: with COAR_PREPROC_DIGEST=FILE, one line per preprocessing
    stage boundary is appended to FILE -- the stage's name, the fresh-name
    counter, and the digest of the problem's print -- so that two
@@ -3428,94 +4077,167 @@ let stage_digest label pcsp =
          one is kept, so that its checks are segmented by stage *)
       Z3Smt.Z3interface.rlimit_log_line line
 
-module Make (Config : Config.ConfigType) = struct
-  let () =
-    (* the subsumption's implementation and the resolution index are read by
-       the eliminator only when it subsumes *)
-    (match Config.config.elimination.subsume with
-    | No_subsume -> ()
-    | Subsume { impl; resolution_index } -> (
-        if resolution_index then
-          Atomic.set PvarEliminator.resolution_index true;
-        match impl with
-        | Plain -> ()
-        | Hashed -> Atomic.set PvarEliminator.ClauseSubsume.hash_prefilter true
-        | Interned -> Atomic.set PvarEliminator.ClauseSubsume.interned true
-        | Persistent -> Atomic.set PvarEliminator.ClauseSubsume.persistent true));
-    if Config.config.elimination.speed.cnf_shared_fvs then
-      Atomic.set PvarEliminator.cnf_shared_fvs true;
-    if Config.config.elimination.speed.resolution_atom_pvs_memo then
-      Atomic.set PvarEliminator.resolution_atom_pvs_memo true;
-    if Config.config.elimination.widest_first then
-      Atomic.set PvarEliminator.widest_first true;
-    if Config.config.elimination.questions.words.first then
-      Atomic.set PvarEliminator.words_first true;
-    Option.iter Config.config.elimination.questions.axioms_first_ms ~f:(fun ms ->
-        Atomic.set PvarEliminator.seq_axioms_first_ms (Some ms));
-    if Config.config.elimination.questions.words.keep_proved then
-      Atomic.set PvarEliminator.words_keep_proved true;
-    if Config.config.elimination.questions.words.skip_spent_searches then
-      PCSatCommon.SeqInstantiation.skip_spent_budget_searches := true;
-    (match Config.config.elimination.questions.defer_pure with
-    | Ask_in_round -> ()
-    | Defer_to_round_end -> Atomic.set PvarEliminator.defer_pure_to_round_end true
-    | Defer_to_verdict -> Atomic.set PvarEliminator.defer_pure_to_verdict true);
-    Option.iter Config.config.elimination.questions.words.full_major_every ~f:(fun n ->
-        Atomic.set PvarEliminator.words_full_major_every (Some n));
-    if Config.config.elimination.questions.rewrites.implied_factor_equalities then
-      Atomic.set PvarEliminator.implied_factor_equalities true;
-    Option.iter Config.config.elimination.questions.kill_factor ~f:(fun k ->
-        Atomic.set PvarEliminator.valid_kill_factor (Some k));
-    Option.iter Config.config.elimination.questions.reask_rlimit ~f:(fun r ->
-        Atomic.set PvarEliminator.valid_reask_rlimit (Some r));
-    if Config.config.elimination.questions.rewrites.onepoint then
-      Atomic.set PvarEliminator.onepoint_questions true;
-    Option.iter Config.config.elimination.questions.cvc5.rlimit ~f:(fun r ->
-        Atomic.set PvarEliminator.cvc5_rlimit (Some r));
-    Option.iter Config.config.elimination.questions.pieces_first
-      ~f:(fun { z3_ms; cvc5_ms } ->
-        Atomic.set PvarEliminator.pieces_first (Some (z3_ms, cvc5_ms)));
-    Option.iter Config.config.elimination.questions.fork.quantified_margin_ms ~f:(fun m ->
-        Atomic.set PvarEliminator.fork_quantified_margin_ms (Some m));
-    Atomic.set PvarEliminator.fork_seq_unreturning
-      Config.config.elimination.questions.fork.seq_unreturning;
-    (match Config.config.elimination.complete with
-    | Complete_elimination { invalid_first_ms = Some ms; _ } ->
-        Atomic.set PvarEliminator.invalid_first_ms (Some ms)
-    | _ -> ());
-    if Config.config.elimination.questions.rewrites.split_int_binders_at_ite then (
-      Atomic.set PvarEliminator.split_int_binders_at_ite true;
-      (* with [verbose], one stderr line at exit tallying the questions
-         rewritten: a diagnostic, so a plain run's output stays the answer *)
-      if Config.config.verbose then IntBinderSplit.report_tallies ());
-    if Config.config.elimination.speed.cnf_clause_tree then
-      Atomic.set PvarEliminator.cnf_clause_tree true;
-    if Config.config.elimination.speed.reuse_unassigned_cnf then
-      Atomic.set PvarEliminator.reuse_unassigned_cnf true;
-    if Config.config.sharing.clause_dt_conversion then
-      Atomic.set Clause.shared_dt_conversion true;
-    (match Config.config.sharing.formulas with
-    | No_sharing -> ()
-    | Term_conversions -> Atomic.set Logic.ExtTerm.share_term_conversion true
-    | Rebuilt_formulas ->
-        Atomic.set Logic.ExtTerm.share_term_conversion true;
-        Atomic.set Logic.ExtTerm.share_term_conversion_terms true;
-        Atomic.set Evaluator.share_simplify true;
-        Atomic.set Normalizer.share_normalize true;
-        Atomic.set PCSP.Problem.share_unused_params_fvs true);
-    if Config.config.elimination.speed.triv_fn_linear then
-      Atomic.set PCSP.Problem.triv_fn_linear true;
-    if Config.config.sharing.let_passes then
-      Atomic.set LogicOld.share_let_passes true;
-    if Option.is_some Config.config.elimination.max_growth then
-      Atomic.set PvarEliminator.resolution_max_growth
-        Config.config.elimination.max_growth;
-    (* [elimination.set_aside] is not set process-wide: [elim_pvs] receives
-       this instance's value ([set_aside] below), so that MuVal's primal and
-       dual, each built from its own configuration, can differ in it *)
-    ()
+(* the per-stage problem print of [PvarEliminator.stage_dump], taken before
+   the functor below binds [PvarEliminator] to its instance *)
+let stage_dump = PvarEliminator.stage_dump
 
+module Make (Config : Config.ConfigType) = struct
   let config = Config.config
+
+  module PvarEliminatorLib = PvarEliminator
+
+  let pvar_policy : PvarEliminatorLib.policy =
+    let ( subsume_hash_prefilter,
+          subsume_interned,
+          subsume_persistent,
+          resolution_index ) =
+      match config.elimination.subsume with
+      | No_subsume -> (false, false, false, false)
+      | Subsume { impl; resolution_index } ->
+          ( (match impl with Hashed -> true | _ -> false),
+            (match impl with Interned -> true | _ -> false),
+            (match impl with Persistent -> true | _ -> false),
+            resolution_index )
+    in
+    let ( invalid_first_ms,
+          complete_max_resolvents,
+          complete_skip_self_loop,
+          complete_early_exit_while_normalising ) =
+      match config.elimination.complete with
+      | No_complete_elimination -> (None, None, false, false)
+      | Complete_elimination
+          {
+            invalid_first_ms;
+            max_resolvents;
+            skip_self_loop;
+            early_exit_while_normalising;
+            _;
+          } ->
+          ( invalid_first_ms,
+            max_resolvents,
+            skip_self_loop,
+            early_exit_while_normalising )
+    in
+    let defer_pure_to_round_end, defer_pure_to_verdict =
+      match config.elimination.questions.defer_pure with
+      | Ask_in_round -> (false, false)
+      | Defer_to_round_end -> (true, false)
+      | Defer_to_verdict -> (false, true)
+    in
+    let pieces_first =
+      Option.map config.elimination.questions.pieces_first
+        ~f:(fun { z3_ms; cvc5_ms } -> (z3_ms, cvc5_ms))
+    in
+    {
+      subsume_hash_prefilter;
+      subsume_interned;
+      subsume_persistent;
+      resolution_index;
+      cnf_shared_fvs = config.elimination.speed.cnf_shared_fvs;
+      resolution_atom_pvs_memo =
+        config.elimination.speed.resolution_atom_pvs_memo;
+      resolution_avoid_seen = config.elimination.speed.resolution_avoid_seen;
+      widest_first = config.elimination.widest_first;
+      words_first = config.elimination.questions.words.first;
+      seq_axioms_first_ms = config.elimination.questions.axioms_first_ms;
+      words_keep_proved = config.elimination.questions.words.keep_proved;
+      defer_pure_to_round_end;
+      defer_pure_to_verdict;
+      words_full_major_every =
+        config.elimination.questions.words.full_major_every;
+      implied_factor_equalities =
+        config.elimination.questions.rewrites.implied_factor_equalities;
+      valid_kill_factor = config.elimination.questions.kill_factor;
+      valid_reask_rlimit = config.elimination.questions.reask_rlimit;
+      onepoint_questions = config.elimination.questions.rewrites.onepoint;
+      cvc5_rlimit = config.elimination.questions.cvc5.rlimit;
+      pieces_first;
+      fork_quantified_margin_ms =
+        config.elimination.questions.fork.quantified_margin_ms;
+      fork_seq_unreturning = config.elimination.questions.fork.seq_unreturning;
+      invalid_first_ms;
+      complete_max_resolvents;
+      complete_skip_self_loop;
+      complete_early_exit_while_normalising;
+      split_int_binders_at_ite =
+        config.elimination.questions.rewrites.split_int_binders_at_ite;
+      factor_shared_rests_on = config.elimination.factor_shared_rests;
+      exclusive_guards_on = config.elimination.exclusive_guards;
+      cnf_clause_tree = config.elimination.speed.cnf_clause_tree;
+      resolvent_cnf_clause_tree =
+        config.elimination.speed.resolvent_cnf_clause_tree;
+      shared_resolvent_normalise =
+        config.elimination.speed.shared_resolvent_normalise;
+      reuse_unassigned_cnf = config.elimination.speed.reuse_unassigned_cnf;
+      resolution_max_growth = config.elimination.max_growth;
+      dedup_alpha_disjuncts = config.elimination.dedup_alpha_disjuncts;
+      joint_condense = config.condensation.pure.joint.condense;
+      drop_derived_premises = config.elimination.drop_derived_premises;
+      joint_prune_doomed = config.condensation.pure.joint.prune_doomed;
+      merge_pattern_prune = config.condensation.pure.merge_pattern.prune;
+      condense_unknown_free_resolvents =
+        config.condensation.unknown_free_resolvents;
+      condense_fruitless_memo = config.condensation.pure.memo_fruitless;
+      condense_fruitless_min_checks =
+        config.condensation.pure.memo_fruitless_min_checks;
+      condense_private_copies = config.condensation.pure.private_copies;
+      merge_pattern_gate = config.condensation.pure.merge_pattern.gate;
+    }
+
+  let with_preprocessor_policy f =
+    let rebuilt_formulas =
+      match config.sharing.formulas with Rebuilt_formulas -> true | _ -> false
+    in
+    let converted_formulas =
+      match config.sharing.formulas with No_sharing -> false | _ -> true
+    in
+    let simplify_terms =
+      config.elimination.speed.shared_resolvent_normalise
+      &&
+      match Sys.getenv "COAR_SRN_PARTS" with
+      | Some p -> String.mem p 'g'
+      | None -> true
+    in
+    PvarEliminatorLib.with_policy pvar_policy @@ fun () ->
+    PCSatCommon.SeqInstantiation.with_skip_spent_policy
+      config.elimination.questions.words.skip_spent_searches
+    @@ fun () ->
+    Evaluator.with_sharing_policy ~formulas:rebuilt_formulas
+      ~terms:simplify_terms
+    @@ fun () ->
+    Clause.with_dt_conversion_policy config.sharing.clause_dt_conversion
+    @@ fun () ->
+    Logic.ExtTerm.with_term_conversion_policy ~formulas:converted_formulas
+      ~terms:rebuilt_formulas
+    @@ fun () ->
+    Normalizer.with_normalize_policy rebuilt_formulas @@ fun () ->
+    PCSP.Problem.with_preprocessing_policy
+      ~share_unused_fvs:rebuilt_formulas
+      ~linear_triv_fn:config.elimination.speed.triv_fn_linear
+    @@ fun () ->
+    LogicOld.with_let_pass_policy config.sharing.let_passes @@ fun () ->
+    LogicOld.with_unify_negated_linear_policy
+      config.condensation.unify_negated_linear
+    @@ fun () ->
+    ClauseOld.with_condense_up_to_linear_policy
+      config.condensation.up_to_linear
+    @@ fun () ->
+    ClauseOld.with_condensation_policy
+      {
+        ClauseOld.cbag_memo = config.condensation.pure.cbag_memo;
+        memo_state_cache = config.condensation.pure.memo_state_cache;
+        memo_group_prefix = config.condensation.pure.memo_group_prefix;
+        pattern_memo = config.condensation.pure.pattern_memo;
+      }
+      f
+
+  let () =
+    if
+      config.elimination.questions.rewrites.split_int_binders_at_ite
+      && config.verbose
+    then IntBinderSplit.report_tallies ()
+
+
   let m = Debug.Config.(if config.verbose then enable else disable)
 
   module Debug = Debug.Make ((val m))
@@ -3552,13 +4274,19 @@ module Make (Config : Config.ConfigType) = struct
                 max_clauses;
                 prebound;
                 early_exit;
+                early_exit_while_normalising = _;
                 budget_ms;
                 invalid_first_ms = _;
+                max_resolvents = _;
                 skip_recursive;
+                skip_self_loop = _;
               } ->
               (max_clauses, prebound, early_exit, budget_ms, skip_recursive)
         let propagate_lb_ub = config.clauses.propagate_lb_ub
+        let fp_arith_bound_questions = config.clauses.fp_arith_bound_questions
         let condense_resolvents = config.condensation.resolvents
+        let condense_resolvents_by_predicate =
+          config.condensation.resolvents_by_predicate
         let condense_pure_resolvents = config.condensation.pure.resolvents
         let condense_pure_min_side_size = config.condensation.pure.min_side_size
 
@@ -3579,30 +4307,6 @@ module Make (Config : Config.ConfigType) = struct
         let condense_pure_max_search_nodes = config.condensation.pure.max_search_nodes
         let condense_pure_memo_failures = config.condensation.pure.memo_failures
 
-        (* only ever turned on: the switch is process-wide *)
-        let () =
-          if config.elimination.dedup_alpha_disjuncts then
-            PvarEliminator.AlphaDedup.enabled := true
-
-        let () =
-          if config.condensation.pure.joint.condense then PvarEliminator.joint_condense := true;
-          if config.elimination.drop_derived_premises then
-            PvarEliminator.drop_derived_premises := true;
-          if config.condensation.pure.joint.prune_doomed then
-            PvarEliminator.joint_prune_doomed := true
-
-        let () =
-          if config.condensation.unknown_free_resolvents then
-            PvarEliminator.condense_unknown_free_resolvents := true
-
-        let () =
-          Atomic.set ClauseOld.condense_cbag_memo config.condensation.pure.cbag_memo;
-          Atomic.set ClauseOld.condense_pattern_memo
-            config.condensation.pure.pattern_memo;
-          PvarEliminator.merge_pattern_prune :=
-            config.condensation.pure.merge_pattern.prune;
-          PvarEliminator.merge_pattern_gate :=
-            config.condensation.pure.merge_pattern.gate
         let split_seq_reads = config.elimination.questions.rewrites.split_seq_reads
         let valid_timeout = config.elimination.questions.timeout_ms
         let valid_rlimit = config.elimination.questions.rlimit
@@ -3642,6 +4346,8 @@ module Make (Config : Config.ConfigType) = struct
 
         let fork_refused_ms = config.elimination.questions.fork.refused_ms
         let cvc5_retry_ms = config.elimination.questions.cvc5.retry_ms
+        let cvc5_retry_when_no_unknown_left =
+          config.elimination.questions.cvc5.when_no_unknown_left
         let subsume_clauses =
           match config.elimination.subsume with
           | No_subsume -> false
@@ -3831,8 +4537,8 @@ module Make (Config : Config.ConfigType) = struct
      therefore be re-inserted into the solver's solution *before* the
      recorded definitions are closed under it; doing it afterwards
      substituted a 2-ary lambda into a 3-ary application and printed
-     [((Leq 0 t) u)] as a definition (LinearArbitrary_kept/01.c.small, found by
-     [check_solution]).  The recorded
+     [((Leq 0 t) u)] as a definition (on a SeaHorn small-step encoding of a C
+     program, found by [check_solution]).  The recorded
      definitions themselves never lose parameters (their predicates are gone
      before the reducer runs), so recovery on them is the identity. *)
   (* [extend]: whether the solution is completed with the definitions of the
@@ -4063,7 +4769,12 @@ module Make (Config : Config.ConfigType) = struct
         let exi_senv = PCSP.Problem.senv_of pcsp in
         let unknowns = Map.key_set exi_senv in
         PCSP.Problem.of_clauses ~params:(PCSP.Problem.params_of pcsp)
-        @@ Set.Poly.map cls ~f:(fun cl ->
+        (* in one exact term-conversion scope: equal clauses and the same
+           fresh-name draws, with a subterm the clauses share converted once
+           (converting a clause of a reduced fixpoint problem as a tree held
+           gigabytes on an SV-COMP termination input) *)
+        @@ Logic.ExtTerm.with_exact_term_conversion @@ fun () ->
+        Set.Poly.map cls ~f:(fun cl ->
             let senv, ps, ns, phi =
               Common.PhaseTime.with_phase "to-old" (fun () ->
                   Clause.to_old_clause exi_senv cl)
@@ -4184,10 +4895,13 @@ module Make (Config : Config.ConfigType) = struct
   (* numbers the questions [COAR_SHARE_VALID_DUMP] keeps, over the process *)
   let share_dump_count = Atomic.make 0
 
-  let rec share_determined_pvar_args ?(budget_ms = None) ?(fallback_cap = None)
+  let rec share_determined_pvar_args ?(budget_ms = None) ?(rlimit = None)
+      ?(fallback_cap = None)
       ?(syntactic_first = false) ?(slice_questions = false)
       ?(memo_questions = false) ?(memo_undecided = false)
-      ?(unseen_vacuity = false) ?(collections_only = false) ~bpvs ~timeout pcsp
+      ?(unseen_vacuity = false) ?(slice_refute = false) ?(collections_only = false)
+      ?(reached_fresh = false) ?(reuse_models = false)
+      ?(stop_after_undecided = None) ?(invalid_first_reached_ms = None) ~bpvs ~timeout pcsp
       =
     let unchanged = (pcsp, []) in
     let deadline =
@@ -4206,21 +4920,25 @@ module Make (Config : Config.ConfigType) = struct
     in
     match
       Z3Smt.Z3interface.with_seq_axiom_fallback_cap fallback_cap @@ fun () ->
+      Z3Smt.Z3interface.with_rlimit ~label:"share_determined" rlimit
+      @@ fun () ->
       share_determined_pvar_args_body ~question_timeout ~syntactic_first
         ~slice_questions ~memo_questions ~memo_undecided ~unseen_vacuity
-        ~collections_only ~bpvs pcsp
+        ~slice_refute ~collections_only ~reached_fresh ~reuse_models
+        ~stop_after_undecided ~invalid_first_reached_ms ~bpvs pcsp
     with
     | r -> r
     | exception Share_budget_spent ->
         Debug.print
         @@ lazy
-             "[share_determined_pvar_args] budget spent: problem returned \
-              unchanged";
+             "[share_determined_pvar_args] budget spent or too many \
+              undecided questions in a row: problem returned unchanged";
         unchanged
 
   and share_determined_pvar_args_body ~question_timeout ~syntactic_first
       ~slice_questions ~memo_questions ~memo_undecided ~unseen_vacuity
-      ~collections_only ~bpvs pcsp =
+      ~slice_refute ~collections_only ~reached_fresh ~reuse_models
+      ~stop_after_undecided ~invalid_first_reached_ms ~bpvs pcsp =
     let unchanged = (pcsp, []) in
     (* only an ordinary unknown of two or more arguments can have one; where
        none is left (every unknown eliminated, which is where a problem the
@@ -4356,6 +5074,9 @@ module Make (Config : Config.ConfigType) = struct
           in
           let census = Census.on () in
           let questions = ref 0 in
+          (* [stop_after_undecided]: the questions left undecided in a row so
+             far; a decided question resets it *)
+          let undecided_run = ref 0 in
           (* the answer to a validity question: [`Valid], [`Invalid m] with
              a countermodel [m], or [`Undecided] *)
           (* [memo_questions]: the answers given so far in this pass, keyed
@@ -4367,8 +5088,14 @@ module Make (Config : Config.ConfigType) = struct
              where the first asking was not *)
           let memo = Hashtbl.PolyDeep.create () in
           let rec ask ?(kind = "whole") phi =
-            (* raises [Share_budget_spent] when the budget is gone, before any
-               work on the question; never from inside the solver call *)
+            (* raises [Share_budget_spent] when the budget is gone, or when
+               [stop_after_undecided] questions in a row were undecided, before
+               any work on the question; never from inside the solver call *)
+            (match stop_after_undecided with
+            | Some k when !undecided_run >= k ->
+                Common.PhaseTime.event "share-stop-undecided";
+                raise Share_budget_spent
+            | _ -> ());
             let timeout = question_timeout () in
             let phi = Evaluator.simplify phi in
             if not memo_questions then ask_simplified ~kind ~timeout phi
@@ -4414,13 +5141,71 @@ module Make (Config : Config.ConfigType) = struct
               @@ fun () ->
               if Z3Smt.Z3interface.may_not_return phi then `Undecided
               else
-                match Z3Smt.Z3interface.check_valid ~timeout ~id fenv phi with
+                (* [invalid_first_reached_ms]: a countermodel in the reached
+                   context first (its contract at the configuration field) *)
+                let first =
+                  match invalid_first_reached_ms with
+                  | Some ms when not reached_fresh ->
+                      let reached = Z3Smt.Z3interface.fenv_reached_by fenv phi in
+                      let why =
+                        if Map.Poly.length reached < Map.Poly.length fenv then
+                          Ast.FiniteSortExpansion.unconservative_unreached fenv
+                            phi
+                        else Some "none-unreached"
+                      in
+                      if Option.is_none why then (
+                        let timeout =
+                          Some (match timeout with Some t -> Int.min t ms | None -> ms)
+                        in
+                        match
+                          Z3Smt.Z3interface.check_valid ~timeout
+                            ~fresh_solver:true ~id reached phi
+                        with
+                        | `Invalid m ->
+                            Common.PhaseTime.event "share-invalid-first-decided";
+                            Some (`Invalid m)
+                        | _ ->
+                            Common.PhaseTime.event "share-invalid-first-passed";
+                            None
+                        | exception exn_ when not (Common.Timer.is_async exn_) ->
+                            None)
+                      else (
+                        (match why with
+                        | Some w when not (String.equal w "none-unreached") ->
+                            Common.PhaseTime.event
+                              "share-invalid-first-unconservative";
+                            Common.PhaseTime.event
+                              ("share-invalid-first-unconservative/" ^ w)
+                        | _ -> ());
+                        None)
+                  | _ -> None
+                in
+                match first with
+                | Some v -> v
+                | None ->
+                (* the call is inside the [match], so that an encoder or
+                   solver failure is caught by the [exception] case: a
+                   question the encoder refuses (a comparison at a sort
+                   variable, which RCaml's elimination of a polymorphic
+                   function's unknowns can ask before the function is
+                   generalised) is undecided, and nothing is shared *)
+                match
+                  if reached_fresh then
+                    Z3Smt.Z3interface.check_valid ~timeout ~fresh_solver:true
+                      ~id
+                      (Z3Smt.Z3interface.fenv_reached_by fenv phi)
+                      phi
+                  else Z3Smt.Z3interface.check_valid ~timeout ~id fenv phi
+                with
                 | `Valid -> `Valid
                 | `Invalid m -> `Invalid m
                 | _ -> `Undecided
                 | exception exn_ when not (Common.Timer.is_async exn_) ->
                     `Undecided
             in
+            (match v with
+            | `Undecided -> incr undecided_run
+            | `Valid | `Invalid _ -> undecided_run := 0);
             if census then
               Census.timed kind
                 ~valid:(match v with `Valid -> true | _ -> false)
@@ -4479,6 +5264,12 @@ module Make (Config : Config.ConfigType) = struct
             (apply lp (List.nth_exn args i), apply rp (List.nth_exn args j))
           in
           let round = ref 0 in
+          (* [reuse_models]: per clause, the countermodels its questions have
+             had in earlier rounds (newest first, at most [max_kept_models]):
+             each satisfies the clause's premises with hypotheses that later
+             rounds only weaken *)
+          let kept_models = Hashtbl.Poly.create () in
+          let max_kept_models = 16 in
           (* per (clause, head atom): the inputs of its last question (the
              body unknowns' candidate counts, the head's) and the candidates
              it kept *)
@@ -4671,14 +5462,53 @@ module Make (Config : Config.ConfigType) = struct
                                 (* the countermodels found so far for this
                                    atom's questions, which all share the
                                    clause's premises and the hypotheses *)
-                                let models = ref [] in
+                                let models =
+                                  ref
+                                    (if reuse_models then
+                                       Option.value ~default:[]
+                                         (Hashtbl.find kept_models k)
+                                     else [])
+                                in
                                 let refuted c =
                                   List.exists !models ~f:(fun m ->
                                       refutes m (eq_of args c))
                                 in
                                 let note = function
-                                  | `Invalid m -> models := m :: !models
+                                  | `Invalid m ->
+                                      models := m :: !models;
+                                      if reuse_models then
+                                        Hashtbl.set kept_models ~key:k
+                                          ~data:(List.take !models max_kept_models)
                                   | _ -> ()
+                                in
+                                (* [slice_refute]: one candidate asked on
+                                   the premises connected to it; a model of
+                                   the slice is not one of the premises, so
+                                   it is never [note]d *)
+                                let slice_first c =
+                                  if not slice_refute then `Ask
+                                  else
+                                    let g = eq_of args c in
+                                    let all = Lazy.force premises in
+                                    let part =
+                                      Census.time "slice" (fun () ->
+                                          ClauseCone.slice all g)
+                                    in
+                                    if List.length part >= List.length all then
+                                      `Ask
+                                    else
+                                      match
+                                        ask ~kind:"slice-one"
+                                          (Formula.mk_imply
+                                             (Formula.and_of part) g)
+                                      with
+                                      | `Valid -> `Kept
+                                      | `Invalid _ ->
+                                          Common.PhaseTime.event
+                                            "share-slice-refuted";
+                                          if Lazy.force vacuous then `Kept
+                                          else `Dropped
+                                      | `Undecided -> `Ask
                                 in
                                 (* the conjunction of the survivors, asked
                                    again while each countermodel refutes one
@@ -4714,13 +5544,17 @@ module Make (Config : Config.ConfigType) = struct
                                             List.filter rs' ~f:(fun c ->
                                                 (not (refuted c))
                                                 &&
+                                                match slice_first c with
+                                                | `Kept -> true
+                                                | `Dropped -> false
+                                                | `Ask -> (
                                                 match
                                                   ask (Formula.mk_imply hyp (eq_of args c))
                                                 with
                                                 | `Valid -> true
                                                 | r ->
                                                     note r;
-                                                    false))
+                                                    false)))
                                 in
                                 let kept =
                                   if
@@ -4728,7 +5562,20 @@ module Make (Config : Config.ConfigType) = struct
                                     && Lazy.force vacuous
                                   then residual
                                   else
-                                    let residual = residual_seen in
+                                    let residual =
+                                      if reuse_models && not (List.is_empty !models)
+                                      then (
+                                        let r =
+                                          List.filter residual_seen ~f:(fun c ->
+                                              not (refuted c))
+                                        in
+                                        if List.length r < List.length residual_seen
+                                        then
+                                          Common.PhaseTime.event
+                                            "share-model-reused";
+                                        r)
+                                      else residual_seen
+                                    in
                                     if List.is_empty residual then []
                                     else if
                                       slice_questions
@@ -4768,6 +5615,19 @@ module Make (Config : Config.ConfigType) = struct
             else fix live'
           in
           let live = fix candidates in
+          (* [COAR_SHARE_KEPT] (a diagnostic, inert without it): the kept
+             candidate equalities on stderr, one line per unknown, so two runs'
+             results can be compared *)
+          if Option.is_some (Sys.getenv "COAR_SHARE_KEPT") then
+            Map.Poly.iteri live ~f:(fun ~key:p ~data:(_, cs) ->
+                Out_channel.eprintf "SHAREKEPT pid=%d %s %s\n%!"
+                  (Core_unix.getpid () |> Pid.to_int)
+                  (Ident.name_of_tvar p)
+                  (String.concat_map_list ~sep:" " cs ~f:(fun (i, lp, j, rp) ->
+                       let path l =
+                         String.concat_map_list ~sep:"." l ~f:(fun (_, n) -> n)
+                       in
+                       sprintf "%d:%s=%d:%s" i (path lp) j (path rp))));
           Debug.print
           @@ lazy
                (sprintf "[share_determined_pvar_args] %s"
@@ -4855,12 +5715,15 @@ module Make (Config : Config.ConfigType) = struct
             let pcsp' = PCSP.Problem.subst ~elim:true defs pcsp in
             let params = PCSP.Problem.params_of pcsp' in
             (* the declared candidate atoms of [p] go to [q], less those that
-               mention a dropped argument *)
+               mention a dropped argument, and so do its tiers *)
             let params =
               List.fold !moves ~init:params
                 ~f:(fun params (p, sorts, q, dropped) ->
-                  PCSP.Params.move_candidate_atoms params ~from:p ~sorts ~to_:q
-                    ~keep:(fun i -> not (Set.mem dropped i)))
+                  let keep i = not (Set.mem dropped i) in
+                  PCSP.Params.move_template_tiers ~arity:(List.length sorts)
+                    ~from:p ~to_:q ~keep
+                  @@ PCSP.Params.move_candidate_atoms params ~from:p ~sorts
+                       ~to_:q ~keep)
             in
             ( PCSP.Problem.update_params pcsp'
                 {
@@ -4880,7 +5743,8 @@ module Make (Config : Config.ConfigType) = struct
   let preprocess ?(witness = WitnessConfig.default) ?(purpose = Purpose.decide)
       ?(oracle = None) ?(normalize_params = false)
       ?(solver : (PCSP.Problem.t -> State.output Or_error.t) option = None)
-      ?(finite_certificate = ref None) ?finite_race ?post_elim:post_elim_opt pcsp =
+      ?(finite_certificate = ref None) ?finite_race ?post_elim:post_elim_opt
+      ?(before_cnf = fun _ -> ()) pcsp =
     (* the closure below would otherwise capture [pcsp] and keep the
        unnormalised problem reachable until preprocessing returns, although
        every step after [normalize] reads only its normal form (the binding is
@@ -4913,7 +5777,9 @@ module Make (Config : Config.ConfigType) = struct
          has passed ([SolveDeadline.check_at_stage]) *)
       PCSatCommon.SolveDeadline.check_at_stage ();
       share_census ("before " ^ name) pcsp;
+      cnf_census ("before " ^ name) pcsp;
       stage_digest name pcsp;
+      stage_dump name (fun () -> PCSP.Problem.str_of pcsp);
       stage name
     in
     let orig_senv = PCSP.Problem.senv_of pcsp in
@@ -4944,6 +5810,12 @@ module Make (Config : Config.ConfigType) = struct
       else pcsp
     in
     let pcsp =
+      if config.clauses.decode_fn_choices then
+        Common.PhaseTime.with_phase "fn-choice-decode" (fun () ->
+            PCSP.Problem.decode_finite_fn_choices pcsp)
+      else pcsp
+    in
+    let pcsp =
       if config.clauses.instantiate_quantified_premises then
         PCSP.Problem.instantiate_quantified_premises pcsp
       else pcsp
@@ -4954,6 +5826,7 @@ module Make (Config : Config.ConfigType) = struct
       Debug.print @@ lazy (PCSP.Problem.str_of pcsp);
       Debug.print @@ lazy "");
     if not config.enable then (
+      before_cnf pcsp;
       let pcsp = PCSP.Problem.to_cnf pcsp in
       Debug.print @@ lazy "CNF transformed:";
       Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp);
@@ -5074,10 +5947,35 @@ module Make (Config : Config.ConfigType) = struct
             | `Valid -> true
             | _ -> false
           in
+          let merge_universals = config.clauses.merge_pointwise_universals in
+          let singles = ref 0 and concat_splits = ref 0 in
           let pointwise phi =
             if pointwise_on then (
+              let phi =
+                if merge_universals then (
+                  let phi, k = Evaluator.read_singleton_elements phi in
+                  singles := !singles + k;
+                  phi)
+                else phi
+              in
+              (* [COAR_POINTWISE_DECLINE_LOG=path] (a diagnostic, inert
+                 without it): each declined sequence existential appended to
+                 [path] with its reason and the block's body *)
+              let declined =
+                match Sys.getenv "COAR_POINTWISE_DECLINE_LOG" with
+                | Some path when not (String.is_empty path) ->
+                    fun why body ->
+                      Out_channel.with_file path ~append:true ~f:(fun oc ->
+                          Out_channel.output_string oc
+                            (sprintf ";; declined: %s\n%s\n" why
+                               (Formula.str_of body)))
+                | _ -> fun _ _ -> ()
+              in
               let phi, k =
-                Evaluator.eliminate_pointwise_defined_sequences ~valid phi
+                Evaluator.eliminate_pointwise_defined_sequences
+                  ~merge_universals ~declined
+                  ~on_concat_split:(fun () -> incr concat_splits)
+                  ~valid phi
               in
               count := !count + k;
               phi)
@@ -5100,6 +5998,7 @@ module Make (Config : Config.ConfigType) = struct
                   if k = 0 then (uni_senv, phi)
                   else (
                     merged := !merged + k;
+                    Common.PhaseTime.event "merge-concat-seq-clause";
                     (uni_senv, pointwise phi'))
                 else (uni_senv, phi))
           in
@@ -5110,6 +6009,15 @@ module Make (Config : Config.ConfigType) = struct
           @@ lazy
                (sprintf "pointwise-defined sequence existentials eliminated: %d"
                   !count);
+          if merge_universals then (
+            for _ = 1 to !count do
+              Common.PhaseTime.event "pointwise-seq-eliminated"
+            done;
+            if !singles > 0 then
+              Common.PhaseTime.event "singleton-element-reads";
+            for _ = 1 to !concat_splits do
+              Common.PhaseTime.event "pointwise-concat-read-split"
+            done);
           pcsp)
         else pcsp
       in
@@ -5170,7 +6078,9 @@ module Make (Config : Config.ConfigType) = struct
         PCSP.Problem.(
           remove_unused_params
           @@ Common.PhaseTime.with_phase "unsat-wf" (fun () ->
-                 elim_unsat_wf_predicates ~print:Debug.print pcsp))
+                 elim_unsat_wf_predicates
+                   ~in_place:config.elimination.unsat_kinds_in_place
+                   ~print:Debug.print pcsp))
       in
       Debug.print @@ lazy "unsat wf predicates eliminated:";
       Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp);
@@ -5181,7 +6091,9 @@ module Make (Config : Config.ConfigType) = struct
         PCSP.Problem.(
           remove_unused_params
           @@ Common.PhaseTime.with_phase "unsat-nwf" (fun () ->
-                 elim_unsat_nwf_predicates ~print:Debug.print pcsp))
+                 elim_unsat_nwf_predicates
+                   ~in_place:config.elimination.unsat_kinds_in_place
+                   ~print:Debug.print pcsp))
       in
       Debug.print @@ lazy "unsat nwf predicates eliminated:";
       Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp);
@@ -5192,7 +6104,9 @@ module Make (Config : Config.ConfigType) = struct
         PCSP.Problem.(
           remove_unused_params
           @@ Common.PhaseTime.with_phase "unsat-parity" (fun () ->
-                 elim_unsat_parity_predicates ~print:Debug.print pcsp))
+                 elim_unsat_parity_predicates
+                   ~in_place:config.elimination.unsat_kinds_in_place
+                   ~print:Debug.print pcsp))
       in
       Debug.print @@ lazy "unsat parity predicates eliminated:";
       Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp);
@@ -5244,10 +6158,38 @@ module Make (Config : Config.ConfigType) = struct
            question that did not return; nothing is written otherwise. *)
         let dump_dir = Sys.getenv "COAR_SWEEP_DUMP_DIR" in
         let asked = ref 0 in
+        (* [unknown_free_clauses.sweep_fresh_context]: each quantified
+           clause in a context never pushed (the pooled ones all have been,
+           and a pushed context let one quantified sweep question run past
+           its budget to the memory cap); a quantifier-free clause is asked
+           in a scope of a pooled context, as without the switch *)
+        let fresh phi =
+          config.unknown_free_clauses.sweep_fresh_context
+          && Formula.number_of_quantifiers phi > 0
+          && (Common.PhaseTime.event_here "sweep-fresh-context";
+              true)
+        in
         let ask_here phi =
           let call () =
-            Z3Smt.Z3interface.check_valid ~timeout:(Some 500)
-              ~fresh_solver:false ~id (LogicOld.get_fenv ()) phi
+            if
+              config.unknown_free_clauses.sweep_fork_seq_unreturning
+              && Z3Smt.Z3interface.may_ignore_timeout phi
+            then
+              (* [unknown_free_clauses.sweep_fork_seq_unreturning]: the
+                 negation's own check in a copy with the same 500 ms budget,
+                 killed a second after it; a refutation is asked again here
+                 for its countermodel, a kill reads as the timeout the budget
+                 would have given, and the sequence-axiom fallback still runs
+                 here *)
+              Z3Smt.Z3interface.check_valid_asking
+                ~ask_native:
+                  (PCSatCommon.UnknownFreeSweep.native_in_copy ~budget_ms:500
+                     ~kill_margin_ms:1000)
+                ~timeout:(Some 500) ~fresh_solver:(fresh phi) ~id
+                (LogicOld.get_fenv ()) phi
+            else
+              Z3Smt.Z3interface.check_valid ~timeout:(Some 500)
+                ~fresh_solver:(fresh phi) ~id (LogicOld.get_fenv ()) phi
           in
           match dump_dir with
           | None -> call ()
@@ -5299,7 +6241,7 @@ module Make (Config : Config.ConfigType) = struct
               (fun () ->
                 match
                   Z3Smt.Z3interface.check_valid ~timeout:None
-                    ~fresh_solver:false ~id (LogicOld.get_fenv ()) phi
+                    ~fresh_solver:(fresh phi) ~id (LogicOld.get_fenv ()) phi
                 with
                 | `Invalid _ -> true
                 | _ -> false)
@@ -5335,9 +6277,16 @@ module Make (Config : Config.ConfigType) = struct
                 (Common.Clock.now_s () -. started));
         match result with
         | None -> None
-        | Some _ ->
+        | Some (_, piece, model) ->
+            (* the refuted clause and its countermodel go with the [false],
+               as the evidence an [unsat] answer can carry; a [false] an
+               earlier step left says nothing more and is not recorded *)
+            let params = PCSP.Problem.params_of pcsp in
             Some
-              (PCSP.Problem.of_formulas ~params:(PCSP.Problem.params_of pcsp)
+              (PCSP.Problem.of_formulas
+                 ~params:
+                   (if Formula.is_false piece then params
+                    else PCSP.Params.with_refuted_leaf params (piece, model))
                  (Set.Poly.singleton
                     (Map.Poly.empty, Logic.BoolTerm.mk_bool false)))
       in
@@ -5383,6 +6332,25 @@ module Make (Config : Config.ConfigType) = struct
               swept_refuted := true;
               refuted
       in
+      let pcsp =
+        match config.argument_reduction.split_constant_params with
+        | Constant_split
+            { ints; max_literals; max_copies; max_growth; before_elimination = true }
+          ->
+            let () = stage "split-constant-params" pcsp in
+            let pcsp', added =
+              DimReducer.split_constant_params ~bpvs ~ints ~max_literals
+                ~max_copies ~max_growth pcsp
+            in
+            if List.is_empty added then pcsp
+            else (
+              Debug.print @@ lazy "split on constant parameters:";
+              Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp');
+              (* the copies enter the argument record with the input's
+                 unknowns, which the elimination below starts from *)
+              PCSP.Problem.normalize pcsp')
+        | No_constant_split | Constant_split _ -> pcsp
+      in
       Debug.print @@ lazy "*************** start elim pvars ***************";
       let () = stage "elim" pcsp in
       let param_logs =
@@ -5400,6 +6368,7 @@ module Make (Config : Config.ConfigType) = struct
         PvarEliminator.elim_pvs ~record_resolved_defs:witness.WitnessConfig.sat
           ~elim_one_sided_fn:config.elimination.one_sided_fn_preds
           ~fn_consequences:config.elimination.fn_totality_consequences ~bpvs
+          ~unsat_kinds_in_place:config.elimination.unsat_kinds_in_place
           ~set_aside:
             {
               aside_max_clauses = config.elimination.set_aside.max_clauses;
@@ -5415,6 +6384,19 @@ module Make (Config : Config.ConfigType) = struct
               aside_trigger = config.elimination.set_aside.trigger_clauses;
             }
           pcsp
+      in
+      (* the pure clause the elimination found false goes with the [false] it
+         left, as the evidence an [unsat] answer can carry; only when the
+         result does hold a [false] *)
+      let pcsp =
+        match !(PvarEliminator.refuted_pure ()) with
+        | Some phi
+          when Set.exists (PCSP.Problem.formulas_of pcsp)
+                 ~f:(fun (_, t) -> Logic.BoolTerm.is_false t) ->
+            PCSP.Problem.update_params pcsp
+              (PCSP.Params.with_refuted_leaf (PCSP.Problem.params_of pcsp)
+                 (phi, []))
+        | _ -> pcsp
       in
       (* Before [post_elim]: its encoding turns a clause that mentions no
          unknown into clauses over a fresh recursive unknown, and a clause
@@ -5543,7 +6525,7 @@ module Make (Config : Config.ConfigType) = struct
          it, so a raced copy whose problem here is the process's would ask the
          process's refutation questions again; only the outermost solve
          compares, as at the final check *)
-      if !PCSatCommon.ParallelRace.Duplicate.early && !(solve_depth ()) = 1 then
+      if PCSatCommon.ParallelRace.Duplicate.early_on () && !(solve_depth ()) = 1 then
         Common.PhaseTime.with_phase "race-digest-early" (fun () ->
             PCSatCommon.ParallelRace.Duplicate.checkpoint ~at:"e"
               ~log:(fun msg -> Debug.print @@ lazy ("[race] " ^ msg))
@@ -5609,7 +6591,10 @@ module Make (Config : Config.ConfigType) = struct
                      not run on its own problem (finite instances, bounded
                      unfoldings), so no inclusion of problems says the
                      process reaches the copy's refutation *)
-                  PCSatCommon.ParallelRace.start ~reads:`None
+                  (* [skips]: the process returns [pcsp] at once, without
+                     the pass *)
+                  PCSatCommon.ParallelRace.start ~reads:`None ~site:label
+                    ~skips:true
                     ?settle_by:
                       (Option.map settle_ms ~f:(fun ms ->
                            Common.PhaseTime.now () +. (Float.of_int ms /. 1000.)))
@@ -5802,7 +6787,198 @@ module Make (Config : Config.ConfigType) = struct
                        (Int.min left (3 * u.timeout_ms)))
                   ~id:(PCSP.Problem.id_of pcsp) phi
               in
+              (* [refute_by_unfolding.ground_run]: the clauses run forward on
+                 literal values, before any resolvent is built *)
+              let ground_refuted =
+                match u.ground_run with
+                | None -> false
+                | Some budget ->
+                    Common.PhaseTime.with_phase "ground-run" @@ fun () ->
+                    let t0 = Common.Clock.now_s () in
+                    let outcome, stats =
+                      PCSatCommon.GroundRun.refute
+                        ~print:(fun l ->
+                          Debug.print l;
+                          if
+                            Option.is_some
+                              (Stdlib.Sys.getenv_opt "COAR_GROUND_RUN_TRACE")
+                          then (
+                            Out_channel.output_string stderr
+                              (Lazy.force l ^ "\n");
+                            Out_channel.flush stderr))
+                        ~budget
+                        ~check:(fun phi ->
+                          match
+                            Z3Smt.Z3interface.with_rlimit
+                              ~label:"ground-run-check"
+                              (Some u.ground_run_check_rlimit) (fun () ->
+                                Z3Smt.Z3interface.check_valid ~timeout:None
+                                  ~fresh_solver:true
+                                  ~id:(PCSP.Problem.id_of pcsp)
+                                  (LogicOld.get_fenv ()) phi)
+                          with
+                          | `Valid -> `Valid
+                          | `Invalid _ -> `Other "invalid"
+                          | _ -> `Other "undecided"
+                          | exception exn_
+                            when not (Common.Timer.is_async exn_) ->
+                              `Other "raised")
+                        (Map.key_set senv) (old_clauses ())
+                    in
+                    let line =
+                      sprintf "[ground-run] %s %s in %.3f s"
+                        (PCSatCommon.GroundRun.str_of_outcome outcome)
+                        (PCSatCommon.GroundRun.str_of_stats stats)
+                        (Common.Clock.now_s () -. t0)
+                    in
+                    Debug.print @@ lazy line;
+                    (* COAR_GROUND_RUN_TRACE set in the environment: the same
+                       line on stderr, for a census of where the pass acts; set
+                       to [only], the process then exits.  An instrument: it
+                       decides nothing. *)
+                    (match Stdlib.Sys.getenv_opt "COAR_GROUND_RUN_TRACE" with
+                    | None -> ()
+                    | Some v ->
+                        Out_channel.output_string stderr (line ^ "\n");
+                        Out_channel.flush stderr;
+                        if String.equal v "only" then
+                          Common.ProcessExit.exit 0);
+                    match outcome with
+                    | PCSatCommon.GroundRun.Refuted -> true
+                    | _ -> false
+              in
+              (* [refute_by_unfolding.branch_closure]: the forward closure
+                 of clause instances, asked as one quantifier-free question
+                 per round ([PCSatCommon.BranchClosure]); its lines go where
+                 [fn_skolem]'s do (COAR_UNFOLD_KINDED_TRACE) *)
+              let closure_refuted =
+                ground_refuted
+                ||
+                match u.branch_closure with
+                | No_branch_closure -> false
+                | Branch_closure bc ->
+                    Common.PhaseTime.with_phase "branch-closure" @@ fun () ->
+                    let trace l =
+                      Debug.print l;
+                      if
+                        Option.is_some
+                          (Stdlib.Sys.getenv_opt "COAR_UNFOLD_KINDED_TRACE")
+                      then (
+                        Out_channel.output_string stderr (Lazy.force l ^ "\n");
+                        Out_channel.flush stderr)
+                    in
+                    let t0 = Common.Clock.now_s () in
+                    let kind_of p =
+                      let x = Ident.pvar_to_tvar p in
+                      if PCSP.Problem.is_fn_pred pcsp x then
+                        PCSatCommon.BranchClosure.Functional
+                      else if PCSP.Problem.is_wf_pred pcsp x then
+                        PCSatCommon.BranchClosure.Wellfounded
+                      else PCSatCommon.BranchClosure.Ordinary
+                    in
+                    let outcome, stats =
+                      PCSatCommon.BranchClosure.refute ~print:trace
+                        ~rounds:bc.rounds ~max_instances:bc.max_instances
+                        ~literal_seeds:bc.literal_seeds
+                        ~expired:(fun () ->
+                          Float.(
+                            Common.Clock.now_s () -. t0
+                            > of_int u.budget_ms /. 1000.))
+                        ~ask:(fun phi ->
+                          (* COAR_BRANCH_CLOSURE_DUMP=prefix: each question
+                             written to [prefix_k_j.smt2] for replay.  An
+                             instrument: it decides nothing. *)
+                          let dumped f =
+                            match
+                              Stdlib.Sys.getenv_opt "COAR_BRANCH_CLOSURE_DUMP"
+                            with
+                            | None -> f ()
+                            | Some prefix ->
+                                Z3Smt.Z3interface.with_query_dump prefix f
+                          in
+                          match
+                            dumped @@ fun () ->
+                            Z3Smt.Z3interface.with_rlimit
+                              ~label:"branch-closure" (Some bc.rlimit)
+                              (fun () ->
+                                Z3Smt.Z3interface.check_sat ~timeout:None
+                                  ~fresh_solver:true
+                                  ~id:(PCSP.Problem.id_of pcsp)
+                                  (LogicOld.get_fenv ()) [ phi ])
+                          with
+                          | `Unsat -> "unsat"
+                          | `Sat _ -> "sat"
+                          | `Unknown _ -> "unknown"
+                          | `Timeout -> "timeout"
+                          | exception exn_
+                            when not (Common.Timer.is_async exn_) ->
+                              "raised")
+                        ~kind_of (Map.key_set senv) (old_clauses ())
+                    in
+                    trace
+                    @@ lazy
+                         (sprintf "[branch-closure] %s %s in %.3f s"
+                            (match outcome with
+                            | PCSatCommon.BranchClosure.Refuted -> "refuted"
+                            | PCSatCommon.BranchClosure.Not_refuted why ->
+                                "not-refuted(" ^ why ^ ")")
+                            (PCSatCommon.BranchClosure.str_of_stats stats)
+                            (Common.Clock.now_s () -. t0));
+                    match outcome with
+                    | PCSatCommon.BranchClosure.Refuted -> true
+                    | PCSatCommon.BranchClosure.Not_refuted _ -> false
+              in
+              (* the clauses the first unfolding pass reads: [old_clauses ()]
+                 with the kinded readings of [fn_skolem] and [wf_goals]
+                 (each sound, the argument in [UnfoldRefute]) *)
+              (* COAR_UNFOLD_KINDED_TRACE set in the environment: the lines of
+                 [fn_skolem] and [wf_goals] (what was read, what each uniform
+                 question answered) also go to stderr, for a census of where
+                 they act.  An instrument: it decides nothing. *)
+              let kinded_trace l =
+                Debug.print l;
+                if
+                  Option.is_some
+                    (Stdlib.Sys.getenv_opt "COAR_UNFOLD_KINDED_TRACE")
+                then (
+                  Out_channel.output_string stderr (Lazy.force l ^ "\n");
+                  Out_channel.flush stderr)
+              in
+              let kinded_clauses () =
+                let cls = old_clauses () in
+                let cls =
+                  if not u.fn_skolem then cls
+                  else
+                    let cls', changed =
+                      PCSatCommon.UnfoldRefute.skolemize_fn_bodies
+                        ~is_fn:(fun p ->
+                          PCSP.Problem.is_fn_pred pcsp (Ident.pvar_to_tvar p))
+                        cls
+                    in
+                    kinded_trace
+                    @@ lazy
+                         (sprintf "[unfold-refute] fn_skolem: %s"
+                            (if changed then "functional atoms skolemised"
+                             else "no functional atom read"));
+                    cls'
+                in
+                if not u.wf_goals then cls
+                else
+                  let goals =
+                    PCSatCommon.UnfoldRefute.wf_irreflexivity_goals
+                      ~is_wf:(fun p ->
+                        PCSP.Problem.is_wf_pred pcsp (Ident.pvar_to_tvar p))
+                      cls
+                  in
+                  kinded_trace
+                  @@ lazy
+                       (sprintf "[unfold-refute] wf_goals: %d derived goal(s)"
+                          (List.length goals));
+                  cls @ goals
+              in
               let n, result =
+                if closure_refuted then (0, Some (0, Formula.mk_false (), []))
+                else
                 Common.PhaseTime.with_phase "refute" @@ fun () ->
                 PCSatCommon.UnfoldRefute.refute ~print:Debug.print
                   ?is_fn:(fn_steps_is_fn ())
@@ -5814,9 +6990,23 @@ module Make (Config : Config.ConfigType) = struct
                     Float.(
                       Common.Clock.now_s () -. started
                       > of_int u.budget_ms /. 1000.))
-                  ~ask:(ask_resolvent started)
+                  ~ask:(fun phi ->
+                    if
+                      u.fn_skolem
+                      && PCSatCommon.UnfoldRefute.mentions_skolem phi
+                    then
+                      let left =
+                        u.budget_ms
+                        - Float.iround_down_exn
+                            ((Common.Clock.now_s () -. started) *. 1000.)
+                      in
+                      PCSatCommon.UnfoldRefute.ask_uniform ~print:kinded_trace
+                        ?rlimit:u.fn_skolem_rlimit
+                        ~ms:(Int.max 1 (Int.min left (3 * u.timeout_ms)))
+                        ~id:(PCSP.Problem.id_of pcsp) phi
+                    else ask_resolvent started phi)
                   (Map.key_set senv)
-                  (old_clauses ())
+                  (kinded_clauses ())
               in
               Debug.print
               @@ lazy
@@ -5928,9 +7118,18 @@ module Make (Config : Config.ConfigType) = struct
               in
               match result with
               | None -> pcsp
-              | Some _ ->
+              | Some (_, phi, model) ->
                   swept_refuted := true;
-                  PCSP.Problem.of_formulas ~params:(PCSP.Problem.params_of pcsp)
+                  (* the refuted goal resolvent and its countermodel go with
+                     the [false]; the exact-levels copy sends back only the
+                     goal's index, and its [false] (no model) records
+                     nothing *)
+                  let params = PCSP.Problem.params_of pcsp in
+                  let params =
+                    if Formula.is_false phi then params
+                    else PCSP.Params.with_refuted_leaf params (phi, model)
+                  in
+                  PCSP.Problem.of_formulas ~params
                     (Set.Poly.singleton
                        (Map.Poly.empty, Logic.BoolTerm.mk_bool false))
       in
@@ -6513,10 +7712,7 @@ module Make (Config : Config.ConfigType) = struct
                instance pool is keyed by the id, so an id nothing else uses is
                an instance whose environments start empty.  Each size needs its
                own, the sizes differing in exactly those datatypes. *)
-            let query_id =
-              incr fresh_finite_query_id;
-              Some !fresh_finite_query_id
-            in
+            let query_id = Some (fresh_finite_query_id ()) in
               let ask () =
               Z3Smt.Z3interface.check_sat
                 ~timeout:
@@ -6874,6 +8070,31 @@ module Make (Config : Config.ConfigType) = struct
       in
       Debug.print @@ lazy "**************** end elim pvars ****************";
       let pcsp, param_logs =
+        match config.argument_reduction.split_constant_params with
+        | No_constant_split | Constant_split { before_elimination = true; _ } ->
+            (pcsp, param_logs)
+        | Constant_split
+            { ints; max_literals; max_copies; max_growth; before_elimination = false }
+          ->
+          let () = stage "split-constant-params" pcsp in
+          let pcsp', added =
+            DimReducer.split_constant_params ~bpvs ~ints ~max_literals ~max_copies
+              ~max_growth pcsp
+          in
+          if List.is_empty added then (pcsp, param_logs)
+          else (
+            Debug.print @@ lazy "split on constant parameters:";
+            Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp');
+            (* the copies have every argument still to reduce, as the
+               unknowns of the input do *)
+            ( PCSP.Problem.normalize pcsp',
+              List.fold added ~init:param_logs ~f:(fun logs (q, sort) ->
+                  let args = Logic.Sort.args_of sort in
+                  Map.Poly.set logs ~key:(Ident.tvar_to_pvar q)
+                    ~data:(Array.init (List.length args) ~f:(fun _ -> true), args))
+            ))
+      in
+      let pcsp, param_logs =
         if not config.argument_reduction.drop_constant_args then (pcsp, param_logs)
         else
           let () = stage "drop-constant-args" pcsp in
@@ -6899,15 +8120,24 @@ module Make (Config : Config.ConfigType) = struct
         | No_share_determined -> (pcsp, param_logs)
         | Share_determined s ->
           let pcsp', added =
+            (* [z3.runaway_fork_scopes]' "share-determined": its quantified
+               sequence questions in killed copies *)
+            Z3Smt.Z3interface.with_runaway_scope "share-determined"
+            @@ fun () ->
             share_determined_pvar_args
-              ~budget_ms:s.budget_ms
+              ~budget_ms:s.budget_ms ~rlimit:s.rlimit
               ~fallback_cap:s.seq_axiom_fallback_ms
               ~syntactic_first:s.syntactic_first
               ~memo_questions:s.memo_questions
               ~memo_undecided:s.memo_undecided
               ~slice_questions:s.slice_questions
               ~unseen_vacuity:s.unseen_vacuity
+              ~slice_refute:s.slice_refute
               ~collections_only:s.collections_only
+              ~reached_fresh:s.reached_fresh
+              ~reuse_models:s.reuse_models
+              ~stop_after_undecided:s.stop_after_undecided
+              ~invalid_first_reached_ms:s.invalid_first_reached_ms
               ~bpvs ~timeout:(Some 2000) pcsp
           in
           if List.is_empty added then (pcsp, param_logs)
@@ -7008,11 +8238,30 @@ module Make (Config : Config.ConfigType) = struct
             PCSP.Problem.remove_unused_params pcsp)
       in
       let () = stage "restore-witness" pcsp in
-      let pcsp =
+      (* a witness the step removes without a definition is accounted for
+         like a one-sided functional elimination: no default is filled in for
+         it, since a default would not satisfy the clauses it came from *)
+      let pcsp, resolved_without_def =
         if config.clauses.restore_witness_universals then
-          PCSP.Problem.(
-            remove_unused_params @@ restore_witness_universals pcsp)
-        else pcsp
+          let pcsp, removed = PCSP.Problem.restore_witness_universals pcsp in
+          let undefined =
+            Set.Poly.of_list
+            @@ List.filter_map removed ~f:(fun (pv, defined) ->
+                if defined then None else Some pv)
+          in
+          (* an instrument: with [COAR_RESTORE_WITNESS_TRACE] set, one line on
+             stderr per preprocessing that reaches this step, so that a census
+             can tell where the step acts; with the value [exit], the process
+             then exits *)
+          (match Sys.getenv "COAR_RESTORE_WITNESS_TRACE" with
+          | None -> ()
+          | Some v ->
+              eprintf "[restore-witness] removed %d, without definition %d\n%!"
+                (List.length removed) (Set.length undefined);
+              if String.equal v "exit" then Common.ProcessExit.exit 0);
+          ( PCSP.Problem.remove_unused_params pcsp,
+            Set.union resolved_without_def undefined )
+        else (pcsp, resolved_without_def)
       in
       let pcsp =
         if config.elimination.fn_feeding_fn then
@@ -7162,6 +8411,7 @@ module Make (Config : Config.ConfigType) = struct
           pcsp)
         else pcsp
       in
+      stage_dump "end" (fun () -> PCSP.Problem.str_of pcsp);
       Debug.print @@ lazy "*********** preprocessed constraints ***********";
       Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp);
       Debug.print @@ lazy (PCSP.Problem.str_of pcsp);
@@ -7440,12 +8690,10 @@ module Make (Config : Config.ConfigType) = struct
         ?oracle:PCSP.Problem.oracle -> PCSP.Problem.t -> State.output Or_error.t)
       pcsp =
     Debug.set_id @@ PCSP.Problem.id_of pcsp;
-    PvarEliminator.id := PCSP.Problem.id_of pcsp;
+    PvarEliminator.id () := PCSP.Problem.id_of pcsp;
     (* before the split below: with preprocessing disabled [preprocess] never
        runs, and the relativisation is a reading of the problem, not an
        optimisation *)
-    LogicOld.unify_negated_linear := config.condensation.unify_negated_linear;
-    ClauseOld.condense_up_to_linear := config.condensation.up_to_linear;
     Common.PhaseTime.with_phase "lint-prop-demands" (fun () ->
         lint_negative_prop_demands pcsp);
     let pcsp =
@@ -7663,6 +8911,25 @@ module Make (Config : Config.ConfigType) = struct
       if config.clauses.cell_abstraction > 0 then
         solve_with_cell_abstraction (solver ~oracle) pcsp
       else solver ~oracle pcsp
+
+  (* The functor body above is intentionally written against ordinary local
+     functions.  Its two exported entries add the immutable eliminator policy
+     around the whole call, including recursive preprocessing and forked
+     domains (the DLS key is inherited by children). *)
+  let preprocess_unscoped = preprocess
+
+  let preprocess ?witness ?purpose ?oracle ?normalize_params ?solver
+      ?finite_certificate ?finite_race ?post_elim ?before_cnf pcsp =
+    with_preprocessor_policy (fun () ->
+        preprocess_unscoped ?witness ?purpose ?oracle ?normalize_params ?solver
+          ?finite_certificate ?finite_race ?post_elim ?before_cnf pcsp)
+
+  let solve_unscoped = solve
+
+  let solve ?witness ?bpvs ?oracle ?nested_solver ?extend ?post_elim solver pcsp =
+    with_preprocessor_policy (fun () ->
+        solve_unscoped ?witness ?bpvs ?oracle ?nested_solver ?extend ?post_elim
+          solver pcsp)
 end
 
 let make (config : Config.t) =

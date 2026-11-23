@@ -1,0 +1,18 @@
+# Source: Feng, Chen, Su, Kaminski, Katoen and Zhan, OOPSLA 2023, https://doi.org/10.1145/3586051, Example 19 (C_bu).
+# Written from the .qhes, not from the paper's text: the paper's guard is n > 0 and its post-expectation b (b
+# non-negative); the .qhes tests n >= 1 and pays b if b >= 0, else 0, i.e. the post-expectation [0 <= b] * b (equal at
+# every exit reachable from (1, 0), where b + 2n = 2). The start (1, 0) is the PLDI 2026 paper's. Renders
+# QFL/bounds/pldi2026/feng23_ex19_lb.qhes (the exact bound 2, not reported) and
+# QFL/bounds/pldi2026/feng23_ex19_ub.qhes.
+real n;
+real b;
+
+n := 1.0;
+b := 0.0;
+
+while (1.0 <= n){
+	{ n := n - 1.0; b := b + 2.0; }[0.5]{ n := n + 1.0; b := b - 2.0; }
+}
+
+?Ex [[0.0 <= b] * b] >= 2
+?Ex [[0.0 <= b] * b] <= 2

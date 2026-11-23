@@ -1,0 +1,6 @@
+/* Almost-sure termination with a geometric sample accumulated into y, which no guard reads: x
+   decreases by 1 each step and the run reaches Y.  The invariant and ranking conditions go
+   through the sample's binder (z >= 0 among the guards).  Expected: valid. */
+forall (x : real) (y : real). X x y >= 1.0 s.t.
+X (x : real) (y : real) : real =mu if x > 0.0 then draw z ~ geometric(0.5). X (x - 1.0) (y + z) else Y;
+Y : real =nu Y;

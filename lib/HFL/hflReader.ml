@@ -41,36 +41,43 @@ let lacks = function
   | Muhfl -> [ "%ENV"; "%" ]
   | Coar -> []
 
+(* Menhir and ocamllex report constructs through [HflParseState], whose API is
+   process-global.  Own the complete reset/parse/read interval so two public
+   readers cannot combine their dialect evidence. *)
+let parse_state_lock = Stdlib.Mutex.create ()
+
 let parse_untyped ~dialect ?(filename = "") text =
-  HflParseState.reset ();
-  let lexbuf = Lexing.from_string text in
-  Lexing.set_filename lexbuf filename;
-  let pos () =
-    let p = lexbuf.Lexing.lex_curr_p in
-    sprintf "%s:%d:%d" filename p.pos_lnum (p.pos_cnum - p.pos_bol)
-  in
-  let eqns =
-    try HflParser.main HflLexer.token lexbuf with
-    | HflParser.Error -> raise (Refused (sprintf "%s: syntax error" (pos ())))
-    | HflLexer.Error msg -> raise (Refused (sprintf "%s: %s" (pos ()) msg))
-    | HflNeg.Refused msg -> raise (Refused (sprintf "%s: %s" (pos ()) msg))
-  in
-  let seen = !HflParseState.seen in
-  (match
-     List.filter (lacks dialect) ~f:(List.mem seen ~equal:String.equal)
-   with
-  | [] -> ()
-  | constructs ->
-      raise
-        (Refused
-           (sprintf "%s: the %s dialect has no %s" filename
-              (string_of_dialect dialect)
-              (String.concat ~sep:", " constructs))));
-  {
-    eqns;
-    closure = [];
-    env_ignored = List.mem seen "%ENV" ~equal:String.equal;
-  }
+  Stdlib.Mutex.protect parse_state_lock (fun () ->
+      HflParseState.reset ();
+      let lexbuf = Lexing.from_string text in
+      Lexing.set_filename lexbuf filename;
+      let pos () =
+        let p = lexbuf.Lexing.lex_curr_p in
+        sprintf "%s:%d:%d" filename p.pos_lnum (p.pos_cnum - p.pos_bol)
+      in
+      let eqns =
+        try HflParser.main HflLexer.token lexbuf with
+        | HflParser.Error ->
+            raise (Refused (sprintf "%s: syntax error" (pos ())))
+        | HflLexer.Error msg -> raise (Refused (sprintf "%s: %s" (pos ()) msg))
+        | HflNeg.Refused msg -> raise (Refused (sprintf "%s: %s" (pos ()) msg))
+      in
+      let seen = !HflParseState.seen in
+      (match
+         List.filter (lacks dialect) ~f:(List.mem seen ~equal:String.equal)
+       with
+      | [] -> ()
+      | constructs ->
+          raise
+            (Refused
+               (sprintf "%s: the %s dialect has no %s" filename
+                  (string_of_dialect dialect)
+                  (String.concat ~sep:", " constructs))));
+      {
+        eqns;
+        closure = [];
+        env_ignored = List.mem seen "%ENV" ~equal:String.equal;
+      })
 
 let parse ~dialect ?filename text =
   let hes = parse_untyped ~dialect ?filename text in

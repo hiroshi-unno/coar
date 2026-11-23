@@ -1,0 +1,13 @@
+// SAS 2019 problem koskinen1_fo (sas2019_koskinen1_fo.hes; Koskinen and Terauchi,
+// CSL-LICS 2014, inlined to first order):
+//   let rec done () = Done; done ()
+//   let reduce x = if x <= 0 then x else x - 2
+//   let rec explore x = Explore; let y = reduce x in if y <= 0 then done () else explore y
+//   let main () = let t = * in explore t
+START: M;
+FROM: M; x := nondet(); TO: Explore;
+FROM: Explore; assume(x <= 0); y := x; TO: R;
+FROM: Explore; assume(x > 0); y := x - 2; TO: R;
+FROM: R; assume(y <= 0); TO: Done;
+FROM: R; assume(y > 0); x := y; TO: Explore;
+FROM: Done; TO: Done;

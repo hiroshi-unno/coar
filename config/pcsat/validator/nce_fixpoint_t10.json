@@ -1,0 +1,15 @@
+{
+    "cex_strategy": [
+        "AllExamples"
+    ],
+    "check_part_sol_with_lbs": false,
+    "houdini": {
+        "schedule": [
+            "Off"
+        ]
+    },
+    "questions": {
+        "timeout_ms": 10000,
+        "quantified_timeout_ms": null
+    }
+}

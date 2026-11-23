@@ -1,0 +1,4 @@
+/* a quantifier over arrays in a body: some array holds 7 at x: valid */
+forall (x: int). P x
+s.t.
+P (x: int): bool =mu exists (b: int ->> int). b[x] = 7;

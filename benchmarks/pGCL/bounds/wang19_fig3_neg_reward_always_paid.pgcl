@@ -1,0 +1,18 @@
+# Source: Wang, Fu, Goharshady, Chatterjee, Qin and Shi, PLDI 2019, https://doi.org/10.1145/3314221.3314581, Fig. 3
+# (Bitcoin mining). Written from the .qhes, not from the paper's text: the .qhes, the input of the PLDI 2026 paper's
+# Table 5 (kept as it is), differs from the paper: both arms of the inner choice pay the reward 5000 (the
+# reward-granting scheduler, value 250) and its weights are 0.9/0.1 where the paper writes p' = 0.99. Only the reward
+# part is kept (a tick of 5000). Renders QFL/bounds/pldi2026/wang19_fig3_neg_reward_always_paid_{lb,ub}.qhes; the
+# faithful model is wang19_fig3_neg_demonic.pgcl.
+real x;
+
+x := 100.0;
+
+while (1.0 <= x){
+	{
+		{ tick(5000.0); x := x - 1.0 }[0.9]{ tick(5000.0); x := x - 1.0 }
+	}[0.0005]{ x := x - 1.0 }
+}
+
+?Ert [0] >= 247.5
+?Ert [0] <= 250

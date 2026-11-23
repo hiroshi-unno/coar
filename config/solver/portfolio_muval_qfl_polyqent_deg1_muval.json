@@ -1,0 +1,19 @@
+[
+    "Portfolio",
+    {
+        "stages": [
+            {
+                "solver": [
+                    "Filename",
+                    "./config/solver/muval_qfl_polyqent_deg1.json"
+                ]
+            },
+            {
+                "solver": [
+                    "Filename",
+                    "./config/solver/muval.json"
+                ]
+            }
+        ]
+    }
+]

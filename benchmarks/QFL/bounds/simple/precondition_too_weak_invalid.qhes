@@ -1,0 +1,5 @@
+/* The same system under a precondition that admits x = -1, where the value is
+   0: the bound fails there. */
+forall (x : real). x >= 0.0 - 1.0 => X x >= 1.0
+s.t.
+X (x : real) : real =nu if x >= 0.0 then 0.5 * X (x + 1.0) + 0.5 * X (x + 2.0) else 0.0;

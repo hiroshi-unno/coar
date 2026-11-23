@@ -1,0 +1,45 @@
+/* Abate, Giacobbe and Roy, "Stochastic Omega-Regular Verification and Control with Supermartingales",
+   CAV 2024, benchmark FinMemoryControl: Eq. (51), with the Streett automaton of arXiv 2405.17304v1,
+   Appendix B.10, and property GF(x <= 0) -> GF(x >= 100).  A one-bit memory b chooses the move:
+     b = 1:  x' = x + a + w,  b' = 1 if l*x <= m else 0;      b = 0:  x' = x + w - 1,  b' = 1 if p*x <= q else 0.
+   The paper's text gives no distribution for w and no initial state; both are read from the authors'
+   artifact, doi:10.5281/zenodo.11354812, linear_farkas_12_fin_mem_control.py: w is +0.1 or -0.1 with
+   probability 1/2 each (NOISE_SIZE = 0.1, both outcomes weighted 0.5), and the initial state is x0 = 50
+   with memory 0 (X_VEC_INIT = [50, -1], -1 being the value the artifact gives the memory on the rows
+   where Eq. (51) sets b' = 0).  The controller (a, l, m, p, q) is unconstrained, as in the source, and
+   is chosen: the question is whether some controller makes the property hold almost surely.
+   The artifact's own update function is not Eq. (51) (it tests the memory against the bit it writes
+   next, and adds -1 to the a-move); this file follows the paper's equation. */
+/* This copy asks the property from every state (x, b); the guards of X2_*, X3_* and X4_* are the
+   priority partition of the dispatching X_*, so their else branches are never taken. */
+exists (a : real) (l : real) (m : real) (p : real) (q : real).
+forall (x : real). X_b0 x >= 1.0 where
+X2_b0 (x : real) : real =nu
+  if x >= 100.0
+    then if p * x <= q then (1.0 / 2.0) * X_b1 (x - 1.0 + 0.1) + (1.0 / 2.0) * X_b1 (x - 1.0 - 0.1) else (1.0 / 2.0) * X_b0 (x - 1.0 + 0.1) + (1.0 / 2.0) * X_b0 (x - 1.0 - 0.1)
+    else Y;
+X2_b1 (x : real) : real =nu
+  if x >= 100.0
+    then if l * x <= m then (1.0 / 2.0) * X_b1 (x + a + 0.1) + (1.0 / 2.0) * X_b1 (x + a - 0.1) else (1.0 / 2.0) * X_b0 (x + a + 0.1) + (1.0 / 2.0) * X_b0 (x + a - 0.1)
+    else Y;
+X3_b0 (x : real) : real =mu
+  if x <= 0.0
+    then if p * x <= q then (1.0 / 2.0) * X_b1 (x - 1.0 + 0.1) + (1.0 / 2.0) * X_b1 (x - 1.0 - 0.1) else (1.0 / 2.0) * X_b0 (x - 1.0 + 0.1) + (1.0 / 2.0) * X_b0 (x - 1.0 - 0.1)
+    else Y;
+X3_b1 (x : real) : real =mu
+  if x <= 0.0
+    then if l * x <= m then (1.0 / 2.0) * X_b1 (x + a + 0.1) + (1.0 / 2.0) * X_b1 (x + a - 0.1) else (1.0 / 2.0) * X_b0 (x + a + 0.1) + (1.0 / 2.0) * X_b0 (x + a - 0.1)
+    else Y;
+X4_b0 (x : real) : real =nu
+  if 0.0 < x and x < 100.0
+    then if p * x <= q then (1.0 / 2.0) * X_b1 (x - 1.0 + 0.1) + (1.0 / 2.0) * X_b1 (x - 1.0 - 0.1) else (1.0 / 2.0) * X_b0 (x - 1.0 + 0.1) + (1.0 / 2.0) * X_b0 (x - 1.0 - 0.1)
+    else Y;
+X4_b1 (x : real) : real =nu
+  if 0.0 < x and x < 100.0
+    then if l * x <= m then (1.0 / 2.0) * X_b1 (x + a + 0.1) + (1.0 / 2.0) * X_b1 (x + a - 0.1) else (1.0 / 2.0) * X_b0 (x + a + 0.1) + (1.0 / 2.0) * X_b0 (x + a - 0.1)
+    else Y;
+X_b0 (x : real) : real =nu
+  if x >= 100.0 then X2_b0 x else if x <= 0.0 then X3_b0 x else X4_b0 x;
+X_b1 (x : real) : real =nu
+  if x >= 100.0 then X2_b1 x else if x <= 0.0 then X3_b1 x else X4_b1 x;
+Y : real =nu Y;

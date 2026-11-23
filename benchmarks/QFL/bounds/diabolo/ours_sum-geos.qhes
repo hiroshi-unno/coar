@@ -1,0 +1,5 @@
+Z 0.0 0.0 >= 7.9
+s.t.
+X (x:real) (y:real): real =mu if (x > 0.0) then X (x - 1.0) (y + 1.0) else y;
+Y (x:real) (y:real): real =mu (1.0 - 1.0 / 8.0) * Y x (y + 1.0) + (1.0 - (1.0 - 1.0 / 8.0)) * X x y;
+Z (x:real) (y:real): real =mu (1.0 - 1.0 / 2.0) * Z (x + 1.0) y + (1.0 - (1.0 - 1.0 / 2.0)) * Y x 0.0;

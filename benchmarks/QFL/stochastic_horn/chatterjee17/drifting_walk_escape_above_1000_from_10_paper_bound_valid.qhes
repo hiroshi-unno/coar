@@ -1,0 +1,13 @@
+/* After Chatterjee, Novotny and Zikelic, Stochastic Invariants for Probabilistic Termination, POPL 2017,
+   https://doi.org/10.1145/3009837.3009873 (read as arXiv 1611.01063), Section 8, Fig. 5 and Table 1.
+   Fig. 5 (Example 1): while x >= 0, if x <= 1000 then x - 2 or x + 1 with probability 1/2 each, else x - 1 or
+   x + 2; PI is x <= 1000 at the first branching, so the bad event is reaching it with x > 1000.
+   The paper's figure: 5.1e-5, an upper bound on the probability of violating the stochastic invariant PI, certified
+   by a linear repulsing supermartingale (the paper's Theorem on LRepSMs), so the answer is valid.
+   Value at the start, computed here (exact rational elimination over x in [-2, 1001]): 7.79e-208. */
+V 10.0 <= 51.0 / 1000000.0
+s.t.
+V (x : real) : real =mu
+  if x < 0.0 then 0.0
+  else if x > 1000.0 then 1.0
+  else 0.5 * V (x - 2.0) + 0.5 * V (x + 1.0);

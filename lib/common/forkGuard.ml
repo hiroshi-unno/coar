@@ -31,6 +31,27 @@ external set_pdeathsig_kill : unit -> bool = "coar_set_pdeathsig_kill"
 (* this process's id (a forked copy's own, not its parent's) *)
 let self_pid () = Unix.getpid ()
 
+(* The reading of the input this code is solving for: ["main"] for the problem
+   as given, a probe's name (["all-true"], ["goal-candidate"], ...) while a
+   probe solves its own re-read or restricted problem.  Read only by the
+   instruments that write a file per question or per stage, which put it in
+   the file name ([dump_tag]): a probe raced in a forked copy dumps the same
+   kinds of file as the main reading, and told apart by pid alone the
+   probe's small dumps were once taken for the main reading's.  Set by the
+   PCSat solver's probe entry and reset when the probe ends (probes do not nest); a
+   forked copy inherits the value at the fork, a domain the value of the
+   domain that spawned it.  Decides nothing. *)
+let reading_key =
+  Stdlib.Domain.DLS.new_key
+    ~split_from_parent:(fun r -> ref !r)
+    (fun () -> ref "main")
+
+let reading () = !(Stdlib.Domain.DLS.get reading_key)
+let set_reading label = Stdlib.Domain.DLS.get reading_key := label
+
+(* ["<reading>-<pid>"]: the per-process part of an instrument's file name *)
+let dump_tag () = Printf.sprintf "%s-%d" (reading ()) (self_pid ())
+
 (* the forked copies alive now that their parent may kill wholesale *)
 let live : int list Atomic.t = Atomic.make []
 
@@ -98,6 +119,14 @@ let kill_live () =
    and exits the process with the copy's status.  Never set back. *)
 let handed = Atomic.make false
 
+(* Set once, in a copy forked to answer one question into its parent's pipe
+   (PCSat's [ForkedQuery.run_forked]), and never in the process that runs the
+   problem or in a raced copy that continues the run.  Read by a caller that
+   would otherwise fork a further copy for a question asked inside such a copy:
+   the copy is already killed at its parent's budget, so a second fork would
+   only add a fork's cost. *)
+let in_question_copy = Atomic.make false (* global-ok: a fact of this process, set once in a forked copy *)
+
 (* [before_verdict ()]: called on the program's ordinary output path just
    before a verdict is printed.  It runs [verdict_hook], which a racing
    library sets ([ParallelRace] of PCSat: a forked copy that was given the
@@ -135,6 +164,55 @@ let main_thread = Thread.id (Thread.self ())
    steps outside the runtime lock, so the other threads (the one exiting the
    process, the phase account's signal watcher) keep running and a signal
    handler still runs. *)
+(* The stop flags of the races this domain works for: a worker domain of a
+   pool ([Util.Task]) holds its pool's flag and the flags the domain that made
+   the pool held, so stopping a race stops the races nested inside its tasks
+   too.  Empty in the main domain and in any domain no pool spawned. *)
+let race_stops : bool Atomic.t list Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> [])
+
+(* [race_stopped ()]: one of the races this domain works for was stopped *)
+let race_stopped () = List.exists Atomic.get (Domain.DLS.get race_stops)
+
+(* [park_if_stopped ()]: a safe point of a worker domain of a race.  Once the
+   race the domain works for has been decided and stopped ([Util.Task.stop],
+   called by the domain that read the race's answer), it never returns: it
+   sleeps forever, so the domain stops taking processor time.  Otherwise, and
+   always in a domain that works for no race (the main domain among them), it
+   returns at once; the test is a domain-local read and one atomic read per
+   enclosing race.
+
+   Why this is exact.  A race's owner stops it only after it has read the
+   answer it uses; the promise a stopped task would fill is never read again,
+   so nothing it computes afterwards is read as an answer, and parking only
+   moves its stop to an earlier instruction of a computation whose result is
+   discarded.  What parking can change is only what a stopped task would have
+   written, after the stop, into state it shares with the owner (a memo of
+   validity answers, a context pool): every such entry is a fact that holds
+   whoever wrote it, and whether the owner met it was already a matter of
+   scheduling.
+
+   What a caller must ensure: it is called where the domain holds no lock
+   another domain may take after the race -- a parked domain never releases
+   one.  A phase boundary is NOT such a point: the solver interface makes a
+   new context, and forces a collection, inside phases while holding its
+   process-wide context mutex, and a domain parked there blocked the owner's
+   certificate step for ever (a 14 s task ran to a 900 s timeout).  The safe
+   points are the two this tree calls it from: right before a solver check
+   ([PhaseTime.z3], which no caller enters holding a mutex of the solver
+   interface, the validity memos or the context pool, all of which guard
+   table operations only) and between two phases of the CEGIS iteration
+   (PCSat's coordinator, at the top of a task).  A parked domain sleeps
+   outside the runtime lock in short steps, so the collector's
+   stop-the-world and the signal handlers go on without it. *)
+let park_if_stopped () =
+  if race_stopped () then
+    let rec sleep () =
+      Thread.delay 1.;
+      sleep ()
+    in
+    sleep ()
+
 let park_if_handed () =
   if
     Atomic.get handed
@@ -148,13 +226,135 @@ let park_if_handed () =
     in
     sleep ())
 
+(* A copy forked by [fork_reserving] -- a raced copy, a forked question:
+   the forks whose copy answers only into its parent's pipe -- is the
+   process the kernel's out-of-memory killer takes first.  A plain [fork]
+   (a portfolio stage, which is the run; an external tool's launcher) is
+   left as it is.
+
+   Right after the fork, the child writes 1000 (the most) to
+   [/proc/self/oom_score_adj], after reading the value it inherited
+   ([adj_at_fork]).  The process that forked is left alone.  So when a memory
+   cgroup (a run's cap) is out of memory, the kernel kills a copy, the largest
+   copy first, and the process that runs the problem survives as long as
+   killing copies frees enough.  Before this, the kernel killed the largest
+   process, which was the main process when it held more than any copy (a
+   run with a raced probe copy beside it was killed at its cap while the copy
+   lived on); the copy could only ever have answered a race.
+
+   Why no answer can become wrong: every copy forked through
+   [fork_reserving] answers
+   only through a pipe its parent reads -- a raced copy's answer, a forked
+   question's value -- and a copy killed by any signal answers nothing, which
+   every reader already takes as "no answer": a race reads end of file as a
+   copy that found nothing and continues with the process's own answer; a
+   forked question returns [None], which its callers read as undecided.  So
+   an out-of-memory kill of a copy loses at most that copy's answer, as a
+   wall-clock kill of it does, and never makes an answer.  It changes nothing
+   until a cgroup is out of memory.
+
+   A copy given the rest of the run ([ParallelRace]: a raced copy that won)
+   is the run from then on and calls [now_the_run], which puts back the value
+   it inherited; a process may lower its own score back down to the floor a
+   privileged writer set (0 unless one did), so this needs no privilege.
+   Where the file cannot be written (not Linux, a read-only /proc) nothing
+   happens. *)
+let adj_at_fork : string option ref = ref None (* global-ok: a fact of this process, set once in a forked copy *)
+
+let write_oom_score_adj v =
+  match open_out "/proc/self/oom_score_adj" with
+  | oc -> (
+      try
+        output_string oc v;
+        close_out oc
+      with Sys_error _ -> close_out_noerr oc)
+  | exception Sys_error _ -> ()
+
+let make_expendable () =
+  (match open_in "/proc/self/oom_score_adj" with
+  | ic ->
+      (try adj_at_fork := Some (String.trim (input_line ic))
+       with End_of_file | Sys_error _ -> ());
+      close_in_noerr ic
+  | exception Sys_error _ -> ());
+  write_oom_score_adj "1000"
+
+(* [now_the_run ()]: in a copy that has been given the rest of the run, its
+   out-of-memory score back to what it inherited at its fork *)
+let now_the_run () =
+  match !adj_at_fork with
+  | Some v -> write_oom_score_adj v
+  | None -> ()
+
+(* COAR_FORK_GROWTH set (a diagnostic, read once at start-up): how large
+   forked copies grow beside what was reserved for them.  A copy reports, as
+   it leaves through [ProcessExit.immediately], one stderr line
+   [fork-growth-copy: pid=P reserved_mb=R hwm_mb=H private_mb=V] -- its
+   reservation (-1 for a fork that reserved nothing), its peak resident set
+   ([VmHWM], which counts pages still shared with its parent too) and the
+   pages it holds as its own then; and a parent prints
+   [fork-growth: pid=P reserved_mb=R max_private_seen_mb=M] when it drops a
+   copy's reservation, [M] being the largest private holding read while the
+   copy lived (read only when a fork's fit is tested, so a lower bound).  A
+   copy killed outright (an out-of-memory kill) prints nothing itself.
+   Unset, nothing is printed; set, no computation's result changes. *)
+let growth_report = Option.is_some (Sys.getenv_opt "COAR_FORK_GROWTH")
+
+(* the reservation of the fork being made, set by [fork_reserving] before it
+   forks so that the copy knows its own; -1 for a plain [fork] *)
+let reserving_now = ref (-1) (* global-ok: per fork, set and read on the forking thread around one fork *)
+
+let mb b = b / 1048576
+
+(* set below, where [private_bytes] is defined *)
+let self_private_bytes : (unit -> int option) ref = ref (fun () -> None) (* global-ok: a forward reference, set once at start-up *)
+
+let vm_hwm_kb () =
+  match open_in "/proc/self/status" with
+  | exception Sys_error _ -> -1
+  | ic ->
+      let r = ref (-1) in
+      (try
+         while !r < 0 do
+           let l = input_line ic in
+           if String.length l > 6 && String.sub l 0 6 = "VmHWM:" then
+             match
+               List.filter (fun s -> s <> "")
+                 (String.split_on_char ' '
+                    (String.map
+                       (fun c -> if c = '\t' then ' ' else c)
+                       (String.sub l 6 (String.length l - 6))))
+             with
+             | kb :: _ -> r := Option.value ~default:(-1) (int_of_string_opt kb)
+             | [] -> ()
+         done
+       with End_of_file | Sys_error _ -> ());
+      close_in_noerr ic;
+      !r
+
 (* [fork ()] is [Core_unix.fork ()] whose child dies with its parent *)
 let fork () =
   let parent = Unix.getpid () in
+  let reserved = !reserving_now in
+  reserving_now := -1;
   match Core_unix.fork () with
   | `In_the_child ->
       ignore (set_pdeathsig_kill () : bool);
       if Unix.getppid () <> parent then ProcessExit.immediately 1;
+      if growth_report then
+        ProcessExit.on_immediately :=
+          (fun () ->
+            let priv =
+              match !self_private_bytes () with Some b -> mb b | None -> -1
+            in
+            prerr_string
+              (Printf.sprintf
+                 "fork-growth-copy: pid=%d reserved_mb=%d hwm_mb=%d private_mb=%d\n"
+                 (Unix.getpid ())
+                 (if reserved < 0 then -1 else mb reserved)
+                 (let k = vm_hwm_kb () in if k < 0 then -1 else k / 1024)
+                 priv);
+            flush stderr);
       (* the copies registered so far are the parent's, not this child's: a
          child that killed them on its own way out would kill its siblings *)
       Atomic.set live [];
@@ -273,7 +473,11 @@ let physical_bytes_at ~root =
    stripped from [rel]; [None] when no such mount exists or [rel] lies
    outside the mounted subtree.  Mountinfo's fields are "id parent dev root
    mount-point options [optional fields] - fstype source super-options". *)
-let v1_memory_dir_at ~root rel =
+let rec v1_memory_dir_at ~root rel = v1_dir_at ~controller:"memory" ~root rel
+
+(* [v1_dir_at ~controller ~root rel]: [v1_memory_dir_at] for the hierarchy
+   whose super options name [controller] *)
+and v1_dir_at ~controller ~root rel =
   match read_lines (root ^ "/proc/self/mountinfo") with
   | None -> None
   | Some ls ->
@@ -287,7 +491,7 @@ let v1_memory_dir_at ~root rel =
           in
           match (fields, after_dash fields) with
           | _ :: _ :: _ :: mroot :: mpoint :: _, Some ("cgroup" :: _ :: sopts :: _)
-            when List.mem "memory" (String.split_on_char ',' sopts) ->
+            when List.mem controller (String.split_on_char ',' sopts) ->
               if mroot = "/" then Some (root ^ mpoint, rel)
               else
                 let n = String.length mroot in
@@ -372,6 +576,102 @@ let cgroup_headroom_bytes_at ~root () =
 
 let cgroup_headroom_bytes () = cgroup_headroom_bytes_at ~root:"" ()
 
+(* [cgroup_cpu_s_at ~root ()]: the processor seconds the cgroup holding this
+   process has used, over every process it has held (its own, its siblings',
+   its children's, dead or alive), every absolute path prefixed by [root] as
+   in [cgroup_headroom_bytes_at].  This is what a benchmarking harness that
+   limits a run's processor time through a cgroup (BenchExec) counts, where
+   [Unix.times] sees only this process and the children it has waited for.
+
+   What it reads, from the lines of [/proc/self/cgroup]:
+   - cgroup v2 ("0::PATH"): [usage_usec] of [/sys/fs/cgroup/PATH/cpu.stat],
+     provided that directory has a [cgroup.type] file, which every cgroup has
+     but the hierarchy's root: the root's [cpu.stat] is the whole machine's.
+     Inside a cgroup namespace PATH is "/" and the mounted directory is the
+     namespace's root, a real cgroup with its own [cgroup.type].
+   - else cgroup v1 (a line "N:CONTROLLERS:PATH" naming [cpuacct], PATH not
+     "/"): [cpuacct.usage] (nanoseconds) of PATH in the [cpuacct] hierarchy.
+   [None] when neither is readable.  Never raises. *)
+let cgroup_cpu_s_at ~root () =
+  match read_lines (root ^ "/proc/self/cgroup") with
+  | None -> None
+  | Some lines -> (
+      let v2 =
+        match
+          List.find_opt
+            (fun l -> String.length l > 3 && String.sub l 0 3 = "0::")
+            lines
+        with
+        | None -> None
+        | Some l -> (
+            let rel = String.sub l 3 (String.length l - 3) in
+            let dir =
+              root ^ "/sys/fs/cgroup" ^ if rel = "/" then "" else rel
+            in
+            if not (Sys.file_exists (dir ^ "/cgroup.type")) then None
+            else
+              match read_lines (dir ^ "/cpu.stat") with
+              | None -> None
+              | Some ls ->
+                  List.find_map
+                    (fun l ->
+                      match String.split_on_char ' ' l with
+                      | [ "usage_usec"; n ] ->
+                          Option.map
+                            (fun u -> float_of_int u /. 1e6)
+                            (int_of_string_opt n)
+                      | _ -> None)
+                    ls)
+      in
+      match v2 with
+      | Some _ -> v2
+      | None -> (
+          let cpuacct_path l =
+            match String.split_on_char ':' l with
+            | _ :: ctrls :: (_ :: _ as rest)
+              when List.mem "cpuacct" (String.split_on_char ',' ctrls) ->
+                Some (String.concat ":" rest)
+            | _ -> None
+          in
+          match List.find_map cpuacct_path lines with
+          | None | Some "/" -> None
+          | Some rel -> (
+              match v1_dir_at ~controller:"cpuacct" ~root rel with
+              | None -> None
+              | Some (mount, rel) ->
+                  Option.bind
+                    (read_first_line (mount ^ rel ^ "/cpuacct.usage"))
+                    (fun n ->
+                      Option.map
+                        (fun ns -> float_of_int ns /. 1e9)
+                        (int_of_string_opt (String.trim n))))))
+
+(* the cgroup's reading when this module was initialised, at the program's
+   start *)
+let cgroup_cpu_s_at_start = cgroup_cpu_s_at ~root:"" ()
+
+(* [run_cpu_used_s ~limit_s]: the processor seconds the run this process
+   belongs to has used, as close to a harness's count as the process can see:
+   the larger of this process's own time (every domain) plus the children it
+   has waited for ([Unix.times]), and its cgroup's count
+   ([cgroup_cpu_s_at]).  The cgroup's count is believed only when at this
+   program's start it was below [limit_s]: a cgroup that had already used the
+   whole limit before the run began is not a cgroup of one run limited to it
+   (a login session's, a service's), and its count says nothing about this
+   run.  Never below the process's own reading, so a deadline computed from it
+   is never later than one computed from [Unix.times] alone. *)
+let run_cpu_used_s ~limit_s =
+  let t = Unix.times () in
+  let own =
+    t.Unix.tms_utime +. t.Unix.tms_stime +. t.Unix.tms_cutime +. t.Unix.tms_cstime
+  in
+  match cgroup_cpu_s_at_start with
+  | Some s0 when s0 < limit_s -> (
+      match cgroup_cpu_s_at ~root:"" () with
+      | Some now -> Float.max own now
+      | None -> own)
+  | Some _ | None -> own
+
 let fork_fits ~heap_bytes ~headroom =
   match headroom with None -> true | Some h -> heap_bytes <= h
 
@@ -397,6 +697,83 @@ let process_alive pid =
       | _ -> false)
 
 let () = ended_for_grace := fun pid -> not (process_alive pid)
+
+(* [parent_of pid]: the parent's id, the second field after the parenthesised
+   command name of [/proc/PID/stat]; [None] when that file cannot be read *)
+let parent_of pid =
+  match read_first_line (Printf.sprintf "/proc/%d/stat" pid) with
+  | None -> None
+  | Some l -> (
+      match String.rindex_opt l ')' with
+      | Some i when i + 2 < String.length l -> (
+          match
+            String.split_on_char ' '
+              (String.sub l (i + 2) (String.length l - i - 2))
+          with
+          | _state :: ppid :: _ -> int_of_string_opt ppid
+          | _ -> None)
+      | _ -> None)
+
+(* [descendants pid]: the processes whose chain of parents reaches [pid]
+   ([pid] excluded), from one scan of [/proc]; [] where [/proc] cannot be
+   read (not Linux) *)
+let descendants pid =
+  let pairs =
+    match Sys.readdir "/proc" with
+    | exception Sys_error _ -> []
+    | entries ->
+        Array.fold_left
+          (fun acc e ->
+            match int_of_string_opt e with
+            | None -> acc
+            | Some p -> (
+                match parent_of p with
+                | Some pp -> (p, pp) :: acc
+                | None -> acc))
+          [] entries
+  in
+  let rec close found frontier =
+    if frontier = [] then found
+    else
+      let next =
+        List.filter_map
+          (fun (p, pp) ->
+            if List.mem pp frontier && not (List.mem p found) then Some p
+            else None)
+          pairs
+      in
+      close (found @ next) next
+  in
+  close [] [ pid ]
+
+(* [kill_tree pid]: SIGKILL to [pid] and to every process descending from it
+   when called; never raises (a process that is already gone is skipped) and
+   never reaps ([pid]'s own parent still waits for it).
+
+   Why a tree and not a group: a forked copy that runs an external solver
+   reaches it through a shell, and possibly GNU [timeout], which moves its
+   child into a process group of its own, so killing the copy's group misses
+   it; and killing the copy alone would leave its children reparented and
+   running, their answers unread.  So the copy is stopped first (SIGSTOP: it
+   forks nothing more), its descendants are collected and stopped, the scan is
+   repeated until it finds no new process (a descendant may have forked before
+   it was stopped), and then every process found is killed.  A process
+   started by a descendant after the last scan and before its kill is the one
+   that can escape; with every collected process stopped, none can. *)
+let kill_tree pid =
+  let send sg p = try Unix.kill p sg with Unix.Unix_error _ -> () in
+  send Sys.sigstop pid;
+  let rec gather seen =
+    let now = descendants pid in
+    let fresh = List.filter (fun p -> not (List.mem p seen)) now in
+    if fresh = [] then seen
+    else (
+      List.iter (send Sys.sigstop) fresh;
+      gather (seen @ fresh))
+  in
+  let tree = gather [] in
+  (* SIGKILL ends a stopped process at once (Linux, POSIX) *)
+  List.iter (send Sys.sigkill) (pid :: tree)
 
 (* [private_bytes pid]: the memory [pid] holds as its own, the
    [Private_Clean] plus [Private_Dirty] lines of [/proc/PID/smaps_rollup]:
@@ -433,6 +810,9 @@ let private_bytes pid =
        with End_of_file | Sys_error _ -> ());
       close_in_noerr ic;
       if !seen then Some !total else None
+
+let () =
+  self_private_bytes := fun () -> private_bytes (Unix.getpid ())
 
 (* The readings the fit test takes, as functions so that a test can replace
    them by fixed figures ([readings]); [real_readings] reads this process and
@@ -479,12 +859,33 @@ let rec update_reservations f =
 
 let reserve pid bytes = update_reservations (fun s -> (pid, max 0 bytes) :: s)
 
+(* under [growth_report]: the largest private holding read of each copy
+   with a reservation, by pid *)
+let max_seen : (int, int) Hashtbl.t = Hashtbl.create 16 (* global-ok: per-process diagnostic beside the per-process reservations *)
+
 let pending_bytes () =
   let r = !readings in
-  update_reservations (List.filter (fun (pid, _) -> r.alive pid));
+  update_reservations
+    (List.filter (fun (pid, bytes) ->
+         let alive = r.alive pid in
+         if growth_report && not alive then (
+           prerr_string
+             (Printf.sprintf
+                "fork-growth: pid=%d reserved_mb=%d max_private_seen_mb=%d\n"
+                pid (mb bytes)
+                (match Hashtbl.find_opt max_seen pid with
+                | Some m -> mb m
+                | None -> -1));
+           flush stderr;
+           Hashtbl.remove max_seen pid);
+         alive));
   List.fold_left
     (fun acc (pid, bytes) ->
       let held = match r.charged pid with Some c -> c | None -> 0 in
+      if growth_report then (
+        match Hashtbl.find_opt max_seen pid with
+        | Some m when m >= held -> ()
+        | _ -> Hashtbl.replace max_seen pid held);
       acc + max 0 (bytes - held))
     0 (Atomic.get reservations)
 
@@ -533,14 +934,27 @@ let fits ?growth () =
   fits_figures ~headroom:(r.headroom ()) ~need:(copy_need ?growth ())
     ~pending:(pending_bytes ())
 
+(* [fits_need need]: [fits] for a copy whose own holding the caller bounds by
+   [need] bytes in place of [copy_need] -- a copy that lives for one short
+   question with its collector relaxed, so that it writes few of the heap
+   pages it shares with this process, and is killed before it can grow past
+   [need] at a rate the caller has measured.  The same guarantee as [fits],
+   under that bound instead of [copy_need]'s. *)
+let fits_need need =
+  let r = !readings in
+  fits_figures ~headroom:(r.headroom ()) ~need ~pending:(pending_bytes ())
+
 (* forks refused by [fits] in this process, for the phase account and tests *)
 let refused = Atomic.make 0
 
 (* [fork_reserving ~bytes ()] is [fork ()] that, in the parent, records the
    copy's reservation of [bytes] in the shared budget ([reserve]) *)
 let fork_reserving ~bytes () =
+  reserving_now := bytes;
   match fork () with
-  | `In_the_child -> `In_the_child
+  | `In_the_child ->
+      make_expendable ();
+      `In_the_child
   | `In_the_parent pid as p ->
       reserve (Core.Pid.to_int pid) bytes;
       p

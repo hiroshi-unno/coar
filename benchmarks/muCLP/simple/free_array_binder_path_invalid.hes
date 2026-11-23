@@ -1,0 +1,7 @@
+/* A safety problem whose query binds an array that nothing constrains: the
+   loop counts x up to 3 and fails there whatever the array holds: invalid.
+   A model of the path search leaves the array free, and a violation path is
+   written only if the free array is given a value when the path is read. */
+forall (a: int ->> int). S 0 a
+s.t.
+S (x: int) (a: int ->> int): bool =nu x <= 2 /\ S (x + 1) a;

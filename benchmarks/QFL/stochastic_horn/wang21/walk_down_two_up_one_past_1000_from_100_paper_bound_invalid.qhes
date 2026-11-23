@@ -1,0 +1,22 @@
+/* After Wang, Sun, Fu, Chatterjee and Goharshady, Quantitative Analysis of Assertion Violations in Probabilistic
+   Programs, PLDI 2021, https://doi.org/10.1145/3453483.3454102.
+   1DWalk: from x = 100, a fair walk with steps -2 and +1; the assertion x <= 1000 fails before x drops below 0.
+   Translated by script/gen_wang21_qhes.py from PLDI21/Benchmarks/u1dwalk_3.txt of the paper's replication package
+   (https://doi.org/10.1145/3410310; MIT licence, Copyright (c) 2021 Jinyi Wang).
+   Asked: an upper bound on the probability that the assertion fails (reaching f).
+   The paper's figure: Table 1, 1DWalk, x = 100.
+   Exact value at the start: 5.03658e-189, by the recurrence f(x+1) = 2 f(x) - f(x-2) on 0..1000 (f(-2) = f(-1) = 0, f(1001) = 1).
+   This file asks the paper's bound, c = 5.03000e-189, below the exact value: invalid
+   (decided by the exact value, not by the paper). */
+L_init 100.0 <= 503.0 / 100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0
+s.t.
+L_init (x : real) : real =mu
+    if x >= 0.0 then L_la x
+    else if x + 1.0 <= 0.0 then 0.0
+    else 0.0;
+L_b1 (x : real) : real =mu
+    (1.0 / 2.0) * L_init (x - 2.0) + (1.0 / 2.0) * L_init (x + 1.0);
+L_la (x : real) : real =mu
+    if x >= 1001.0 then 1.0
+    else if x <= 1000.0 then L_b1 x
+    else 0.0;

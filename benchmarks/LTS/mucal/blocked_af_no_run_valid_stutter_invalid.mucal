@@ -1,0 +1,7 @@
+; AF(x = 5) from x = 0, where the only transition is disabled.  blocked =
+; Stutter (this mode's default, T2's reading): the state repeats, x = 5 never
+; comes: invalid.  blocked = No_run: a blocked state has no successor, [box]
+; holds vacuously: valid (config/solver/muval_tl_blocked_no_run.json).
+(lts "blocked_state.t2")
+(init (= x 0))
+(ctl "[AF](x == 5)")

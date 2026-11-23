@@ -1,0 +1,7 @@
+-- y must be pre x + 1 after the first step, and the environment picks x below -10^12: UNREALIZABLE.
+node top(x : int; y : int) returns (ok : bool);
+let
+  ok = (true -> y = pre x + 1) and y > 0 - 1000000000000;
+  --%PROPERTY ok;
+  --%REALIZABLE x;
+tel;

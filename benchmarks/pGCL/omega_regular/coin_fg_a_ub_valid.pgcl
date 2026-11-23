@@ -1,0 +1,7 @@
+# A fair coin emits a or b forever: from some point on only a, with probability 0.
+nat n
+n := 0
+while (true) {
+  {event(a)} [1/2] {event(b)}
+}
+?Omega["F G a"] <= 0.1

@@ -1,0 +1,8 @@
+/* As datatype_selector_off_constructor_refutation_invalid.hes, with the
+   selector read guarded by its tester: `is_cons l => hd l = 1` is true at
+   `nil` in every model, so P nil 0, and with it P nil 2, holds in every
+   model.  Valid. */
+(declare-datatypes ((L 0)) (((nil) (cons (hd Int) (tl L)))))
+P nil 2
+s.t.
+P (l: L) (n: int): bool =mu (n = 0 /\ (is_cons l => hd l = 1)) \/ (n > 0 /\ P l (n - 1));

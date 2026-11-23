@@ -1,0 +1,8 @@
+; The witness composer as a library, so that the tests can call its parts.
+; (optional): yaml is not a dependency of CoAR, so a build of the repository
+; without it skips this library.
+
+(library
+ (name athena_witness)
+ (optional)
+ (libraries unix yojson yaml zarith))

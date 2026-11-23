@@ -1,5 +1,5 @@
 # Sprout(A) (PLDI 2026 artifact, Zenodo record 19600644) Table 1 protocols, in the order of the artifact's
-# verify_all.sh: the file under benchmarks/sprouta/examples/sprout/, its Table 1 row name and |P| (both from
+# verify_all.sh: the file under benchmarks/upstream/sprouta/examples/sprout/, its Table 1 row name and |P| (both from
 # examples/table1_empty.txt of the image), and the expected implementability per network -- p2p (p2pbox),
 # sb (senderbox), mb (mailbox), monob (monobox), bag -- as Y, N or ? (not known to this tree), then the source:
 #   paper:table1  Table 1 of the paper, Li and Wies, "Implementability of Global Distributed Protocols modulo
@@ -8,7 +8,7 @@
 #                 with Lemma 7.9's relations between architectures, and by manual inspection (Section 7.1).
 #                 A ? there is an inconclusive run (a timeout), not a ground truth, and stays ? here, except
 #   p2p:cav25     where the p2p column is ? in the paper and SPROUT's CAV 2025 Table 2 gives the answer
-#                 (fwd-auth-no N, higher-lower-winning Y; script/fetch/sprout.expected).
+#                 (fwd-auth-no Y as corrected on 2026-11-08, higher-lower-winning Y; script/fetch/sprout.expected).
 # The artifact README's sample rows disagree with the paper on HigherLower under mb and monob (README Y, paper N);
 # the paper is followed. The artifact carries no ground-truth column: table1_empty.txt has only names and |P|.
 # travel-agency is listed with |P| = 2 although its file has three participants (as in CAV 2025's Table 2).
@@ -42,7 +42,7 @@ symbolic-send-validity-no	symbolic-send-validity-no	4	N	N	N	N	N	paper:table1
 symbolic-receive-validity-yes	symbolic-receive-validity-yes	3	Y	Y	N	N	Y	paper:table1
 symbolic-receive-validity-no	symbolic-receive-validity-no	3	N	N	N	N	N	paper:table1
 fwd-auth-yes	fwd-auth-yes	3	Y	Y	Y	Y	N	paper:table1
-fwd-auth-no	fwd-auth-no	3	N	?	N	N	N	paper:table1,p2p:cav25
+fwd-auth-no	fwd-auth-no	3	Y	?	N	N	N	paper:table1,p2p:cav25
 symbolic-two-bidder-no2	symbolic-two-bidder-no2	3	N	N	N	N	N	paper:table1
 higher-lower-ultimate	higher-lower-ultimate	3	Y	Y	N	N	N	paper:table1
 higher-lower-winning	higher-lower-winning	3	Y	Y	N	N	Y	paper:table1,p2p:cav25

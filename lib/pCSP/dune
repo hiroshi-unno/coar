@@ -18,6 +18,6 @@
   CoAR.SMT
   CoAR.LTS
   CoAR.PLTS)
- (modules params refutation problem LPParser LPLexer parser forwardPropagate
-  recFunGraph)
+ (modules params refutation problem LPParser LPLexer goalRestatedPremise parser ltsRel componentSplit
+  forwardPropagate recFunGraph recFunFacts)
  (synopsis "The definition of pfwnCSP"))

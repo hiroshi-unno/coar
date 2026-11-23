@@ -120,6 +120,37 @@ type token = (stack * frame) option
    prints no report, the last line names the phase it died in; an [event]
    is printed the same way *)
 let trace = Option.is_some (Stdlib.Sys.getenv_opt "COAR_PHASE_TRACE")
+
+(* COAR_PHASE_MEM set (with COAR_PHASE_TRACE): every traced line also says the
+   process's memory at that moment -- the major heap in use and at its peak
+   ([Gc.quick_stat], which walks nothing) and the resident set from
+   /proc/self/statm -- so that a run killed by a memory cap, which prints no
+   report, leaves a record of which phase its memory grew in.  A diagnostic:
+   it changes no computation's result. *)
+let trace_mem = Option.is_some (Stdlib.Sys.getenv_opt "COAR_PHASE_MEM")
+
+let page_mb = 4096. /. 1048576.
+
+(* " heap=<MB> top=<MB> rss=<MB>" when [trace_mem], "" otherwise; never raises
+   but an asynchronous exception *)
+let mem_suffix () =
+  if not trace_mem then ""
+  else
+    let st = Stdlib.Gc.quick_stat () in
+    let w = float_of_int (Sys.word_size / 8) /. 1048576. in
+    let rss =
+      try
+        let ic = open_in "/proc/self/statm" in
+        let l = Timer.protect ~finally:(fun () -> close_in_noerr ic) (fun () -> input_line ic) in
+        match String.split_on_char ' ' l with
+        | _ :: r :: _ -> float_of_string r *. page_mb
+        | _ -> -1.
+      with Sys_error _ | End_of_file | Failure _ -> -1.
+    in
+    Printf.sprintf " heap=%.0f top=%.0f rss=%.0f"
+      (float_of_int st.Stdlib.Gc.heap_words *. w)
+      (float_of_int st.Stdlib.Gc.top_heap_words *. w)
+      rss
 (* [true] in a raced copy whose account is off ([track_in_copy]): its phases
    are still kept on the domain's stack, so that the open-phase snapshots can
    say where the copy is, but nothing is added to the account. *)
@@ -176,7 +207,7 @@ let start name : token =
     let fr = { path; start = now () } in
     s := fr :: !s;
     if trace && !on then
-      Printf.eprintf "phase> %s %.3f\n%!" path (fr.start -. t0);
+      Printf.eprintf "phase> %s %.3f%s\n%!" path (fr.start -. t0) (mem_suffix ());
     Some (s, fr)
 
 (* the innermost open phase of the calling domain, "" when none is open or
@@ -276,6 +307,9 @@ let origin = ref t0
 (* the time of a solver's check call, under the enclosing phase's path as
    ".../z3" *)
 let z3 f =
+  (* a safe point of a stopped race's worker domain: right before a solver
+     check, where no caller holds a lock another domain takes *)
+  ForkGuard.park_if_stopped ();
   if !in_child then (
     let t = now () in
     Fun.protect
@@ -327,11 +361,20 @@ let child_event_line name =
    Nothing otherwise. *)
 let event name =
   if !on then (
-    if trace then Printf.eprintf "event> %s %.3f\n%!" name (now () -. t0);
+    if trace then Printf.eprintf "event> %s %.3f%s\n%!" name (now () -. t0) (mem_suffix ());
     add name 0.)
   else if !in_child then (
     if !copy_acc then add name 0.;
     child_event_line name)
+
+(* [row name secs]: [secs] added to the row [name] when the account is on,
+   as [add]; in a forked copy of a process whose account was on, where
+   nothing is accounted, the event [name] instead ([event]: one line on
+   stderr at once), so that a copy stopped before it could print a report of
+   its own (a raced copy killed with its race, which is how the raced
+   Houdini pre-pass's copies end) still says what the row would have
+   recorded.  Nothing otherwise. *)
+let row name secs = if !on then add name secs else event name
 
 (* [event] counted under the innermost phase open on this domain, as the row
    [<path>/<name>], so that one event raised from many places is told apart by
@@ -596,24 +639,26 @@ let rec at_signal f =
    lock delays the report until it returns.  After a hand-over the same holds
    of the copy's stop: this watcher passes the signal on ([at_signal]), so a
    lock-holding call of this process delays the copy's report too. *)
+(* What the watcher does on a termination signal [n] (an OCaml signal
+   number): the hooks, the forked copies, the report, the end. *)
+let on_term n =
+  let code, name =
+    if n = Stdlib.Sys.sigint then (130, "sigint") else (143, "sigterm")
+  in
+  (* the forked copies die with this process anyway (see [ForkGuard]);
+     killing them first makes it immediate on every platform *)
+  List.iter
+    (fun f -> try f () with e when not (Timer.is_async e) -> ())
+    (Atomic.get signal_hooks);
+  ForkGuard.kill_live ();
+  (try flush stdout with Sys_error _ -> ());
+  report ~reason:name;
+  ProcessExit.immediately code
+
 let spawn_watcher () =
   let rec loop () =
     Thread.delay 0.05;
-    match Atomic.get term_signal with
-    | 0 -> loop ()
-    | n ->
-        let code, name =
-          if n = Stdlib.Sys.sigint then (130, "sigint") else (143, "sigterm")
-        in
-        (* the forked copies die with this process anyway (see [ForkGuard]);
-           killing them first makes it immediate on every platform *)
-        List.iter
-          (fun f -> try f () with _ -> ())
-          (Atomic.get signal_hooks);
-        ForkGuard.kill_live ();
-        (try flush stdout with Sys_error _ -> ());
-        report ~reason:name;
-        ProcessExit.immediately code
+    match Atomic.get term_signal with 0 -> loop () | n -> on_term n
   in
   ignore
     (Thread.create
@@ -623,6 +668,31 @@ let spawn_watcher () =
          loop ())
        ()
       : Thread.t)
+
+(* With the environment variable COAR_PHASE_WATCH_C set (an option, off by
+   default), the process's own watcher is a C thread instead (see the stub's
+   header): a second OCaml thread makes the runtime interrupt the main thread
+   every 50 ms, which moves garbage collections and so the moments Z3
+   objects are freed, and Z3's choice among valid models depends on that
+   history -- two runs of the same input took different searches.  The C
+   thread is invisible to the runtime until a signal arrives; then it calls
+   [on_term] like the OCaml one.  [watch_start] is [false] when it cannot be
+   started.  A limitation, and why this stays an option: OCaml reads a
+   handler it did not install as the default action, so a later
+   [Sys.signal] of SIGTERM or SIGINT in this process (a solver that arms its
+   own handler and puts "the old one" back, as the HorSat2 wrapper does)
+   leaves the signal at its default action, and the process then dies on
+   SIGTERM without a report; the OCaml watcher of the default has no such
+   gap. *)
+let watch_c = Option.is_some (Stdlib.Sys.getenv_opt "COAR_PHASE_WATCH_C")
+
+external watch_start : unit -> bool = "coar_phase_watch_start"
+
+let () =
+  Callback.register "coar_phase_time_on_signal" (fun n ->
+      if Atomic.get term_time = 0. then Atomic.set term_time (now ());
+      Atomic.set term_signal n;
+      on_term n)
 
 (* the forks this process has made through [around_fork] with an account,
    for [copy_id] *)
@@ -729,7 +799,9 @@ let enable () =
     in
     Stdlib.Sys.set_signal Stdlib.Sys.sigterm handler;
     Stdlib.Sys.set_signal Stdlib.Sys.sigint handler;
-    spawn_watcher ();
+    (* with the C watcher, the OCaml handler stays installed for a forked
+       copy, to which the C handler passes the signal on *)
+    if not (watch_c && watch_start ()) then spawn_watcher ();
     spawn_snapshot_writer ())
 
 (* In a raced copy forked by a process whose account was on, with

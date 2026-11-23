@@ -1,0 +1,28 @@
+# Expected result per .prog game of Heim's thesis artifact (benchmarks/upstream/heim-thesis-prog, Zenodo 21706885),
+# named as script/gen_sweap_hes.py --progs names its translation, read by script/gen_issy_hes.py --expected.
+# Columns: source <TAB> the thesis artifact's scripts/benchmarks.py (`-` where it says "Multiple valid results")
+# <TAB> the TACAS 2026 artifact (Zenodo 18163658), as read from its benchmark list
+# (all seven tacas16-neider-game .prog REAL; the cav25-azzopardi games not read: `-`) <TAB> how each is known.
+# REAL = realizable (MuVal answers valid), UNREAL = unrealizable (invalid), - = not annotated.
+cav25-azzopardi-arbiter-paper-unreal.issy	UNREAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-arbiter-paper-unreal
+cav25-azzopardi-arbiter-with-failure.issy	-	-	thesis scripts/benchmarks.py:cav25-azzopardi-arbiter-with-failure
+cav25-azzopardi-elevator-paper.issy	REAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-elevator-paper
+cav25-azzopardi-infinite-race.issy	REAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-infinite-race
+cav25-azzopardi-infinite-race-u.issy	UNREAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-infinite-race-u
+cav25-azzopardi-infinite-race-unequal-1.issy	-	-	thesis scripts/benchmarks.py:cav25-azzopardi-infinite-race-unequal-1
+cav25-azzopardi-infinite-race-unequal-2.issy	REAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-infinite-race-unequal-2
+cav25-azzopardi-reversible-lane-r.issy	-	-	thesis scripts/benchmarks.py:cav25-azzopardi-reversible-lane-r
+cav25-azzopardi-reversible-lane-u.issy	UNREAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-reversible-lane-u
+cav25-azzopardi-robot-collect-samples-v4.issy	REAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-robot-collect-samples-v4
+cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-1d.issy	REAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-1d
+cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-2d.issy	REAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-2d
+cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-6d.issy	REAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-robot-grid-reach-repeated-with-obstacles-6d
+cav25-azzopardi-taxi-service.issy	REAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-taxi-service
+cav25-azzopardi-taxi-service-u.issy	UNREAL	-	thesis scripts/benchmarks.py:cav25-azzopardi-taxi-service-u
+tacas16-neider-game-box.issy	REAL	REAL	thesis scripts/benchmarks.py:tacas16-neider-game-box
+tacas16-neider-game-box-limited.issy	REAL	REAL	thesis scripts/benchmarks.py:tacas16-neider-game-box-limited
+tacas16-neider-game-diagonal.issy	REAL	REAL	thesis scripts/benchmarks.py:tacas16-neider-game-diagonal
+tacas16-neider-game-evasion.issy	-	REAL	thesis scripts/benchmarks.py:tacas16-neider-game-evasion
+tacas16-neider-game-follow.issy	-	REAL	thesis scripts/benchmarks.py:tacas16-neider-game-follow
+tacas16-neider-game-solitary.issy	REAL	REAL	thesis scripts/benchmarks.py:tacas16-neider-game-solitary
+tacas16-neider-game-square-5x5.issy	-	REAL	thesis scripts/benchmarks.py:tacas16-neider-game-square-5x5

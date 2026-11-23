@@ -1,0 +1,7 @@
+# A fair coin emits a or b forever: a recurs with probability 1, so the upper bound 0.5 fails.
+nat n
+n := 0
+while (true) {
+  {event(a)} [1/2] {event(b)}
+}
+?Omega["G F a"] <= 0.5

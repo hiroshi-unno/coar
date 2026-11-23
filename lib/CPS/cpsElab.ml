@@ -31,7 +31,10 @@
    ([Error]), never a partial term: annotations, [unif], [match],
    [shift0]/[reset], recursive inner [let], simultaneous [let ... and ...],
    constructors with arguments, non-variable [let] patterns, exception
-   clauses, constants other than Booleans, [()] and the Boolean primitives.
+   clauses, constants other than Booleans, integers, [()], the Boolean
+   primitives and the integer primitives [+ - * ~- = <> < <= > >=] (a
+   comparison is read as integer or Boolean by its operand sort; integers
+   are read only by the order-1 back end, and the HORS schemes refuse them).
 
    The elaboration resets the process-global datatype and function
    environments of [Ast.LogicOld], as EffCaml's generator does, so it is not
@@ -48,7 +51,19 @@ open Automata
 open CpsLang
 
 module Config = struct
-  type t = { verbose : bool; mbcsol : RCaml.MBcsol.Config.t }
+  (* [atp_operations]: [Off] reads each [perform_atp] call as ATP and each
+     clause of tail-resumptive shape as a TR clause, independently, as
+     EffCaml's generator does (scheme O24 reproduces that generator, so it
+     elaborates this way); [Annotated] makes the kind a property of the
+     operation -- ATP iff every perform of it is [perform_atp] -- read by the
+     call and by the clause alike, which the selective scheme needs (a call
+     and a clause of one operation of different kinds have no CPS image). *)
+  type t = {
+    verbose : bool;
+    mbcsol : RCaml.MBcsol.Config.t;
+    atp_operations : RCaml.MBcgen.Config.atp_operations;
+    guard_handled_rec_calls : bool;
+  }
 
   module type ConfigType = sig
     val config : t
@@ -59,15 +74,27 @@ exception Refused of string
 
 let refuse fmt = ksprintf (fun s -> raise (Refused s)) fmt
 
+(* [replace_any_tvar x] is the name of the program variable [x] in the
+   calculus: a name beginning with [_] is not an identifier of the HORS
+   back end's input language, so it is prefixed.  The renaming is a function
+   of the name, applied at the binder and again at every use ([f_var]), as
+   EffCaml's generator does since a fresh name per binder left every use of
+   a variable such as [_b] in [fun _b -> _b] unbound.  A program that also
+   names a variable [underscore_b] and lets the two shadow each other is the
+   residual collision. *)
 let replace_any_tvar x =
   let name = Ident.name_of_tvar x in
-  if String.is_prefix name ~prefix:"_" then
-    Ident.mk_fresh_tvar ~prefix:(Some ("any" ^ name)) ()
+  if String.is_prefix name ~prefix:"_" then Ident.Tvar ("underscore" ^ name)
   else x
 
 (* An elaborated program with the tree automata of its [check_toplevel]
-   attributes, each with the number of items it follows. *)
-type elaborated = { program : program; checks : (TreeAutomaton.t * int) list }
+   attributes and the LTL formulas of its [check_ltl] attributes (read by
+   the order-1 back end), each with the number of items it follows. *)
+type elaborated = {
+  program : program;
+  checks : (TreeAutomaton.t * int) list;
+  ltl_checks : (string * int) list;
+}
 
 module Make (Cfg : Config.ConfigType) = struct
   let config = Cfg.config
@@ -78,9 +105,7 @@ module Make (Cfg : Config.ConfigType) = struct
         {
           verbose = config.verbose;
           for_cps_trans = true;
-          (* as in EffCaml: each [perform_atp] call is read as ATP by the
-             CPS reading itself *)
-          atp_operations = Off;
+          atp_operations = config.atp_operations;
         }
   end)
 
@@ -145,17 +170,40 @@ module Make (Cfg : Config.ConfigType) = struct
            method f_unif (_next, _sort) (_ : ctx) : comp =
              refuse "[elab] unif is not supported"
 
-           method f_var (is_handled, rec_vars) (x, _sort) ctx =
+           method f_var (is_handled, rec_vars) (x, sort) ctx =
              let handled_rec = is_handled && Set.mem rec_vars x in
-             mk_comp ctx.ty (Return (var ~handled_rec ~at:ctx.ty x))
+             (* [sort] is the variable's own sort, which the analysis
+                subsumes into the position's: a scheme with coercions reads
+                both *)
+             let own = Term.subst_sort ctx.maps sort in
+             mk_comp ctx.ty
+               (Return
+                  (var ~handled_rec ~at:ctx.ty ~own (replace_any_tvar x)))
 
            method f_const term ctx =
              let term = Term.subst_all ctx.maps term in
+             (* a comparison is integer or Boolean by its first operand's
+                sort, which the constant's own arrow sort carries *)
+             let on_ints =
+               match ctx.ty.val_type with
+               | Sort.SArrow (s, _) -> Stdlib.( = ) s T_int.SInt
+               | _ -> false
+             in
              let c =
                match
                  try Some (Ident.name_of_tvar @@ Term.tvar_of term)
                  with exn_ when not (Common.Timer.is_async exn_) -> None
                with
+               | Some "Stdlib.+" -> Prim "IAdd"
+               | Some "Stdlib.-" -> Prim "ISub"
+               | Some "Stdlib.*" -> Prim "IMul"
+               | Some "Stdlib.~-" -> Prim "INeg"
+               | Some "Stdlib.=" when on_ints -> Prim "IEq"
+               | Some "Stdlib.<>" when on_ints -> Prim "INeq"
+               | Some "Stdlib.<" when on_ints -> Prim "ILt"
+               | Some "Stdlib.<=" when on_ints -> Prim "ILe"
+               | Some "Stdlib.>" when on_ints -> Prim "IGt"
+               | Some "Stdlib.>=" when on_ints -> Prim "IGe"
                | Some "Stdlib.=" -> Prim "Iff"
                | Some "Stdlib.<>" -> Prim "Xor"
                | Some "Stdlib.not" -> Prim "Not"
@@ -164,6 +212,7 @@ module Make (Cfg : Config.ConfigType) = struct
                | _ ->
                    if T_bool.is_true term then Bool true
                    else if T_bool.is_false term then Bool false
+                   else if T_int.is_int term then Int (T_int.let_int term)
                    else
                      refuse "[elab] constant %s is not supported"
                        (Term.str_of term)
@@ -432,6 +481,7 @@ module Make (Cfg : Config.ConfigType) = struct
   type envs = {
     items : item list;
     checks : (TreeAutomaton.t * int) list;
+    ltl_checks : (string * int) list;
     dtenv : DTEnv.t;
     senv : sort_env_map;
     eff_ops : (string * Sort.t) list option;
@@ -476,6 +526,12 @@ module Make (Cfg : Config.ConfigType) = struct
         let is_rec =
           match is_rec with Recursive -> true | Nonrecursive -> false
         in
+        (if is_rec && config.guard_handled_rec_calls then
+           match RCaml.HandledRecGuard.check vbs with
+           | Ok () -> ()
+           | Error reason ->
+               refuse "[elab] recursive definition is not translated soundly: %s"
+                 reason);
         let is_pures, pats, defs =
           List.unzip3
           @@ List.map vbs ~f:(fun vb ->
@@ -503,6 +559,11 @@ module Make (Cfg : Config.ConfigType) = struct
                     } ) ))
         in
         let eff_ops = eff_ops_of envs.dtenv in
+        let group_rec_vars =
+          MBcgen.recursive_group_vars
+            (if is_rec then Recursive else Nonrecursive)
+            (List.map defs ~f:(fun (senv, _, _) -> Map.key_set senv))
+        in
         let senv_bounds =
           if is_rec then
             Map.update_with_list (envs.senv :: List.map defs ~f:fst3)
@@ -510,13 +571,9 @@ module Make (Cfg : Config.ConfigType) = struct
         in
         let eff_constrss, opsig_constrss, next1s =
           List.unzip3
-          @@ List.map defs ~f:(fun (senv, expr, c) ->
-              let old_rec_vars = !MBcgen.rec_vars in
-              MBcgen.rec_vars :=
-                if is_rec then Map.key_set senv else Set.Poly.empty;
-              let res = elab_expr eff_ops senv_bounds envs.dtenv expr c in
-              MBcgen.rec_vars := old_rec_vars;
-              res)
+          @@ List.map defs ~f:(fun (_senv, expr, c) ->
+              MBcgen.with_rec_vars group_rec_vars
+                (fun () -> elab_expr eff_ops senv_bounds envs.dtenv expr c))
         in
         let maps =
           let eff_constrs =
@@ -678,6 +735,12 @@ module Make (Cfg : Config.ConfigType) = struct
               envs with
               checks = envs.checks @ [ (ta, List.length envs.items) ];
             }
+        | "check_ltl" ->
+            {
+              envs with
+              ltl_checks =
+                envs.ltl_checks @ [ (attr_content attr, List.length envs.items) ];
+            }
         | "check" | "assert" -> refuse "[elab] [@@@check] is not implemented"
         | "automaton" -> refuse "[elab] [@@@automaton] is not supported"
         | _ -> envs)
@@ -694,6 +757,7 @@ module Make (Cfg : Config.ConfigType) = struct
       init_dtenv ();
       init_fenv ();
       init_dummy_term_senv ();
+      MBcgen.set_atp_operations ts;
       MBcgen.ref_id := Map.Poly.empty;
       drawn := Set.Poly.empty;
       let envs =
@@ -702,6 +766,7 @@ module Make (Cfg : Config.ConfigType) = struct
             {
               items = [];
               checks = [];
+              ltl_checks = [];
               dtenv = get_dtenv ();
               senv = Map.Poly.empty;
               eff_ops = None;
@@ -748,7 +813,7 @@ module Make (Cfg : Config.ConfigType) = struct
           refuse "[elab] drawn binder %s collides with a program variable"
             (Ident.name_of_tvar x)
       | None -> ());
-      Ok { program; checks = envs.checks }
+      Ok { program; checks = envs.checks; ltl_checks = envs.ltl_checks }
     with
     | Refused msg -> Error msg
     | Failure msg -> Error ("[elab] " ^ msg)

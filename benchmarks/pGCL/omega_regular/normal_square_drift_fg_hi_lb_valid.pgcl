@@ -1,0 +1,13 @@
+# x grows by z * z with z ~ Normal(0, 1) each step and emits hi once x >= 5, lo before.
+# By hand: z * z > 0 with probability 1 and E[z * z] = 1, so x passes 5 after finitely many steps with probability 1
+# (expected at most 5 + 1 steps by Wald's identity) and never comes back: Pr(F G hi) = 1.
+# Query Pr(F G hi) >= 0.99. Expected: valid.
+real x
+real z
+x := 0
+while (true) {
+  z := normal(0, 1)
+  x := x + z * z
+  if (x >= 5) { event(hi) } else { event(lo) }
+}
+?Omega["F G hi"] >= 0.99

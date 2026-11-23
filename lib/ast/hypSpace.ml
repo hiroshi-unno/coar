@@ -18,10 +18,24 @@ type hspace = {
    unknown's hypothesis space, whose parameters bear the same names, or in the
    next rebuild -- takes the kept form.  The three steps are functions of the
    formula alone (no fresh name is drawn, no solver is asked), so the kept form
-   is the one recomputing gives.  Process-wide, only ever switched on. *)
+   is the one recomputing gives. *)
 let normalize_memo = Atomic.make false
 let normalize_memo_hits = Atomic.make 0
 let normalize_memo_misses = Atomic.make 0
+
+let normalize_memo_policy =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_normalize_memo enabled f =
+  let previous = Domain.DLS.get normalize_memo_policy in
+  Domain.DLS.set normalize_memo_policy (Some enabled);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set normalize_memo_policy previous)
+
+let normalize_memo_on () =
+  match Domain.DLS.get normalize_memo_policy with
+  | Some enabled -> enabled
+  | None -> Atomic.get normalize_memo
 
 let normalize_table : (Formula.t, Formula.t) Hashtbl.t Stdlib.Domain.DLS.key =
   Stdlib.Domain.DLS.new_key (fun () -> Hashtbl.PolyDeep.create ())
@@ -30,7 +44,7 @@ let normal_form_of_qual =
   Evaluator.(simplify >> Normalizer.normalize >> simplify)
 
 let normal_form_of_qual_memo phi =
-  if not (Atomic.get normalize_memo) then normal_form_of_qual phi
+  if not (normalize_memo_on ()) then normal_form_of_qual phi
   else
     let tbl = Stdlib.Domain.DLS.get normalize_table in
     match Hashtbl.find tbl phi with
@@ -42,6 +56,42 @@ let normal_form_of_qual_memo phi =
         let q = normal_form_of_qual phi in
         Hashtbl.set tbl ~key:phi ~data:q;
         q
+
+(* [fp_real_of f t]: the real value of a floating-point term where it is
+   finite, and 0 where it is NaN or an infinity -- [fp.to_real] under its
+   guard ([IeeeFloat.ToRealOrZero]).  SMT-LIB leaves [fp.to_real] of NaN and of
+   the infinities open, so the bare conversion in a template would make a
+   candidate's truth depend on the model; the guarded one is fixed by the
+   theory, and the classification qualifiers ([fp_class_quals]) separate the
+   cases it maps to 0. *)
+let fp_real_of f t = T_fp.mk_fpconv (IeeeFloat.ToRealOrZero f) t
+
+(* [fp_rank_of f t]: the ranking vocabulary of a floating-point term, an
+   integer that orders the positive non-NaN floats as their values (the
+   unsigned reading of the bit pattern) and is 0 of NaN and of every negative
+   float.  A decrease of the value of a positive float is a decrease of this
+   integer by at least 1, where a ranking over the real value may need a
+   decrease as small as the least subnormal. *)
+let fp_rank_of f t =
+  T_bool.ifte
+    (Formula.or_of
+       [
+         Formula.mk_atom (T_fp.mk_fpclass IeeeFloat.IsNaN f t);
+         Formula.mk_atom (T_fp.mk_fpclass IeeeFloat.IsNegative f t);
+       ])
+    (T_int.zero ())
+    (T_irb.mk_bv_to_int
+       ~size:(Some (IeeeFloat.width f))
+       ~signed:(Some false)
+       (T_fp.mk_fpconv (IeeeFloat.ToBitsOrZero f) t))
+
+(* the classification qualifiers of a floating-point term: they separate
+   every mechanism by which a float differs from a real (NaN, the infinities,
+   the signed zeros, the subnormals) *)
+let fp_class_quals f t =
+  List.map
+    IeeeFloat.[ IsNaN; IsInfinite; IsZero; IsSubnormal; IsNegative ]
+    ~f:(fun c -> Formula.mk_atom (T_fp.mk_fpclass c f t))
 
 let add_term_map term_map term =
   let sort = Term.sort_of term in
@@ -116,6 +166,11 @@ let qualifiers_of ?(add_mod2_quals = false) ?(add_bv_quals = false)
                      QualSeq.update_term_map ~depth:d
                        ~nth_at_fun_apps:seq_nth_at_fun_apps sort terms
                  | T_dt.SDT _ -> QualDT.update_term_map ~depth:d sort terms
+                 | T_fp.SFP f when d = 0 ->
+                     fun term_map ->
+                       Set.fold terms ~init:term_map ~f:(fun tm (t, _) ->
+                           add_term_map (add_term_map tm (fp_real_of f t))
+                             (fp_rank_of f t))
                  | _ -> Fn.id)
       in
       let term_map =
@@ -138,7 +193,17 @@ let qualifiers_of ?(add_mod2_quals = false) ?(add_bv_quals = false)
               let quals', qdeps' = Qual.bool_quals_of terms hspace.params in
               let quals' = filter_family "bool" quals' in
               let qdeps' = filter_qdeps quals' qdeps' in
-              (Set.union quals' quals, Map.force_merge qdeps qdeps')
+              (* A Boolean qualifier this round derives can already be in the
+                 map from an earlier round or another sort, with a different
+                 dependency (the same normalized qualifier, built from terms
+                 with different well-definedness conditions), so the merge
+                 combines, as the datatype branch below does, rather than
+                 refusing: [force_merge] raised [Failure "force_merge"] and
+                 ended the run with no verdict.  On agreeing values the two
+                 merges coincide. *)
+              ( Set.union quals' quals,
+                Map.Poly.merge_skewed qdeps qdeps' ~combine:(fun ~key:_ ->
+                    QualDep.merge_dep) )
           | T_int.SInt | T_real.SReal -> (quals, qdeps)
           | T_bv.SBV _ ->
               let quals' =
@@ -260,6 +325,14 @@ let qualifiers_of ?(add_mod2_quals = false) ?(add_bv_quals = false)
               let quals' = filter_family "seq" @@ QualSeq.qualifiers_of sort terms in
               (Set.union quals' quals, qdeps)
           | T_tuple.STuple _ -> (quals, qdeps)
+          | T_fp.SFP f ->
+              let terms = List.map ~f:fst @@ Set.to_list terms in
+              let quals' =
+                filter_family "fp"
+                @@ Set.Poly.of_list
+                @@ List.concat_map terms ~f:(fp_class_quals f)
+              in
+              (Set.union quals' quals, qdeps)
           | T_dt.SDT _ ->
               let quals', qdeps' = QualDT.qualifiers_of sort terms in
               let quals' = filter_family "dt" quals' in

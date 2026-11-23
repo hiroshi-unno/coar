@@ -1,0 +1,7 @@
+/* Not almost-surely terminating: from x > 0 every step adds a uniform r in [0, 1], so x never
+   falls to 0 and the run never reaches Y.  The query asks every state and its
+   negation holds at none (from x <= 0 the run is at Y), so it is refuted only at an instance of a
+   precondition, and it has none: unknown; valid would be wrong. */
+forall (x : real). X x >= 1.0 s.t.
+X (x : real) : real =mu if x > 0.0 then unif r. X (x + r) else Y;
+Y : real =nu Y;

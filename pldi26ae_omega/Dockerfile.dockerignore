@@ -4,7 +4,8 @@
 # itself, and re-admits the three files under `script/` that `pldi26ae_omega/run.sh` runs.  Without it
 # the root file removes both from the context and the image cannot run the experiment; until
 # 2026-11-03 the README worked round that by copying the old runner to the top directory
-# before the build.  Requires BuildKit (the default since Docker 23.0).
+# before the build.  Requires BuildKit (the default since Docker 23.0).  Verify with
+# `script/check_dockerignore.py pldi26ae_omega/Dockerfile.dockerignore pldi26ae_omega/run.sh script/run_corpus.sh`.
 
 .git
 _build
@@ -20,6 +21,8 @@ cav26ae
 script/starexec
 learner
 script
+!script/svcomp/benchmarks
+!script/svcomp/helpers
 
 # what run.sh runs (the root file excludes all of script/)
 !script/run_corpus.sh

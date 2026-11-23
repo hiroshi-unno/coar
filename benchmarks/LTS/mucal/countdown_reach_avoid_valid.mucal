@@ -1,0 +1,4 @@
+; LTL-VerP's reach-avoid property F(at(l_term)) && G(x >= 0) over a countdown from [0, 64]: holds.
+(lts "countdown_loop.t2")
+(init (and (>= i 0) (<= i 64)))
+(ltl "F(at(2)) && G(i >= 0)")

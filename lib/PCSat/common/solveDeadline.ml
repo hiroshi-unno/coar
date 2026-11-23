@@ -182,6 +182,74 @@ let with_stage_check on f =
   Atomic.set (at_stages_cell ()) (saved || on);
   Exn.protect ~finally:(fun () -> Atomic.set (at_stages_cell ()) saved) ~f
 
+(* Whether the zero-unknown verdict reads a strict deadline whatever its own
+   [reads_strict_deadline] says.  [with_every_read f] runs [f] with this set
+   and with [in_preprocessing] and [at_stages] set, and restores all three on
+   every exit, so every reader above reads the deadline [f]'s nested solve is
+   given.  For a caller whose budget must bound the whole nested solve: the
+   readers' own switches are off by default, and without them a solve with
+   no unknown left spends its whole time in the zero-unknown verdict, which
+   reads nothing else (a probe given 120 s per candidate was measured running
+   past 195 s and up to 390 s for three).  Each reader turns a passed deadline
+   into an unasked question or an ordinary exception, so only the nested
+   solve's answer can be lost.  Per domain, like the other cells. *)
+let ladder_reads_cell : unit -> bool Atomic.t = per_domain false
+let ladder_reads () = Atomic.get (ladder_reads_cell ())
+
+let with_every_read f =
+  let saved = ladder_reads () in
+  Atomic.set (ladder_reads_cell ()) true;
+  Exn.protect
+    ~finally:(fun () -> Atomic.set (ladder_reads_cell ()) saved)
+    ~f:(fun () -> with_preprocessing_check true (fun () -> with_stage_check true f))
+
+(* Raised by [check_ladder] where work of the zero-unknown verdict that asks
+   no solver question (building the instantiated forms of a sequence clause,
+   one pass of which was measured at 0.5-3 s, 164 passes in one probe) would
+   otherwise go on past a strict deadline under [with_every_read].  Caught
+   where the zero-unknown verdict starts, which answers [unknown]; raised from
+   a validator's use of the same instantiation it ends the nested solve,
+   whose caller under [with_every_read] reads any exception as no answer.
+   Either way only the nested solve's answer can be lost. *)
+exception Ladder_deadline_passed
+
+let check_ladder () =
+  if ladder_reads () && expired_strict () then (
+    cut ();
+    raise Ladder_deadline_passed)
+
+(* Whether the validator's per-clause questions read a strict deadline.  The
+   validation phase asks one question per clause of the problem, and it is a
+   single phase of the CEGIS loop, so the phase boundary that reads every
+   deadline is reached only once it has asked them all: a nested solve given
+   60 s was measured asking 70-111 clause questions in one validation phase,
+   still open at 160-180 s.  With this set, [questions_expired ()] holds once a
+   strict deadline has passed, and the validator then asks no further clause
+   (an unasked clause is answered as one the solver left undecided, so the
+   candidate is rejected and nothing is learnt from it), and
+   [cap_question_ms ms] gives each question at most what is left.  The loop
+   then ends at its next phase boundary.  So only the nested solve's answer can
+   be lost.  Kept out of [with_every_read] so that its callers' runs are as
+   they were; [with_question_check] is added by a caller that asks for it.
+   Off ([false]), nothing reads it.  Per domain, like the other cells. *)
+let questions_cell : unit -> bool Atomic.t = per_domain false
+let questions_read () = Atomic.get (questions_cell ())
+
+let questions_expired () =
+  if questions_read () && expired_strict () then (
+    cut ();
+    true)
+  else false
+
+let cap_question_ms ms = if questions_read () then cap_ms_strict ms else ms
+
+(* [with_question_check f] runs [f] with [questions_read] set and restores it
+   on every exit *)
+let with_question_check f =
+  let saved = questions_read () in
+  Atomic.set (questions_cell ()) true;
+  Exn.protect ~finally:(fun () -> Atomic.set (questions_cell ()) saved) ~f
+
 let within ?(strict_budget = false) ?after_first_round ~seconds f =
   let saved = Atomic.get (deadline_cell ()) in
   let saved_strict = Atomic.get (strict_cell ()) in

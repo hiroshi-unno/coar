@@ -258,38 +258,68 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
           Some (List.nth_exn ts i)
       | _ -> None)
 
-  let find_unsafe_raf clauses (e : erasure) (pvar, (is : (int * int) Set.Poly.t))
-      =
-    let check_tk atoms times t =
+  (* [with_erased ~side ~key e clauses]: a function from a predicate [pvar] to the clauses
+     whose [key] atoms apply [pvar], in the order [Set.find_map] visits them, each with its
+     [side] atoms under the erasure [e], computed at most once.  A round of [raf] or [far]
+     asks [find_unsafe_*] about every predicate and every position with one erasure [e]; each
+     question scanned every clause and erased the same atoms of the same clause again (about
+     half of a run's CPU on a hardness task of SV-COMP with many globals, and the scan alone
+     a quarter on a 4,533-predicate RERS task).  A clause whose [key] atoms do not apply
+     [pvar] answers [None] there ([find_tks] finds no argument), and [erase_atoms] without
+     [times] is a function of [e] and the atoms, so the answers are the same. *)
+  let with_erased ~side ~key (e : erasure) clauses =
+    let index = Hashtbl.Poly.create () in
+    (* the order in which [Set.find_map] visits [clauses], recorded by a visit that never
+       stops rather than assumed: the first unsafe clause found decides a round's erasure,
+       and [Set.to_list]'s ascending order made different rounds on 56 muCLP inputs (Base
+       visits a node before its subtrees) *)
+    let visit_order =
+      let acc = ref [] in
+      ignore (Set.find_map clauses ~f:(fun cl -> acc := cl :: !acc; None) : unit option);
+      !acc
+    in
+    List.iter visit_order ~f:(fun cl ->
+        let entry = (cl, lazy (erase_atoms e (side cl))) in
+        Set.fold (key cl) ~init:Set.Poly.empty ~f:(fun seen -> function
+          | Atom.App (Predicate.Var (pvar1, _), _, _) when not (Set.mem seen pvar1) ->
+              Hashtbl.add_multi index ~key:pvar1 ~data:entry;
+              Set.add seen pvar1
+          | _ -> seen)
+        |> ignore);
+    fun pvar -> Hashtbl.find_multi index pvar
+
+  (* [clauses_of]: as [with_erased] gives it, keyed on [ns] with [ps] erased by [e] *)
+  let find_unsafe_raf clauses_of (pvar, (is : (int * int) Set.Poly.t)) =
+    let check_tk erased_ps times t =
       if (not @@ Sort.is_arrow (Term.sort_of t)) (*ToDo*) && Term.is_var t then
         let (x, _), _ = Term.let_var t in
         if Hashtbl.Poly.find_exn times x > 1 then true
-        else occur_times_in_atoms x (erase_atoms e atoms) <> 0
+        else occur_times_in_atoms x (Lazy.force erased_ps) <> 0
       else true
     in
-    Set.find_map clauses ~f:(fun (ns, ps, _, times) ->
+    List.find_map (clauses_of pvar) ~f:(fun ((ns, _ps, _, times), erased_ps) ->
         Set.filter is
-          ~f:(fst >> find_tks ns pvar >> Set.exists ~f:(check_tk ps times))
+          ~f:(fst >> find_tks ns pvar >> Set.exists ~f:(check_tk erased_ps times))
         |> fun uis -> if Set.is_empty uis then None else Some uis)
     |> function
     | Some uis -> Some (pvar, uis, is)
     | _ -> None
 
-  let find_unsafe_far clauses (e : erasure) (pvar, (is : (int * int) Set.Poly.t))
-      =
-    let check_tk ps ns phi e t =
+  (* [clauses_of]: as [with_erased] gives it, keyed on [ps] with [ns] erased by [e] *)
+  let find_unsafe_far clauses_of (pvar, (is : (int * int) Set.Poly.t)) =
+    let check_tk ps erased_ns phi t =
       if (not @@ Sort.is_arrow (Term.sort_of t)) (*ToDo*) && Term.is_var t then
         let (x, _), _ = Term.let_var t in
         if occur_times_in_atoms x ps > 1 then true
         else
-          occur_times_in_atoms x (erase_atoms e ns)
+          occur_times_in_atoms x (Lazy.force erased_ns)
           + occur_times_in_formula x phi
           <> 0
       else true
     in
-    Set.find_map clauses ~f:(fun (ns, ps, phi, _times) ->
+    List.find_map (clauses_of pvar) ~f:(fun ((_ns, ps, phi, _times), erased_ns) ->
         Set.filter is
-          ~f:(fst >> find_tks ps pvar >> Set.exists ~f:(check_tk ps ns phi e))
+          ~f:(fst >> find_tks ps pvar >> Set.exists ~f:(check_tk ps erased_ns phi))
         |> fun uis -> if Set.is_empty uis then None else Some uis)
     |> function
     | Some i -> Some (pvar, i, is)
@@ -348,7 +378,10 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
     let rec inner (e : erasure) =
       Debug.print @@ lazy (sprintf "[raf] erase (%d)" (size_of e));
       match
-        List.filter_map (Map.Poly.to_alist e) ~f:(find_unsafe_raf clauses e)
+        let clauses_of =
+          with_erased ~side:(fun (_, ps, _, _) -> ps) ~key:(fun (ns, _, _, _) -> ns) e clauses
+        in
+        List.filter_map (Map.Poly.to_alist e) ~f:(find_unsafe_raf clauses_of)
       with
       | [] -> e
       | a ->
@@ -363,7 +396,10 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
     let rec inner (e : erasure) =
       Debug.print @@ lazy (sprintf "[far] erase (%d)" (size_of e));
       match
-        List.filter_map (Map.Poly.to_alist e) ~f:(find_unsafe_far clauses e)
+        let clauses_of =
+          with_erased ~side:(fun (ns, _, _, _) -> ns) ~key:(fun (_, ps, _, _) -> ps) e clauses
+        in
+        List.filter_map (Map.Poly.to_alist e) ~f:(find_unsafe_far clauses_of)
       with
       | [] -> e
       | a ->
@@ -571,6 +607,31 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                 (if one_pass then Formula.cnf_of_clause_tree exi_senv
                  else Formula.cnf_of exi_senv)
             |> (fun cls ->
+            (* a predicate applied inside a clause's pure part is not reduced:
+               the erasure rewrites the clauses' atoms only, so an erased
+               argument would stay in the pure part's application of the
+               now shorter predicate, and the candidates for it, built at the
+               reduced arity, could not be substituted there.  The
+               occurrence counts below read the atoms only and would not have
+               seen that the argument is used. *)
+            let bpvs =
+              let in_pure =
+                Set.concat_map cls ~f:(fun (_, _, phi) -> Formula.pvs_of phi)
+                |> Set.filter ~f:(Map.Poly.mem param_logs)
+                |> Set.Poly.map ~f:Ident.pvar_to_tvar
+                |> Fn.flip Set.diff bpvs
+              in
+              if not (Set.is_empty in_pure) then (
+                Common.PhaseTime.event_here "elim-args-pure-part-kept";
+                Debug.print
+                @@ lazy
+                     (sprintf
+                        "[elim_pcsp_args] applied inside a pure part, not \
+                         reduced: %s"
+                        (String.concat_map_set ~sep:", " in_pure
+                           ~f:Ident.name_of_tvar)));
+              Set.union bpvs in_pure
+            in
             let shadow = erasure_without_kept_sequences param_logs bpvs fnpvs !penv cls in
             let res = elim_args param_logs bpvs fnpvs !penv cls in
             report_kept_sequences param_logs shadow;
@@ -1082,12 +1143,15 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
             let params =
               List.fold entries ~init:params ~f:(fun params (p, sort, q, _, ks) ->
                   let is = Set.Poly.of_list @@ List.map ks ~f:fst in
-                  PCSP.Params.move_candidate_atoms params ~from:p
-                    ~sorts:
-                      (List.map (Logic.Sort.args_of sort)
-                         ~f:Logic.ExtTerm.to_old_sort)
-                    ~to_:q
-                    ~keep:(fun i -> not (Set.mem is i)))
+                  let keep i = not (Set.mem is i) in
+                  PCSP.Params.move_template_tiers
+                    ~arity:(List.length (Logic.Sort.args_of sort))
+                    ~from:p ~to_:q ~keep
+                  @@ PCSP.Params.move_candidate_atoms params ~from:p
+                       ~sorts:
+                         (List.map (Logic.Sort.args_of sort)
+                            ~f:Logic.ExtTerm.to_old_sort)
+                       ~to_:q ~keep)
             in
             let remove m =
               List.fold entries ~init:m ~f:(fun m (p, _, _, _, _) ->
@@ -1115,4 +1179,689 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
         with exn when not (Common.Timer.is_async exn) ->
           Debug.print @@ lazy (Exn.to_string exn);
           (pcsp, [])
+
+  (* ---- The split on constant parameters ----
+
+     A *class* is a set of argument positions [(P, i)] of unknowns, Boolean or
+     integer, closed under: two positions are in one class when some clause
+     applies their unknowns to the same variable there.  A class is *uniform*
+     when, in every clause, all its occurrences in that clause are, after the
+     clause's own definitions [x = t], one and the same term (a variable or a
+     literal): a parameter every derivation passes on unchanged.  Its *values*
+     are both truth values for a Boolean class, and for an integer class the
+     integer literals [c_1 .. c_m] it is compared with ([x = c], [x <> c] in a
+     pure part where [x] is the class's variable) or carries, and the rest
+     ("none of them").  A class is split when it is uniform, has a variable
+     occurrence somewhere (one that only ever carries a literal is
+     [drop_constant_args]'s), and, if it is an integer class, some literal.
+
+     The split: for each assignment [w] of values to the split classes, the
+     instance of every clause in which each class of the clause has its value
+     -- the class's term [t] gains the premise [t = c] (or, for "none of
+     them", [t <> c_1 /\ .. /\ t <> c_m]) and every application of an unknown
+     [P] becomes an application of the fresh unknown [P_w] (one per
+     assignment to [P]'s own classes), without the positions of classes given
+     a literal value; a position whose class is "none of them" is kept.  An
+     unknown that carries only some of the classes is shared by the instances
+     that agree on its classes.
+
+     Equisatisfiable (both answers).  From a solution [s] of the input,
+     [P_w(xs) := s(P)(xs with the literal values inserted)] solves each
+     instance clause: a valuation either falsifies a premise, or falsifies
+     the clause's other premises (and so makes it true), or, by uniformity,
+     gives every occurrence of each class of the clause the value of its
+     term, which then lies in [w]'s value of the class; each instance atom
+     then has the truth value of the input atom.  Conversely, from a solution
+     [s'] of the split problem, [P(xs) := \/_w (xs at P's class positions lie
+     in w /\ s'(P_w)(xs without the dropped positions))] solves the input: a
+     valuation that falsifies the clause's other premises gives all
+     occurrences of each class of the clause one value, which lies in exactly
+     one value [w_j] of the class; the instance for [w] has every premise
+     false and atoms with the truth values of the input's.  Kinds survive: a
+     slice of a functional unknown at a value of some of its inputs is a total
+     function of the others (the output position is never split), and the
+     combination is again total and single-valued since exactly one disjunct
+     applies to each argument; a slice of a well-founded relation at one value
+     of a position split together with its twin in the other half is a
+     subrelation, and a union of well-founded relations on disjoint slices is
+     well-founded, as no step leaves its slice.
+
+     Only ordinary, functional and well-founded unknowns are split; any other
+     kind, an unknown kept by the caller ([bpvs]) or in a stable clause, an
+     unknown applied inside a clause's pure part, and problems with
+     dependently quantified universals are left alone.  A split that would
+     give one unknown more than [max_copies] copies, or more than
+     [max_growth] times the input's clauses, is declined whole. *)
+
+  type split_value = VBool of bool | VInt of Z.t | VRest
+
+  let split_value_tag = function
+    | VBool true -> "T"
+    | VBool false -> "F"
+    | VInt c -> if Z.sign c < 0 then "m" ^ Z.to_string (Z.neg c) else Z.to_string c
+    | VRest -> "R"
+
+  (* the variable an argument is, or the literal it is *)
+  let arg_shape t =
+    match t with
+    | Term.Var (x, _, _) -> `Var x
+    | _ when T_bool.is_true t -> `Lit (VBool true)
+    | _ when T_bool.is_false t -> `Lit (VBool false)
+    | Term.FunApp (T_int.Int n, [], _) -> `Lit (VInt n)
+    | Term.FunApp (T_int.Neg, [ Term.FunApp (T_int.Int n, [], _) ], _) ->
+        `Lit (VInt (Z.neg n))
+    | _ -> `Other
+
+  (* the pure atoms [x = c] and [x <> c] of [phi] with [x] an integer
+     variable and [c] an integer literal ([Evaluator.isolate_target], exact),
+     as pairs [(x, c)] *)
+  let literal_tests phi =
+    let pos, neg = Formula.atoms_of phi in
+    Set.to_list (Set.union pos neg)
+    |> List.filter_map ~f:(function
+      | Atom.App (Predicate.Psym (T_bool.Eq | T_bool.Neq), [ t1; t2 ], _)
+        when Term.is_int_sort (Term.sort_of t1) -> (
+          match Set.to_list (Set.union (Term.fvs_of t1) (Term.fvs_of t2)) with
+          | [ x ] -> (
+              let is_target = function
+                | Term.Var (y, _, _) -> Ident.tvar_equal x y
+                | _ -> false
+              in
+              let occurs t = Set.mem (Term.fvs_of t) x in
+              match Evaluator.isolate_target ~is_target ~occurs t1 t2 with
+              | Some c when Set.is_empty (Term.fvs_of c) -> (
+                  match arg_shape (Evaluator.simplify_term c) with
+                  | `Lit (VInt n) -> Some (x, n)
+                  | _ -> None)
+              | _ -> None
+              | exception exn_ when not (Common.Timer.is_async exn_) -> None)
+          | _ -> None)
+      | _ -> None)
+
+  (* the variable pairs [x = y] that [phi] entails ([neg = false]) or that
+     its negation entails ([neg = true]), read syntactically: an equation
+     between two variables (an integer one through its linear form [x - y]),
+     a conjunction entailing what either side does, a disjunction what both
+     sides do.  Sound and incomplete.  The pairs are ordered by name. *)
+  let rec entailed_var_eqs ~neg phi =
+    let pair x y =
+      if String.( <= ) (Ident.name_of_tvar x) (Ident.name_of_tvar y) then (x, y)
+      else (y, x)
+    in
+    let inter a b = List.filter a ~f:(fun p -> List.mem b p ~equal:Stdlib.( = )) in
+    let var_pair t1 t2 =
+      match (t1, t2) with
+      | Term.Var (x, _, _), Term.Var (y, _, _) -> Some (pair x y)
+      | _ when Term.is_int_sort (Term.sort_of t1) -> (
+          match
+            Normalizer.linear_int_monomials_of (Value.Int Z.one)
+              (T_int.mk_sub t1 t2)
+          with
+          | monos -> (
+              match Map.Poly.to_alist monos with
+              | [ (Some (Term.Var (x, _, _)), a); (Some (Term.Var (y, _, _)), b) ]
+                when Stdlib.( = ) (Value.add a b) (Value.Int Z.zero)
+                     && (Stdlib.( = ) a (Value.Int Z.one)
+                        || Stdlib.( = ) b (Value.Int Z.one)) ->
+                  Some (pair x y)
+              | _ -> None)
+          | exception exn_ when not (Common.Timer.is_async exn_) -> None)
+      | _ -> None
+    in
+    match phi with
+    | Formula.UnaryOp (Formula.Not, p, _) -> entailed_var_eqs ~neg:(not neg) p
+    | Formula.BinaryOp (Formula.And, a, b, _) ->
+        let ea = entailed_var_eqs ~neg a and eb = entailed_var_eqs ~neg b in
+        if neg then inter ea eb else ea @ eb
+    | Formula.BinaryOp (Formula.Or, a, b, _) ->
+        let ea = entailed_var_eqs ~neg a and eb = entailed_var_eqs ~neg b in
+        if neg then ea @ eb else inter ea eb
+    | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _)
+      when not neg ->
+        Option.to_list (var_pair t1 t2)
+    | Formula.Atom (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _)
+      when neg ->
+        Option.to_list (var_pair t1 t2)
+    | _ -> []
+
+  (* per splittable unknown: its arity and candidate positions, a WF
+     unknown's position [i] of the first half standing for itself and its
+     twin [i + n]; [ints]: integer positions too *)
+  let split_positions ~ints kinds senv pvs =
+    Set.fold pvs ~init:Map.Poly.empty ~f:(fun acc pv ->
+        let t = Ident.pvar_to_tvar pv in
+        let sorts =
+          List.map ~f:Logic.ExtTerm.to_old_sort
+            (Logic.Sort.args_of (Map.Poly.find_exn senv t))
+        in
+        let n = List.length sorts in
+        let ok i =
+          let s = List.nth_exn sorts i in
+          Term.is_bool_sort s || (ints && Term.is_int_sort s)
+        in
+        let positions =
+          match Map.Poly.find kinds t with
+          | Some Kind.Ord -> List.filter (List.range 0 n) ~f:ok
+          | Some Kind.FN -> List.filter (List.range 0 (n - 1)) ~f:ok
+          | Some Kind.WF when n mod 2 = 0 ->
+              List.filter (List.range 0 (n / 2)) ~f:(fun i ->
+                  ok i
+                  && Stdlib.( = ) (List.nth_exn sorts i)
+                       (List.nth_exn sorts (i + (n / 2))))
+          | _ -> []
+        in
+        if List.is_empty positions then acc
+        else Map.Poly.set acc ~key:pv ~data:(n, positions))
+
+  (* the pass over a problem: the split problem and the unknowns it adds, with
+     their sorts; the input unchanged and [[]] when no class is split or the
+     split is declined.  [bpvs] are never split. *)
+  let split_constant_params ?(bpvs = Set.Poly.empty) ?(ints = true)
+      ?(max_literals = 3) ?(max_copies = 8) ?(max_growth = 16) pcsp =
+    let none = (pcsp, []) in
+    if PCSP.Problem.is_cnf pcsp then none
+    else
+      let params = PCSP.Problem.params_of pcsp in
+      if
+        not
+          (PCSP.Params.is_empty_dq_universals params.PCSP.Params.dq_universals)
+      then none
+      else
+        let senv = PCSP.Problem.senv_of pcsp in
+        let kinds = PCSP.Problem.kind_map_of pcsp in
+        let stable = ClauseSet.pvs_of (PCSP.Problem.stable_clauses_of pcsp) in
+        let pvs =
+          Set.Poly.filter_map (Map.key_set senv) ~f:(fun t ->
+              if Set.mem bpvs t || Set.mem stable t then None
+              else Some (Ident.tvar_to_pvar t))
+        in
+        let exi_senv = Logic.to_old_sort_env_map senv in
+        let is_wf pv =
+          match Map.Poly.find kinds (Ident.pvar_to_tvar pv) with
+          | Some Kind.WF -> true
+          | _ -> false
+        in
+        (* filled by the pass: each split unknown with its arity, its split
+           positions (first-half indices for a WF unknown) with their
+           classes, and its copies *)
+        let found = ref [] in
+        let declined = ref false in
+        let summary = ref "" in
+        let n_classes = ref 0 in
+        try
+          let pcsp' =
+            PCSP.Problem.map_raw_old_exn pcsp ~f:(fun inp ->
+                let cls =
+                  Set.to_list inp
+                  |> List.concat_map ~f:(fun (uni_senv, phi) ->
+                      Set.to_list (Formula.cnf_of exi_senv phi)
+                      |> List.map ~f:(fun cl -> (uni_senv, cl)))
+                in
+                let in_pure =
+                  List.fold cls ~init:Set.Poly.empty
+                    ~f:(fun s (_, (_, _, phi)) ->
+                      Set.union s (Formula.pvs_of phi))
+                in
+                let cand = split_positions ~ints kinds senv (Set.diff pvs in_pure) in
+                if Map.Poly.is_empty cand then inp
+                else
+                  (* the key of argument [i] of an application of [pv] with
+                     [n] arguments: the unknown and the (first-half) index *)
+                  let key_of pv n i =
+                    match Map.Poly.find cand pv with
+                    | Some (n', ps) when n = n' ->
+                        let i = if is_wf pv && i >= n / 2 then i - (n / 2) else i in
+                        if List.mem ps i ~equal:( = ) then Some (pv, i) else None
+                    | _ -> None
+                  in
+                  (* each clause's occurrences of candidate positions, with
+                     the argument read through the clause's definitions, and
+                     the clause's literal tests *)
+                  let occs, tests =
+                    List.unzip
+                    @@ List.map cls ~f:(fun (_, (ps, ns, phi)) ->
+                        let defs = lazy (ClauseCone.definitions phi) in
+                        (* the clause's premises' variable equations, each
+                           variable read as the least-named one it is
+                           equated with: a copy assigned [x' = x] in every
+                           arm of a disjunctive premise passes [x] on *)
+                        let rep =
+                          lazy
+                            (let par = Hashtbl.Poly.create () in
+                             let rec root x =
+                               match Hashtbl.Poly.find par x with
+                               | Some y when not (Ident.tvar_equal x y) -> root y
+                               | _ -> x
+                             in
+                             List.iter (entailed_var_eqs ~neg:true phi)
+                               ~f:(fun (x, y) ->
+                                 let rx = root x and ry = root y in
+                                 if not (Ident.tvar_equal rx ry) then
+                                   if
+                                     String.( <= ) (Ident.name_of_tvar rx)
+                                       (Ident.name_of_tvar ry)
+                                   then Hashtbl.Poly.set par ~key:ry ~data:rx
+                                   else Hashtbl.Poly.set par ~key:rx ~data:ry);
+                             root)
+                        in
+                        let norm t =
+                          let t =
+                            ClauseCone.substitute_scalar_definitions
+                              (Lazy.force defs) t
+                          in
+                          if Set.is_empty (Term.fvs_of t) then
+                            Evaluator.simplify_term t
+                          else
+                            match t with
+                            | Term.Var (x, s, info) ->
+                                Term.mk_var ~info ((Lazy.force rep) x) s
+                            | _ -> t
+                        in
+                        ( Set.to_list (Set.union ps ns)
+                          |> List.concat_map ~f:(function
+                            | Atom.App (Predicate.Var (pv, _), ts, _) ->
+                                let n = List.length ts in
+                                List.filter_mapi ts ~f:(fun i t ->
+                                    Option.map (key_of pv n i) ~f:(fun k ->
+                                        (k, norm t)))
+                            | _ -> []),
+                          lazy
+                            (List.map (literal_tests phi) ~f:(fun (x, c) ->
+                                 ((Lazy.force rep) x, c))) ))
+                  in
+                  (* a position whose argument is neither a variable nor a
+                     literal somewhere is not split *)
+                  let bad = Hash_set.Poly.create () in
+                  List.iter occs
+                    ~f:
+                      (List.iter ~f:(fun (k, t) ->
+                           match arg_shape t with
+                           | `Other -> Hash_set.add bad k
+                           | _ -> ()));
+                  let occs =
+                    List.map occs
+                      ~f:(List.filter ~f:(fun (k, _) -> not (Hash_set.mem bad k)))
+                  in
+                  (* the classes: positions joined by a shared variable *)
+                  let parent = Hashtbl.Poly.create () in
+                  let rec find k =
+                    match Hashtbl.Poly.find parent k with
+                    | None -> k
+                    | Some k' ->
+                        let r = find k' in
+                        Hashtbl.Poly.set parent ~key:k ~data:r;
+                        r
+                  in
+                  let union a b =
+                    let ra = find a and rb = find b in
+                    if not (Stdlib.( = ) ra rb) then
+                      Hashtbl.Poly.set parent ~key:ra ~data:rb
+                  in
+                  List.iter occs ~f:(fun os ->
+                      let by_var = Hashtbl.Poly.create () in
+                      List.iter os ~f:(fun (k, t) ->
+                          match arg_shape t with
+                          | `Var x -> (
+                              match Hashtbl.Poly.find by_var x with
+                              | Some k' -> union k k'
+                              | None -> Hashtbl.Poly.set by_var ~key:x ~data:k)
+                          | _ -> ()));
+                  (* per class: whether it is uniform, has a variable
+                     occurrence, and its literals *)
+                  let broken = Hash_set.Poly.create () in
+                  let has_var = Hash_set.Poly.create () in
+                  let lits = Hashtbl.Poly.create () in
+                  let add_lit r c =
+                    Hashtbl.Poly.update lits r ~f:(function
+                      | None -> [ c ]
+                      | Some cs -> if List.mem cs c ~equal:Z.equal then cs else c :: cs)
+                  in
+                  List.iter (List.zip_exn occs tests) ~f:(fun (os, tests) ->
+                      let per = Hashtbl.Poly.create () in
+                      List.iter os ~f:(fun (k, t) ->
+                          let r = find k in
+                          (match arg_shape t with
+                          | `Var x ->
+                              Hash_set.add has_var r;
+                              List.iter (Lazy.force tests) ~f:(fun (y, c) ->
+                                  if Ident.tvar_equal x y then add_lit r c)
+                          | `Lit (VInt c) -> add_lit r c
+                          | _ -> ());
+                          match Hashtbl.Poly.find per r with
+                          | None -> Hashtbl.Poly.set per ~key:r ~data:t
+                          | Some t' ->
+                              if not (ClauseCone.same t t') then
+                                Hash_set.add broken r));
+                  let is_int_class r =
+                    let pv, i = r in
+                    let sorts =
+                      Logic.Sort.args_of
+                        (Map.Poly.find_exn senv (Ident.pvar_to_tvar pv))
+                    in
+                    Term.is_int_sort
+                      (Logic.ExtTerm.to_old_sort (List.nth_exn sorts i))
+                  in
+                  (* the values of each split class *)
+                  let domain r =
+                    if Hash_set.mem broken r || not (Hash_set.mem has_var r) then None
+                    else if is_int_class r then
+                      match Hashtbl.Poly.find lits r with
+                      | Some cs when List.length cs <= max_literals ->
+                          Some
+                            (List.map (List.sort cs ~compare:Z.compare) ~f:(fun c -> VInt c)
+                            @ [ VRest ])
+                      | _ -> None
+                    else Some [ VBool false; VBool true ]
+                  in
+                  let roots =
+                    List.concat occs
+                    |> List.map ~f:(fun (k, _) -> find k)
+                    |> List.dedup_and_sort ~compare:Stdlib.compare
+                    |> List.filter_map ~f:(fun r ->
+                        Option.map (domain r) ~f:(fun d -> (r, d)))
+                  in
+                  let index = Hashtbl.Poly.create () in
+                  List.iteri roots ~f:(fun j (r, _) ->
+                      Hashtbl.Poly.set index ~key:r ~data:j);
+                  let domains = Array.of_list (List.map roots ~f:snd) in
+                  let class_no k = Hashtbl.Poly.find index (find k) in
+                  (* per unknown: (arity, [(position, class)]) *)
+                  let split =
+                    Map.Poly.filter_mapi cand ~f:(fun ~key:pv ~data:(n, ps) ->
+                        let pcs =
+                          List.filter_map ps ~f:(fun i ->
+                              Option.map (class_no (pv, i)) ~f:(fun j -> (i, j)))
+                        in
+                        if List.is_empty pcs then None else Some (n, pcs))
+                  in
+                  let classes_of pcs =
+                    List.dedup_and_sort ~compare:Int.compare (List.map pcs ~f:snd)
+                  in
+                  (* the clause's classes with the term each has there *)
+                  let clause_classes =
+                    List.map occs ~f:(fun os ->
+                        List.filter_map os ~f:(fun (k, t) ->
+                            Option.map (class_no k) ~f:(fun j -> (j, t)))
+                        |> List.dedup_and_sort ~compare:(fun (a, _) (b, _) ->
+                               Int.compare a b))
+                  in
+                  let size cs =
+                    List.fold cs ~init:1 ~f:(fun n j -> n * List.length domains.(j))
+                  in
+                  let copies_ok =
+                    Map.Poly.for_all split ~f:(fun (_, pcs) ->
+                        size (classes_of pcs) <= max_copies)
+                  in
+                  let growth =
+                    List.sum (module Int) clause_classes ~f:(fun jc ->
+                        size (List.map jc ~f:fst))
+                  in
+                  if Map.Poly.is_empty split then inp
+                  else if
+                    (not copies_ok) || growth > max_growth * List.length cls
+                  then (
+                    declined := true;
+                    inp)
+                  else
+                    let tag_of cs (w : (int, split_value) Map.Poly.t) =
+                      String.concat_map_list ~sep:"_" cs ~f:(fun j ->
+                          split_value_tag (Map.Poly.find_exn w j))
+                    in
+                    let assignments cs =
+                      List.fold cs ~init:[ Map.Poly.empty ] ~f:(fun ws j ->
+                          List.concat_map ws ~f:(fun w ->
+                              List.map domains.(j) ~f:(fun v ->
+                                  Map.Poly.set w ~key:j ~data:v)))
+                    in
+                    (* the argument positions an application of [pv] loses
+                       under [w]: those of the classes given a literal *)
+                    let dropped pv n pcs w =
+                      Set.Poly.of_list
+                      @@ List.concat_map pcs ~f:(fun (i, j) ->
+                          match Map.Poly.find_exn w j with
+                          | VRest -> []
+                          | _ -> if is_wf pv then [ i; i + (n / 2) ] else [ i ])
+                    in
+                    let copies =
+                      Map.Poly.mapi split ~f:(fun ~key:pv ~data:(n, pcs) ->
+                          let cs = classes_of pcs in
+                          ( n,
+                            pcs,
+                            List.map (assignments cs) ~f:(fun w ->
+                                let tag = tag_of cs w in
+                                ( tag,
+                                  w,
+                                  dropped pv n pcs w,
+                                  Ident.tvar_to_pvar
+                                  @@ Ident.mk_fresh_tvar
+                                       ~prefix:
+                                         (Some
+                                            (Ident.name_of_pvar pv ^ "_split" ^ tag ^ "_"))
+                                       () )) ))
+                    in
+                    n_classes := List.length roots;
+                    summary :=
+                      String.concat_map_list ~sep:"; " roots ~f:(fun ((pv, i), d) ->
+                          sprintf "class of %s#%d: %s" (Ident.name_of_pvar pv) i
+                            (String.concat_map_list ~sep:"," d ~f:split_value_tag));
+                    found :=
+                      Map.Poly.to_alist copies
+                      |> List.map ~f:(fun (pv, (n, pcs, qs)) ->
+                          ( pv,
+                            n,
+                            List.map pcs ~f:(fun (i, j) -> (i, j, domains.(j))),
+                            qs ));
+                    let rewrite w = function
+                      | Atom.App (Predicate.Var (pv, sorts), ts, info) as a -> (
+                          match Map.Poly.find copies pv with
+                          | None -> a
+                          | Some (_, pcs, qs) ->
+                              let tag = tag_of (classes_of pcs) w in
+                              let _, _, is, q =
+                                List.find_exn qs ~f:(fun (tag', _, _, _) ->
+                                    String.equal tag tag')
+                              in
+                              Atom.mk_app ~info
+                                (Predicate.Var (q, sub_list sorts is))
+                                (sub_list ts is))
+                      | a -> a
+                    in
+                    let lit_term = function
+                      | VBool b -> T_bool.make b
+                      | VInt c -> T_int.mk_int c
+                      | VRest -> assert false
+                    in
+                    Set.Poly.of_list
+                    @@ List.concat_map (List.zip_exn cls clause_classes)
+                         ~f:(fun ((uni_senv, (ps, ns, phi)), jc) ->
+                           List.filter_map
+                             (assignments (List.map jc ~f:fst))
+                             ~f:(fun w ->
+                               (* each class's premise as clause disjuncts:
+                                  [t <> c] for a literal value, [t = c_i] for
+                                  each literal of the class for the rest; a
+                                  literal term decides it outright *)
+                               let premises =
+                                 List.map jc ~f:(fun (j, t) ->
+                                     let v = Map.Poly.find_exn w j in
+                                     let lits =
+                                       List.filter_map domains.(j) ~f:(function
+                                         | VRest -> None
+                                         | v -> Some v)
+                                     in
+                                     match (arg_shape t, v) with
+                                     | `Lit v', VRest ->
+                                         if List.mem lits v' ~equal:Stdlib.( = )
+                                         then `Trivial
+                                         else `Ok []
+                                     | `Lit v', v ->
+                                         if Stdlib.( = ) v v' then `Ok [] else `Trivial
+                                     | _, VRest ->
+                                         `Ok
+                                           (List.map lits ~f:(fun c ->
+                                                Formula.eq t (lit_term c)))
+                                     | _, v -> `Ok [ Formula.neq t (lit_term v) ])
+                               in
+                               if
+                                 List.exists premises ~f:(function
+                                   | `Trivial -> true
+                                   | `Ok _ -> false)
+                               then None
+                               else
+                                 let ds =
+                                   List.concat_map premises ~f:(function
+                                     | `Ok d -> d
+                                     | `Trivial -> [])
+                                 in
+                                 (* under its premise a class whose reading
+                                    is a variable may be read as its
+                                    literal value: the variable is replaced
+                                    by it throughout the clause (the premise
+                                    stays, so the clause is equivalent);
+                                    without this the instance keeps the
+                                    input's case analysis on the value,
+                                    with the premise beside it *)
+                                 let sub =
+                                   Map.Poly.of_alist_reduce
+                                     ~f:(fun a _ -> a)
+                                     (List.filter_map jc ~f:(fun (j, t) ->
+                                          match
+                                            (arg_shape t, Map.Poly.find_exn w j)
+                                          with
+                                          | _, VRest -> None
+                                          | `Var x, v -> Some (x, lit_term v)
+                                          | _ -> None))
+                                 in
+                                 let inst a =
+                                   if Map.Poly.is_empty sub then a
+                                   else Atom.subst sub a
+                                 in
+                                 let ps = Set.Poly.map ps ~f:(rewrite w >> inst) in
+                                 let ns = Set.Poly.map ns ~f:(rewrite w >> inst) in
+                                 let phi =
+                                   let phi = Formula.or_of (phi :: ds) in
+                                   if Map.Poly.is_empty sub then phi
+                                   else Formula.subst sub phi
+                                 in
+                                 let senv, phi =
+                                   ClauseOld.to_formula
+                                   @@ ClauseOld.reduce_sort_map
+                                        (Logic.of_old_sort_env_map uni_senv, ps, ns, phi)
+                                 in
+                                 Some (Logic.to_old_sort_env_map senv, phi))))
+          in
+          if !declined then (
+            Common.PhaseTime.event "const-split/declined-size";
+            none)
+          else if List.is_empty !found then none
+          else
+            let entries =
+              List.map !found ~f:(fun (pv, n, pcs, qs) ->
+                  let p = Ident.pvar_to_tvar pv in
+                  let sort = Map.Poly.find_exn senv p in
+                  let kind = Map.Poly.find_exn kinds p in
+                  ( p,
+                    sort,
+                    kind,
+                    n,
+                    pcs,
+                    List.map qs ~f:(fun (_, w, is, q) ->
+                        ( w,
+                          is,
+                          Ident.pvar_to_tvar q,
+                          Logic.Sort.mk_fun
+                            (sub_list (Logic.Sort.args_of sort) is
+                            @ [ Logic.ExtTerm.SBool ]) )) ))
+            in
+            Debug.print
+            @@ lazy
+                 (sprintf "[split_constant_params] %s; %s" !summary
+                    (String.concat_map_list ~sep:"; " entries
+                       ~f:(fun (p, _, _, _, _, qs) ->
+                         sprintf "%s into %s" (Ident.name_of_tvar p)
+                           (String.concat_map_list ~sep:"," qs ~f:(fun (_, _, q, _) ->
+                                Ident.name_of_tvar q)))));
+            Common.PhaseTime.event "const-split/fired";
+            Common.PhaseTime.event (sprintf "const-split/classes=%d" !n_classes);
+            Common.PhaseTime.event
+              (sprintf "const-split/unknowns=%d" (List.length entries));
+            (* [P(xs) := \/_w (xs at the split positions lie in w /\ P_w(rest))] *)
+            let definition (sort, kind, n, pcs, qs) =
+              let xs =
+                List.map (Logic.Sort.args_of sort) ~f:(fun s ->
+                    (Ident.mk_fresh_tvar (), s))
+              in
+              let var i =
+                let x, s = List.nth_exn xs i in
+                Term.mk_var x (Logic.ExtTerm.to_old_sort s)
+              in
+              let guard i v lits =
+                match v with
+                | VBool b -> Formula.eq (var i) (T_bool.make b)
+                | VInt c -> Formula.eq (var i) (T_int.mk_int c)
+                | VRest ->
+                    Formula.and_of
+                      (List.filter_map lits ~f:(function
+                        | VInt c -> Some (Formula.neq (var i) (T_int.mk_int c))
+                        | _ -> None))
+              in
+              Logic.Term.mk_lambda xs
+              @@ Logic.BoolTerm.or_of
+              @@ List.map qs ~f:(fun (w, is, q, _) ->
+                  Logic.BoolTerm.and_of
+                    (Logic.ExtTerm.mk_var_app q
+                       (List.map (sub_list xs is) ~f:(fst >> Logic.ExtTerm.mk_var))
+                    :: List.concat_map pcs ~f:(fun (i, j, dom) ->
+                        let v = Map.Poly.find_exn w j in
+                        let is' =
+                          if Kind.is_wf kind then [ i; i + (n / 2) ] else [ i ]
+                        in
+                        List.map is' ~f:(fun i ->
+                            Logic.ExtTerm.of_old_formula (guard i v dom)))))
+            in
+            let params = PCSP.Problem.params_of pcsp' in
+            let params =
+              List.fold entries ~init:params
+                ~f:(fun params (p, sort, _, _, _, qs) ->
+                  List.fold qs ~init:params ~f:(fun params (_, is, q, _) ->
+                      let keep i = not (Set.mem is i) in
+                      PCSP.Params.move_template_tiers
+                        ~arity:(List.length (Logic.Sort.args_of sort))
+                        ~from:p ~to_:q ~keep
+                      @@ PCSP.Params.move_candidate_atoms params ~from:p
+                           ~sorts:
+                             (List.map (Logic.Sort.args_of sort)
+                                ~f:Logic.ExtTerm.to_old_sort)
+                           ~to_:q ~keep))
+            in
+            let remove m =
+              List.fold entries ~init:m ~f:(fun m (p, _, _, _, _, _) ->
+                  Map.Poly.remove m p)
+            in
+            let added =
+              List.concat_map entries ~f:(fun (_, _, kind, _, _, qs) ->
+                  List.map qs ~f:(fun (_, _, q, qsort) -> (q, qsort, kind)))
+            in
+            ( PCSP.Problem.update_params pcsp'
+                {
+                  params with
+                  PCSP.Params.senv =
+                    Map.force_merge (remove params.PCSP.Params.senv)
+                      (Map.Poly.of_alist_exn
+                      @@ List.map added ~f:(fun (q, s, _) -> (q, s)));
+                  kind_map =
+                    Map.force_merge
+                      (remove params.PCSP.Params.kind_map)
+                      (Map.Poly.of_alist_exn
+                      @@ List.map added ~f:(fun (q, _, k) -> (q, k)));
+                  sol_for_eliminated =
+                    Map.force_merge params.PCSP.Params.sol_for_eliminated
+                      (Map.Poly.of_alist_exn
+                      @@ List.map entries ~f:(fun (p, sort, kind, n, pcs, qs) ->
+                          (p, definition (sort, kind, n, pcs, qs))));
+                },
+              List.map added ~f:(fun (q, s, _) -> (q, s)) )
+        with exn when not (Common.Timer.is_async exn) ->
+          Debug.print @@ lazy ("[split_constant_params] " ^ Exn.to_string exn);
+          none
 end

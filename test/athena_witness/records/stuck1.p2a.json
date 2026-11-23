@@ -1,0 +1,211 @@
+{
+  "input": {
+    "path": "stuck1.c",
+    "sha256": "f044ff55d4953079b753b834d895a30aff966b51147d75c7b5c45d10780fc5a8",
+    "frama_c": "33.0 (Arsenic)",
+    "args": [],
+    "machdep": "gcc_x86_64"
+  },
+  "mode": "assume-safety",
+  "wrap_integers": "unsigned",
+  "check_overflow": false,
+  "check_data_race": false,
+  "unbounded_regions": true,
+  "dropped_globals": [],
+  "integers": {
+    "reading": "int",
+    "eva": "used",
+    "bv_sites": [],
+    "wraps": {
+      "kept": 0,
+      "nonneg": 0,
+      "elided": [],
+      "ext_elided": 1
+    },
+    "rescued": 0
+  },
+  "scalar_cells": [],
+  "uninit": "keep",
+  "uninit_targets": [],
+  "uninit_parameters": [],
+  "uninit_generators": [],
+  "uninit_elided": [],
+  "violations": [],
+  "memtrack": null,
+  "region_exhausted": null,
+  "end_points": [],
+  "memtrack_points": [],
+  "regions": [],
+  "objects": [],
+  "pointers": [],
+  "names": [
+    {
+      "name": "main",
+      "original": "main",
+      "kind": "function",
+      "role": "program"
+    },
+    {
+      "name": "i",
+      "original": "i",
+      "kind": "local",
+      "role": "program",
+      "function": "main",
+      "type": {
+        "kind": "int",
+        "width": 32,
+        "signed": true
+      }
+    }
+  ],
+  "statements": [
+    {
+      "input": 3,
+      "output": [
+        3
+      ]
+    },
+    {
+      "input": 4,
+      "output": [
+        4
+      ]
+    },
+    {
+      "input": 5,
+      "output": [
+        5
+      ]
+    },
+    {
+      "input": 7,
+      "output": [
+        7
+      ]
+    },
+    {
+      "input": 8,
+      "output": [
+        8
+      ]
+    }
+  ],
+  "source_map": {
+    "input_file": "stuck1.c",
+    "statements": [
+      {
+        "output_line": 3,
+        "output_column": 3,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 3,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 4,
+        "output_column": 3,
+        "function": "main",
+        "role": "loop-head",
+        "input": {
+          "line": 4,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 4,
+        "output_column": 3,
+        "function": "main",
+        "role": "branch",
+        "input": {
+          "line": 4,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": false
+      },
+      {
+        "output_line": 4,
+        "output_column": 10,
+        "function": "main",
+        "role": "call",
+        "input": {
+          "line": 4,
+          "column": 10,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 5,
+        "output_column": 5,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 5,
+          "column": 5,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 7,
+        "output_column": 3,
+        "function": "main",
+        "role": "branch",
+        "input": {
+          "line": 7,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": false
+      },
+      {
+        "output_line": 7,
+        "output_column": 22,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 7,
+          "column": 22,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 8,
+        "output_column": 3,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 8,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      }
+    ]
+  },
+  "rejected": []
+}

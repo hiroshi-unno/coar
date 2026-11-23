@@ -1,0 +1,7 @@
+[
+    "Graph",
+    {
+        "only_diff": true,
+        "problem_clause_self_loop_depth": 3
+    }
+]

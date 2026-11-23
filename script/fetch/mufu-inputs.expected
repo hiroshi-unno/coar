@@ -1,0 +1,195 @@
+# Expected verdicts of MuFU's 174 inputs (benchmarks/HFL/fetched/mufu, fetch entry mufu-inputs; paths below are under
+# input/), read as first-order HFL(Z) validity problems: =μ / =v are least / greatest fixpoints over the integers, the
+# first equation is the main formula, and its parameters (and its leading ∀) range over every integer.
+#
+# Where the verdicts come from.  The papers (Al Ameen, Kobayashi, Sato, FLOPS 2022, https://doi.org/10.1007/978-3-030-99461-7_3,
+# and SCP 231 (2024) 103014, https://doi.org/10.1016/j.scico.2023.103014, both read in full on 2026-11-15) give a
+# verdict only in SCP Table 3 (six formulas, "Valid") and SCP Table 4 (times for proving validity; "N/A" = invalid for
+# its test cases 3-5, which have no file here).  Their Table 1 (the PPL2018 set) reports MuHFL's *times*, not its
+# answers, so it labels nothing.  So every row below is argued by hand under the integer semantics; the paper column
+# says which table row the file is, where one is.  Facts used: Eq x y iff x = y >= 0; Leq x y iff x = 0 or
+# 1 <= x <= y; S x y iff x >= 0 and y = x + 1; Plus x y r iff y >= 0 and r = x + y; Mult x y r iff y >= 0 and
+# r = x*y; Even x iff x >= 0 is even; Odd x iff x >= 1 is odd; a Neq/Nleq/DS/Dplus/DMult/Not-/D- predicate is the
+# exact De Morgan dual, as a =v equation, of the predicate it negates, unless the row says otherwise; a =μ predicate
+# with no base case is empty and a =v predicate whose body is only its own recursive call (or a disjunction with it)
+# is everywhere true.
+#
+# The PPL2018 set is Kurita and Aoto's natural-number theorems (FLOPS/SCP Table 1, numbered as the files); ten of them
+# are invalid here because their variables range over the integers, and a counterexample with a negative value is
+# given (they are valid over the naturals).  A/ holds the same formulas closed by ∀ (A008, A011, A017 are the b
+# variants).  For a counterexample, the values of the main formula's variables in its order.
+# Columns: file <TAB> expected <TAB> paper row <TAB> argument
+PPL2018/001_PPL2018.in	valid	-	S x 0 forces x = -1, which S excludes
+PPL2018/002_PPL2018.in	valid	-	S x z, S y w, Eq z w give x = y >= 0
+PPL2018/003_PPL2018.in	valid	-	Neq is Eq's dual
+PPL2018/004_PPL2018.in	valid	-	Eq is symmetric
+PPL2018/005_PPL2018.in	valid	-	Eq is transitive
+PPL2018/006_PPL2018.in	invalid	-	x y z = -1 1 0: Plus -1 1 0 and z = 0 hold, Eq -1 0 does not
+PPL2018/007_PPL2018.in	invalid	Table 1 #7	q is universally quantified (the theorem means ∃q): x y z p q = 0 0 0 0 1
+PPL2018/007_PPL2018B.in	invalid	-	commutativity fails for a negative x: x y z = -1 1 0, Plus 1 -1 0 is false
+PPL2018/008_PPL2018.in	invalid	-	x y z w p q = 0 -1 1 1 1 2: the premises hold and S -1 n holds for no n
+PPL2018/008_PPL2018B.in	invalid	-	x y z w = 0 -1 1 1, as 008
+PPL2018/008_PPL2018b.in	valid	-	p = 1, q = 2, x + 1 = z = w = y + 2 give y + 1 = x
+PPL2018/009_PPL2018.in	valid	-	z = x + y and z = y give x = 0
+PPL2018/010_PPL2018.in	valid	-	Plus 0 y x gives x = y >= 0
+PPL2018/011_PPL2018.in	valid	Table 1 #11	z = x + y + 1 and m = x + y, n = z witness the ∃
+PPL2018/011_PPL2018b.in	valid	-	z - 1 = x + y with y >= 0
+PPL2018/012_PPL2018.in	invalid	-	x y z w = -1 0 1 0: S 0 1, Plus -1 1 0, w = 0 hold, Eq -1 0 does not
+PPL2018/013_PPL2018.in	valid	Table 1 #13	z = x + 1 <= w = y + 1 with x, y >= 0
+PPL2018/014_PPL2018.in	valid	-	Leq z 0 forces z = 0
+PPL2018/015_PPL2018.in	valid	-	Leq is transitive
+PPL2018/016_PPL2018.in	invalid	Table 1 #16	x y z = 2 -1 3: Leq 2 3 holds, Leq 2 -1 and Leq -1 3 do not
+PPL2018/017_PPL2018.in	invalid	-	x y = -1 0: Leq 0 -1 holds, S -1 z holds for no z
+PPL2018/017_PPL2018b.in	valid	Table 1 #17	Leq y x implies Leq y (x + 1)
+PPL2018/018_PPL2018.in	valid	-	Leq x 0 forces x = 0
+PPL2018/019_PPL2018.in	valid	-	Leq x y and Leq y x give x = y >= 0
+PPL2018/020_PPL2018.in	invalid	Table 1 #20	x y z = 0 -1 0: Leq 0 0 holds, Plus 0 -1 w holds for no w
+PPL2018/020_PPL2018b.in	invalid	-	as 020
+PPL2018/021_PPL2018.in	invalid	-	x y v w = 0 0 0 -1: Leq 0 0 and Leq 0 -1 hold, Plus 0 -1 q holds for no q
+PPL2018/021_PPL2018b.in	invalid	-	as 021
+PPL2018/022_PPL2018.in	invalid	Table 1 #22	x y z = -1 1 0: Plus -1 1 0 holds, Leq 1 0 does not
+PPL2018/023_PPL2018.in	valid	Table 1 #23	no x is both Even and Odd
+PPL2018/024_PPL2018.in	valid	Table 1 #24	Even x implies Odd (x + 1)
+PPL2018/025_PPL2018.in	valid	Table 1 #25	for x >= 0, Even (x + 1) implies Odd x
+PPL2018/026_PPL2018.in	valid	-	Even x and Odd y give Odd (x + y)
+PPL2018/027_PPL2018.in	valid	-	Odd x and Odd y give Even (x + y)
+PPL2018/028_PPL2018.in	valid	-	Even x and Even y give Even (x + y)
+PPL2018/029_PPL2018.in	valid	-	Len is a =v predicate that may always recurse, so it is everywhere true (lists encoded as lengths)
+PPL2018/030_PPL2018.in	valid	-	as 029
+PPL2018/031_PPL2018.in	valid	-	as 029
+PPL2018/A/A001_PPL2018.in	valid	-	as 001
+PPL2018/A/A002_PPL2018.in	valid	-	as 002
+PPL2018/A/A003_PPL2018.in	valid	-	as 003
+PPL2018/A/A004_PPL2018.in	valid	-	as 004
+PPL2018/A/A005_PPL2018.in	valid	-	as 005
+PPL2018/A/A006_PPL2018.in	invalid	-	as 006
+PPL2018/A/A007_PPL2018.in	invalid	-	as 007
+PPL2018/A/A008_PPL2018.in	valid	-	as 008b
+PPL2018/A/A009_PPL2018.in	valid	-	as 009
+PPL2018/A/A010_PPL2018.in	valid	-	as 010
+PPL2018/A/A011_PPL2018.in	valid	-	as 011b
+PPL2018/A/A012_PPL2018.in	invalid	-	as 012
+PPL2018/A/A013_PPL2018.in	valid	-	as 013
+PPL2018/A/A014_PPL2018.in	valid	-	as 014
+PPL2018/A/A015_PPL2018.in	valid	-	as 015
+PPL2018/A/A016_PPL2018.in	invalid	-	as 016
+PPL2018/A/A017_PPL2018.in	valid	-	as 017b
+PPL2018/A/A018_PPL2018.in	valid	-	as 018
+PPL2018/A/A019_PPL2018.in	valid	-	as 019
+PPL2018/A/A020_PPL2018.in	invalid	-	as 020
+PPL2018/A/A021_PPL2018.in	invalid	-	as 021
+PPL2018/A/A022_PPL2018.in	invalid	-	as 022
+PPL2018/A/A023_PPL2018.in	valid	-	as 023
+PPL2018/A/A024_PPL2018.in	valid	-	as 024
+PPL2018/A/A025_PPL2018.in	valid	-	as 025
+PPL2018/A/A026_PPL2018.in	valid	-	as 026
+PPL2018/A/A027_PPL2018.in	valid	-	027 with Even (x + y) written ∃z. Plus x y z /\ Even z (y >= 1 makes Plus defined)
+PPL2018/A/A028_PPL2018.in	valid	-	as 028
+PPL2018/A/A029_PPL2018.in	valid	-	as 029
+PPL2018/A/A030_PPL2018.in	valid	-	as 030
+async/async1.in	invalid	-	x y z r = 0 -1 1 0: Mult 0 0 0 holds, Mult2 needs y, z >= 0
+async/async2.in	invalid	-	Mult2 has no base case (empty); DMult x 0 0 is false: x y z r = 0 0 0 0
+async/async3.in	valid	-	Mult x (2y) r gives y >= 0 and r = 2xy, which Mult2 x y r computes
+async/guess1.in	valid	-	every predicate is =v and only calls others: everywhere true
+async/guess2.in	valid	-	as guess1
+async/neven.in	invalid	-	x = -1: NEven, Odd and Even hold only for non-negative x
+async/t3.in	valid	Table 2 Div1/Div2/Div3	x < 0 or M1 x (every x >= 0)
+async/t3_imp.in	valid	Table 2/3 Div2 /\ Div3 => Div6	for x >= 0, divisible by 2 and 3 implies by 6; SCP Table 3: Valid
+async/t4.in	valid	Table 2 Div2/Div3/Div5	every x in 2..16 other than 7, 11, 13 is divisible by 2, 3 or 5
+async/test.in	valid	-	FIXPRED1 is =v with a tautological conjunct
+basic/ex1.in	valid	Table 2/3 Even \/ Odd	x < 0 or Even x or Odd x; SCP Table 3: Valid (under x >= 0)
+basic/ex2.in	valid	Table 2/3 Even \/ Odd(x+1)	MuFolder's even_implies_odd; SCP Table 3: Valid
+basic/ex3.in	valid	Table 2/3 Even \/ Odd(x-1)	MuFolder's odd_implies_even; SCP Table 3: Valid
+basic/ex4.in	valid	Table 2/3 Even \/ Odd	MuFolder's not_even_or_not_odd; SCP Table 3: Valid
+basic/ex5.in	valid	-	MuFolder's plus1
+basic/ex6.in	valid	-	Plus x (y+z) r and z <= 0 give y >= 0
+basic/ex7.in	valid	-	MuFolder's plus2
+basic/ex8.in	valid	-	MuFolder's plus3
+basic/ex9.in	valid	-	MuFolder's plus4
+basic/ex10.in	valid	-	MuFolder's plus5
+basic/ex11.in	valid	-	0 <= y <= z: x = z - y
+basic/ex12.in	valid	-	x <= z: y = z - x >= 0
+basic/ex13.in	valid	-	MuFolder's mult1
+basic/ex14.in	valid	-	Mult x (y+z) r and y <= 0 give z >= 0
+basic/ex15.in	valid	-	MuFolder's mult2
+basic/ex16.in	valid	-	MuFolder's mult3
+basic/ex17.in	valid	-	MuFolder's mult5
+basic/ex18.in	valid	-	MuFolder's mult6
+basic/ex19.in	valid	-	MuFolder's multacc_implies_mult
+basic/ex20.in	valid	-	MuFolder's mult_implies_multacc
+basic/ex21.in	valid	-	MultS y x r is Mult x y r with its arguments reordered
+basic/ex22.in	valid	-	MuFolder's mult_termination
+basic/ex23.in	valid	-	MuFolder's fib_termination
+bf/001_bf.in	invalid	-	every predicate is =μ with no base case: G is false
+bf/002_bf.in	invalid	-	as 001_bf
+bf/003_bf.in	valid	-	DMult x y r is false exactly when y >= 0 is even and r = xy (the zero test is made every other step); 2y is even
+bf/004_bf.in	valid	-	DMult x y r is false only when y = r = 0, and Mult2 x 0 0 holds
+bf/005_bf.in	invalid	-	as 001_bf
+exp/app.in	valid	-	order 2: n >= n - 1 (n free in the main formula, read as universally quantified)
+exp/app2.in	valid	-	as app
+inv_async/nt3.in	invalid	-	x = -1 (no x < 0 disjunct)
+inv_async/nt4.in	invalid	-	x = 17 (no x > 16 disjunct)
+inv_basic/ex9.in	valid	-	as basic/ex9
+inv_basic/ex10.in	valid	-	as basic/ex10
+inv_basic/ex11.in	valid	-	as basic/ex11
+inv_basic/ex12.in	valid	-	as basic/ex12
+inv_basic/ex13.in	valid	-	as basic/ex13
+inv_basic/ex14.in	valid	-	as basic/ex14
+inv_basic/ex15.in	valid	-	as basic/ex15
+inv_basic/ex16.in	valid	-	as basic/ex16
+inv_basic/ex17.in	valid	-	as basic/ex17
+inv_basic/ex18.in	valid	-	as basic/ex18
+inv_basic/ex19.in	valid	-	as basic/ex19
+inv_basic/ex20.in	valid	-	as basic/ex20
+inv_basic/ex21.in	valid	-	as basic/ex21
+inv_basic/ex22.in	valid	-	as basic/ex22
+inv_basic/ex23.in	valid	-	as basic/ex23
+inv_basic/inf_ex8.in	invalid	-	both disjuncts require x = 0: x = 1
+inv_basic/nex1.in	invalid	-	x = -1 (no x < 0 disjunct)
+inv_basic/nex2.in	invalid	-	NotEven has x > 0 where the dual has x <> 0: x = -2
+inv_basic/nex4.in	invalid	-	NotEven has x = 0 where the dual has x <> 0, so NotEven and NotOdd are empty
+inv_basic/nex5.in	invalid	-	x y z r = 0 1 0 1: Plus 1 0 1 holds, Plus 0 0 2 does not
+inv_basic/nex6.in	invalid	-	x y z r = 0 0 1 1: Plus 0 1 1 holds, Plus 0 0 1 does not
+inv_basic/nex8.in	invalid	-	x = 1
+lemma/comm.in	valid	Table 2 Mult(x,y,z) \/ Mult(y,x,z)?	Mult x y s and Mult y x t give s = t = xy (main formula Comm, four parameters)
+linearcyclic/001_PPL2018.in	valid	-	Neq is =v with only its recursive call: everywhere true
+linearcyclic/002_PPL2018.in	valid	-	as PPL2018/002
+linearcyclic/eg1.in	invalid	Table 2 Sum1(x,y,2z) \/ Sum2(x,y,2z)	Sum1 and Sum2 have no base case (empty); a transformation example
+linearcyclic/eg2.in	invalid	Table 2 Sum1(x,y,2z) \/ Sum2(2x,2y,4z)	as eg1
+linearcyclic/eg3.in	invalid	Table 2 Sum3(x,y,2z) \/ Sum4(2x,2y,4z)	x y z = 0 -1 0: Sum1 and Sum2 need a second argument >= 0
+linearcyclic/eg4.in	invalid	Table 2 Sum1(x,2y,2z) \/ Sum2(2x,4y,4z)	as eg1
+linearcyclic/eg5.in	invalid	Table 2 Sum1(2x,3y,4z) \/ Sum2(6x,9y,12z)	as eg1
+linearcyclic/eg6.in	invalid	Table 2 Sum3(x,2y,2z) \/ Sum4(2x,4y,4z)	as eg3
+linearcyclic/eg11.in	invalid	Table 2 Sum5 \/ Sum6 \/ Sum7	as eg1
+linearcyclic/eg21.in	unreadable	-	x is unbound in Even's body; the copy benchmarks/HFL/mufu_patched/even_or_not_odd_predecessor_renamed_params_valid.in binds it (valid)
+linearcyclic/eg22.in	valid	-	basic/ex6 with Plus's parameters renamed
+linearcyclic/eg23.in	valid	-	async/t3 with parameters renamed
+linearcyclic/eg24.in	valid	-	async/t4 with parameters renamed
+linearcyclic/eg25.in	unreadable	-	r is unbound in DMult's body; the copy benchmarks/HFL/mufu_patched/mult_sum_vs_baseless_two_counter_renamed_params_invalid.in binds it (invalid)
+linearcyclic/eg26.in	valid	-	basic/ex9
+linearcyclic/eg31.in	invalid	-	P has no base case (empty)
+revision/abs.in	valid	SCP Table 4 #6	Abs1 m n and Abs2 m n both mean n = |m|
+revision/abs2.in	valid	SCP Table 4 #7	as abs
+revision/benchEOrigAck.in	invalid	-	m n r = 0 0 0: OrigAck 0 0 r needs r = 1
+revision/ex_divx_even.in	valid	SCP Table 4 #9	Even x implies EvenI x
+revision/ex_divx_even2.in	invalid	-	x = 2: Even 2 holds, DivsixI 2 does not
+revision/ex_even1.in	valid	SCP Table 4 #8?	every integer is EvenI or OddI (the paper's EvenI/OddI have no sign guards; these do)
+revision/ex_even_div6.in	invalid	-	as ex_divx_even2 (the same main formula)
+revision/ex_even_even.in	valid	-	DEven x is Even's dual (step 2); Even x implies EvenI x
+revision/ex_even_even_odd.in	valid	-	as ex_divx_even, with x a parameter
+revision/nonex_div6.in	valid	-	Divsix x implies Even x
+revision/nonex_div6_d.in	valid	SCP Table 4 #10?	for x > 0, DivsixI x implies Even x
+revision/nonex_even_d.in	valid	-	DOddI's two conjuncts are the same (x >= 0 \/ ...), so DOddI holds for x >= 0 and DEvenI x for every x > 0
+revision/sup1.in	valid	-	F x y and G x y both mean x >= 0 and y = x
+testing/007.in	valid	-	Neq is =v with only its recursive call: everywhere true
+testing/007b.in	valid	-	Dplus is =v with only its recursive call: everywhere true
+testing/008.in	valid	-	as 007
+testing/011.in	valid	-	as 007
+testing/ex1.in	invalid	Table 2 A(x) \/ ... \/ D(x-2)	every predicate is =μ with no base case
+testing/ex2.in	valid	-	NotShuffle x y z is false only when z = x + y, NotLength w n only when w = 2n >= 0, so the disjunct nz = nx + ny holds
+testing/ex3.in	unreadable	Table 2 Plus(x,y,u) /\ Plus(u,z,v)	`y=u` lexes as y followed by MuHFL's =u marker; spaced in benchmarks/HFL/mufu_patched/plus_chain_conjunction_invalid.in (invalid: x = -1)
+testing/ex4.in	unreadable	Table 2 Plus(y,z,w) /\ Plus(x,w,v)	as ex3; benchmarks/HFL/mufu_patched/plus_nested_conjunction_invalid.in (invalid: y = -1)
+testing/ex5.in	valid	-	NotPlus is =v with a disjunct x <= 0 and its recursive call: everywhere true
+testing/ex6.in	valid	-	NotShuffle is =v with only its recursive call: everywhere true
+testing/ex_div.in	valid	-	Div6 is written =v, so it is everywhere true
+testing/six_even.in	valid	Table 2/3 Div6 => Even	SCP Table 3: Valid

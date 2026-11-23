@@ -176,271 +176,10 @@ let solve ~config penv solve_chc problem (trace1, trace2) =
   | Refuted -> Refuted
   | Undecided verdict -> Undecided verdict
 
-(* Model-based projection with the two choices for conditionals and let-bound
-   definitions inside terms; see [Interpolation.MbpProject.get_mbp_with]. *)
-let get_mbp_with = Interpolation.MbpProject.get_mbp_with
-
-let get_mbp ~config ~print model senv phi =
-  phase_time "mbp" @@ fun () ->
-  get_mbp_with ~conditionals:config.Config.projection_conditionals
-    ~lets:config.Config.projection_lets
-    ~bv_reuse_unchanged_prepass:config.Config.bv_reuse_unchanged_prepass
-    ~bv_normalize_once:config.Config.bv_normalize_once
-    ~bv_joint_alias_in_projection:config.Config.bv_joint_alias_in_projection
-    ~check_validity:config.Config.check_validity ~print model senv phi
-
-(* What the [MBP] counterexample strategy projects at [model] (over [senv]):
-   [phi] itself, or with [mbp_implicant] an implicant of [phi] at [model]
-   ([implicant] after [bit2bool], every conjunct and one true disjunct, the
-   way Spacer takes the implicant of a rule's body before projecting it).  An
-   implicant implies [phi] and is true at [model], so a projection of it
-   (true at the model, implying its existential closure over the eliminated
-   variables) is a projection of [phi] too.  The [let] variables the
-   implicant names come back in the returned model and environment, to be
-   eliminated with the rest: each comes with its defining equality, so
-   closing over it changes nothing.  With [mbp_implicant_lift_ite] the
-   implicant also lifts conditional terms by the model (see [implicant]),
-   still an implicant; with [mbp_implicant_partial] it prefers the
-   disjuncts forced by the variables outside [absent] (those to which the
-   solver's model gives no value; [model] fills them with defaults).  When
-   no implicant can be taken (a quantifier, a variable the model leaves
-   out) [phi] is returned whole. *)
-let mbp_input ?(absent = Set.Poly.empty) ~config ~print ~eliminated model senv
-    phi =
-  if not config.Config.mbp_implicant then (model, senv, phi)
-  else
-    (* With COAR_MUCYC_PHASE_TIME set, a census of where the implicant and its
-       two sub-switches act: [imp-call] counts the bodies reaching it,
-       [imp-fallback] those projected whole because no implicant was found,
-       [imp-opened] those whose literals the one-bit opening changes,
-       [imp-sliced] those losing a definition to [slice_defs], and
-       [imp-folded] those in which [fold_lets] finds a [let] variable fixed to
-       a numeral.  Observation only. *)
-    try
-      Common.PhaseTime.event "imp-call";
-      let lets = ref Map.Poly.empty in
-      let env = Map.Poly.map model ~f:Evaluator.eval_term in
-      let dtenv = get_dtenv () in
-      let absent =
-        if config.Config.mbp_implicant_partial then absent else Set.Poly.empty
-      in
-      let lift_late =
-        config.Config.mbp_implicant_lift_ite
-        && config.Config.mbp_implicant_lift_after_slice
-        && config.Config.mbp_implicant_slice_defs
-      in
-      let lift_ite = config.Config.mbp_implicant_lift_ite && not lift_late in
-      let one_bit t =
-        (not (T_bv.is_bvnum t))
-        && match Term.sort_of t with
-           | T_bv.SBV size -> T_bv.bits_of size = 1
-           | _ -> false
-      in
-      let opened t1 t2 ~equal =
-        let env = Map.force_merge env !lets in
-        match Term.of_value dtenv @@ Evaluator.eval_term ~env t1 with
-        | Term.FunApp (T_bv.BVNum (_, k), [], _) ->
-            let num k = T_bv.mk_bvnum ~size:(Some 1) k in
-            Some
-              ( env,
-                Formula.nnf_of @@ bit2bool
-                @@ Formula.mk_and
-                     (Formula.eq t1 (num k))
-                     (Formula.eq t2 (num (if equal then k else Z.(one - k))))
-              )
-        | _ -> None
-      in
-      (* a one-bit equality [t1 = t2] of two non-numerals, true at the model
-         with [t1] at [k], is replaced by the implicant of [t1 = k /\ t2 = k]
-         after [bit2bool] (a disequality likewise, by [t2 = 1-k]): stronger,
-         true at the model, and it opens a circuit defining a variable, which
-         [bit2bool] alone leaves inside its equality *)
-      let rec open_defs lits =
-        List.concat_map lits ~f:(fun l ->
-            let split t1 t2 ~equal =
-              if one_bit t1 && one_bit t2 then
-                match opened t1 t2 ~equal with
-                | Some (env, phi) ->
-                    open_defs @@ implicant ~lift_ite ~absent ~lets env phi
-                | None -> [ l ]
-              else [ l ]
-            in
-            match l with
-            | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _)
-              ->
-                split t1 t2 ~equal:true
-            | Formula.Atom
-                (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _)
-            | Formula.UnaryOp
-                ( Formula.Not,
-                  Formula.Atom
-                    (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _),
-                  _ ) ->
-                split t1 t2 ~equal:false
-            | _ -> [ l ])
-      in
-      let lits =
-        implicant ~lift_ite ~absent ~lets env @@ Formula.nnf_of @@ bit2bool phi
-      in
-      (* with [mbp_implicant_slice_defs]: drop each unused definition
-         [y = t] of an eliminated variable (see the field's comment); a
-         [let] variable is always eliminated.  Dropping one may leave the
-         variables of [t] unused in turn, so a variable whose count of
-         mentioning literals falls to one is looked at again *)
-      let slice ~what lits =
-        if not config.Config.mbp_implicant_slice_defs then lits
-        else
-          let lits = Array.of_list lits in
-          let alive = Array.map lits ~f:(fun _ -> true) in
-          let fvs = Array.map lits ~f:Formula.tvs_of in
-          let occ = Hashtbl.Poly.create () in
-          Array.iteri fvs ~f:(fun i xs ->
-              Set.iter xs ~f:(fun x -> Hashtbl.add_multi occ ~key:x ~data:i));
-          let count = Hashtbl.Poly.create () in
-          Hashtbl.iteri occ ~f:(fun ~key ~data ->
-              Hashtbl.set count ~key ~data:(List.length data));
-          let elim x = Map.Poly.mem !lets x || eliminated x in
-          let once x =
-            match Hashtbl.find count x with Some 1 -> true | _ -> false
-          in
-          let definition i =
-            match lits.(i) with
-            | Formula.Atom
-                ( Atom.App
-                    ( Predicate.Psym T_bool.Eq,
-                      [ (Term.Var (y, _, _) as v); t ],
-                      _ ),
-                  _ ) ->
-                let def y t =
-                  elim y
-                  && once y
-                  && not (Set.mem (Term.tvs_of t) y)
-                in
-                def y t
-                || (match t with
-                   | Term.Var (z, _, _) -> def z v
-                   | _ -> false)
-            | Formula.Atom
-                ( Atom.App
-                    (Predicate.Psym T_bool.Eq, [ t; Term.Var (y, _, _) ], _),
-                  _ ) ->
-                elim y
-                && once y
-                && not (Set.mem (Term.tvs_of t) y)
-            | _ -> false
-          in
-          let rec visit = function
-            | [] -> ()
-            | x :: rest ->
-                let todo =
-                  match Hashtbl.find occ x with
-                  | None -> []
-                  | Some is -> (
-                      match List.filter is ~f:(fun i -> alive.(i)) with
-                      | [ i ] when definition i ->
-                          alive.(i) <- false;
-                          Set.to_list fvs.(i)
-                          |> List.filter ~f:(fun z ->
-                              Hashtbl.change count z
-                                ~f:(Option.map ~f:(fun n -> n - 1));
-                              once z)
-                      | _ -> [])
-                in
-                visit (todo @ rest)
-          in
-          visit
-          @@ Hashtbl.fold count ~init:[] ~f:(fun ~key ~data acc ->
-              if data = 1 then key :: acc else acc);
-          let kept = List.filteri (Array.to_list lits) ~f:(fun i _ -> alive.(i)) in
-          print
-          @@ lazy
-               (sprintf "      sliced %d of %d %s literals"
-                  (Array.length lits - List.length kept)
-                  (Array.length lits) what);
-          if List.length kept < Array.length lits then
-            Common.PhaseTime.event "imp-sliced";
-          kept
-      in
-      let lits = slice ~what:"implicant" lits in
-      let lits =
-        let opened = open_defs lits in
-        (* [open_defs] returns a literal it does not split as the same
-           physical value, so a physical comparison tells whether any was
-           split.  Comparing the printed lists instead costs seconds on large
-           bodies, and only in the runs that measure where time goes *)
-        if
-          !Common.PhaseTime.on
-          && not (List.equal phys_equal opened lits)
-        then Common.PhaseTime.event "imp-opened";
-        opened
-      in
-      (* with [mbp_implicant_lift_after_slice]: the conditional terms of the
-         literals the slice kept, with their one-bit definitions opened, are
-         lifted now; each literal is true at the model, so its lifted
-         literals are an implicant of it.  Lifting a one-bit circuit before
-         it is opened would lift the conditional terms of every operand of
-         its [or1], not only of the operand the opening takes.  Lifting drops
-         the untaken branches, whose variables may then be read by nothing,
-         hence the second slice *)
-      let lits =
-        if not lift_late then lits
-        else
-          let env = Map.force_merge env !lets in
-          slice ~what:"lifted"
-          @@ List.concat_map lits
-               ~f:(implicant ~lift_ite:true ~absent ~lets env)
-      in
-      (* with [mbp_implicant_fold_lets]: a [let] variable that a literal
-         fixes to a bit-vector numeral ([x = k], typically left by opening a
-         one-bit definition [x = ite (c, 1, 0)] above) is replaced by [k] in
-         every other literal, which is then simplified and dropped when it
-         becomes [true].  [x = k /\ A[x]] is [x = k /\ A[k]], so the
-         conjunction is unchanged.  The [let] variables are removed by the
-         projection, and every compound subterm over one of them becomes a
-         definition the projection has to remove, each by its own
-         substitution and pass over all literals: a [let] variable repeated
-         by [concat] into a mask of width [w] makes [w] of them *)
-      let lits =
-        if not config.Config.mbp_implicant_fold_lets then lits
-        else
-          let fixed x t =
-            if Map.Poly.mem !lets x && T_bv.is_bvnum t then Some (x, t)
-            else None
-          in
-          let fixing = function
-            | Formula.Atom
-                ( Atom.App
-                    (Predicate.Psym T_bool.Eq, [ Term.Var (x, _, _); t ], _),
-                  _ ) ->
-                fixed x t
-            | Formula.Atom
-                ( Atom.App
-                    (Predicate.Psym T_bool.Eq, [ t; Term.Var (x, _, _) ], _),
-                  _ ) ->
-                fixed x t
-            | _ -> None
-          in
-          let sub =
-            Map.Poly.of_alist_reduce (List.filter_map lits ~f:fixing)
-              ~f:(fun t _ -> t)
-          in
-          if Map.Poly.is_empty sub then lits
-          else (
-            Common.PhaseTime.event "imp-folded";
-            List.filter_map lits ~f:(fun l ->
-                if Option.is_some (fixing l) then Some l
-                else
-                  let l' = Evaluator.simplify @@ Formula.subst sub l in
-                  if Formula.is_true l' then None else Some l'))
-      in
-      let imp = Formula.and_of lits in
-      ( Map.force_merge model @@ Map.Poly.map !lets ~f:(Term.of_value dtenv),
-        Set.union senv @@ Formula.term_sort_env_of imp,
-        imp )
-    with e when not (Common.Timer.is_async e) ->
-      Common.PhaseTime.event "imp-fallback";
-      print @@ lazy (sprintf "      no implicant to project (%s)" (Exn.to_string e));
-      (model, senv, phi)
+(* Model-based projection and the implicant it is given, shared with MuCyc's
+   other property-directed procedure: see [ModelBased.Project]. *)
+let get_mbp = ModelBased.Project.get_mbp
+let mbp_input = ModelBased.Project.mbp_input
 
 (* the antecedents built for kept solvers, by predicate name and the frame
    substituted into its clause bodies, for the clause map they were built
@@ -516,7 +255,7 @@ let blocking_options ~config =
       }
 
 (* An interpolant of [phi1] and [phi2] over [args] by
-   [Interpolation.Interpolant.binary] with [config]'s search, leaves and
+   [Interpolation.Interpolant.binary_first] with [config]'s methods, leaves and
    post-processing, the CHC solver [solve_chc] and this module's projection
    and quantifier elimination passed in; [session] and [at] are the blocking
    loop's kept state and this call's place in the search.  [None] when there
@@ -551,9 +290,11 @@ let interpolate_untimed ?(route = ref "") ?session ?at ~config ~print solve_chc
         route := "leaves " ^ Interpolation.Interpolant.leaf_name leaf
     | `Blocking (s : Interpolation.SpacerBlocking.stats) ->
         let phi1_bounds =
-          match config.interpolant_search with
-          | Spacer_blocking blk -> blk.phi1_bounds
-          | Leaves -> false
+          (* the options of the first loop in the list, the one that ran *)
+          List.find_map config.binary_interpolation_methods ~f:(function
+            | Spacer_blocking blk -> Some blk.phi1_bounds
+            | Leaves -> None)
+          |> Option.value ~default:false
         in
         let kept_bit_models =
           match config.persistent_frames with
@@ -592,8 +333,10 @@ let interpolate_untimed ?(route = ref "") ?session ?at ~config ~print solve_chc
           else ""
   in
   match
-    Interpolation.Interpolant.binary ~search:config.interpolant_search
-      ?session ?at ~project:(get_mbp ~config ~print) ~print ~observe ~leaves
+    Interpolation.Interpolant.binary_first
+      ~methods:config.binary_interpolation_methods
+      ?session ?at ~project:(get_mbp ~config ~print) ~print ~observe
+      ~prefer_quantifier_free:config.interpolant_prefer_quantifier_free ~leaves
       ~post:config.interpolant_post ~solve_chc ~qelim:(qelim ~config) args
       phi1 phi2
   with
@@ -1270,9 +1013,10 @@ let psub_right_of penv pvar_opt current_state =
   | None -> Map.Poly.empty
   | Some pvar -> Map.Poly.singleton pvar (args_of penv pvar, current_state.query)
 
-(* [check_sat_within_budget phi]: Z3's satisfiability answer for [phi], asked
+(* [check_sat_within_budget phi]: [Query.check_raw ~guard:true] under the
+   empty function environment: Z3's satisfiability answer for [phi], asked
    within what is left of the run's armed budget ([Z3interface.armed_budget_ms];
-   unbounded, as before, when none is armed), and [`Unknown] without asking
+   unbounded when none is armed), and [`Unknown] without asking
    when [phi]'s shape is one Z3's own budget does not hold over
    ([Z3interface.may_not_return]).
 
@@ -1284,12 +1028,7 @@ let psub_right_of penv pvar_opt current_state =
    decided" and never as [`Unsat] or [`Sat]: the refinement either stops with
    no answer or does the extra work an undecided question leaves. *)
 let check_sat_within_budget phi =
-  if Z3Smt.Z3interface.may_not_return phi then
-    `Unknown "a quantified sort Z3's budget does not hold over"
-  else
-    Z3Smt.Z3interface.check_sat
-      ~timeout:(Z3Smt.Z3interface.armed_budget_ms ())
-      ~id:None (FunEnv.mk_empty ()) [ phi ]
+  Query.check_raw ~guard:true ~fenv:(FunEnv.mk_empty ()) phi
 
 (* The countermodel sessions of one search, for [countermodel_body_session].
    [bodies] maps each clause constraint of the sequent map (by physical
@@ -1302,7 +1041,7 @@ let check_sat_within_budget phi =
 type cex_sessions = {
   mutable bodies : (Formula.t * Formula.t) list;
   mutable sessions :
-    (Formula.t * (Formula.t * Z3Smt.Z3interface.base_session) option) list;
+    (Formula.t * (Formula.t * Query.Session.t) option) list;
   mutable checks : int;  (** session checks made, for the probe below *)
 }
 
@@ -1356,12 +1095,10 @@ let cex_session_of ~config ~(cexs : cex_sessions) left_phi =
         if Z3Smt.Z3interface.may_not_return base then None
         else
           let session =
-            Z3Smt.Z3interface.base_session_create
-              ~memo:config.Config.countermodel_session_memo ~id:None ()
+            Query.Session.create ~memo:config.Config.countermodel_session_memo
+              ()
           in
-          if
-            Z3Smt.Z3interface.base_session_set ~id:None session
-              (FunEnv.mk_empty ()) [ base ]
+          if Query.Session.set session ~fenv:(FunEnv.mk_empty ()) [ base ]
           then Some (base, session)
           else None
       in
@@ -1426,8 +1163,8 @@ let find_countermodel ~config ~cexs penv pvar_opt seq cexs_left_phis atms_right
         else
           let answer =
             phase_time "cex-check" @@ fun () ->
-            Z3Smt.Z3interface.base_session_check ~id:None session
-              ~timeout:None (FunEnv.mk_empty ()) ext
+            Query.Session.check session ~timeout:None
+              ~fenv:(FunEnv.mk_empty ()) ext
           in
           cexs.checks <- cexs.checks + 1;
           if interp_time then
@@ -2621,8 +2358,8 @@ let solve_by_unwinding ~config ~print ~dtenv ?on_counterexample solve_chc penv
           back_end =
             (match config.expansion_solver with
             | Config.Chc_solver -> Interpolation.Unwinding.Config.Chc_solver
-            | Config.Interpolation (search, leaves) ->
-                Interpolation.Unwinding.Config.Recursion_free (search, leaves));
+            | Config.Interpolation (methods, leaves) ->
+                Interpolation.Unwinding.Config.Recursion_free (methods, leaves));
           max_depth = None;
           verbose = config.verbose;
         }
@@ -2674,8 +2411,8 @@ let solve ~config ~print ?(dtenv = Map.Poly.empty) ?on_counterexample
   let solve_expansion =
     match config.expansion_solver with
     | Config.Chc_solver -> solve_chc
-    | Config.Interpolation (search, leaves) ->
-        Interpolation.Unwinding.recursion_free_solver ~search ~leaves ~solve_chc
+    | Config.Interpolation (methods, leaves) ->
+        Interpolation.Unwinding.recursion_free_solver ~methods ~leaves ~solve_chc
           ~qelim:(qelim ~config) ~print
           ~on_refutation:(fun c -> last_refutation := Some c)
   in

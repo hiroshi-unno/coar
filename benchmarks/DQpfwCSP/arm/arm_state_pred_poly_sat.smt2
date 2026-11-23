@@ -8,7 +8,7 @@
 ; and Lookup the analogue in which the continuation may assume that the value it receives is the
 ; current state.  The implementation infers predicate-polymorphic types only at let-bindings, so
 ; the experiments passed the client's local counter `c` to Lookup and Update as a **ghost
-; parameter** (benchmarks/OCaml/popl24/arm/state-SAT.ml, the `(*ctx*)` arguments) and annotated
+; parameter** (benchmarks/OCaml/safety/popl24/arm/state-SAT.ml, the `(*ctx*)` arguments) and annotated
 ; the clauses with the concrete answer refinements `z = ctx + s`, `z = ctx2 + 1 + s'`.  The
 ; ghost-free program is benchmarks/OCaml/safety/alg_eff/obsolete/ARM_bench/eff/unused/
 ; state-noctx-SAT.ml, which that implementation cannot verify: "completely inferring predicate

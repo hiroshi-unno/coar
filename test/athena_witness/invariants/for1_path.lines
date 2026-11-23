@@ -1,0 +1,2 @@
+(state (loc 9 3) (function "main") (vars (a signed 32)) (= a 0))
+(end (function "main"))

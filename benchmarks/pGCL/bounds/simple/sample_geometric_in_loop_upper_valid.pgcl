@@ -1,0 +1,17 @@
+# Each round draws g from geometric(1/2) (mean 1) and, with probability 1/2, stops; otherwise
+# it adds g to c.  The number of additions is geometric(1/2) as well, so E[c] = 1 * 1 = 1.
+# Expected: valid (the bound is the exact value).
+nat b;
+nat c;
+nat g;
+b := 1;
+c := 0;
+while (b = 1) {
+	g := geometric(0.5);
+	{
+		b := 0;
+	}[1/2]{
+		c := c + g;
+	}
+}
+?Ex [c] <= 1

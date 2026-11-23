@@ -1,0 +1,7 @@
+; ExistsOtherInput_sat.rel with post also asking the two results to differ: the
+; property fails (when a_2 = a_3 the two results must be equal), so an answer
+; sat would be wrong.
+(copies (P1 "NondetBesideInput.t2" forall insensitive)
+        (P2 "NondetBesideInput.t2" exists insensitive)
+        (P3 "NondetBesideInput.t2" exists insensitive))
+(post (and (= y_2 a_3) (= y_3 a_2) (not (= y_2 y_3))))

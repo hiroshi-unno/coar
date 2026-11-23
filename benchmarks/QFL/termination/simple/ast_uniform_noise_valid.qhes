@@ -1,0 +1,7 @@
+/* Almost-sure termination with a sampled perturbation of a variable the loop guard does not read:
+   n counts down while y moves by a uniform r in [0, 1].  The guard at the successor does not
+   depend on the sample, so the integral of the certificate over r has a linear closed form.
+   Expected: valid. */
+forall (n : real) (y : real). X n y >= 1.0 s.t.
+X (n : real) (y : real) : real =mu if n > 0.0 then unif r. X (n - 1.0) (y + r) else Y;
+Y : real =nu Y;

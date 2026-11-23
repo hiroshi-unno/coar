@@ -1,0 +1,6 @@
+; SimpleTS_GNI1_inc_only_unsat.rel with equal high inputs, where the property holds:
+; copy 2 increments x as often as copy 1 did
+(property tsgni)
+(copies (P1 "SimpleTS_GNI1_inc_only.t2") (P2 "SimpleTS_GNI1_inc_only.t2"))
+(pre (and (= x_1 x_2) (= high_1 high_2)))
+(post (= ret_1 ret_2))

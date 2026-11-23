@@ -1,0 +1,5 @@
+# A geometric sample (naturals, P(x = k) = (1/2)^(k+1), mean 1) assigned to a nat variable.
+# Expected: valid (the bound is the exact mean).
+nat x;
+x := geometric(0.5);
+?Ex [x] >= 1

@@ -208,13 +208,13 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         ubed = Option.map config.bounds.expr.const.initial ~f:Z.of_int;
         es =
           (match config.bounds.expr.const.seeds with
-          | None -> Set.Poly.singleton Z.zero
+          | None -> Vocabulary.default_seeds
           | Some ds -> Set.Poly.of_list @@ List.map ds ~f:Z.of_int);
         ubcc = Option.map config.bounds.cond.coeff.initial ~f:Z.of_int;
         ubcd = Option.map config.bounds.cond.const.initial ~f:Z.of_int;
         cs =
           (match config.bounds.cond.const.seeds with
-          | None -> Set.Poly.singleton Z.zero
+          | None -> Vocabulary.default_seeds
           | Some ds -> Set.Poly.of_list @@ List.map ds ~f:Z.of_int);
       }
 
@@ -227,10 +227,10 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         ext = 0;
         ubec = Some Z.one;
         ubed = Some Z.zero;
-        es = Set.Poly.singleton Z.zero;
+        es = Vocabulary.default_seeds;
         ubcc = Some Z.one;
         ubcd = Some Z.zero;
-        cs = Set.Poly.singleton Z.zero;
+        cs = Vocabulary.default_seeds;
       }
     else
       {
@@ -240,10 +240,10 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         ext = 0;
         ubec = Some Z.one;
         ubed = Some Z.zero;
-        es = Set.Poly.singleton Z.zero;
+        es = Vocabulary.default_seeds;
         ubcc = Some Z.one;
         ubcd = Some Z.zero;
-        cs = Set.Poly.singleton Z.zero;
+        cs = Vocabulary.default_seeds;
       }
 
   let name_of () = Arg.name
@@ -281,20 +281,17 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
 
   let in_space () = true (* TODO *)
 
-  let adjust_quals_terms (quals, terms) =
+  let adjust_quals_terms qt =
     let params = params_of () in
-    let quals', terms' =
-      Qual.extract_terms_from_quals
-        ~exact_affine_coeff:config.exact_affine_coefficient
-        ~qelim:(Z3Smt.Z3interface.qelim ~id ~fenv:Arg.fenv)
-        params quals
-    in
-    ( quals',
-      Set.union terms' (Templ.terms_over_set terms (List.drop_last_exn params))
-    )
+    Vocabulary.Adjust.affine_extraction
+      ~exact_affine_coeff:config.exact_affine_coefficient
+      ~qelim:(Z3Smt.Z3interface.qelim ~id ~fenv:Arg.fenv)
+      ~params ~term_params:(List.drop_last_exn params) qt
 
   let update_hspace hspace =
-    HypSpace.qualifiers_of ~fenv:Arg.fenv !param.depth hspace
+    Vocabulary.complete ~fenv:Arg.fenv !param.depth hspace
+
+  let reads_generated_qualifiers () = true
 
   let kind_cert_template () = None
 
@@ -303,7 +300,9 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
       Function.refuse_without_template @@ fun () ->
       Templ.gen_adm_predicate ~print:Debug.print ~adm:Arg.adm
         ~ignore_bool:(not config.branch_on_bool_args)
-        ~enable_lhs_param:config.enable_lhs_param
+        ~enable_lhs_param:
+          (config.enable_lhs_param
+          && not (Kind.equal_adm Arg.adm Kind.Adm_finite))
         {
           consts = Set.to_list hspace.consts;
           terms = Set.to_list hspace.terms;

@@ -1,0 +1,6 @@
+; whenever g terminates, some run of f does: the reference is
+; benchmarks/pfwnCSP/cav2021rel/coterm/CotermAngelicNondet_AD_sat.clp (f angelic,
+; its copy 1); the universal copy comes first here
+(property tsgni)
+(copies (g "CotermDec_g.t2") (f "CotermMax_f.t2"))
+(pre (= x_1 x_2))

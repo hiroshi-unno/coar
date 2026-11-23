@@ -1,0 +1,16 @@
+/* An almost-sure question over an int-sorted state: Example 3.8 of Kura and Unno, PLDI 2026
+   (doi:10.1145/3808257), as in omega_regular/pldi2026/ex3_8.qhes but with x : int.  The almost-sure checker's
+   templates are over the reals; every operation here agrees on the integers and the reals, so the
+   problem is relaxed to the reals and a certificate there holds at the integer states.
+   Expected: valid. */
+X0 0 >= 1.0 s.t.
+X0_2 (x : int) : real =nu
+  if x >= 1 then X0 (x - 1) else X1 2;
+X1_2 (x : int) : real =nu
+  (1.0/2.0) * X1 (2 * x) + (1.0/2.0) * X0 x;
+X0_3 (x : int) : real =mu
+  if x >= 1 then X0 (x - 1) else X1 2;
+X0 (x : int) : real =nu
+  if x >= 1 then X0_3 x else X0_2 x;
+X1 (x : int) : real =nu
+  X1_2 x;

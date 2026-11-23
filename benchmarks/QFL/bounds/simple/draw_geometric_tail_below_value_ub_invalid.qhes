@@ -1,0 +1,4 @@
+/* P(z >= 2) = 1/4 for z ~ geometric(1/2): the upper bound 0.2 is false */
+P <= 0.2
+where
+P : real =mu draw z ~ geometric(0.5). if z >= 2.0 then 1.0 else 0.0;

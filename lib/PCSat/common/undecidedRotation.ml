@@ -78,3 +78,24 @@ let agrees_on (pvars : Ident.tvar Set.Poly.t) (c1 : Logic.cand_map)
     (c2 : Logic.cand_map) =
   let restrict c = Map.Poly.filter_keys c ~f:(Set.mem pvars) in
   CandidateEquiv.same_candidates (restrict c1) (restrict c2)
+
+type 'a plan = {
+  rotate_for : Ident.tvar Set.Poly.t;
+  rejected : 'a list;
+  allow_auxiliary : bool;
+}
+
+(* Plan the transition after validation returned undecided without learning an
+   example.  Auxiliary proposal routes do not consume [rejected], so a pending
+   rotation must reach the joint query that applies its blocking constraints. *)
+let plan ~enabled ~history_limit ~(undecided : Ident.tvar Set.Poly.t) ~previous
+    ~rejected =
+  if not enabled || Set.is_empty undecided then
+    { rotate_for = Set.Poly.empty; rejected; allow_auxiliary = true }
+  else
+    let rejected =
+      match previous with
+      | None -> rejected
+      | Some candidate -> List.take (candidate :: rejected) history_limit
+    in
+    { rotate_for = undecided; rejected; allow_auxiliary = false }

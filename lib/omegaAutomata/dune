@@ -1,0 +1,6 @@
+(library
+ (name OmegaAutomata)
+ (public_name CoAR.omegaAutomata)
+ (libraries core core_unix core_unix.sys_unix CoAR.common)
+ (modules dpa hoa)
+ (synopsis "Omega-automata read from HOA (any acceptance) and parity automata made by Spot"))

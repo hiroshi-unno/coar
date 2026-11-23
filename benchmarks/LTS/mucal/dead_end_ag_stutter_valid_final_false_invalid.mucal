@@ -1,0 +1,7 @@
+; AG(x = 0) from x = 0 on a program that ends with x = 0 at a location without outgoing
+; transitions.  Stutter (the default) and No_run: valid.
+; terminating = Final_state_false: no G holds at the end of a finite trace:
+; invalid (config/solver/muval_tl_final_state_false.json).
+(lts "dead_end_location.t2")
+(init (= x 0))
+(ctl "[AG](x == 0)")

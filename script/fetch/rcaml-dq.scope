@@ -1,0 +1,5 @@
+# Programs script/gen_rcaml_dq_corpus.py dumps with `dependency_by_scope` (under every encoding it is asked for).  Empty
+# on purpose (2026-11-23): under the universal interface a definition's own predicates already depend on the universals
+# their derivations read, which sufficed for the total-match bfs variant (its instance is satisfiable without the
+# field), and the field's copying half acts only on copied definitions, which yield no instance; giving every own
+# predicate every universal made the dump of ghost_free_queue_1_valid.ml exceed 6 GB.

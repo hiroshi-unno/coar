@@ -1,0 +1,4 @@
+S_main_0
+s.t.
+P (x:int): bool =nu x >= 10 \/ P (x + 1);
+S_main_0: bool =nu P 0;

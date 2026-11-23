@@ -1,0 +1,10 @@
+; As infinite_array_premise_step_unsat.smt2 with the query x < 0: solution P(x, a) = x >= 10000.
+(set-logic HORN)
+(declare-fun P (Int (Array Int Int)) Bool)
+(assert (forall ((x Int) (a (Array Int Int)))
+  (=> (and (forall ((j Int)) (or (< j 0) (> (select a j) j))) (>= x 10000)) (P x a))))
+(assert (forall ((x Int) (a (Array Int Int)))
+  (=> (P x a) (P (+ x 1) a))))
+(assert (forall ((x Int) (a (Array Int Int)))
+  (=> (and (P x a) (< x 0)) false)))
+(check-sat)

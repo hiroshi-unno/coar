@@ -68,7 +68,7 @@ let onepoint ?(phases = true) rw phi =
    timed as [prefix-concat]), the integer-binder split when it is
    [Rewrite_question] (timed as [int-binder-split]).  [In_solver_calls] is
    not applied here: the caller puts the solver interface's split in force. *)
-let formula_rewrites ?(phases = true) rw phi =
+let formula_rewrites ?(phases = true) ?(on_prefix = fun () -> ()) rw phi =
   let phi =
     phased ~phases "split" (fun () ->
         if rw.split_seq_reads then Evaluator.split_seq_reads_for_validity phi
@@ -77,7 +77,9 @@ let formula_rewrites ?(phases = true) rw phi =
   let phi =
     if rw.prefix_over_concat then
       phased ~phases "prefix-concat" (fun () ->
-          Evaluator.rewrite_seq_prefix_over_concat phi)
+          let phi' = Evaluator.rewrite_seq_prefix_over_concat phi in
+          if not (phys_equal phi' phi) then on_prefix ();
+          phi')
     else phi
   in
   match rw.int_binders with

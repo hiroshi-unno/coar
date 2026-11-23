@@ -1,0 +1,6 @@
+/* an uninterpreted function f: int -> int, universally quantified over the whole problem and
+   passed to every predicate as a parameter; some f maps x away from x + 1, and the least
+   fixpoint holds only at y = x + 1 or above it: invalid */
+forall (f: int ->> int) (x: int). Reach f x (f[x])
+s.t.
+Reach (f: int ->> int) (x: int) (y: int): bool =mu y = x + 1 \/ Reach f x (y - 1);

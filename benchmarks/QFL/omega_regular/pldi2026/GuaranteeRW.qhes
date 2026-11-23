@@ -1,0 +1,17 @@
+/* Abate, Giacobbe and Roy, "Stochastic Omega-Regular Verification and Control with Supermartingales",
+   CAV 2024 (doi:10.1007/978-3-031-65633-0_18), benchmark GuaranteeRW (arXiv 2405.17304v1, Appendix B.6;
+   the authors' artifact, doi:10.5281/zenodo.11354812, linear_farkas_8_guar.py):
+     x' = (2x + 1) * 2(2w - 1) if x >= 0,  (2x - 1) * 2(2w - 1) if x < 0,   w ~ Bernoulli(0.5),  x0 = 3,
+   property G(x >= -10) -> F(x >= 1000): the automaton stays in q1 while -10 <= x < 1000 and moves to the
+   absorbing accepting q0 otherwise (X2 below, which calls itself); Acc = ({q0, q1}, {q0}). */
+X 3.0 >= 1.0 s.t.
+X2 (x : real) : real =nu
+  if x >= 0.0
+    then (1.0 / 2.0) * X2 (-2.0 * (2.0 * x + 1.0)) + (1.0 / 2.0) * X2 (2.0 * (2.0 * x + 1.0))
+    else (1.0 / 2.0) * X2 (-2.0 * (2.0 * x - 1.0)) + (1.0 / 2.0) * X2 (2.0 * (2.0 * x - 1.0));
+X3 (x : real) : real =mu
+  if x >= 0.0
+    then (1.0 / 2.0) * X (-2.0 * (2.0 * x + 1.0)) + (1.0 / 2.0) * X (2.0 * (2.0 * x + 1.0))
+    else (1.0 / 2.0) * X (-2.0 * (2.0 * x - 1.0)) + (1.0 / 2.0) * X (2.0 * (2.0 * x - 1.0));
+X (x : real) : real =nu
+  if x < -10.0 or 1000.0 <= x then X2 x else X3 x;

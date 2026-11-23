@@ -1,0 +1,4 @@
+/* X x <= oo holds of every QFL value: the reader refuses it and asks for < oo. */
+X 1.0 <= oo
+where
+X (x : real) : real =mu if x > 0.0 then 1.0 + X (x - 1.0) else 0.0;

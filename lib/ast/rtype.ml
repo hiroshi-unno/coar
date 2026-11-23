@@ -17,8 +17,101 @@ open LogicOld
      once, and a use is connected to the definition by one interface clause per
      predicate of the type at a positive position, whose premise
      [forall a. X(a) => K(a)] relates each universal [X] to the use's instance
-     [K].  A definition that does not qualify is copied. *)
-type pred_poly_encoding = Copying | Universal_interface [@@deriving yojson]
+     [K].  A definition that does not qualify is copied.
+   - [Full_universal]: as [Universal_interface], and a predicate occurring
+     only at negative positions outside the functional parameters (the
+     refinement of a first-order argument) becomes a universal too, kept in
+     the type so that each use renames it to its own instance, instead of
+     one predicate shared by the definition and all its uses.  Sharing it
+     loses safe programs: a definition asserting [f x > x], used once at
+     [x = 0] with a function answering 1 there and once at [x = 5] with
+     "adds one", is safe, but a refinement of [x] shared by both uses holds
+     of 5 at the first function, which answers 4 there.  A first-order
+     refinement without arguments, or one the definition's own constraints
+     require (it occurs in a head), stays shared as under
+     [Universal_interface]; the two encodings check once exactly the same
+     definitions. *)
+type pred_poly_encoding = Copying | Universal_interface | Full_universal
+[@@deriving yojson]
+
+(* The dependency set of a refinement unknown of a functor body (a problem
+   generated for a functor verified once against its parameters'
+   signatures).
+   - [Whole_signature]: every member of every parameter, the set of what the
+     body can see (the linear prefix: one set for all unknowns).
+   - [Flow]: the members the unknown can need, computed from the body's
+     clauses with the parameters' contracts set aside: the least sets [N]
+     such that every member occurring in a clause whose head is [P] is in
+     [N(P)], and [N(Q)] is included in [N(P)] for every unknown [Q] in that
+     clause's body; then closed under the contracts, a member in [N(P)]
+     bringing in every member of each top-level conjunct of a contract that
+     mentions it.  Applied only when every clause is Horn (at most one
+     positive unknown atom, no unknown under a binder or in an equivalence);
+     otherwise the whole signature is kept and the reason printed.  For
+     Horn clauses the least solution over the whole signature depends on
+     the members only through these sets, and members a contract couples
+     stay together, so a solution over the whole signature gives one over
+     the smaller sets (the converse is immediate): the problem keeps its
+     satisfiability.  Two unknowns of the two halves of a two-parameter
+     functor then depend on different parameters' members, which the linear
+     prefix cannot state. *)
+type functor_dependency_sets = Whole_signature | Flow [@@deriving yojson]
+
+(* What a match may assume of a constructor's fields, for every datatype.
+   - [Simple_fields]: nothing beyond their simple types (trivial
+     refinements); a stored function must then accept every argument of its
+     simple type.
+   - [Program_invariant]: one refinement template per constructor, made
+     when the datatype is declared, whose fields are refined by predicates
+     of the program (they may depend on the earlier fields): every
+     construction establishes it and every match assumes it.  Sound only
+     for values the program builds, so a program through which a value of a
+     datatype with a field can come from outside (an external, an asserted
+     argument) is refused.  The constructor's result never refines its type
+     parameters: no construction would establish that.
+   A type parameter's refinement is carried by the value's type in both
+   (it is not a field of this choice); see [enable_pred_poly_for_constructors]
+   for how a construction chooses it. *)
+type constructor_field_refinement = Simple_fields | Program_invariant
+[@@deriving yojson]
+
+(* What a match may assume of the fields of a datatype that has a
+   function-typed field and no type parameter, overriding
+   [constructor_field_refinement] for such a datatype.
+   - [Like_other_fields]: as [constructor_field_refinement] says.
+   - [Per_definition]: under [Universal_interface] or [Full_universal],
+     inside a single top-level definition through which no value of the
+     datatype can enter or leave (it occurs in no type the body can receive
+     or return one through, no other datatype carries it, and no
+     sort-polymorphic binding but [raise] and the effect primitives is in
+     scope), one template per constructor shared by every construction and
+     every match of that body, made of predicates of the definition: so a
+     closure stored in a constructor keeps its refinement until it is taken
+     out again in the same body.  Elsewhere as [Like_other_fields].  Off:
+     it changes the problems of the programs it reaches and was built for
+     one benchmark.
+   - [Field_parameters]: the datatype is read as if it had one type
+     parameter per constructor field (the refined type parameters of Unno and
+     Kobayashi, FLOPS 2008 and PPDP 2009, applied to the fields that no type
+     parameter stands for).  A value's type [D<T_1, ..., T_n>] carries a
+     refined type of each field (constructors in declaration order, fields
+     in order), stored in [RGeneral]'s parameter list, which is otherwise
+     empty for a datatype without type parameters; a construction chooses
+     them through the type expected of it and must establish the field it
+     builds, a match binds each field at the scrutinee's parameter.  Inside
+     a parameter, an occurrence of the datatype with no parameters is a
+     back-reference to the enclosing instance, unfolded once at a match or a
+     construction; outside any parameter it is the datatype with every field
+     at its simple type, as before.  The constructor templates themselves
+     then have simple fields.  Sound in the effect-free fragment with every
+     parameter compared covariantly, except one whose field mentions the
+     datatype at a negative position (or in a reference), which is compared
+     both ways.  Off: it changes the problems of the programs it reaches. *)
+type function_field_refinement =
+  | Like_other_fields
+  | Per_definition
+  | Field_parameters
+[@@deriving yojson]
 
 type config = {
   depend_on_func_args : bool; [@default false]
@@ -36,8 +129,9 @@ type config = {
   gen_ref_pred_for_tup_elems : bool; [@default false]
   (* generate a refinement predicate for each datatype parameter *)
   gen_ref_pred_for_dt_params : bool; [@default true]
-  (* generate a refinement type template for each constructor *)
-  gen_ref_type_temp_for_constructors : bool; [@default false]
+  (* see [constructor_field_refinement] *)
+  constructor_field_refinement : constructor_field_refinement;
+      [@default Simple_fields]
   (* no assertion failure *)
   never_fail : bool; [@default false]
   (* only total applications can cause assertion failures *)
@@ -66,6 +160,97 @@ type config = {
   generic_constructor_instantiation : bool; [@default true]
   (* see [pred_poly_encoding] *)
   pred_poly_encoding : pred_poly_encoding; [@default Copying]
+  (* under [Universal_interface] or [Full_universal], also check a
+     sort-polymorphic definition once, per ground sort instance of its sort
+     variables that the uses take; false copies it per use as [Copying]
+     does.  Off: the PCSat runs on the checked-once instances time out where
+     copying answers on several programs it reaches *)
+  sort_polymorphic_check_once : bool; [@default false]
+  (* see [function_field_refinement] *)
+  function_field_refinement : function_field_refinement;
+      [@default Like_other_fields]
+  (* under [Universal_interface], check once, with polymorphic recursion, a
+     single top-level [let rec] that monomorphic recursion refuses because a
+     recursive call changes its functional argument (each recursive call a
+     use of the definition at an instance depending on its universals);
+     false: such a definition is copied per use.  Off: on the two
+     array-initialising programs it reached besides the one it was built
+     for, the checked-once instance replaced a copied one that PCSat solves
+     by one it did not solve within 300 s *)
+  polymorphic_recursion_check_once : bool; [@default false]
+  (* see [functor_dependency_sets] *)
+  functor_dependency_sets : functor_dependency_sets; [@default Whole_signature]
+  (* predicate-polymorphic operation signatures (see [op_universal]): each
+     operation in the fragment gets one universal for its continuation's
+     answer, every [perform] instantiates it at its own continuation
+     template, and each handler clause is checked once for every value of
+     it.  Off: the entries stay monomorphic, so the continuations of all the
+     [perform]s of one operation under one handler share one answer
+     refinement *)
+  per_operation_polymorphism : bool; [@default false]
+  (* with [per_operation_polymorphism]: the resumed value's type [T2] of a
+     polymorphic entry is made in its universal's scope too, so it may
+     depend on the instance (the state a handler resumes with is the one the
+     client's own context fixed), and a [perform] reads it at its instance
+     under the premise [forall a. Y(a) => K(a)], as it reads [C2].  Off:
+     [T2] is one type for every instance, so a handler that resumes with a
+     value refined by the instance makes [T2] the union over all instances *)
+  op_poly_resumed_value_in_scope : bool; [@default false]
+  (* with [per_operation_polymorphism]: a use of a predicate-polymorphic
+     value inside a handler clause checked once over an operation's
+     universal makes copies in that universal's scope (see [op_atoms] in
+     [instantiate_val]), so a helper called on a value refined by the
+     instance (a state appended to in the handler) is instantiated per
+     instance.  Off: the copy is one relation for every instance *)
+  op_poly_instances_in_scope : bool; [@default false]
+  (* every refinement template may depend on the variables bound where it
+     is made: a use of a predicate-polymorphic definition kept copied makes
+     its copies take the use's scope arguments (see [scoped_instance_pvars]),
+     as the uses of a definition checked once already do, and a definition
+     checked once over universal predicates gives each of its own predicates
+     every universal of the definition as a dependency, instead of those
+     its derivations read.  Sound: a copy is an instantiation of the scheme
+     by a formula over what is in scope at the use, and a definition's
+     universals are bound around its whole body.  Off: copies are one
+     relation for every value of the use's variables, and the dependency
+     sets are the read ones *)
+  dependency_by_scope : bool; [@default false]
+  (* with [per_operation_polymorphism]: the entry of an operation becomes
+     [forall Y. F[Y /\ M / Y]], [M] a refinement template of the
+     continuation's answer made where the handled computation's signature
+     is formed, so a handler clause may assume that a continuation it
+     resumes answers within [M] as well as within its rigid [Y], and every
+     [perform] must show that its continuation's answer lies within [M]
+     (at the instance [Y := K] the entry asks [K <= K /\ M]).  A
+     continuation a clause stores in a cell made outside the clause can then
+     be described by [M], which the cell's template may mention, where [Y]
+     is out of its scope.  Off: [M] is [true], the unbounded entry *)
+  op_poly_bound_by_entry : bool; [@default false]
+  (* generalise the refinement predicates of a non-recursive let-binding of
+     function sort whose bound expression is not a syntactic value (an
+     application, a [perform], a sequence ending in a function): each use
+     copies the binding's constraints, as for a value, and the binding's
+     own constraints are emitted once as well, since its evaluation happens
+     once, at the binding.  The predicates of the binding's effect
+     components (operation signature, control and temporal effects) are not
+     generalised, and no sort variable is.  Sound because the bound
+     expression's typings at every instance share their effect components,
+     so evaluation preserves the binding: each step inside it preserves each
+     typing, a returned value carrying no mutable state has every instance's
+     value type, and a continuation an enclosing handler captures through it
+     is typed again from the shared signature.  Not applied while operation
+     signatures are predicate-polymorphic ([per_operation_polymorphism] with
+     a non-copying encoding), where a [perform]'s instantiation would be
+     copied per use, nor in a program where some expression's type mentions
+     a mutable type (a reference, an array, a record with a mutable field,
+     ...): a closure over a cell is typed relative to the cell's content
+     invariant, a predicate internal to the binding and so copied per use,
+     while the cell is one, so one use's write would be invisible to another
+     use's copy.
+     On by default: it only adds typings (each copy may take the
+     monomorphic solution), and where it fired it gained answers and lost
+     none.  Off: a non-value binding keeps one monomorphic type *)
+  generalize_nonvalue_bindings : bool; [@default true]
 }
 [@@deriving yojson]
 
@@ -395,6 +580,10 @@ and triple_of_comp c =
   }
 
 and sort_of_val = function
+  | RGeneral (_ :: _, T_dt.SDT dt, _) when List.is_empty (Datatype.params_of dt)
+    ->
+      (* field parameters ([Field_parameters]) are not type parameters *)
+      T_dt.SDT dt
   | RGeneral (params, T_dt.SDT dt, _) ->
       let sorts = List.map params ~f:sort_of_val in
       (*assert Stdlib.(sorts = Datatype.params_of dt);*)
@@ -552,8 +741,133 @@ let filter_dom ~config =
       else if Datatype.is_unit_sort sort then config.depend_on_unit_args
       else true)
 
+(* ---- Predicate-polymorphic operation signatures ----
+
+   POPL 2024's signatures (Kawamata, Unno, Sekiyama, Terauchi, "Answer
+   Refinement Modification", POPL 2024) give each operation a type scheme
+   [op : forall Y. (x:T1) -> ((y:T2) -> C1) -> C2]: a [perform] instantiates
+   [Y] at predicates over its own scope, a handler clause is typed with [Y]
+   rigid, and two signatures are compared entry by entry under the same
+   prefix, never instantiating it.  The fragment taken here: one predicate
+   variable [Y_op] per operation and ground entry sort, over the operation's
+   arguments, the resumed value and the continuation's answer; [C1] is
+   [{r | Y_op(x, y, r)}]; [C1] and [C2] are pure computations of a base sort
+   with no signature of their own; [T1] does not mention [Y_op] (a
+   [perform] would need its argument inside [T1] at the instance, a head
+   occurrence no clause can state with the instance as a premise), and [T2]
+   mentions it only under [op_poly_resumed_value_in_scope] (a [perform]
+   assumes [T2] of the value it receives, a body occurrence, which takes the
+   instance premise as [C2] does).
+
+   [Y_op] is a universally quantified Bool-valued function (an array term
+   applied by [select]), and every refinement predicate made while a scope
+   is open ([op_poly_scope]: the unknowns of a clause's result and its
+   internals, of a template entry's [C2]) takes the scope's universals as
+   leading arguments, recorded in [op_poly_deps]: those predicates are the
+   Henkin functions of [Y_op] the scheme needs.  Sound: a solution read at
+   each value of [Y_op] types every clause for that value, and a [perform]'s
+   instance is one value (the [perform]'s clause carries the premise
+   [forall a. Y_op(a) => K(a)] with [K] its instance).  All three tables are
+   per file, emptied with [reset_op_poly]. *)
+
+(* the universal of each operation in the fragment, keyed by the operation's
+   name and its entry sort *)
+let op_universals : (string, Ident.tvar * Sort.t) Hashtbl.t =
+  (* global-ok: per file, reset by [reset_op_poly], in the one domain where
+     RCaml translates a program *)
+  Hashtbl.create (module String)
+
+(* the universals every refinement predicate made now depends on *)
+let op_poly_scope : (Ident.tvar * Sort.t) list ref = ref [] (* global-ok: as [op_universals] *)
+
+(* the dependency set of each predicate that depends on an operation's
+   universal, in the order of its leading arguments; a use's copy of such a
+   predicate is entered with the same set ([instance_copy]) *)
+let op_poly_deps : (Ident.pvar, (Ident.tvar * Sort.t) list) Hashtbl.t =
+  (* global-ok: as [op_universals] *)
+  Hashtbl.Poly.create ()
+
+let reset_op_poly () =
+  Hashtbl.clear op_universals;
+  op_poly_scope := [];
+  Hashtbl.clear op_poly_deps
+
+let op_poly_deps_of pv = Option.value ~default:[] (Hashtbl.find op_poly_deps pv)
+
+(* [with_op_poly_scope unis f] runs [f] with [unis] added to the scope, so
+   that every refinement predicate [f] makes depends on them as well *)
+let with_op_poly_scope unis f =
+  if List.is_empty unis then f ()
+  else
+    let saved = !op_poly_scope in
+    op_poly_scope :=
+      saved
+      @ List.filter unis ~f:(fun (u, _) ->
+            not (List.exists saved ~f:(fun (u', _) -> Ident.tvar_equal u u')));
+    Exn.protect ~f ~finally:(fun () -> op_poly_scope := saved)
+
+(* The shape of an operation's entry sort in the fragment:
+   [x1 -> .. -> xn -> (y -> C1) -> C2] with first-order arguments and [C1],
+   [C2] pure, with no signature and no sort variable, each of a base sort or
+   a first-order function [s1 -> .. -> sm -> b] (a handler that threads a
+   state answers with one); gives the argument sorts, the resumed value's
+   sort, [C1]'s argument sorts and result sort, and [C2]'s sort. *)
+let op_entry_shape sort =
+  let ground s = Set.is_empty (Term.svs_of_sort s) in
+  let base s = ground s && not (Sort.is_arrow s) in
+  let rec fo_fun = function
+    | Sort.SArrow (a, c) when base a && Sort.is_pure_triple c ->
+        Option.map (fo_fun c.val_type) ~f:(fun (args, r) -> (a :: args, r))
+    | s when base s -> Some ([], s)
+    | _ -> None
+  in
+  let pure_fo (c : Sort.c) =
+    if Sort.is_pure c.cont_eff && Sort.is_empty_closed_opsig c.op_sig then
+      fo_fun c.val_type
+    else None
+  in
+  let rec go acc = function
+    | Sort.SArrow (Sort.SArrow (sy, c1), c2) when base sy -> (
+        match (pure_fo c1, pure_fo c2) with
+        | Some (ss, sr), Some _ -> Some (List.rev acc, sy, ss, sr, c2.val_type)
+        | _ -> None)
+    | Sort.SArrow (sx, c) when base sx && Sort.is_pure_triple c ->
+        go (sx :: acc) c.val_type
+    | _ -> None
+  in
+  go [] sort
+
+(* the universal [Y_op] of operation [op] whose entry has sort [sort], made on
+   first request; [None] when the option is off, the encoding copies (whose
+   let-time elimination does not keep the instantiation premises apart), or
+   the entry is outside the fragment *)
+let op_universal ~config op sort =
+  if
+    (not config.per_operation_polymorphism)
+    || Stdlib.(config.pred_poly_encoding = Copying)
+  then None
+  else
+    match op_entry_shape sort with
+    | None -> None
+    | Some (xs, sy, ss, sr, _) ->
+        let key = op ^ ":" ^ Term.str_of_sort sort in
+        Some
+          (Hashtbl.find_or_add op_universals key ~default:(fun () ->
+               ( Ident.Tvar
+                   ("!op." ^ op ^ "." ^ Int.to_string (Hashtbl.length op_universals)),
+                 T_array.of_arrow
+                 @@ Sort.mk_fun (xs @ (sy :: ss) @ [ sr; T_bool.SBool ]) )))
+
 let mk_refpred ~config pv dom v sort =
   let args, sorts = List.unzip @@ filter_dom ~config dom in
+  let args, sorts =
+    match !op_poly_scope with
+    | [] -> (args, sorts)
+    | unis ->
+        Hashtbl.set op_poly_deps ~key:pv ~data:unis;
+        ( List.map unis ~f:(fun (u, s) -> Term.mk_var u s) @ args,
+          List.map unis ~f:snd @ sorts )
+  in
   (*let sort = Sort.pure_sort_of sort in
     let sorts = List.map ~f:Sort.pure_sort_of sorts in*)
   Formula.mk_atom
@@ -687,6 +1001,144 @@ and simple_pure_comp_of_sort ~config ?(svmap = Map.Poly.empty) sort =
   simple_pure_comp_of_val ~config ~svmap
   @@ simple_val_of_sort ~config ~svmap sort
 
+(** Field parameters ([Field_parameters]) *)
+
+(* the sorts of the fields of [dt], constructors in declaration order and
+   fields in order: the order of a value's field parameters *)
+let field_sorts_of dt =
+  (* a field's sort names [dt] itself by [SUS] where the declaration is not
+     yet complete (under an arrow); the templates of the field parameters
+     must name it as the enclosing [SDT], or the same variable would get two
+     sorts in one constraint *)
+  let name = Datatype.name_of dt in
+  let rec resolve = function
+    | T_dt.SUS (name', []) when String.(name' = name) -> T_dt.SDT dt
+    | Sort.SArrow (s, c) ->
+        Sort.SArrow (resolve s, { c with val_type = resolve c.val_type })
+    | T_tuple.STuple ss -> T_tuple.STuple (List.map ss ~f:resolve)
+    | T_ref.SRef s -> T_ref.SRef (resolve s)
+    | T_dt.SUS (name', ss) -> T_dt.SUS (name', List.map ss ~f:resolve)
+    | sort -> sort
+  in
+  List.map ~f:resolve
+  @@ List.concat_map (Datatype.conses_of dt) ~f:(Datatype.sorts_of_cons dt)
+
+(* the index of the first field of the constructor [cons_name] of [dt] among
+   [field_sorts_of dt] *)
+let field_offset_of dt cons_name =
+  let rec go acc = function
+    | [] -> failwith ("[field_offset_of] no constructor " ^ cons_name)
+    | cons :: conses ->
+        if String.(Datatype.name_of_cons cons = cons_name) then acc
+        else go (acc + List.length (Datatype.sorts_of_cons dt cons)) conses
+  in
+  go 0 (Datatype.conses_of dt)
+
+(* whether a template of [dt] gets field parameters: [Field_parameters] is
+   chosen, [dt] has no type parameter and one of its fields is a function *)
+let has_field_parameters ~config dt =
+  Stdlib.(config.function_field_refinement = Field_parameters)
+  && List.is_empty (Datatype.params_of dt)
+  && List.exists (field_sorts_of dt) ~f:Sort.is_arrow
+
+(* whether [params], the parameter list of a value type of [dt], is a list of
+   field parameters: a datatype without type parameters has an empty list
+   otherwise *)
+let are_field_params params dt =
+  (not (List.is_empty params)) && List.is_empty (Datatype.params_of dt)
+
+(* every field of [dt] at its simple type: the field parameters that a value
+   of [dt] with no parameters stands for *)
+let simple_field_params ~config dt =
+  List.map (field_sorts_of dt) ~f:(simple_val_of_sort ~config)
+
+(* [unfold_back_refs ~refresh dt params t] replaces each back-reference in [t] (an
+   occurrence of the datatype [dt] with no parameters, inside a field
+   parameter of [dt], named by [SDT] or, as a field's sort names its own
+   datatype under an arrow, by [SUS]) by the enclosing instance [dt], whose field parameters
+   are [params], each passed through [refresh] at each occurrence (a renaming
+   of its bound variables, so that a parameter unfolded inside itself does
+   not bind a variable twice).  [params] are not themselves unfolded: one
+   unfolding is what a match or a construction takes. *)
+let rec unfold_back_refs ~refresh dt params = function
+  | RGeneral ([], sort, pred)
+    when match sort with
+         | T_dt.SDT dt' -> String.(Datatype.name_of dt' = Datatype.name_of dt)
+         | T_dt.SUS (name, []) -> String.(name = Datatype.name_of dt)
+         | _ -> false ->
+      RGeneral (List.map params ~f:refresh, T_dt.SDT dt, pred)
+  | RGeneral (ts, sort, pred) ->
+      RGeneral (List.map ts ~f:(unfold_back_refs ~refresh dt params), sort, pred)
+  | RTuple (ts, pred) ->
+      RTuple (List.map ts ~f:(unfold_back_refs ~refresh dt params), pred)
+  | RRef (t, pred) -> RRef (unfold_back_refs ~refresh dt params t, pred)
+  | RArrow (x, t, c, pred) ->
+      RArrow
+        ( x,
+          unfold_back_refs ~refresh dt params t,
+          unfold_back_refs_comp ~refresh dt params c,
+          pred )
+  | RForall (penv, phis, c) ->
+      RForall (penv, phis, unfold_back_refs_comp ~refresh dt params c)
+  | RPoly (svs, c) -> RPoly (svs, unfold_back_refs_comp ~refresh dt params c)
+
+and unfold_back_refs_comp ~refresh dt params c =
+  let cont = function
+    | Pure -> Pure
+    | Eff (x, c1, c2) ->
+        Eff
+          ( x,
+            unfold_back_refs_comp ~refresh dt params c1,
+            unfold_back_refs_comp ~refresh dt params c2 )
+    | EVar ev -> EVar ev
+  in
+  {
+    c with
+    op_sig =
+      (let map, opt = c.op_sig in
+       (ALMap.map map ~f:(unfold_back_refs ~refresh dt params), opt));
+    val_type = unfold_back_refs ~refresh dt params c.val_type;
+    cont_eff = cont c.cont_eff;
+  }
+
+(* [field_param_polarities dt] says, for each field parameter of [dt], how
+   two instances are compared: [(true, false)] covariantly, [(true, true)]
+   both ways.  Covariant suffices when the field mentions [dt] only at
+   positive positions: two back-references met inside then compare under the
+   hypothesis that the enclosing instances do.  A field that mentions [dt]
+   at a negative position (an arrow's domain), in a reference or array, an
+   operation signature, an answer type or another datatype's parameter
+   needs the converse instance as well, which only comparing both ways
+   provides: under covariant comparison a stored function [d -> int] could
+   be taken out at an instance whose back-reference promises less of its
+   argument than the function was built to require. *)
+let field_param_polarities dt =
+  let name = Datatype.name_of dt in
+  let rec neg pol = function
+    | T_dt.SDT dt' when String.(Datatype.name_of dt' = name) -> not pol
+    | T_dt.SUS (name', _) when String.(name' = name) -> not pol
+    | Sort.SArrow (s, c) -> neg (not pol) s || neg_triple pol c
+    | Sort.SPoly (_, s) -> neg pol s
+    | T_tuple.STuple ss -> List.exists ss ~f:(neg pol)
+    | (T_ref.SRef s | T_seq.SSeq s) as _sort -> mentions s
+    | T_array.SArray (s1, s2) -> mentions s1 || mentions s2
+    | T_dt.SDT dt' -> List.exists (Datatype.params_of dt') ~f:mentions
+    | T_dt.SUS (_, ss) -> List.exists ss ~f:mentions
+    | _ -> false
+  and neg_triple pol (c : Sort.c) =
+    neg pol c.val_type
+    || (match c.op_sig with
+       | Sort.OpSig (map, _) -> List.exists (ALMap.data map) ~f:mentions
+       | _ -> false)
+    ||
+    match c.cont_eff with
+    | Sort.Eff (c1, c2) -> mentions_triple c1 || mentions_triple c2
+    | _ -> false
+  and mentions s = neg true s || neg false s
+  and mentions_triple c = neg_triple true c || neg_triple false c in
+  List.map (field_sorts_of dt) ~f:(fun s ->
+      if neg true s then (true, true) else (true, false))
+
 let rec val_of_sort ~(*~print*) config ?(refine = true)
     ?(svmap = Map.Poly.empty) ?(name = None) dom = function
   | Sort.SVar svar as sort ->
@@ -765,6 +1217,27 @@ let rec val_of_sort ~(*~print*) config ?(refine = true)
       ( v,
         if refine then papp_of ~config (First name) dom v sort
         else Formula.mk_true () )
+  | T_dt.SDT dt as sort when has_field_parameters ~config dt ->
+      (* a fresh template of each field parameter; inside them no datatype
+         gets field parameters of its own, so an occurrence of [dt] there is
+         a back-reference *)
+      let params =
+        let config = { config with function_field_refinement = Like_other_fields } in
+        List.mapi (field_sorts_of dt) ~f:(fun i s ->
+            let name =
+              match name with
+              | Some (base, position, id) ->
+                  Some (base, position_of position id, i)
+              | None -> None
+            in
+            val_of_sort ~config ~refine:true ~svmap ~name dom s)
+      in
+      mk_rdt params dt
+      @@
+      let v = mk_fresh_tvar_with "v" in
+      ( v,
+        if refine then papp_of ~config (First name) dom v sort
+        else Formula.mk_true () )
   | T_dt.SDT dt as sort ->
       let params =
         let refine = config.gen_ref_pred_for_dt_params in
@@ -833,7 +1306,11 @@ and comp_of_val ~config ?(svmap = Map.Poly.empty) ?(temp = false)
       | `Refined (rmap, opt) -> (rmap, opt)
       | `Sort (Sort.OpSig (opmap, r)) ->
           let refine = (*ToDo*) true in
-          (ALMap.map opmap ~f:(val_of_sort ~config ~refine ~svmap dom), r)
+          ( ALMap.mapi opmap ~f:(fun op sort ->
+                match op_universal ~config op sort with
+                | Some y -> op_entry_template ~config y dom sort
+                | None -> val_of_sort ~config ~refine ~svmap dom sort),
+            r )
       | _ -> failwith "[comp_of_val]");
     val_type;
     temp_eff =
@@ -843,6 +1320,100 @@ and comp_of_val ~config ?(svmap = Map.Poly.empty) ?(temp = false)
     cont_eff =
       to_cont ~config ~svmap dom ~temp ~sort:(Some (sort_of_val val_type)) cont;
   }
+
+(* The template of an operation's signature entry in the polymorphic
+   fragment ([op_universal]), [x1:T1 -> .. -> (k:(y:T2) -> {r | Y(x, y, r)})
+   -> C2]: the continuation's answer is the operation's universal [y_op]
+   itself, and [C2]'s refinement predicates are made in [y_op]'s scope, so
+   they depend on it.  Two such entries compared by subtyping give the
+   tautology [Y => Y] on the continuation and a clause over [Y] on [C2],
+   which is the comparison of two schemes under one prefix.  With
+   [op_poly_resumed_value_in_scope] the resumed value's [T2] is made in that
+   scope as well, and the comparison on it is a clause over [Y] too. *)
+and op_entry_template ~config (yv, ys) dom sort =
+  match op_entry_shape sort with
+  | None -> assert false
+  | Some (xsorts, sy, ss, sr, s2) ->
+      let xs = List.map xsorts ~f:(fun s -> (mk_fresh_tvar_with "x", s)) in
+      let doms =
+        List.folding_map xs ~init:dom ~f:(fun d (x, s) ->
+            let d' = d @ [ (Term.mk_var x s, s) ] in
+            (d', d))
+      in
+      let dom_x = dom @ List.map xs ~f:(fun (x, s) -> (Term.mk_var x s, s)) in
+      let y = mk_fresh_tvar_with "y" and k = mk_fresh_tvar_with "k" in
+      let t_y =
+        if config.op_poly_resumed_value_in_scope then
+          with_op_poly_scope [ (yv, ys) ] (fun () ->
+              val_of_sort ~config dom_x sy)
+        else val_of_sort ~config dom_x sy
+      in
+      let c1 =
+        pure_comp_of_val ~config
+        @@ op_answer_scheme ~config ~bound_dom:dom (yv, ys)
+             (List.map xs ~f:(fun (x, s) -> Term.mk_var x s) @ [ Term.mk_var y sy ])
+             ss sr
+      in
+      let t_k = mk_rarrow y t_y c1 (mk_fresh_trivial_pred ()) in
+      let sk = Sort.mk_arrow sy (sort_of_val c1.val_type) in
+      let c2 =
+        with_op_poly_scope [ (yv, ys) ] (fun () ->
+            pure_comp_of_sort ~config (dom_x @ [ (Term.mk_var k sk, sk) ]) s2)
+      in
+      List.fold_right (List.zip_exn xs doms)
+        ~init:(mk_rarrow k t_k c2 (mk_fresh_trivial_pred ()))
+        ~f:(fun ((x, s), d) acc ->
+          mk_rarrow x (val_of_sort ~config d s) (pure_comp_of_val ~config acc)
+            (mk_fresh_trivial_pred ()))
+
+(* the continuation's answer type of a polymorphic entry,
+   [(s1:{true}) -> .. -> {r | Y(lead, s1 .. sm, r)}], for [lead] the
+   operation's arguments and the resumed value: the scheme's [C1].  Its
+   argument refinements are [true]: an instance's answer function must accept
+   every argument, which a handler threading a state through it does *)
+and op_answer_scheme ~config ?bound_dom (yv, ys) lead ss sr =
+  (* a value type of sort [s] refined by [pred] at the top and by [true]
+     everywhere below: a datatype or a tuple carries its parameters' types,
+     which [sort_of_val] reads back (a bare [mk_rbase] of [int list] has
+     none, and reading its sort fails) *)
+  let rec triv s = top s (mk_fresh_trivial_pred ())
+  and top s pred =
+    match s with
+    | T_dt.SDT dt -> mk_rdt (List.map (Datatype.params_of dt) ~f:triv) dt pred
+    | T_dt.SUS (_, params) -> mk_rcompound (List.map params ~f:triv) s pred
+    | T_tuple.STuple sorts -> mk_rtuple (List.map sorts ~f:triv) pred
+    | _ -> mk_rbase s pred
+  in
+  let rec go acc = function
+    | [] ->
+        let r = mk_fresh_tvar_with "r" in
+        let args = lead @ List.rev acc in
+        let y_atom =
+          Formula.mk_atom @@ Atom.of_bool_term
+          @@ T_array.mk_select_app (Term.mk_var yv ys)
+               (args @ [ Term.mk_var r sr ])
+        in
+        top sr
+          ( r,
+            match bound_dom with
+            | Some dom when config.op_poly_bound_by_entry ->
+                (* the bound [M] of [op_poly_bound_by_entry]: a template over
+                   [dom] (what is bound where the handled computation's
+                   signature is formed), the operation's arguments, the
+                   resumed value and the answer's own arguments; made
+                   outside [yv]'s scope, so it never depends on [yv] *)
+                Formula.mk_and y_atom
+                @@ mk_refpred ~config (mk_fresh_pvar ())
+                     (dom @ List.map args ~f:(fun t -> (t, Term.sort_of t)))
+                     r sr
+            | _ -> y_atom )
+    | s :: ss' ->
+        let x = mk_fresh_tvar_with "s" in
+        mk_rarrow x (triv s)
+          (pure_comp_of_val ~config @@ go (Term.mk_var x s :: acc) ss')
+          (mk_fresh_trivial_pred ())
+  in
+  go [] ss
 
 and to_cont ~config ~svmap dom ~temp ~sort = function
   | Sort.Pure -> Pure
@@ -884,6 +1455,42 @@ and comp_of_sort ~config ?(refine = true) ?(svmap = Map.Poly.empty) ~temp ~opsig
 and pure_comp_of_sort ~config ?(refine = true) ?(svmap = Map.Poly.empty)
     ?(name = None) dom sort =
   pure_comp_of_val ~config @@ val_of_sort ~config ~refine ~svmap ~name dom sort
+
+(* [t] (an answer type of the shape [op_answer_scheme] makes) with its final
+   result refinement [true] and its argument refinements kept *)
+let rec answer_result_true = function
+  | RArrow (x, t, c, p) ->
+      RArrow (x, t, { c with val_type = answer_result_true c.val_type }, p)
+  | RGeneral (ps, s, (r, _)) -> RGeneral (ps, s, (r, Formula.mk_true ()))
+  | t -> t
+
+(* [t] (an answer type of the shape [op_answer_scheme] makes) with every
+   conjunct of its final result refinement that mentions the universal [yv]
+   dropped and the others (the bound of [op_poly_bound_by_entry]) kept, its
+   argument refinements kept: at a [perform] that instantiates [yv] at its own
+   continuation's answer [K], the comparison [K <= K /\ M] reduces to
+   [K <= M]; without a bound the result refinement becomes [true], as
+   [answer_result_true] makes it *)
+let rec answer_result_without yv = function
+  | RArrow (x, t, c, p) ->
+      RArrow (x, t, { c with val_type = answer_result_without yv c.val_type }, p)
+  | RGeneral (ps, s, (r, phi)) ->
+      RGeneral
+        ( ps,
+          s,
+          ( r,
+            Formula.and_of
+            @@ List.filter (Formula.conjuncts_list_of phi) ~f:(fun c ->
+                   not (Set.mem (Formula.tvs_of c) yv)) ) )
+  | t -> t
+
+(* the binders of an answer type's arguments and its final result refinement *)
+let rec answer_binders_result = function
+  | RArrow (x, _, c, _) ->
+      let xs, rp = answer_binders_result c.val_type in
+      (x :: xs, rp)
+  | RGeneral (_, _, rp) -> ([], rp)
+  | _ -> failwith "[answer_binders_result]"
 
 let rec of_args_ret ~config ?(temp = false)
     ?(opsig = `Refined (ALMap.empty, None)) ?(cont = None) dom xs args ret =
@@ -1529,6 +2136,16 @@ and tsub_of_val ~config sub = function
           @@ sprintf "duplicate definition of %s as %s and %s"
                (Ident.name_of_svar svar) (Term.str_of_sort s1)
                (Term.str_of_sort s2))
+  | RGeneral (params, T_dt.SDT dt, _), sort'
+    when are_field_params params dt
+         &&
+         match sort' with
+         | T_dt.SDT dt' -> String.(Datatype.name_of dt = Datatype.name_of dt')
+         | T_dt.SUS (name, []) -> String.(Datatype.name_of dt = name)
+         | _ -> false ->
+      (* field parameters have the fields' sorts, which mention no sort
+         variable of the instance *)
+      sub
   | RGeneral (params, T_dt.SDT dt, _), T_dt.SDT dt'
     when String.(Datatype.name_of dt = Datatype.name_of dt') -> (
       let sorts = Datatype.params_of dt' in
@@ -1549,6 +2166,19 @@ and tsub_of_val ~config sub = function
         @@ sprintf "[tsub_of_val] (%s) and (%s)"
              (String.concat_map_list ~sep:"," ~f:(str_of_val ~config) params)
              (String.concat_map_list ~sep:"," ~f:Term.str_of_sort sorts))
+  | RGeneral (params, (T_dt.SDT _ | T_dt.SUS _ as s), _), T_dt.SUS (name', sorts)
+    when String.(
+           (match s with
+           | T_dt.SDT dt -> Datatype.name_of dt
+           | T_dt.SUS (name, _) -> name
+           | _ -> "")
+           = name')
+         && List.length params = List.length sorts ->
+      (* a field's sort names its own parameterised datatype by [SUS] (a
+         recursive reference under an arrow or in a tuple): the parameters
+         match the [SUS] sort's arguments *)
+      List.fold2_exn params sorts ~init:sub
+        ~f:(tsub_of_val ~config >> Tuple2.curry)
   | RTuple (elems, _), T_tuple.STuple sorts ->
       List.fold2_exn elems sorts ~init:sub ~f:(tsub_of_val ~config >> Tuple2.curry)
   | RRef (elem, _), T_ref.SRef sort -> tsub_of_val ~config sub (elem, sort)
@@ -1610,6 +2240,10 @@ let instantiate_fixpoint_preds :
    copies (fixpoint copies excluded).  A caller that must know which copy a
    use made -- RCaml's labelled calls, which a lemma names -- sets it around
    one instantiation and reads it back; [None] (the default) records nothing.
+   Setters nest: the constraint generator also sets it around a recursive
+   definition's whole body (to learn which copies its recursive calls made),
+   so a setter restores the value it found, never [None], and a setter that
+   diverted the renamings to its own list hands them on to the one it found.
    Contract: the recorded pairs are exactly the [pmap]s of the [RForall]
    instantiations performed while it is set, in the order they complete. *)
 let recorded_renamings : (Ident.pvar * Ident.pvar) list ref option ref =
@@ -1665,9 +2299,108 @@ let shared_instance_copies () =
       Hashtbl.fold tbl ~init:Set.Poly.empty ~f:(fun ~key:_ ~data acc ->
           List.fold data ~init:acc ~f:(fun acc (_, pv) -> Set.add acc pv))
 
+(* The scheme predicates whose instances read the use's scope.  An instance
+   of [forall P. C => T] may interpret [P] by any formula over the variables
+   in scope at the use, so a copy of [P] may take those variables as leading
+   arguments: [P] becomes [P@k(d1..dm, -)] for the use's dependency arguments
+   [d1..dm] (the [dom] of [instantiate_val]), in the type and in the copied
+   constraints alike.  Every clause is universally closed, so the copied
+   constraints are then required for every value of the [di]: the instance
+   is checked pointwise in the use's scope, which is what a hand-written
+   first-order ghost parameter carrying the context achieves.  Sound because
+   it is ordinary instantiation by a formula whose free variables are in
+   scope, and the copied constraints are the scheme's bound at that formula.
+   The constraint generator puts here the predicates of the definitions it
+   checks once over universal predicates ([Universal_interface],
+   [Full_universal]): for them
+   an instance that cannot see the client's variables is the reason a
+   program needs a ghost parameter at all.  Empty otherwise (the default),
+   and then every instantiation is the plain renaming. *)
+(* Per input file: the constraint generator resets it at the start of each
+   file, with its own per-file record of universals, and constraint
+   generation runs before any solver domain exists. *)
+let scoped_instance_pvars : Ident.pvar Set.Poly.t ref = (* global-ok: per file *)
+  ref Set.Poly.empty
+
+(* The suffix naming a predicate's instance at the sorts [sorts] of its
+   arguments, [P] becoming [P[key]]: the sorts printed and joined by
+   commas, spaces as underscores.  The constraint generator names every
+   per-sort-instance copy of a sort-polymorphic definition checked once
+   ([P'], universals, shared refinements) this way, and two copies are the
+   same predicate exactly when their keys agree, so the key must tell
+   distinct sort lists of one arity apart: it relies on the printed form of
+   a sort being injective, with balanced parentheses so that a comma inside
+   one sort is not read as a separator. *)
+let sort_instance_key sorts =
+  String.map ~f:(function ' ' -> '_' | c -> c)
+  @@ String.concat_map_list ~sep:"," sorts ~f:Term.str_of_sort
+
+(* The shared refinements of the sort-polymorphic definitions checked once
+   per ground sort instance whose argument sorts mention a sort variable,
+   with those generic sorts.  A shared refinement is one predicate for
+   every use of a monomorphic definition, and one predicate cannot be at
+   two sorts; a use's constraints, which read it outside any interface
+   clause, are type-checked when the client is eliminated, before the
+   instances are emitted.  So an instantiation of the definition's
+   sort-polymorphic type renames each to its instance's copy [S[key]],
+   [key] its argument sorts there (the [RPoly] case of [instantiate_val]),
+   and records the copy in [sort_instance_copies] (copy -> origin and its
+   sorts there), from which the generator finds the instances and adds the
+   definition's constraints at each, renaming [S] the same way: one shared
+   refinement per instance, shared by the uses at that instance.  Sound
+   because each instance's problem is then the monomorphic encoding of the
+   definition copied at that sort instance, whose uses are the uses at that
+   instance, and distinct instances share no shared refinement.  Per input
+   file, reset by the constraint generator with [scoped_instance_pvars];
+   empty unless the generator checks once a sort-polymorphic definition
+   with such a refinement. *)
+let sort_instance_pvars : (Ident.pvar, Sort.t list) Map.Poly.t ref = (* global-ok: per file *)
+  ref Map.Poly.empty
+
+let sort_instance_copies :
+    (Ident.pvar, Ident.pvar * Sort.t list) Map.Poly.t ref = (* global-ok: per file *)
+  ref Map.Poly.empty
+
+(* The copies instantiations made of each predicate in
+   [scoped_instance_pvars], copies of copies included (a use inside a
+   definition that is itself instantiated per use is copied with it): the
+   origin of each copy made so far, and the copies that were copied again.
+   A use usually copies twice (its client's own scheme is instantiated in
+   turn), so the copies of one origin that were not copied again are what
+   the uses left.  Only read for reporting (the constraint generator prints
+   them under [verbose]).  Reset with [scoped_instance_pvars]. *)
+let scoped_copy_origin : (string, string) Hashtbl.t =
+  (* global-ok: per file, like [scoped_instance_pvars] *)
+  Hashtbl.create (module String)
+
+let scoped_copy_parents : string Hash_set.t =
+  (* global-ok: per file, like [scoped_instance_pvars] *)
+  Hash_set.create (module String)
+
+let record_scoped_copy key pv =
+  let name = Ident.name_of_pvar key in
+  let origin =
+    if Set.mem !scoped_instance_pvars key then Some name
+    else Hashtbl.find scoped_copy_origin name
+  in
+  Option.iter origin ~f:(fun o ->
+      Hash_set.add scoped_copy_parents name;
+      Hashtbl.set scoped_copy_origin ~key:(Ident.name_of_pvar pv) ~data:o)
+
+(* for each origin with a copy, the number of its copies that were not
+   copied again, and the number of its copies among [present] *)
+let scoped_copy_counts present =
+  Hashtbl.fold scoped_copy_origin ~init:Map.Poly.empty
+    ~f:(fun ~key:copy ~data:o acc ->
+      let leaf = if Hash_set.mem scoped_copy_parents copy then 0 else 1 in
+      let here = if Set.mem present copy then 1 else 0 in
+      Map.Poly.update acc o ~f:(function
+        | None -> (leaf, here)
+        | Some (l, h) -> (l + leaf, h + here)))
+
 (* the copy of the scheme predicate [key] at the argument sorts [sorts] that
    an instantiation uses: fresh, or the shared one (see [shared_instances]) *)
-let instance_copy key sorts =
+let instance_copy_aux key sorts =
   let fresh () =
     Ident.mk_fresh_pvar ()
       ~prefix:(Some (Ident.name_of_pvar key ^ "@"))
@@ -1687,6 +2420,15 @@ let instance_copy key sorts =
           let pv = fresh () in
           Hashtbl.set tbl ~key:name ~data:((sorts, pv) :: known);
           pv)
+
+let instance_copy key sorts =
+  let pv = instance_copy_aux key sorts in
+  record_scoped_copy key pv;
+  (* a copy of a predicate that depends on an operation's universal reads
+     it as the original does *)
+  Option.iter (Hashtbl.find op_poly_deps key) ~f:(fun d ->
+      Hashtbl.set op_poly_deps ~key:pv ~data:d);
+  pv
 
 let rec instantiate_cont ~print ~config dom kind_map (sub, svmap) sort =
   function
@@ -1708,6 +2450,15 @@ let rec instantiate_cont ~print ~config dom kind_map (sub, svmap) sort =
       @@ sprintf "[instantiate_cont] %s and %s" (str_of_cont ~config s)
            (Term.str_of_cont cont)
 
+(* Instantiates the refined operation signature [map] at the target sort's
+   signature [opsig].  Every operation [map] lists must be in [opsig]: an
+   entry the target lacks has no sort to be instantiated at.  That happens on
+   a valid program when an asserted type lists fewer operations than the
+   definition's inferred signature (a [unit -> unit] assertion on a function
+   whose answer-type-polymorphic operation escapes it), so the mismatch is a
+   refusal naming the operation -- not an internal error, and not a failed
+   assertion, which would turn a typing this generator cannot state into an
+   answer about the program. *)
 and instantiate_opsig ~print ~config dom kind_map (sub, svmap)
     ((map, opt), opsig) =
   match opsig with
@@ -1717,9 +2468,17 @@ and instantiate_opsig ~print ~config dom kind_map (sub, svmap)
       ( ( ALMap.mapi map ~f:(fun op t ->
               let t, constrs, kind_map =
                 let sop =
+                  (* [ALMap.find_exn] is [Stdlib.List.assoc], which raises
+                     [Stdlib.Not_found] *)
                   try ALMap.find_exn op opsig
                   with Stdlib.Not_found ->
-                    failwith (op ^ " handler not passed")
+                    Common.Refusal.refuse
+                      "the type at this use performs the operation %s, which \
+                       the expected type's operation signature [%s] does not \
+                       list; an asserted or expected type must list every \
+                       operation the definition may perform"
+                      op
+                      (String.concat ~sep:", " (List.map ~f:fst opsig))
                 in
                 instantiate_val ~print ~config dom !kind_map_ref (sub, svmap)
                   (t, sop)
@@ -1789,6 +2548,24 @@ and instantiate_val ~print ~config dom kind_map (sub, svmap) = function
           in
           (ty, Set.Poly.empty, kind_map)
       )
+  | RGeneral (params, T_dt.SDT dt, pred), ((T_dt.SDT _ | T_dt.SUS (_, [])) as sort')
+    when are_field_params params dt
+         &&
+         match sort' with
+         | T_dt.SDT dt' -> String.(dt.name = dt'.name)
+         | T_dt.SUS (name, _) -> String.(dt.name = name)
+         | _ -> false ->
+      (* each field parameter at its own sort, the field's *)
+      let pred = Formula.subst_sorts_pred sub pred in
+      let params, constrss, kind_maps =
+        List.unzip3
+        @@ List.map params ~f:(fun t ->
+            instantiate_val ~print ~config dom kind_map (sub, svmap)
+              (t, sort_of_val t))
+      in
+      ( mk_rdt params dt pred,
+        Set.Poly.union_list constrss,
+        Map.force_merge_list kind_maps )
   | RGeneral (params, T_dt.SDT dt, pred), T_dt.SDT dt'
     when String.(dt.name = dt'.name) ->
       let dt = Datatype.subst_sorts sub dt in
@@ -1797,6 +2574,22 @@ and instantiate_val ~print ~config dom kind_map (sub, svmap) = function
       let params, constrss, kind_maps =
         List.unzip3
         @@ List.map2_exn params (Datatype.params_of dt')
+             ~f:
+               (Tuple2.curry
+               @@ instantiate_val ~print ~config dom kind_map (sub, svmap))
+      in
+      ( mk_rdt params dt pred,
+        Set.Poly.union_list constrss,
+        Map.force_merge_list kind_maps )
+  | RGeneral (params, T_dt.SDT dt, pred), T_dt.SUS (name', sorts)
+    when String.(dt.name = name') && List.length params = List.length sorts ->
+      (* the instance names the datatype by [SUS] (a recursive reference
+         under an arrow or in a tuple); its arguments are the parameters' *)
+      let dt = Datatype.subst_sorts sub dt in
+      let pred = Formula.subst_sorts_pred sub pred in
+      let params, constrss, kind_maps =
+        List.unzip3
+        @@ List.map2_exn params sorts
              ~f:
                (Tuple2.curry
                @@ instantiate_val ~print ~config dom kind_map (sub, svmap))
@@ -1883,11 +2676,122 @@ and instantiate_val ~print ~config dom kind_map (sub, svmap) = function
         in
         Option.iter !recorded_renamings ~f:(fun r ->
             r := !r @ Map.Poly.to_alist pmap);
+        (* [op_poly_instances_in_scope]: a use inside an open operation scope
+           (a handler clause checked once for every value of its operation's
+           universal [Y]) makes copies that may depend on [Y], as every other
+           predicate made there does ([mk_refpred]).  The copy takes the
+           scope's universals that its original does not already read, after
+           the original's own leading universals; its clauses are generated
+           inside the scope, so they are closed over [Y] and read at each
+           value of [Y], which instantiates the scheme at relations that are
+           functions of [Y]: one instance per value, as the handling rule's
+           premise types the clause for a rigid [Y].  Without it a copy is one
+           relation for every [Y], and a clause passing it a value refined by a
+           predicate made in the scope asks it to hold the union over every
+           [Y] of that refinement.  Not taken while the copies are recorded
+           (a lemma's labelled call, polymorphic recursion) or shared across
+           uses, whose readers expect the original's arity. *)
+        let op_extra =
+          if
+            config.op_poly_instances_in_scope
+            && (not (List.is_empty !op_poly_scope))
+            && Option.is_none !recorded_renamings
+            && Option.is_none !shared_instances
+          then
+            Map.Poly.filter_mapi pmap ~f:(fun ~key ~data:_ ->
+                   let own = op_poly_deps_of key in
+                   match
+                     List.filter !op_poly_scope ~f:(fun (u, _) ->
+                         not
+                           (List.exists own ~f:(fun (u', _) ->
+                                Ident.tvar_equal u u')))
+                   with
+                   | [] -> None
+                   | extra -> Some extra)
+          else Map.Poly.empty
+        in
+        Map.Poly.iteri op_extra ~f:(fun ~key ~data ->
+            Hashtbl.set op_poly_deps
+              ~key:(Map.Poly.find_exn pmap key)
+              ~data:(op_poly_deps_of key @ data));
+        let op_atoms =
+          if Map.is_empty op_extra then Fn.id
+          else
+            Formula.map_atom ~f:(function
+              | Atom.App (Predicate.Var (p, sorts), args, _)
+                when Map.Poly.mem op_extra p ->
+                  let extra = Map.Poly.find_exn op_extra p in
+                  let n = List.length (op_poly_deps_of p) in
+                  let us, sorts = List.split_n sorts n in
+                  let uargs, args = List.split_n args n in
+                  Formula.mk_atom
+                  @@ Atom.mk_pvar_app p
+                       (us @ List.map extra ~f:snd @ sorts)
+                       (uargs
+                       @ List.map extra ~f:(fun (u, s) -> Term.mk_var u s)
+                       @ args)
+              | atom -> Formula.mk_atom atom)
+        in
         let pmap = Map.force_merge pmap (!instantiate_fixpoint_preds pmap) in
+        (* the copies that read the use's scope ([scoped_instance_pvars]) *)
+        let scoped =
+          Map.Poly.filter_keys pmap ~f:(Set.mem !scoped_instance_pvars)
+        in
+        (* the scope arguments a refinement template of this use would take
+           ([filter_dom]: references, unit and functions only when asked) *)
+        let dom = filter_dom ~config dom in
+        let extending = not (Map.is_empty scoped || List.is_empty dom) in
+        (* Every clause is universally closed, so its free variables may be
+           renamed; those named like a scope argument must be, or the clause
+           would be required only where the two coincide (a weaker clause).
+           The type's own binders are renamed apart for the same reason
+           ([aconv_val]); its free variables stay, they name the scope. *)
+        let apart phi =
+          let dom_vars =
+            Set.Poly.of_list
+            @@ List.filter_map dom ~f:(fun (term, _) ->
+                if Term.is_var term then Some (fst (fst (Term.let_var term)))
+                else None)
+          in
+          let clash = Set.filter (Formula.tvs_of phi) ~f:(Set.mem dom_vars) in
+          if Set.is_empty clash then phi
+          else
+            Formula.rename
+              (Map.Poly.of_alist_exn @@ Set.to_list
+              @@ Set.Poly.map clash ~f:(fun x -> (x, mk_fresh_tvar_with "d")))
+              phi
+        in
+        let t = if extending then aconv_val Map.Poly.empty t else t in
+        let extend_atoms =
+          if not extending then Fn.id
+          else
+            Formula.map_atom ~f:(function
+              | Atom.App (Predicate.Var (p, sorts), args, _)
+                when Map.Poly.mem scoped p ->
+                  (* the scope arguments go after an operation universal's
+                     leading arguments, which stay first (those [op_atoms]
+                     added included) *)
+                  let n =
+                    List.length (op_poly_deps_of p)
+                    + List.length
+                        (Option.value ~default:[] (Map.Poly.find op_extra p))
+                  in
+                  let us, sorts = List.split_n sorts n in
+                  let uargs, args = List.split_n args n in
+                  Formula.mk_atom
+                  @@ Atom.mk_pvar_app (Map.Poly.find_exn scoped p)
+                       (us @ List.map dom ~f:snd @ sorts)
+                       (uargs @ List.map dom ~f:fst @ args)
+              | atom -> Formula.mk_atom atom)
+        in
         let constrs'', t' =
-          ( Set.Poly.map ~f:(Formula.rename_pvars pmap)
+          ( Set.Poly.map
+              ~f:
+                (op_atoms
+                >> (if extending then apart >> extend_atoms else Fn.id)
+                >> Formula.rename_pvars pmap)
             @@ Set.union constrs constrs',
-            rename_pvars_val pmap t )
+            rename_pvars_val pmap @@ map_formula_val ~f:(op_atoms >> extend_atoms) t )
         in
         print
         @@ lazy
@@ -1913,7 +2817,18 @@ and instantiate_val ~print ~config dom kind_map (sub, svmap) = function
               | None -> acc)
         in
         (t', constrs'', kind_map))
-      else failwith "not supported"
+      else
+        (* Unreachable from generated types: every predicate-polymorphic
+           type the constraint generator builds closes a pure computation
+           over the bound value's type, including a non-value binding's
+           (whose effect stays at the binding).  Instantiating one whose
+           computation performs an effect would have to say what the effect
+           of a use is; a use of a variable performs nothing, so the only
+           sound reading keeps the effect at the binding, which is how such
+           a type is never made. *)
+        failwith
+          "[instantiate_val] a predicate-polymorphic type over an effectful \
+           computation is never generated"
   | RPoly (svs1, c), Sort.SPoly (svs2, sort)
   (*ToDo: remove this*)
     when not @@ Set.are_disjoint svs1 svs2 ->
@@ -1939,6 +2854,54 @@ and instantiate_val ~print ~config dom kind_map (sub, svmap) = function
           (*print_endline @@ str_of_sort_subst Term.str_of_sort sub';*)
           let svmap' = update_svmap_with_sub ~config dom svmap sub' in
           instantiate_val ~print ~config dom kind_map (sub', svmap') (t, sort0)
+        in
+        (* a shared refinement of a definition checked once per sort
+           instance becomes this instance's copy, named by the sorts it is
+           applied at here (see [sort_instance_pvars]); the key is read off
+           the instantiated type and constraints, so it is the sorts the
+           use applies it at.  Only a ground instance is renamed here: a use
+           inside another sort-polymorphic definition applies it at that
+           definition's sort variables, which a later instantiation
+           substitutes, and a name made now would keep the variable in its
+           text and miss the substitution (the copy would then be read by
+           no instance of the definition, and its uses unconstrained); such
+           an occurrence keeps the generic name and is renamed, at its
+           final sorts, where the instances are emitted *)
+        let t, constrs, kind_map =
+          if Map.Poly.is_empty !sort_instance_pvars then (t, constrs, kind_map)
+          else
+            let pmap =
+              Set.fold
+                (Set.union (pred_sort_env_of_val t)
+                   (Set.concat_map constrs
+                      ~f:(Formula.pred_sort_env_of ~bpvs:Set.Poly.empty)))
+                ~init:Map.Poly.empty
+                ~f:(fun m (pv, sorts) ->
+                  if
+                    Map.Poly.mem !sort_instance_pvars pv
+                    && List.for_all sorts ~f:(fun s ->
+                           Set.is_empty (Term.svs_of_sort s))
+                  then (
+                    let pv' =
+                      Ident.Pvar
+                        (Ident.name_of_pvar pv ^ "[" ^ sort_instance_key sorts
+                       ^ "]")
+                    in
+                    sort_instance_copies :=
+                      Map.Poly.set !sort_instance_copies ~key:pv'
+                        ~data:(pv, sorts);
+                    Map.Poly.set m ~key:pv ~data:pv')
+                  else m)
+            in
+            if Map.Poly.is_empty pmap then (t, constrs, kind_map)
+            else
+              ( rename_pvars_val pmap t,
+                Set.Poly.map constrs ~f:(Formula.rename_pvars pmap),
+                Map.Poly.fold pmap ~init:kind_map ~f:(fun ~key ~data acc ->
+                    match Map.Poly.find kind_map (Ident.pvar_to_tvar key) with
+                    | Some kind ->
+                        Map.Poly.set acc ~key:(Ident.pvar_to_tvar data) ~data:kind
+                    | None -> acc) )
         in
         print
         @@ lazy
@@ -2272,11 +3235,27 @@ let is_stdlib_model = function "Stdlib.Random.int" -> true | _ -> false
 let of_stdlib_model ~config name =
   match name with
   | "Stdlib.Random.int" ->
+      (* OCaml's [Random.int n] raises [Invalid_argument] unless
+         [0 < n < 2^30] (its check is [n <= 0x3FFFFFFF]), and RCaml reads an
+         escaping exception as a failure, so the bound's range is a
+         precondition, as a divisor's non-zeroness is for [/].  A program
+         with a handler that can catch the exception has each application
+         rewritten to raise it before typing, so the handler runs as in
+         OCaml. *)
       let n = mk_fresh_tvar_with "n" in
+      let n' = mk_fresh_tvar_with "n" in
       let v = mk_fresh_tvar_with "v" in
       let vt = Term.mk_var v T_int.SInt in
       mk_rarrow n
-        (simple_val_of_sort ~config T_int.SInt)
+        (mk_val ~config T_int.SInt
+           ( n',
+             Formula.and_of
+               [
+                 Formula.gt (Term.mk_var n' T_int.SInt) (T_int.zero ());
+                 Formula.leq
+                   (Term.mk_var n' T_int.SInt)
+                   (T_int.from_int 0x3FFFFFFF);
+               ] ))
         (pure_comp_of_val ~config
         @@ mk_val ~config T_int.SInt
              ( v,
@@ -2316,11 +3295,14 @@ let of_term ~print ~config term =
     let v = mk_fresh_tvar_with "v" in
     (v, Formula.eq (Term.mk_var v sort) term)
 
-let renv_ref = ref (Env.mk_empty ())
+let renv_key : Env.t Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id Env.mk_empty
 
-let cgen_config =
-  ref
-    {
+let set_renv renv = Domain.DLS.set renv_key renv
+let get_renv () = Domain.DLS.get renv_key
+
+let default_cgen_config =
+  {
       depend_on_func_args = false;
       depend_on_ref_args = false;
       depend_on_unit_args = false;
@@ -2330,7 +3312,7 @@ let cgen_config =
       gen_ref_pred_for_ref_types = false;
       gen_ref_pred_for_tup_elems = false;
       gen_ref_pred_for_dt_params = true;
-      gen_ref_type_temp_for_constructors = false;
+      constructor_field_refinement = Simple_fields;
       never_fail = false;
       can_fail_only_at_total_apps = false;
       can_cause_temp_eff_only_at_total_apps = false;
@@ -2341,7 +3323,23 @@ let cgen_config =
       fresh_pred_for_cont_composition = true;
       generic_constructor_instantiation = true;
       pred_poly_encoding = Copying;
-    }
+      sort_polymorphic_check_once = false;
+      function_field_refinement = Like_other_fields;
+      polymorphic_recursion_check_once = false;
+      functor_dependency_sets = Whole_signature;
+      per_operation_polymorphism = false;
+      op_poly_resumed_value_in_scope = false;
+      op_poly_instances_in_scope = false;
+      dependency_by_scope = false;
+      op_poly_bound_by_entry = false;
+      generalize_nonvalue_bindings = true;
+  }
+
+let cgen_config_key : config Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> default_cgen_config)
+
+let set_cgen_config config = Domain.DLS.set cgen_config_key config
+let get_cgen_config () = Domain.DLS.get cgen_config_key
 
 module Assertion = struct
   type kind =

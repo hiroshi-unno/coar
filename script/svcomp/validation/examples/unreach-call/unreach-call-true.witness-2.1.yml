@@ -1,0 +1,28 @@
+# Correctness witness: x stays within [0, 10] at every check of the loop condition, so x == 10
+# after the loop and reach_error() is unreachable.
+- entry_type: "invariant_set"
+  metadata:
+    format_version: "2.1"
+    uuid: "8a9453e1-969a-408d-b8d1-30d2b8902adb"
+    creation_time: "2026-09-29T12:00:00Z"
+    producer:
+      name: "Handcrafted"
+      version: "1.0"
+    task:
+      input_files:
+      - "unreach-call-true.c"
+      input_file_hashes:
+        "unreach-call-true.c": "69f5a644a66bc3ee79c895f9312d469e87368b14cd385dce7df257acfb27aeb0"
+      specification: "G ! call(reach_error())"
+      data_model: "ILP32"
+      language: "C"
+  content:
+  - invariant:
+      type: "loop_invariant"
+      location:
+        file_name: "unreach-call-true.c"
+        line: 7
+        column: 3
+        function: "main"
+      value: "0 <= x && x <= 10"
+      format: "c_expression"

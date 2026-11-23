@@ -1,0 +1,8 @@
+; AF(x = 1) from x = 0 on a program that ends with x = 0 at a location without outgoing
+; transitions.  Stutter (the default): the final state repeats, x = 1 never
+; comes: invalid.  terminating = No_run: no successor at the end, [box] holds
+; vacuously: valid (config/solver/muval_tl_terminating_no_run.json).
+; terminating = Final_state_false: AF needs x = 1 by the end: invalid.
+(lts "dead_end_location.t2")
+(init (= x 0))
+(ctl "[AF](x == 1)")

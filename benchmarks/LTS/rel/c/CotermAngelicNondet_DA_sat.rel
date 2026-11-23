@@ -1,0 +1,6 @@
+; the C form of ../CotermAngelicNondet_DA_sat.rel (copies written in C, translated by clang and llvm2lts)
+; whenever f terminates, some run of g does: the reference is
+; benchmarks/pfwnCSP/cav2021rel/coterm/CotermAngelicNondet_DA_sat.clp
+(property tsgni)
+(copies (f "CotermMax_f.c") (g "CotermDec_g.c"))
+(pre (= x_1 x_2))

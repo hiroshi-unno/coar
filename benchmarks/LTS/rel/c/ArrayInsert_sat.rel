@@ -1,0 +1,7 @@
+; the C form of ../ArrayInsert_sat.rel (copies written in C, translated by clang and llvm2lts)
+; 2-safety of arrayInsert from equal lengths (the arrays are not modelled):
+; the reference is benchmarks/pfwnCSP/cav2021rel/ArrayInsert_sat.clp
+(property ksafety)
+(copies (P1 "ArrayInsert.c") (P2 "ArrayInsert.c"))
+(pre (= len_1 len_2))
+(post (= i_1 i_2))

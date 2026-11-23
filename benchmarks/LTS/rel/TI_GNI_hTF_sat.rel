@@ -1,0 +1,6 @@
+; termination-insensitive GNI with high_1 true and high_2 false: the reference is
+; benchmarks/pfwnCSP/cav2021rel/TI_GNI_hTF_sat.clp
+(property tigni)
+(copies (P1 "TI_GNI.t2") (P2 "TI_GNI.t2"))
+(pre (and (= low_1 low_2) (not (= high_1 0)) (= high_2 0)))
+(post (= x_1 x_2))

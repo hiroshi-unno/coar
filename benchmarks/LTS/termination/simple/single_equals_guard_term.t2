@@ -1,0 +1,7 @@
+// A single = in a guard is equality, as in T2: x is 0, so the loop at 1,
+// guarded by x = 1, is never entered.
+// expected: -p ltsterm YES, -p ltsnterm NO
+START: 0;
+FROM: 0; x := 0; TO: 1;
+FROM: 1; assume(x = 1); TO: 1;
+FROM: 1; assume(x = 0); TO: 2;

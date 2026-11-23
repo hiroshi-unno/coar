@@ -1,0 +1,11 @@
+// SAS 2019 problem hofmann2 (sas2019_hofmann2.hes; Hofmann and Chen, CSL-LICS 2014):
+//   let rec inner_loop i s =
+//     if i < 1024 && not (s = 0) then let s = * in inner_loop (i + 1) s else (C; 0)
+//   let rec loop () = let _ = inner_loop 0 0 in B; loop ()
+START: L;
+FROM: L; i := 0; s := 0; TO: I;
+FROM: I; assume(i < 1024); assume(s != 0); s := nondet(); i := i + 1; TO: I;
+FROM: I; assume(i >= 1024); TO: C;
+FROM: I; assume(s == 0); TO: C;
+FROM: C; TO: B;
+FROM: B; TO: L;

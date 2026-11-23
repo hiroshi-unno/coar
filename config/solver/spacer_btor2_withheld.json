@@ -1,0 +1,13 @@
+[
+    "SPACER",
+    {
+        "frontend": {
+            "btor2_unwitnessed": ["Withheld"]
+        },
+        "preprocessor": [
+            "Filename",
+            "./config/pcsat/preprocessor/disable.json"
+        ],
+        "enable_global_guidance": false
+    }
+]

@@ -1,0 +1,12 @@
+# A bound that divides a term by a constant, twice: x / 0.5, and a sum
+# divided by 2, so the constraints carry a division whose divisor is a
+# fraction and one whose dividend is not a numeral.  While c > 0 the loop
+# flips a coin: heads stops it, tails adds 1 to x, so from c > 0 it adds 1 to
+# x in expectation, and the bound (x / 0.5 + 2 * [c > 0]) / 2 = x + [c > 0]
+# holds with equality.  Expected: valid.
+nat x;
+nat c;
+while (c > 0) {
+	{ c := 0; }[0.5]{ x := x + 1; }
+}
+?Ex [x] <= (x / 0.5 + 2 * [c > 0]) / 2

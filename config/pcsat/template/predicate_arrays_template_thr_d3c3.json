@@ -1,0 +1,10 @@
+{
+    "number_of_qpa": 3,
+    "bounds": {
+        "atom": {
+            "const": {
+                "initial": 3
+            }
+        }
+    }
+}

@@ -206,8 +206,18 @@ let provenance_of_string = function
    - [Adm_liberal]: [0, 1] with the opposite order, whose least element is 1:
      a fixed point is the greatest in the usual order (a liberal
      pre-expectation, divergence counted as success) and the admissible
-     refinements are lower bounds closed under infima of descending chains. *)
-type adm = Adm_expectation | Adm_conditional | Adm_probability | Adm_liberal
+     refinements are lower bounds closed under infima of descending chains.
+   - [Adm_finite]: [Adm_expectation] restricted to finite bounds: the
+     template has no factor on the value that could be 0 (which would read as
+     the bound infinity), so a solution bounds every value by a finite term.
+     For a ranking function stated as clauses, where the infinite bound
+     satisfies every clause and certifies nothing. *)
+type adm =
+  | Adm_expectation
+  | Adm_conditional
+  | Adm_probability
+  | Adm_liberal
+  | Adm_finite
 
 let adm_with_cond = function Adm_conditional -> true | _ -> false
 
@@ -216,7 +226,8 @@ let equal_adm a1 a2 =
   | Adm_expectation, Adm_expectation
   | Adm_conditional, Adm_conditional
   | Adm_probability, Adm_probability
-  | Adm_liberal, Adm_liberal ->
+  | Adm_liberal, Adm_liberal
+  | Adm_finite, Adm_finite ->
       true
   | _, _ -> false
 
@@ -310,6 +321,7 @@ let str_of = function
   | Adm Adm_expectation -> "admissible predicate w/o conditioning"
   | Adm Adm_probability -> "admissible predicate over [0,1]"
   | Adm Adm_liberal -> "admissible predicate over [0,1]^op"
+  | Adm Adm_finite -> "admissible predicate with finite bounds"
   | Integ -> "integrable predicate"
   (* functions *)
   | IntFun -> "integer function"
@@ -330,6 +342,7 @@ let short_str_of = function
   | Adm Adm_expectation -> "Adm"
   | Adm Adm_probability -> "AdmP"
   | Adm Adm_liberal -> "AdmL"
+  | Adm Adm_finite -> "AdmF"
   | Integ -> "Itg"
   (* functions *)
   | IntFun -> "Int"

@@ -125,6 +125,8 @@ let add_constraints env model vars =
 
 let has_solution env model = get_int_attr env model "SolCount" > 0
 
+(* Once acquired, release the model before its environment on every body exit.
+   Cleanup is outside the body handlers, so a failing release is not retried. *)
 let solve ?(write_fname = "") ?(term_output = true) problem =
   if not (Problem.validate problem) then Error "Invalid problem"
   else
@@ -134,42 +136,33 @@ let solve ?(write_fname = "") ?(term_output = true) problem =
   let vattr = Var_attrs.make obj vars in
   let env = empty_env ~start:false () in
   try
-    set_term_output env term_output;
-    start_env env;
-    let name = Option.value ~default:"model" (Problem.name problem) in
-    let model =
-      new_model env name vattr.objs vattr.lbs vattr.ubs vattr.types vattr.names
-    in
-    try
-      set_dir env model obj;
-      set_obj_const env model dobj;
-      add_obj_qterms env model vars dobj;
-      add_constraints env model vars cnstrs;
-      update_model env model;
-      if String.length write_fname > 0 then write env model write_fname else ();
-      optimize env model;
-      match get_status env model with
-      | OPTIMAL ->
-          let obj = get_obj_val env model in
-          let xs = make_pmap vars (get_obj_x env model @@ List.length vars) in
-          free_model env model;
-          free_env env;
-          Ok (obj, xs)
-      | _ when has_solution env model ->
-          let obj = get_obj_val env model in
-          let xs = make_pmap vars (get_obj_x env model @@ List.length vars) in
-          free_model env model;
-          free_env env;
-          Ok (obj, xs)
-      | stat -> failwith ("Problem is " ^ Stat.to_string stat)
-    with e ->
-      free_model env model;
-      raise e
-  with
-  | Gurobi_error msg | Failure msg ->
-      free_env env;
-      Error msg
-  | e ->
-      (* unexpected exception *)
-      free_env env;
-      raise e
+    Common.Timer.protect
+      ~finally:(fun () -> free_env env)
+      (fun () ->
+        set_term_output env term_output;
+        start_env env;
+        let name = Option.value ~default:"model" (Problem.name problem) in
+        let model =
+          new_model env name vattr.objs vattr.lbs vattr.ubs vattr.types vattr.names
+        in
+        Common.Timer.protect
+          ~finally:(fun () -> free_model env model)
+          (fun () ->
+            set_dir env model obj;
+            set_obj_const env model dobj;
+            add_obj_qterms env model vars dobj;
+            add_constraints env model vars cnstrs;
+            update_model env model;
+            if String.length write_fname > 0 then write env model write_fname else ();
+            optimize env model;
+            match get_status env model with
+            | OPTIMAL ->
+                let obj = get_obj_val env model in
+                let xs = make_pmap vars (get_obj_x env model @@ List.length vars) in
+                Ok (obj, xs)
+            | _ when has_solution env model ->
+                let obj = get_obj_val env model in
+                let xs = make_pmap vars (get_obj_x env model @@ List.length vars) in
+                Ok (obj, xs)
+            | stat -> failwith ("Problem is " ^ Stat.to_string stat)))
+  with Gurobi_error msg | Failure msg -> Error msg

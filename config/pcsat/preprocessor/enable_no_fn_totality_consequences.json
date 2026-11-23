@@ -1,0 +1,14 @@
+{
+    "elimination": {
+        "resolution_threshold": 4,
+        "bool_vars": 0,
+        "fn_totality_consequences": false
+    },
+    "refute_by_unfolding": [
+        "Unfold",
+        {
+            "fn_skolem": true,
+            "wf_goals": true
+        }
+    ]
+}

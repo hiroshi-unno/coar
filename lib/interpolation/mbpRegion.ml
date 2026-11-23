@@ -43,6 +43,11 @@ open Ast.LogicOld
    cannot be extended to [phi], or a theory the projection does not handle);
    a caller treats that as no region.
 
+   The model's completion over the segment's clause-local variables is read
+   off the segment's own equations when they force every one of them (the
+   satisfiability call it replaces has that one answer), so the region is the
+   one the call would give.
+
    Why the model is checked: the projection reads the sign of every literal
    at [model] and trusts it; at an assignment that falsifies [phi] it returns
    a cube of the literals as that assignment signs them, which can hold at
@@ -66,7 +71,8 @@ let project ?(print = fun _ -> ()) ~model ~kept phi =
       Evaluator.simplify
       @@ MbpProject.get_mbp_with
            ~conditionals:(MbpProject.All_paths_up_to 1_000)
-           ~check_validity:false ~print model eliminated phi
+           ~forced_completion:true ~check_validity:false ~print model
+           eliminated phi
     in
     let fvs = Formula.fvs_of region in
     let holds =

@@ -68,38 +68,39 @@ Decls:
   }
 
 Decl:
+  /* Each ignored external declaration below written with () also accepts (void) (NoParameters). */
   /* ignore: extern void __VERIFIER_error(); */
-  | EXTERN VOID ERROR LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN VOID ERROR LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern void __VERIFIER_assume(); and its prototype form extern void __VERIFIER_assume(int);
      (the SV-COMP declaration, with or without a parameter name).  The declaration is ignored either way:
      a call of __VERIFIER_assume is recognised by its name, so the parameter list carries nothing. */
   | EXTERN VOID ASSUME LPAREN AssumeParameter RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern int __VERIFIER_nondet_bool(); */
-  | EXTERN INT NONDET_BOOL LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN INT NONDET_BOOL LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern char __VERIFIER_nondet_char(); */
-  | EXTERN CHAR NONDET_CHAR LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN CHAR NONDET_CHAR LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern unsigned char __VERIFIER_nondet_uchar(); */
-  | EXTERN UNSIGNED CHAR NONDET_UCHAR LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN UNSIGNED CHAR NONDET_UCHAR LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern short __VERIFIER_nondet_short(); */
-  | EXTERN SHORT NONDET_SHORT LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN SHORT NONDET_SHORT LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern unsigned short __VERIFIER_nondet_ushort(); */
-  | EXTERN UNSIGNED SHORT NONDET_USHORT LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN UNSIGNED SHORT NONDET_USHORT LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern int __VERIFIER_nondet_int(); */
-  | EXTERN INT NONDET_INT LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN INT NONDET_INT LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern unsigned int __VERIFIER_nondet_uint(); */
-  | EXTERN UNSIGNED INT NONDET_UINT LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN UNSIGNED INT NONDET_UINT LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern long __VERIFIER_nondet_long(); */
-  | EXTERN LONG NONDET_LONG LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN LONG NONDET_LONG LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern unsigned long __VERIFIER_nondet_ulong(); */
-  | EXTERN UNSIGNED LONG NONDET_ULONG LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN UNSIGNED LONG NONDET_ULONG LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern float __VERIFIER_nondet_float(); */
-  | EXTERN FLOAT NONDET_FLOAT LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN FLOAT NONDET_FLOAT LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern double __VERIFIER_nondet_double(); */
-  | EXTERN DOUBLE NONDET_DOUBLE LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN DOUBLE NONDET_DOUBLE LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern void abort(); */
-  | EXTERN VOID ABORT LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN VOID ABORT LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern int abort(); */
-  | EXTERN INT ABORT LPAREN RPAREN Attributes SEMI { None, [], None, None, [], [] }
+  | EXTERN INT ABORT LPAREN NoParameters RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* ignore: extern void __assert_fail(const char *, const char *, unsigned int, const char *); */
   | EXTERN VOID ASSERT_FAIL LPAREN CONST CHAR ASTERISK COMMA CONST CHAR ASTERISK COMMA UNSIGNED INT COMMA CONST CHAR ASTERISK RPAREN Attributes SEMI { None, [], None, None, [], [] }
   /* int __phi() { return CAG( CAP(x > 1) ); } */
@@ -202,10 +203,18 @@ Variable:
   | varname=ID { [varname] }
   | LNONDET { [] }
 
-/* The parameter list of an ignored __VERIFIER_assume declaration: empty, int, or int with a name. */
+/* The parameter list of an ignored __VERIFIER_assume declaration: empty, void, int, or int with a name. */
 AssumeParameter:
   | { () }
+  | VOID { () }
   | INT ID? { () }
+
+/* The parameter list of an ignored parameterless external declaration: the empty list of an
+   old-style declaration, or C's prototype form (void), which says the same thing and is what the
+   SV-COMP headers write (extern float __VERIFIER_nondet_float(void);). */
+NoParameters:
+  | { () }
+  | VOID { () }
 
 Attributes:
   | { () }
@@ -217,6 +226,8 @@ Attributes:
 /* int a, int* b */
 Parameters:
   | { [] }
+  /* int f(void): the prototype form of an empty parameter list */
+  | VOID { [] }
   | params=ParametersOneOrMore { params }
 
 ParametersOneOrMore:
@@ -346,11 +357,13 @@ StatementGeneral:
     Statement.mk_call_assign varname funname args
   }
   /* abort(), __VERIFIER_error() and __assert_fail(...) do not return: the run
-     ends there, as it does at a return from main.  Reading them as a no-op let
-     the statements after them run and decide the property. */
-  | ERROR LPAREN RPAREN SEMI { Statement.mk_exit () }
-  | ABORT LPAREN RPAREN SEMI { Statement.mk_exit () }
-  | ASSERT_FAIL LPAREN args=Arguements RPAREN SEMI { ignore args; Statement.mk_exit () }
+     ends there, as it does at a return from main, or, under the configuration's
+     temporal_semantics.abort_exit = Abort_no_run, the path is cut there
+     (mk_abort_stmt).  Reading them as a no-op let the statements after them
+     run and decide the property. */
+  | ERROR LPAREN RPAREN SEMI { mk_abort_stmt () }
+  | ABORT LPAREN RPAREN SEMI { mk_abort_stmt () }
+  | ASSERT_FAIL LPAREN args=Arguements RPAREN SEMI { ignore args; mk_abort_stmt () }
   /* nops */
   | t=Term SEMI {
     if Term.is_funcall t then

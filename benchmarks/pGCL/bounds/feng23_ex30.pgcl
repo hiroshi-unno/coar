@@ -1,0 +1,18 @@
+# Source: Feng, Chen, Su, Kaminski, Katoen and Zhan, OOPSLA 2023, https://doi.org/10.1145/3586051, Example 30 (Dummy
+# Swapper). Written from the .qhes, not from the paper's text: the paper swaps through `temp`, which would be an extra
+# argument the .qhes does not have; the swap below needs no third variable. The start (0, 1) is the PLDI 2026 paper's
+# Example 4.5. Renders QFL/bounds/pldi2026/feng23_ex30_{lb,ub}.qhes; value 1/2.
+real x;
+real y;
+
+x := 0.0;
+y := 1.0;
+
+while (not (x = y)){
+	{ x := y; }[1/3]{
+		{ x := x + y; y := x - y; x := x - y; }[1/2]{ while (true) { skip } }
+	}
+}
+
+?Ex [1] >= 0.5
+?Ex [1] <= 0.5

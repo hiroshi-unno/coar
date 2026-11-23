@@ -12,11 +12,6 @@ open Ast.LogicOld
    answered [unsat] or [unknown].  Any other answer, a non-zero exit, or a
    model that cannot be read is an exception, never [None] or a model. *)
 let minimize constrs obj =
-  let filename =
-    (* the process id keeps two concurrent runs in one directory from writing,
-       reading and overwriting the same file *)
-    sprintf "temp_optimathsat_p%d.smt2" (Pid.to_int @@ Core_unix.getpid ())
-  in
   let senv =
     Set.union (Formula.term_sort_env_of (Formula.and_of constrs))
       (Term.term_sort_env_of obj)
@@ -38,20 +33,28 @@ let minimize constrs obj =
       @ [ sprintf "(minimize %s)\n" (SMT.Smtlib2.str_of_term obj) ]
       @ [ "(check-sat)\n"; "(get-objectives)\n"; "(get-model)\n" ])
   in
-  Out_channel.with_file filename ~f:(fun channel ->
-      Format.fprintf (Format.formatter_of_out_channel channel) "%s@." s);
   let res =
-    let cmd =
-      if true then (*ToDo*)
-        "./optimathsat.exe -optimization=true -model_generation=true \
-         -opt.strategy=ada -opt.abort_interval=2 " ^ filename
-      else "./cvc5 --produce-models " ^ filename
+    (* The Linux binary when it is linked; the Windows one runs through WSL's
+       interop.  The shared owner closes stdin (OptiMathSAT otherwise reads it
+       after the file), gives every call a fresh query file, and kills and
+       reaps the child when an outer timeout abandons the read. *)
+    let bin =
+      if Stdlib.Sys.file_exists "./optimathsat" then "./optimathsat"
+      else "./optimathsat.exe"
     in
-    let (s0, lines), status =
-      Common.Util.Command.read_process cmd ~f:(fun cin ->
-          let s0 = In_channel.input_line cin in
-          let lines = In_channel.input_lines cin in
-          (s0, lines))
+    let text, status =
+      ExternalSmt.ExtProcess.run_with_status ~bin
+        ~args:
+          [
+            "-optimization=true";
+            "-model_generation=true";
+            "-opt.strategy=ada";
+            "-opt.abort_interval=2";
+          ]
+        ~prefix:"coar_optimathsat" s
+    in
+    let s0, lines =
+      match String.split_lines text with [] -> (None, []) | x :: xs -> (Some x, xs)
     in
     match (status, s0) with
     | Error _err, _ -> None

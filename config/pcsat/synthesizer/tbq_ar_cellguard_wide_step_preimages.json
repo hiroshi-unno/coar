@@ -24,15 +24,18 @@
                 "number_of_cells_per_array": 1,
                 "boundary_quals": true,
                 "guard_reachable_bounds": 2,
-                "guard_max_index_columns": 2
+                "guard_max_index_columns": 2,
+                "affine_value_terms": 4
               },
               "cell_guard_disjuncts": true,
               "plain_first": ["Sort_var_only", {"failures": 3}],
               "extra_quals": {
                 "func_apps_at_reached_sorts_only": true,
                 "seq_reads_at_fun_apps": false,
-                "opaque_clause_shapes_only": true
-              }
+                "opaque_clause_shapes_only": true,
+                "seq_decomposition": 32
+              },
+              "clause_affine_quals": 32
             }
           ]
         ],

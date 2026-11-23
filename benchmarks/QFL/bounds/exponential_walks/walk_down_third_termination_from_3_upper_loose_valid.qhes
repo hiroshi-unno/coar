@@ -1,0 +1,22 @@
+/* The walk  while (x > 0) { x := x - 1 [1/3] x := x + 1 }  (down with probability 1/3, up with 2/3), from an
+   integer start s >= 1; the quantity is the probability that the loop terminates.
+   Exact value (1/2)^s.  From an integer x > 0 the walk ever falls one level with probability rho, the least
+   non-negative root of the characteristic equation rho = 1/3 + 2/3 rho^2, i.e. 2 rho^2 - 3 rho + 1 = 0, whose
+   roots are 1/2 and 1; falling s levels takes s independent falls, so the value is rho^s = (1/2)^s.  The walk is
+   NOT almost-surely terminating (it drifts upward and escapes with probability 1 - (1/2)^s).
+   Templates: the pure exponential c * t^x is a pre-fixed point iff 2 t^2 - 3 t + 1 <= 0 (t in [1/2, 1]) and
+   c * t^x >= 1 on the exit states x <= 0 (c >= 1), so t = 1/2, c = 1 (rational) proves every true upper bound,
+   the exact one included.  A lower bound is asked of the least fixed point of an equation that also has the
+   fixed point 1 (and every c1 (1/2)^x + (1 - c1) on x >= 0): a post-fixed point is a lower bound only with an
+   argument that it is below the least one, and the usual argument -- uniqueness of the fixed point under
+   almost-sure termination -- does not apply here.  The lower-bound files therefore need a lower-bound rule
+   that does not assume almost-sure termination (a ranking-style uniqueness witness relative to an upper bound).
+
+   This file: start s = 3, value 1/8; asked: 3/2 of the exact value as an upper bound, <= 3/16.
+   Proved by: pure exponential (t = 1/2, c = 1).
+   Expected: valid. */
+P 3.0 <= 3.0 / 16.0
+s.t.
+P (x : real) : real =mu
+  if x <= 0.0 then 1.0
+  else (1.0 / 3.0) * P (x - 1.0) + (2.0 / 3.0) * P (x + 1.0);

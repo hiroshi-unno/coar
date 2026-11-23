@@ -18,19 +18,17 @@ open Common.Combinator
 open Ast
 open Ast.LogicOld
 
-let bv_mode = ref false
-let nondet_count = ref 0
+let nondet_count = Atomic.make 0 (* global-ok: linearizable process-wide fresh names *)
 let nondet_prefix = "#nondet"
 
-let mk_nondet = function
-  | None ->
-      incr nondet_count;
-      Ident.Tvar (nondet_prefix ^ string_of_int !nondet_count)
+let mk_nondet size =
+  let number = Atomic.fetch_and_add nondet_count 1 + 1 in
+  match size with
+  | None -> Ident.Tvar (nondet_prefix ^ string_of_int number)
   | Some (bits, signed) ->
-      incr nondet_count;
       Ident.Tvar
         (nondet_prefix
-        ^ string_of_int !nondet_count
+        ^ string_of_int number
         ^ "_" ^ string_of_int bits
         ^ if signed then "_s" else "_u")
 
@@ -189,8 +187,195 @@ and is_division = function
    - [Refuse]: such a file is refused when it divides. *)
 type division = Exact | Truncate | Refuse [@@deriving yojson]
 
-(* Set by the reader for the file it reads, as [bv_mode] is. *)
+(* How a linear-time property of a transition system is reduced to an
+   acceptance condition on a product with an automaton ([-p ltsmucal]'s
+   [(ltl ...)], and its [(automaton ... accepts)] with a nondeterministic
+   automaton; every other form ignores the route).
+   - [Existential_negation]: a nondeterministic Buechi automaton of the
+     negated property (for [(automaton ... accepts)], Spot's complement of
+     the given automaton); a run of the product that the automaton accepts
+     is a violation, so the property holds iff no such run exists.  Exact
+     for every automaton.
+   - [Universal_deterministic]: a deterministic parity automaton of the
+     property itself, with any number of priorities (for
+     [(automaton ... accepts)], Spot's determinisation of the given
+     automaton); the property holds iff the automaton accepts every run of
+     the product.  Exact because the automaton is deterministic: a product
+     fixes the automaton's choice from the past alone, which loses
+     completeness for a nondeterministic one.  Where Spot gives no
+     deterministic complete automaton of an LTL formula, the existential
+     route is taken instead and standard error says so.
+   Both routes give the same verdict; they differ in the size and shape of
+   the equation system, so the choice moves only which answers a budget
+   reaches. *)
+type automaton_route = Existential_negation | Universal_deterministic
+[@@deriving yojson]
+
+type automaton = {
+  route : automaton_route; [@default Existential_negation]
+}
+[@@deriving yojson]
+
+let default_automaton = { route = Existential_negation }
+
+(* Set by the reader for the file it reads. *)
 let division = ref Exact
+
+(* How the commands of one T2 block (a [FROM]/[TO] transition) are read.
+   - [Sequential]: in their written order, each command on the state the
+     previous one left, so an assignment's right-hand side reads every
+     earlier assignment of the block.  This is T2's own reading (T2, at
+     github.com/mmjb/T2, translates a block's commands in order by SSA, and
+     its shipped inputs rely on it: [lt_21 := nondet(); x_18 := lt_21;]).
+   - [Simultaneous]: every assignment's right-hand side is evaluated on the
+     state the block is entered in, and the block assigns all its variables
+     at once; [simultaneous_block] gives the exact definition and the shapes
+     it refuses.  This is the reading of the transition systems of
+     LTL-VerP (Chatterjee et al., FM 2024), whose model gives each
+     transition one update function of the whole valuation, and whose
+     translations from C rely on it ([t := i; i := j; j := i;] is the swap
+     [i, j := j, i]).
+   Nothing in a file says which reading its author meant, so the choice is
+   the user's; it is never taken from the file's content. *)
+type block_reading = Sequential | Simultaneous
+
+(* The reading of the T2 files the user names (on the command line, or in a
+   [.mucal] or [.rel] specification), set once from the configuration's
+   frontend member before any file is read; [LTS.Parser.from_file] reads it as its default.  Text
+   that CoAR's own translators write is read sequentially whatever this
+   says, since it is written for T2's reading. *)
+let file_block_reading = ref Sequential (* global-ok: set once per process *)
+
+(* [simultaneous_block ~fresh cmds]: the commands of one block, in written
+   order, rewritten so that reading the result sequentially is reading
+   [cmds] simultaneously.
+
+   Assumes: [cmds] holds only [Skip], [Assume] and [Subst] (the commands the
+   T2 grammar builds for a block); [fresh w] is a variable that occurs
+   nowhere in the file, the same one for every call with the same [w], and
+   distinct for distinct [w].
+
+   The simultaneous reading, for entry state [s]: an assignment [x := e]
+   gives [x] the value of [e] in [s]; each [nondet()] in [e] is a fresh
+   value of its own, as in the sequential reading (a nondet is not a state
+   variable, so the two readings treat it alike); an [assume(c)] holds or
+   blocks according to [c] in [s]; the successor state is [s] with every
+   assigned variable updated at once.  Two shapes have no such meaning and
+   are refused with [Malformed]:
+   - a variable assigned twice in the block (which value it takes is
+     undefined once the assignments are simultaneous);
+   - an [assume] that reads a variable an earlier assignment of the block
+     wrote (whether it constrains the entry value or the new one is
+     undefined).
+   An [assume] that reads no earlier-assigned variable means the same in
+   either place, so it is kept where it is written.
+
+   Guarantees: a variable [w] that is assigned and then read by a later
+   assignment of the block is copied once, [fresh w := w], immediately
+   before the block's first assignment (so on the entry state), and every
+   read of [w] by an assignment written after [w]'s own assignment reads
+   [fresh w] instead; copies come in the order of their first such read.
+   A block where no assignment reads an earlier-assigned variable is
+   returned unchanged (the same list), so on such blocks the two readings
+   give the same problem. *)
+let simultaneous_block ~fresh cmds =
+  let need, _written, rev_cmds =
+    List.fold cmds ~init:([], Set.Poly.empty, [])
+      ~f:(fun (need, written, acc) -> function
+      | Skip -> (need, written, Skip :: acc)
+      | Assume phi as c ->
+          (match Set.find (Formula.tvs_of phi) ~f:(Set.mem written) with
+          | Some w ->
+              raise
+                (Malformed
+                   (sprintf
+                      "simultaneous assignment: an assume reads %s after the \
+                       block assigned it, and whether it constrains the entry \
+                       value or the new one is undefined"
+                      (Ident.name_of_tvar w)))
+          | None -> ());
+          (need, written, c :: acc)
+      | Subst ((x, s), t) ->
+          if Set.mem written x then
+            raise
+              (Malformed
+                 (sprintf
+                    "simultaneous assignment: %s is assigned twice in one \
+                     block, and its value is then undefined"
+                    (Ident.name_of_tvar x)));
+          let reads =
+            List.filter (Set.to_list (Term.tvs_of t)) ~f:(Set.mem written)
+          in
+          let need =
+            need
+            @ List.filter reads ~f:(fun w ->
+                not (List.mem need w ~equal:Ident.tvar_equal))
+          in
+          let t =
+            if List.is_empty reads then t
+            else
+              Term.rename
+                (Map.Poly.of_alist_exn
+                   (List.map reads ~f:(fun w -> (w, fresh w))))
+                t
+          in
+          (need, Set.add written x, Subst ((x, s), t) :: acc)
+      | Seq _ | Choice _ ->
+          (* the T2 grammar builds neither inside a block *)
+          raise
+            (Malformed
+               "simultaneous assignment: a block holds a sequence or a choice"))
+  in
+  if List.is_empty need then cmds
+  else
+    let sort_of w =
+      List.find_map cmds ~f:(function
+        | Subst ((x, s), _) when Ident.tvar_equal x w -> Some s
+        | _ -> None)
+      |> Option.value_exn
+    in
+    let copies =
+      List.map need ~f:(fun w ->
+          let s = sort_of w in
+          Subst ((fresh w, s), Term.mk_var w s))
+    in
+    let rec insert = function
+      | Subst _ :: _ as rest -> copies @ rest
+      | c :: rest -> c :: insert rest
+      | [] -> copies
+    in
+    insert (List.rev rev_cmds)
+
+(* [simultaneous_blocks ~reserved blocks]: [simultaneous_block] on every
+   block of a file, [blocks] being its transitions with their commands in
+   written order and [reserved] the variables the file mentions outside them
+   (its TYPE declarations and its PRE).  The copy of [w] is named [__o_w],
+   or [__o_w_<n>] with the least [n] that makes it fresh: distinct from
+   every variable of the file and from every other copy, and the same in
+   every block, which is sound because a copy is written before it is read
+   in each block that reads it. *)
+let simultaneous_blocks ~reserved blocks =
+  let used =
+    ref
+      (Set.Poly.union_list
+         (reserved
+         :: List.concat_map blocks ~f:(fun (_, cmds, _) ->
+             List.map cmds ~f:tvs_of_command)))
+  in
+  let copies = Hashtbl.Poly.create () in
+  let fresh w =
+    Hashtbl.find_or_add copies w ~default:(fun () ->
+        let base = "__o_" ^ Ident.name_of_tvar w in
+        let rec pick n =
+          let v = Ident.Tvar (if n = 0 then base else sprintf "%s_%d" base n) in
+          if Set.mem !used v then pick (n + 1) else v
+        in
+        let v = pick 0 in
+        used := Set.add !used v;
+        v)
+  in
+  List.map blocks ~f:(fun (f, cmds, t) ->
+      (f, simultaneous_block ~fresh cmds, t))
 
 (* [Inexact why]: a division the exact reading cannot state over integer
    variables, which the reader reports as a malformed input. *)
@@ -389,7 +574,140 @@ let str_of_lts (s, _ (*ToDo*), e, c, trans, b) =
   ^ (match c with None -> "" | Some c -> sprintf "CUTPOINT: %s;\n" c)
   ^ String.concat_map_list ~f:str_of_transition trans
 
-let typeinf ?(bv_mode = false) (s, types, e, c, trans, b) =
+(* [resolve_bv_widths trans]: every bit-vector width and signedness the file
+   leaves open, made explicit.  A sort [SBV None], and a bit-vector symbol whose
+   width ([BVAnd None], [BVNum (None, _)], ...) or signedness ([BVLeq (_, None)])
+   is [None], means the reading's default width and signedness ([width],
+   [signed]: the [Bit_vector] reading's [default_width] and [default_signed]);
+   here that reading is written into the terms.  An operation's open width is
+   taken from a bit-vector operand whose width is known, and from [width]
+   otherwise (a literal, [int_to_bv]).
+   Why: a width left open reached the solver as the sort [bv?], while a model
+   read back from Z3 gives the same variable the sort [bv32]; the readers of a
+   model match a variable by name AND sort, so they dropped every such value, a
+   counterexample's point became a parameter, and the synthesizer, grounding the
+   parameter at the default point [0] where the counterexample's guard [x > 0]
+   is false, received an example that excluded nothing and proposed the same
+   candidate for ever.
+   Contract: the result has no [SBV None] sort (also as an array's index or
+   element) and no open width or signedness on a symbol matched below; it denotes what the input denoted under
+   that width and signedness.  Each sort or symbol rewritten is counted as the
+   phase-time event [lts/bv-default-width]. *)
+let resolve_bv_widths ~width ~signed trans =
+  let dflt = Some width in
+  let dsigned = Some signed in
+  let note () = Common.PhaseTime.event "lts/bv-default-width" in
+  (* an array's index and element sorts too: a T2 array of bit-vectors is
+     [SArray (SBV None, SBV None)] when nothing states their widths *)
+  let rec sort = function
+    | T_bv.SBV None ->
+        note ();
+        T_bv.SBV dflt
+    | T_array.SArray (s1, s2) -> T_array.SArray (sort s1, sort s2)
+    | s -> s
+  in
+  let signed = function
+    | None ->
+        note ();
+        dsigned
+    | s -> s
+  in
+  (* the width of the first operand whose bit-vector width is known *)
+  let width_of args =
+    match
+      List.find_map args ~f:(fun t ->
+          match Term.sort_of t with
+          | T_bv.SBV (Some _ as w) -> Some w
+          | _ -> None)
+    with
+    | Some w -> w
+    | None -> dflt
+  in
+  let width args = function
+    | None ->
+        note ();
+        width_of args
+    | w -> w
+  in
+  let fsym args = function
+    | T_bv.BVNum (None, n) ->
+        note ();
+        T_bv.BVNum (dflt, n)
+    | T_bv.BVNot w -> T_bv.BVNot (width args w)
+    | T_bv.BVAnd w -> T_bv.BVAnd (width args w)
+    | T_bv.BVOr w -> T_bv.BVOr (width args w)
+    | T_bv.BVXor w -> T_bv.BVXor (width args w)
+    | T_bv.BVNand w -> T_bv.BVNand (width args w)
+    | T_bv.BVNor w -> T_bv.BVNor (width args w)
+    | T_bv.BVXnor w -> T_bv.BVXnor (width args w)
+    | T_bv.BVNeg w -> T_bv.BVNeg (width args w)
+    | T_bv.BVAdd w -> T_bv.BVAdd (width args w)
+    | T_bv.BVSub w -> T_bv.BVSub (width args w)
+    | T_bv.BVMul w -> T_bv.BVMul (width args w)
+    | T_bv.BVDiv (w, s) -> T_bv.BVDiv (width args w, signed s)
+    | T_bv.BVRem (w, s) -> T_bv.BVRem (width args w, signed s)
+    | T_bv.BVSMod w -> T_bv.BVSMod (width args w)
+    | T_bv.BVSHL w -> T_bv.BVSHL (width args w)
+    | T_bv.BVLSHR w -> T_bv.BVLSHR (width args w)
+    | T_bv.BVASHR w -> T_bv.BVASHR (width args w)
+    | T_bv.BVEXTRACT (w, h, l) -> T_bv.BVEXTRACT (width args w, h, l)
+    | T_bv.BVSEXT (w, ext) -> T_bv.BVSEXT (width args w, ext)
+    | T_bv.BVZEXT (w, ext) -> T_bv.BVZEXT (width args w, ext)
+    | T_bv.BVCONCAT (w1, w2) -> (
+        match args with
+        | [ t1; t2 ] -> T_bv.BVCONCAT (width [ t1 ] w1, width [ t2 ] w2)
+        | _ -> T_bv.BVCONCAT (width [] w1, width [] w2))
+    | T_irb.IntToBV w -> T_irb.IntToBV (width [] w)
+    | T_irb.BVToInt (w, s) -> T_irb.BVToInt (width args w, signed s)
+    | T_array.AConst (s1, s2) -> T_array.AConst (sort s1, sort s2)
+    | T_array.AStore (s1, s2) -> T_array.AStore (sort s1, sort s2)
+    | T_array.ASelect (s1, s2) -> T_array.ASelect (sort s1, sort s2)
+    | sym -> sym
+  in
+  (* [map_term] rebuilds bottom-up, so an operand's width is resolved before
+     its operation reads it *)
+  let term =
+    Term.map_term true ~f:(function
+      | Term.Var (x, s, info) -> Term.mk_var x (sort s) ~info
+      | Term.FunApp (sym, args, info) ->
+          Term.mk_fsym_app (fsym args sym) args ~info
+      | t -> t)
+  in
+  let psym args = function
+    | T_bv.BVLeq (w, s) -> T_bv.BVLeq (width args w, signed s)
+    | T_bv.BVGeq (w, s) -> T_bv.BVGeq (width args w, signed s)
+    | T_bv.BVLt (w, s) -> T_bv.BVLt (width args w, signed s)
+    | T_bv.BVGt (w, s) -> T_bv.BVGt (width args w, signed s)
+    | sym -> sym
+  in
+  let formula phi =
+    Formula.map_atom (Formula.map_term ~f:term phi) ~f:(function
+      | Atom.App (Predicate.Psym sym, args, info) ->
+          Formula.mk_atom (Atom.mk_psym_app (psym args sym) args ~info)
+      | atm -> Formula.mk_atom atm)
+  in
+  let rec command = function
+    | Skip -> Skip
+    | Assume phi -> Assume (formula phi)
+    | Subst ((x, s), t) -> Subst ((x, sort s), term t)
+    | Seq (c1, c2) -> Seq (command c1, command c2)
+    | Choice (c1, c2) -> Choice (command c1, command c2)
+  in
+  List.map trans ~f:(fun (f, c, t) -> (f, command c, t))
+
+(* [typeinf ~integers lts]: the system with every variable and every
+   operation given its sort.  Under [Mathematical] every integer-like sort
+   left open is [Int], and a bit-vector [TYPE] binding is refused; under
+   [Bit_vector d] it is a bit-vector of [d.default_width] bits and every
+   width-less bit-vector sort and symbol gets that width and [d.default_signed] ([resolve_bv_widths]).  [integers] must be the
+   reading the system was parsed under. *)
+let typeinf ~(integers : IntegerReading.t) (s, types, e, c, trans, b) =
+  let bv_mode = IntegerReading.is_bit_vector integers in
+  let { IntegerReading.default_width; default_signed } =
+    match integers with
+    | IntegerReading.Bit_vector d -> d
+    | IntegerReading.Mathematical -> IntegerReading.default_bit_vector
+  in
   let types =
     if bv_mode then types
     else
@@ -429,8 +747,7 @@ let typeinf ?(bv_mode = false) (s, types, e, c, trans, b) =
              consistent sorts: " ^ msg))
   in
   let default_size =
-    Some !T_bv.default_bits
-    (* --bv-default *)
+    Some default_width
   in
   let map =
     Typeinf.elim_nums ~to_sus:false
@@ -468,6 +785,11 @@ let typeinf ?(bv_mode = false) (s, types, e, c, trans, b) =
               sprintf "%s: %s" (Ident.name_of_tvar x) (Term.str_of_sort s))
             (Map.to_alist senv));
   let trans = List.map trans ~f:(subst_sorts_trans senv map) in
+  let trans =
+    if bv_mode then
+      resolve_bv_widths ~width:default_width ~signed:default_signed trans
+    else trans
+  in
   (s, types, e, c, trans, b)
 
 let rec is_effect_free = function
@@ -477,17 +799,25 @@ let rec is_effect_free = function
           not @@ String.is_prefix (Ident.name_of_tvar x) ~prefix:nondet_prefix)
   | Seq (c1, c2) | Choice (c1, c2) -> is_effect_free c1 && is_effect_free c2
 
-let qelim_records = Hashtbl.PolyDeep.create ()
-let clean () = Hashtbl.Poly.clear qelim_records
+(* A weakest-precondition conversion clears and reuses this memo while it
+   eliminates the nondeterministic variables of one domain.  A child starts
+   with an empty memo: formulas and Z3 eliminations from a sibling operation
+   are neither shared state nor useful history for it. *)
+let qelim_records_key =
+  Stdlib.Domain.DLS.new_key (fun () -> Hashtbl.PolyDeep.create ())
+
+let qelim_records () = Stdlib.Domain.DLS.get qelim_records_key
+let clean () = Hashtbl.Poly.clear (qelim_records ())
 
 let qelim phi =
-  match Hashtbl.Poly.find qelim_records phi with
+  let records = qelim_records () in
+  match Hashtbl.Poly.find records phi with
   | Some rcd -> rcd
   | None ->
       let ret =
         Z3Smt.Z3interface.qelim ~id:None ~fenv:(LogicOld.get_fenv ()) phi
       in
-      Hashtbl.Poly.set qelim_records ~key:phi ~data:ret;
+      Hashtbl.Poly.set records ~key:phi ~data:ret;
       ret
 
 (* the value range of a sized nondet variable [#nondetN_<bits>_<s|u>], if any *)
@@ -565,9 +895,10 @@ let wp_compose_substs =
 (* Whether [wp] of a choice keeps the continuation's precondition shared
    between the branches (on) or copies it into each branch (off).  It comes from
    the backend's configuration ([set_wp_share_choice], called before the
-   conversion: MuVal's [wp_share_choice] and MuStrat's, both on by
-   default, MuStrat's above a larger size); a backend that sets nothing (MuCyc, Mu2CHC, whose answers on shared
-   conversions have not been measured) gets the copying form.  [COAR_WP_SHARE_CHOICE] overrides it, as
+   conversion: MuVal's, MuStrat's and MuCyc's [wp_share_choice], all on by
+   default, MuStrat's above a larger size); a backend that sets nothing
+   (Mu2CHC, whose answers on shared conversions have not been measured) gets
+   the copying form.  [COAR_WP_SHARE_CHOICE] overrides it, as
    a debugging override only: [0] forces it off, any other value on.  The size
    threshold below is [wp_share_choice_min_size].
 
@@ -606,8 +937,30 @@ let wp_share_choice_override =
   Option.map (Sys.getenv "COAR_WP_SHARE_CHOICE") ~f:(fun v ->
       not (String.equal (String.strip v) "0"))
 
+type wp_choice_policy = { share : bool; min_size : int }
+
+let wp_choice_policy_key =
+  Stdlib.Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let default_wp_choice_policy () =
+  { share = Atomic.get wp_share_choice; min_size = 256 }
+
+let configured_wp_choice_policy () =
+  Option.value (Stdlib.Domain.DLS.get wp_choice_policy_key)
+    ~default:(default_wp_choice_policy ())
+
+let set_wp_share_choice_policy share min_size =
+  let share = Option.value wp_share_choice_override ~default:share in
+  let min_size =
+    match Option.bind (Sys.getenv "COAR_WP_SHARE_CHOICE") ~f:Int.of_string_opt with
+    | Some n when n > 1 -> n
+    | _ -> min_size
+  in
+  Stdlib.Domain.DLS.set wp_choice_policy_key (Some { share; min_size })
+
 let set_wp_share_choice on =
-  Atomic.set wp_share_choice (Option.value wp_share_choice_override ~default:on)
+  let policy = configured_wp_choice_policy () in
+  set_wp_share_choice_policy on policy.min_size
 
 let () = set_wp_share_choice false
 
@@ -631,8 +984,8 @@ let wp_share_choice_min_size_override =
   | _ -> None
 
 let set_wp_share_choice_min_size n =
-  Atomic.set wp_share_choice_min_size
-    (Option.value wp_share_choice_min_size_override ~default:n)
+  let policy = configured_wp_choice_policy () in
+  set_wp_share_choice_policy policy.share n
 
 let () = set_wp_share_choice_min_size 256
 
@@ -811,8 +1164,8 @@ let rec wp ?(post_clean = false) c phi =
         wp_seq ~post_clean (seq_list c []) phi
     | Seq (c1, c2) -> wp ~post_clean:true c1 (wp ~post_clean c2 phi)
     | Choice (c1, c2)
-      when Atomic.get wp_share_choice
-           && formula_size_exceeds (Atomic.get wp_share_choice_min_size) phi
+      when (configured_wp_choice_policy ()).share
+           && formula_size_exceeds (configured_wp_choice_policy ()).min_size phi
            && Set.is_empty
                 (Formula.term_sort_env_of
                    ~keep:
@@ -1098,7 +1451,7 @@ and wp_seq ~post_clean cs phi =
         with Compose_abort -> None
       in
       match composed with
-      | None when Atomic.get wp_share_choice ->
+      | None when (configured_wp_choice_policy ()).share ->
           (* The composed substitution reached a binder.  Replaying the run
              gives the same formula as the term-identical path; with the
              shared choices on, only equivalence is required, and one
@@ -1331,6 +1684,205 @@ let rec simplify ~print keep cfa =
     || contract_vertex_n_1 ~print keep cfa
   then simplify ~print keep cfa
   else cfa
+
+(* [simplify_worklist ~print keep cfa] performs the same contractions as
+   [simplify], in the same order, and leaves [cfa] equal to what [simplify]
+   leaves: the same vertices in the same table order and the same labelled
+   edges.  [simplify] rescans the whole graph for its next contraction, so it
+   costs about (vertices x edges) table look-ups; on a transition system of
+   5,746 locations and 9,189 transitions (an embedded controller's scheduler
+   unrolled by the translator, with branching on every havocked value) that
+   was 126 s, against 0.8 s for one of 965 locations, and the solver was
+   never reached within 120 s.  Here the next contraction is read off
+   candidate sets that a contraction updates only around the vertices it
+   touches.
+
+   Why the order is the same.  [simplify] takes, at each step, the first
+   applicable rule among: parallel edges, a vertex with one predecessor and
+   one successor, one effect-free predecessor edge, one effect-free successor
+   edge; and within a rule the first match in the graph's iteration order.
+   That order is the vertex table's, and the table only loses vertices during
+   contraction (an edge is added between vertices already present, which
+   replaces a table entry in place, and a removal leaves the other entries
+   where they are), so it is the order the vertices had on entry, which
+   [rank] records.  For parallel edges the iteration visits a source's
+   successors in increasing name order, so the first pair is the least
+   [(rank source, name target)].  Whether a vertex matches a rule depends
+   only on its own incoming and outgoing edges, and a contraction changes
+   those only for the vertices at the ends of the edges it removes or adds,
+   which are the ones re-examined below.
+
+   Assumes: [keep] is a fixed predicate (it does not depend on the graph)
+   and [cfa] is not modified by anyone else meanwhile.  Guarantees: [cfa]
+   afterwards has exactly the vertices, in the same table order, and the
+   labelled edges that [simplify ~print keep] leaves on a copy of the input
+   ([G.copy] copies the table with its order), and the same sequence of
+   [print] messages is issued; the result is [cfa] itself.  Preserves: every
+   contraction is one of [simplify]'s, so the infinite runs and which [keep]
+   vertices each visits are those of the input.  Cost: each contraction
+   re-examines only the vertices adjacent to it, so the work is about the
+   number of contractions times the degree, plus the size of the commands
+   built (which [simplify] builds too).  It is the default; the environment
+   variable [COAR_LTS_SIMPLIFY] selects [simplify] ([old]) or runs both and
+   compares ([check]). *)
+let simplify_worklist ~print keep cfa =
+  let rank_of = Hashtbl.create (module String) in
+  let vertex_of = Hashtbl.create (module Int) in
+  let n = ref 0 in
+  G.iter_vertex
+    (fun v ->
+      Hashtbl.set rank_of ~key:v ~data:!n;
+      Hashtbl.set vertex_of ~key:!n ~data:v;
+      incr n)
+    cfa;
+  let rank v = Hashtbl.find_exn rank_of v in
+  (* the candidates of each rule, by rank; the parallel-edge pairs by
+     (rank of the source, name of the target), and per source the targets
+     currently in that set, so that a source's pairs can be withdrawn *)
+  let pairs = ref Set.Poly.empty in
+  let pairs_of = Hashtbl.create (module Int) in
+  let c11 = ref Int.Set.empty in
+  let c1n = ref Int.Set.empty in
+  let cn1 = ref Int.Set.empty in
+  let withdraw r =
+    (match Hashtbl.find pairs_of r with
+    | Some ds ->
+        List.iter ds ~f:(fun d -> pairs := Set.remove !pairs (r, d));
+        Hashtbl.remove pairs_of r
+    | None -> ());
+    c11 := Set.remove !c11 r;
+    c1n := Set.remove !c1n r;
+    cn1 := Set.remove !cn1 r
+  in
+  let examine v =
+    let r = rank v in
+    withdraw r;
+    if G.mem_vertex cfa v then (
+      let succs = G.succ_e cfa v in
+      let multi =
+        List.map succs ~f:trd3
+        |> List.sort_and_group ~compare:String.compare
+        |> List.filter_map ~f:(function
+             | d :: _ :: _ -> Some d
+             | _ -> None)
+      in
+      if not (List.is_empty multi) then (
+        Hashtbl.set pairs_of ~key:r ~data:multi;
+        List.iter multi ~f:(fun d -> pairs := Set.add !pairs (r, d)));
+      if keep v || Fn.non List.is_empty @@ G.find_all_edges cfa v v then ()
+      else
+        let preds = G.pred_e cfa v in
+        (match (preds, succs) with
+        | [ _ ], [ _ ] -> c11 := Set.add !c11 r
+        | _ -> ());
+        (match preds with
+        | [ (_, c, _) ] when is_effect_free c -> c1n := Set.add !c1n r
+        | _ -> ());
+        match succs with
+        | [ (_, c, _) ] when is_effect_free c -> cn1 := Set.add !cn1 r
+        | _ -> ())
+  in
+  G.iter_vertex examine cfa;
+  let neighbours v =
+    List.map (G.pred_e cfa v) ~f:fst3 @ List.map (G.succ_e cfa v) ~f:trd3
+  in
+  let rec loop () =
+    match Set.min_elt !pairs with
+    | Some (r, d) ->
+        let s = Hashtbl.find_exn vertex_of r in
+        let es = G.find_all_edges cfa s d in
+        print @@ lazy (sprintf "eliminating edge (%s, %s)" s d);
+        let c = choice @@ List.map es ~f:snd3 in
+        G.remove_edge cfa s d;
+        G.add_edge_e cfa (s, c, d);
+        examine s;
+        examine d;
+        loop ()
+    | None -> (
+        let pick set =
+          Option.map (Set.min_elt set) ~f:(Hashtbl.find_exn vertex_of)
+        in
+        let contract v ~f =
+          let around = neighbours v in
+          print @@ lazy (sprintf "eliminating vertex %s" v);
+          f ();
+          examine v;
+          List.iter around ~f:examine;
+          loop ()
+        in
+        match pick !c11 with
+        | Some v -> (
+            match (G.pred_e cfa v, G.succ_e cfa v) with
+            | [ (s, c1, _) ], [ (_, c2, d) ] ->
+                contract v ~f:(fun () ->
+                    G.remove_vertex cfa v;
+                    G.add_edge_e cfa (s, seq [ c1; c2 ], d))
+            | _ -> assert false)
+        | None -> (
+            match pick !c1n with
+            | Some v -> (
+                match G.pred_e cfa v with
+                | [ (s, c1, _) ] ->
+                    let es = G.succ_e cfa v in
+                    contract v ~f:(fun () ->
+                        G.remove_vertex cfa v;
+                        List.iter es ~f:(fun (_s, c2, d) ->
+                            G.add_edge_e cfa (s, seq [ c1; c2 ], d)))
+                | _ -> assert false)
+            | None -> (
+                match pick !cn1 with
+                | Some v -> (
+                    match G.succ_e cfa v with
+                    | [ (_, c2, d) ] ->
+                        let es = G.pred_e cfa v in
+                        contract v ~f:(fun () ->
+                            G.remove_vertex cfa v;
+                            List.iter es ~f:(fun (s, c1, _d) ->
+                                G.add_edge_e cfa (s, seq [ c1; c2 ], d)))
+                    | _ -> assert false)
+                | None -> cfa)))
+  in
+  loop ()
+
+(* [COAR_LTS_SIMPLIFY], a diagnostic switch: [worklist] (unset: the default)
+   runs [simplify_worklist], [old] runs [simplify], [check] runs [simplify] on
+   a copy and [simplify_worklist] on the graph and fails if their results
+   differ (the vertex order and every printed transition).  Read by both
+   simplifications of [analyze]: the main one and the one after a
+   finite-control split. *)
+let simplify_mode =
+  match Sys.getenv "COAR_LTS_SIMPLIFY" with
+  | None | Some "worklist" -> `Worklist
+  | Some "old" -> `Rescan
+  | Some "check" -> `Check
+  | Some other -> failwithf "COAR_LTS_SIMPLIFY: unknown mode %s" other ()
+
+let vertex_list cfa = G.fold_vertex (fun v acc -> v :: acc) cfa []
+
+let simplify_by_mode ~print keep cfa =
+  match simplify_mode with
+  | `Rescan -> simplify ~print keep cfa
+  | `Worklist -> simplify_worklist ~print keep cfa
+  | `Check ->
+      let other = G.copy cfa in
+      let t0 = Stdlib.Sys.time () in
+      let a = simplify ~print keep other in
+      let t1 = Stdlib.Sys.time () in
+      let b = simplify_worklist ~print keep cfa in
+      let t2 = Stdlib.Sys.time () in
+      let strs g =
+        G.fold_edges_e (fun tr acc -> str_of_transition tr :: acc) g []
+      in
+      if
+        not
+          (Stdlib.( = ) (vertex_list a) (vertex_list b)
+          && Stdlib.( = ) (strs a) (strs b))
+      then failwith "COAR_LTS_SIMPLIFY=check: the two simplifications differ";
+      eprintf
+        "lts-simplify check: identical (%d vertices, %d edges); rescan %.3f \
+         s, worklist %.3f s (CPU)\n%!"
+        (G.nb_vertex b) (G.nb_edges b) (t1 -. t0) (t2 -. t1);
+      b
 
 (* commands keyed by physical identity (see [LiveVariables.def_use]) *)
 module PhysCmd = Stdlib.Hashtbl.Make (struct
@@ -1582,7 +2134,260 @@ let rank_of trans start =
       add t);
   fun v -> Option.value (Hashtbl.find tbl v) ~default:Int.max_value
 
-let analyze ~print ?(cut_point_choice = Graph_order)
+(* Finite-control splitting: a variable that only ever holds one of finitely
+   many constants is moved from the data state into the control location.
+
+   [Fc] is the greatest set of integer variables [z] such that every
+   assignment [z := t] has [t] an integer constant or a variable of [Fc],
+   cut down to the variables some guard reads and those copied into them
+   (a smaller [Fc] is still exact: the others stay data).  The product
+   automaton has a location
+   [(l, rho)] for each location [l] and each partial valuation [rho] of [Fc]
+   reachable from [(start, nothing known)], where a variable dead at [l] is
+   forgotten (its value is never read before being overwritten).  Each edge
+   [(l, c, l')] gives, from [(l, rho)], one edge to [(l', rho')] per
+   valuation [rho'] that [c] can produce from [rho], labelled by [c]
+   specialised to the paths that produce it: reads of [Fc] replaced by their
+   constants, assignments to [Fc] removed, and branches whose guard becomes
+   false dropped.
+
+   Assumes: no command reads a variable of [Fc] whose value is unknown on
+   some path (otherwise nothing is done).  Guarantees: the product,
+   restricted to the states reachable from the start, and the original are
+   related by a bijection between runs that maps [(l, sigma)] to
+   [((l, rho), sigma)] with [rho] the known part of [sigma] on [Fc] and
+   preserves every step, so a run is infinite in one exactly when it is in
+   the other: termination and non-termination are preserved, not
+   approximated.  It changes where a ranking function is looked for: a loop
+   whose control cycles through finitely many values of a variable becomes a
+   cycle of locations, and the cut point then sees the composed effect of
+   the whole cycle (a ranking argument over a period of several iterations
+   becomes one over a single one).  This is the special case, with the
+   equalities [z = c] as the properties, of control-flow refinement by
+   partial evaluation with property-based abstraction (J. J. Domenech,
+   J. P. Gallagher, S. Genaim, "Control-Flow Refinement by Partial
+   Evaluation, and its Application to Termination and Cost Analysis", TPLP
+   19(5-6):990-1005, 2019).
+
+   Returns [None] (and the caller keeps the original) when [Fc] is empty or
+   read by no guard, when a read of an unknown value occurs, when the
+   product would exceed [finite_control_max_locations] locations or
+   [finite_control_max_factor] times the original's, when a command's paths
+   end in more valuations than that or the specialisation visits more than
+   [finite_control_max_work] paths in all, or when no location is split
+   (nothing to gain). *)
+let finite_control_max_locations = 64
+let finite_control_max_factor = 8
+let finite_control_max_work = 100_000
+
+exception Finite_control_abort
+
+let finite_control_split ~print ~start cfa =
+  let edges = G.fold_edges_e List.cons cfa [] in
+  let rec substs acc = function
+    | Skip | Assume _ -> acc
+    | Subst ((x, s), t) -> (x, s, t) :: acc
+    | Seq (c1, c2) | Choice (c1, c2) -> substs (substs acc c1) c2
+  in
+  let rec guard_vars acc = function
+    | Assume phi -> Set.union acc (Formula.tvs_of phi)
+    | Skip | Subst _ -> acc
+    | Seq (c1, c2) | Choice (c1, c2) -> guard_vars (guard_vars acc c1) c2
+  in
+  let assigns = List.concat_map edges ~f:(fun (_, c, _) -> substs [] c) in
+  let guarded =
+    List.fold edges ~init:Set.Poly.empty ~f:(fun acc (_, c, _) ->
+        guard_vars acc c)
+  in
+  (* the integer value of a closed term, if it is an integer numeral *)
+  let int_const t =
+    match t with Term.FunApp (T_int.Int n, [], _) -> Some n | _ -> const_of t
+  in
+  let fc =
+    let cand =
+      Set.Poly.of_list
+      @@ List.filter_map assigns ~f:(fun (x, s, _) ->
+          match s with T_int.SInt -> Some x | _ -> None)
+    in
+    let rec fix fc =
+      let ok x =
+        List.for_all assigns ~f:(fun (y, s, t) ->
+            (not (Stdlib.( = ) x y))
+            || (match s with T_int.SInt -> true | _ -> false)
+               && (Option.is_some (int_const t)
+                  ||
+                  match t with
+                  | Term.Var (z, _, _) -> Set.mem fc z
+                  | _ -> false))
+      in
+      let fc' = Set.filter fc ~f:ok in
+      if Set.length fc' = Set.length fc then fc else fix fc'
+    in
+    (* only the variables a guard reads, and those copied into one: a
+       constant-valued variable no guard depends on has nothing to decide
+       and only multiplies the valuations (a large program can have dozens
+       of such flags) *)
+    let fc = fix cand in
+    let rec cone rel =
+      let rel' =
+        List.fold assigns ~init:rel ~f:(fun acc (x, _, t) ->
+            match t with
+            | Term.Var (y, _, _) when Set.mem acc x && Set.mem fc y ->
+                Set.add acc y
+            | _ -> acc)
+      in
+      if Set.length rel' = Set.length rel then rel else cone rel'
+    in
+    cone (Set.inter fc guarded)
+  in
+  if Set.is_empty fc then None
+  else
+    try
+      let live = LiveVariables.analyze (fun _ -> Set.Poly.empty) cfa in
+      let live_fc l =
+        Set.Poly.filter_map (live l) ~f:(fun (x, _) ->
+            if Set.mem fc x then Some x else None)
+      in
+      (* a valuation: every variable of [fc], [None] when unknown *)
+      let unknown =
+        Map.Poly.of_alist_exn
+          (List.map (Set.to_list fc) ~f:(fun x -> (x, None)))
+      in
+      let forget l rho =
+        let lv = live_fc l in
+        Map.Poly.mapi rho ~f:(fun ~key ~data ->
+            if Set.mem lv key then data else None)
+      in
+      let known rho =
+        Map.Poly.filter_map rho ~f:(Option.map ~f:(fun n -> T_int.mk_int n))
+      in
+      let check_reads rho tvs =
+        if
+          Set.exists tvs ~f:(fun x ->
+              match Map.Poly.find rho x with Some None -> true | _ -> false)
+        then raise Finite_control_abort
+      in
+      let mentions_fc tvs = Set.exists tvs ~f:(Set.mem fc) in
+      let key rho = Map.Poly.to_alist rho in
+      (* the commands [c] runs from [rho], grouped by the valuation they end
+         in, each specialised to [rho] *)
+      let work = ref 0 in
+      let group l =
+        (* the work is bounded: a command whose paths end in more
+           valuations than the product may have locations, or a split whose
+           specialisation has visited [finite_control_max_work] paths in
+           all, is abandoned (on a 2,000-line input the unbounded split did
+           not finish in 60 s) *)
+        let n = List.length l in
+        work := !work + n;
+        if n > finite_control_max_locations || !work > finite_control_max_work
+        then raise Finite_control_abort;
+        let tbl = Hashtbl.Poly.create () in
+        let order = ref [] in
+        List.iter l ~f:(fun (rho, c) ->
+            let k = key rho in
+            match Hashtbl.Poly.find tbl k with
+            | Some (r, cs) -> Hashtbl.Poly.set tbl ~key:k ~data:(r, c :: cs)
+            | None ->
+                order := k :: !order;
+                Hashtbl.Poly.set tbl ~key:k ~data:(rho, [ c ]));
+        List.rev_map !order ~f:(fun k ->
+            let rho, cs = Hashtbl.Poly.find_exn tbl k in
+            (rho, choice (List.rev cs)))
+      in
+      let rec spec rho = function
+        | Skip -> [ (rho, Skip) ]
+        | Assume phi ->
+            let tvs = Formula.tvs_of phi in
+            if not (mentions_fc tvs) then [ (rho, Assume phi) ]
+            else (
+              check_reads rho tvs;
+              let phi' = Evaluator.simplify (Formula.subst (known rho) phi) in
+              if Formula.is_false phi' then []
+              else if Formula.is_true phi' then [ (rho, Skip) ]
+              else [ (rho, Assume phi') ])
+        | Subst ((x, _), t) when Set.mem fc x ->
+            let v =
+              match int_const t with
+              | Some n -> Some n
+              | None -> (
+                  match t with
+                  | Term.Var (y, _, _) -> Map.Poly.find_exn rho y
+                  | _ -> raise Finite_control_abort)
+            in
+            [ (Map.Poly.set rho ~key:x ~data:v, Skip) ]
+        | Subst ((x, s), t) ->
+            let tvs = Term.tvs_of t in
+            if not (mentions_fc tvs) then [ (rho, Subst ((x, s), t)) ]
+            else (
+              check_reads rho tvs;
+              [ (rho, Subst ((x, s), Term.subst (known rho) t)) ])
+        | Seq (c1, c2) ->
+            group
+            @@ List.concat_map (spec rho c1) ~f:(fun (rho1, c1') ->
+                List.map (spec rho1 c2) ~f:(fun (rho2, c2') ->
+                    (rho2, seq [ c1'; c2' ])))
+        | Choice (c1, c2) -> group (spec rho c1 @ spec rho c2)
+      in
+      let n_orig = G.nb_vertex cfa in
+      let limit =
+        Int.min finite_control_max_locations (finite_control_max_factor * n_orig)
+      in
+      let names = Hashtbl.Poly.create () in
+      let taken = Hash_set.Poly.of_list (G.fold_vertex List.cons cfa []) in
+      let count = Hashtbl.create (module String) in
+      let name_of (l, rho) =
+        let k = (l, key rho) in
+        match Hashtbl.Poly.find names k with
+        | Some n -> (n, false)
+        | None ->
+            if Hashtbl.Poly.length names >= limit then
+              raise Finite_control_abort;
+            let n =
+              (* the first copy of a location keeps its name, so that an
+                 unsplit location reads as before *)
+              if not (Hashtbl.mem count l) then l
+              else
+                let rec fresh i =
+                  let c = sprintf "%s_fc%d" l i in
+                  if Hash_set.mem taken c then fresh (i + 1) else c
+                in
+                fresh (Option.value (Hashtbl.find count l) ~default:0)
+            in
+            Hashtbl.update count l ~f:(function None -> 1 | Some i -> i + 1);
+            Hash_set.add taken n;
+            Hashtbl.Poly.set names ~key:k ~data:n;
+            (n, true)
+      in
+      let pg = G.create () in
+      let start_rho = forget start unknown in
+      let start_name, _ = name_of (start, start_rho) in
+      G.add_vertex pg start_name;
+      let queue = Queue.create () in
+      Queue.enqueue queue (start, start_rho, start_name);
+      while not (Queue.is_empty queue) do
+        let l, rho, n = Queue.dequeue_exn queue in
+        List.iter (G.succ_e cfa l) ~f:(fun (_, c, l') ->
+            List.iter (spec rho c) ~f:(fun (rho', c') ->
+                let rho' = forget l' rho' in
+                let n', fresh = name_of (l', rho') in
+                if fresh then (
+                  G.add_vertex pg n';
+                  Queue.enqueue queue (l', rho', n'));
+                G.add_edge_e pg (G.E.create n c' n')))
+      done;
+      let split = Hashtbl.exists count ~f:(fun i -> i > 1) in
+      if not split then None
+      else (
+        print
+        @@ lazy
+             (sprintf "finite-control splitting on %s: %d locations from %d"
+                (String.concat_map_set ~sep:", " fc ~f:Ident.name_of_tvar)
+                (G.nb_vertex pg) n_orig);
+        Some pg)
+    with Finite_control_abort -> None
+
+let analyze ~print ?(cut_point_choice = Graph_order) ?(finite_control = false)
     ((s, types, e, c, trans, b) as lts) =
   print @@ lazy "************* simplifying LTS ***************";
   print @@ lazy (sprintf "input LTS:\n%s" @@ str_of_lts lts);
@@ -1602,7 +2407,22 @@ let analyze ~print ?(cut_point_choice = Graph_order)
       let cfa =
         Common.PhaseTime.with_phase "lts-simplify" @@ fun () ->
         let buchi = Set.Poly.of_list (Option.value b ~default:[]) in
-        simplify ~print (fun v -> String.(s = v) || Set.mem buchi v) graph
+        simplify_by_mode ~print
+          (fun v -> String.(s = v) || Set.mem buchi v)
+          graph
+      in
+      (* only with no error, cut-point or Buechi location named: those name
+         original locations, which the split renames *)
+      let cfa =
+        if
+          finite_control && Option.is_none e && Option.is_none c
+          && Option.is_none b
+        then
+          Common.PhaseTime.with_phase "finite-control-split" @@ fun () ->
+          match finite_control_split ~print ~start:s cfa with
+          | Some pg -> simplify_by_mode ~print (fun v -> String.(s = v)) pg
+          | None -> cfa
+        else cfa
       in
       let live_vars =
         Common.PhaseTime.with_phase "live-vars" @@ fun () ->
@@ -1626,3 +2446,78 @@ let analyze ~print ?(cut_point_choice = Graph_order)
               | Loop_heads -> " (loop heads)")
            @@ String.concat_set ~sep:", " cut_points);
       (live_vars, cut_points, lts')
+
+(* [scc_restriction lts]: the restriction of [lts] to the nontrivial strongly
+   connected components of its control graph (a component of two or more
+   locations, or one location with a transition to itself), entered anywhere:
+   the transitions of [lts] whose two ends lie in one such component, and a
+   fresh start location with a [Skip] transition to every location of every
+   such component; no error, cut-point or Buechi location, and [lts]'s
+   variables, unconstrained at the fresh start as at any start.  [None] when
+   [lts] has no such component.  Its runs are exactly the runs of [lts] that
+   stay inside one component, started at any of its locations in any state
+   (after the one [Skip] step): no transition joins two components, so a run
+   never leaves the component it entered.
+
+   The termination fact this serves: if the restriction terminates (no
+   infinite run), so does [lts] when it names no error location; and an
+   [lts] with no component terminates.  An infinite run of [lts] passes from
+   one component to another only along the acyclic graph of components, so it
+   changes component finitely often and from some step on stays in one
+   component C, which is nontrivial since the run takes infinitely many steps
+   in it; that suffix, from its first location in its state there, is an
+   infinite run of the restriction.  The converse fails (the restriction
+   starts from states [lts] may never reach), so this decides only [YES].  An
+   error location is excluded because the termination encoding gives it a
+   self-loop that is not among the transitions. *)
+module SCC = Components.Make (G)
+
+let scc_restriction ((_s, types, _e, _c, trans, _b) : lts) : lts option =
+  let g = graph_of trans in
+  let comp_of = Hashtbl.create (module String) in
+  SCC.scc_list g
+  |> List.filter ~f:(function
+       | [ v ] -> not (List.is_empty (G.find_all_edges g v v))
+       | [] -> false
+       | _ -> true)
+  |> List.iteri ~f:(fun i comp ->
+         List.iter comp ~f:(fun v -> Hashtbl.set comp_of ~key:v ~data:i));
+  if Hashtbl.is_empty comp_of then None
+  else
+    let rec fresh n =
+      let name = sprintf "scc_entry_%d" n in
+      if G.mem_vertex g name then fresh (n + 1) else name
+    in
+    let entry = fresh 0 in
+    let inside =
+      List.filter trans ~f:(fun (f, _, t) ->
+          match (Hashtbl.find comp_of f, Hashtbl.find comp_of t) with
+          | Some i, Some j -> i = j
+          | _ -> false)
+    in
+    let entries =
+      Hashtbl.keys comp_of
+      |> List.sort ~compare:String.compare
+      |> List.map ~f:(fun v -> (entry, Skip, v))
+    in
+    Some (Some entry, types, None, None, entries @ inside, None)
+
+(* [stutter_dead_ends lts]: [lts] with a [Skip] self-loop at every location
+   that has no outgoing transition (the start location included), so that a
+   run reaching one repeats its final state for ever instead of ending.
+   Guarantees: the result's transitions are [lts]'s followed by one
+   [(l, Skip, l)] per such location, in the order of the location names, and
+   a location that has an outgoing transition gets none -- a state there
+   whose transitions are all disabled still has no successor.  Every other
+   component is unchanged.  This is the reading of a final state that T2's
+   CTL checker and LTL-VerP's terminal location give; without it a run that
+   reaches such a location is not a run at all. *)
+let stutter_dead_ends ((start, types, error, cutpoint, trans, buchi) : lts) :
+    lts =
+  let sources = String.Set.of_list (List.map trans ~f:fst3) in
+  let dead =
+    String.Set.of_list (Option.to_list start @ List.map trans ~f:trd3)
+    |> Set.filter ~f:(Fn.non (Set.mem sources))
+    |> Set.to_list
+  in
+  (start, types, error, cutpoint, trans @ List.map dead ~f:(fun l -> (l, Skip, l)), buchi)

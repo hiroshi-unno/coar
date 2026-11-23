@@ -1,0 +1,4 @@
+; No run of the countdown from i >= 0 visits the loop head 1 infinitely often: it terminates.
+(lts "countdown_loop.t2")
+(init (>= i 0))
+(buchi exists (at 1))

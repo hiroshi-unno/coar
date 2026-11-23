@@ -96,16 +96,53 @@ let let_bind = function
    Bool variables. Positive-arity predicate heads are relations, not scalar
    dependencies. The signature traversal respects binders and local definitions
    inside terms; callers intersect these dependencies with their bound names. *)
+(* [get_ftv]'s results by physical identity of the node, in a table of the
+   domain that asks, whose entries go with their nodes (ephemerons).  A result
+   is a function of the node and of [defined_fvars] (a term's free variables
+   leave out the defined function heads), which only grows, so the table is
+   emptied whenever its size differs from the size the entries were computed
+   under.  Why: the quantifier erasure asks [get_ftv] of a subformula at every
+   level of the branch above it, and on a formula whose subterms the inlining
+   shared each question walked the subformula and its terms as a tree. *)
+module PhysEph = Stdlib.Ephemeron.K1.Make (struct
+  type t = Stdlib.Obj.t
+
+  let equal = phys_equal
+  let hash = Common.Ext.Hashtbl.phys_hash
+end)
+
+let ftv_memo : (int ref * Ident.tvar Set.Poly.t PhysEph.t) Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> (ref (-1), PhysEph.create 1024))
+
 let get_ftv =
-  let scalar_dependencies_of_term term =
-    Set.union (Term.tvs_of term)
-      (Set.Poly.of_list
-         (Set.to_list (Formula.predicate_signatures_of_term term)
-          |> List.filter_map ~f:(fun (pvar, args) ->
-                 if List.is_empty args then Some (Ident.pvar_to_tvar pvar)
-                 else None)))
+  let memo node f =
+    let version, tbl = Stdlib.Domain.DLS.get ftv_memo in
+    let n = Hash_set.length defined_fvars in
+    if !version <> n then (
+      PhysEph.reset tbl;
+      version := n);
+    let key = Stdlib.Obj.repr node in
+    match PhysEph.find_opt tbl key with
+    | Some r -> r
+    | None ->
+        let r = f () in
+        PhysEph.replace tbl key r;
+        r
   in
-  let rec go = function
+  let scalar_dependencies_of_term term =
+    match term with
+    | Term.Var (x, _, _) -> Set.Poly.singleton x
+    | _ ->
+        memo term (fun () ->
+            Set.union (Term.tvs_of term)
+              (Set.Poly.of_list
+                 (Set.to_list (Formula.predicate_signatures_of_term term)
+                  |> List.filter_map ~f:(fun (pvar, args) ->
+                         if List.is_empty args then Some (Ident.pvar_to_tvar pvar)
+                         else None))))
+  in
+  let rec go fml = memo fml (fun () -> go_node fml)
+  and go_node = function
     | AndNode fmls | OrNode fmls ->
         List.map ~f:go fmls
         |> List.fold_left ~f:Set.union ~init:Set.Poly.empty
@@ -268,6 +305,88 @@ let rec formula_of = function
   | AppNode (pvar, args) ->
       let sorts = List.map args ~f:Term.sort_of in
       Formula.mk_atom @@ Atom.mk_pvar_app pvar sorts args
+
+(* [of_formula_shared phi] and [formula_of_shared fml]: [of_formula phi] and
+   [formula_of fml], each node of the input converted once per call, by
+   physical identity (and [simplify] likewise), so a shared input gives a
+   shared output.  Exact: the three functions are pure (no fresh name, no
+   state read that a conversion writes), so a remembered result is the value
+   a recomputation would build.  Why: the quantifier erasure converts each
+   predicate body in and out of this form, and a body whose parts the
+   inlining shared (an SV-COMP pthread input: 30 thousand blocks) came back
+   as its tree (49 million). *)
+module PhysTbl = Stdlib.Hashtbl.Make (struct
+  type t = Stdlib.Obj.t
+
+  let equal = phys_equal
+  let hash = Common.Ext.Hashtbl.phys_hash
+end)
+
+let phys_memo tbl node f =
+  let key = Stdlib.Obj.repr node in
+  match PhysTbl.find_opt tbl key with
+  | Some r -> Stdlib.Obj.obj r
+  | None ->
+      let r = f () in
+      PhysTbl.replace tbl key (Stdlib.Obj.repr r);
+      r
+
+let of_formula_shared phi =
+  let t_rep = PhysTbl.create 1024 and t_simp = PhysTbl.create 1024 in
+  let rec rep phi = phys_memo t_rep phi (fun () -> rep_node phi)
+  and rep_node = function
+    | Formula.BinaryOp (op, phi1, phi2, _) ->
+        (* right operand first, the order of [of_formula_rep]'s list *)
+        let f2 = rep phi2 in
+        let f1 = rep phi1 in
+        mk_branch op [ f1; f2 ]
+    | Bind (binder, bounds, phi, _) -> mk_bind binder bounds @@ rep phi
+    | phi -> of_formula_rep phi
+  in
+  let rec simp fml = phys_memo t_simp fml (fun () -> simp_node fml)
+  and simp_node = function
+    | (ForallNode _ | ExistsNode _) as phi ->
+        let binder, bounds, fml = let_bind phi in
+        let fml = simp fml in
+        if is_bind fml then
+          let binder', bounds', fml' = let_bind fml in
+          if Stdlib.(binder = binder') then
+            mk_bind binder (update_bounds bounds bounds') fml'
+          else mk_bind binder bounds fml
+        else mk_bind binder bounds fml
+    | AndNode fmls -> (
+        let fmls = List.map ~f:simp fmls in
+        if List.exists ~f:is_bot fmls then mk_bot ()
+        else
+          let fmls = List.filter ~f:(is_top >> not) fmls in
+          match fmls with
+          | [] -> mk_top ()
+          | [ fml ] -> fml
+          | _ -> mk_branch_with_simplification_one Formula.And fmls)
+    | OrNode fmls -> (
+        let fmls = List.map ~f:simp fmls in
+        if List.exists ~f:is_top fmls then mk_top ()
+        else
+          let fmls = List.filter ~f:(is_bot >> not) fmls in
+          match fmls with
+          | [] -> mk_bot ()
+          | [ fml ] -> fml
+          | _ -> mk_branch_with_simplification_one Formula.Or fmls)
+    | (AppNode _ | CondNode _ | TopNode () | BotNode ()) as phi -> phi
+  in
+  simp (rep phi)
+
+let formula_of_shared fml =
+  let tbl = PhysTbl.create 1024 in
+  let rec go fml = phys_memo tbl fml (fun () -> go_node fml)
+  and go_node = function
+    | AndNode fmls -> Formula.and_of (List.map ~f:go fmls)
+    | OrNode fmls -> Formula.or_of (List.map ~f:go fmls)
+    | ForallNode (bounds, fml) -> Formula.mk_forall_if_bounded bounds @@ go fml
+    | ExistsNode (bounds, fml) -> Formula.mk_exists_if_bounded bounds @@ go fml
+    | fml -> formula_of fml
+  in
+  go fml
 
 let rec neg = function
   | AndNode fmls -> OrNode (List.map ~f:neg fmls)

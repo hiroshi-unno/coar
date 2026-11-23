@@ -1,0 +1,12 @@
+; SAS 2019, ctl1: for all x, y: y > 0 iff on every run A and B occur infinitely
+; often, as the .hes writes it: (y <= 0 \/ F) /\ (F2 \/ y > 0) with
+; F = AG (AF A /\ AF B) and F2 = EF (EG not B' \/ EG not A'), A' = x > 0, B' = x <= 0.
+(lts "sas2019_ctl1.t2")
+(mucal
+  (nu Q (and (or (<= y 0) F) (or F2 (> y 0))))
+  (nu F (and A B (box F)))
+  (mu A (or (> x 0) (box A)))
+  (mu B (or (<= x 0) (box B)))
+  (mu F2 (or A2 B2 (dia F2)))
+  (nu A2 (and (<= x 0) (dia A2)))
+  (nu B2 (and (> x 0) (dia B2))))

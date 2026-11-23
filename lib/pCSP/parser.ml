@@ -276,6 +276,136 @@ let unguarded_witness_unknowns phis (envs : SMT.Problem.envs) =
   List.iter phis ~f:(fun phi -> walk (Formula.nnf_of phi));
   List.rev_map !found ~f:Ident.name_of_tvar
 
+(* [quantified_clause_heads phis envs] is the names of the unknowns of [envs]
+   that occur positively (not beneath a negation of the negation normal form,
+   so as a head or a head disjunct) in an assertion of [phis] that ranges over
+   sequences: a variable of its outer universal prefix, or a free variable of
+   it that is not a universal function of the input, has a sort that mentions
+   a sequence ([SeqAxiomEncoding.mentions_seq_sort], which looks through
+   datatype fields).  The order is the order of first occurrence;
+   [define_true] then keeps only the Boolean-valued ones of the ordinary kind.
+
+   Why the clause's own variables and not "mentions a sequence or a universal
+   function".  The reader inserts the [:law] premises before this runs, and a
+   law reaches every assertion that applies an unknown depending on the law's
+   function -- with a frontend that makes every unknown depend on every
+   universal function, every assertion with an unknown.  The laws themselves
+   speak of sequences and universal functions, so a test of what the
+   assertion mentions selects every unknown; a test of what the clause
+   quantifies over is not changed by the premises inserted into it.
+
+   The shape it is for.  A program verifier that analyses one function whose
+   body handles layout records holding sequences of fields emits one unknown
+   per program point of that body, and every clause that defines one ranges
+   over those records.  When the goals are the contracts of the small
+   functions the body calls, those program-point unknowns can be [true] (the
+   callees' summaries are what the goals need), but the counterexample search
+   does not settle them there: each validity question about a candidate for
+   them carries the sequences and the laws and returns neither answer, so the
+   candidate is rejected with nothing learnt.  Like every selection of the
+   true-precondition probe it decides only what is tried: the probe reads only
+   a [sat] of the re-read problem, which with the [true]s is a solution of the
+   input. *)
+let quantified_clause_heads phis (envs : SMT.Problem.envs) =
+  let open Ast.LogicOld in
+  let found = ref [] (* global-ok: local to one call, not module-level *) in
+  let add pvar =
+    let tvar = Ident.pvar_to_tvar pvar in
+    if
+      Map.Poly.mem envs.exi_senv tvar
+      && not (List.mem !found tvar ~equal:Ident.tvar_equal)
+    then found := tvar :: !found
+  in
+  let universal_function x =
+    match Map.Poly.find envs.uni_senv x with
+    | Some (T_array.SArray _ | Sort.SArrow _) -> true
+    | _ -> false
+  in
+  let rec prefix acc = function
+    | Formula.Bind (Formula.Forall, senv, body, _) -> prefix (senv @ acc) body
+    | _ -> acc
+  in
+  let heavy phi =
+    List.exists (prefix [] phi) ~f:(fun (_, sort) ->
+        SeqAxiomEncoding.mentions_seq_sort sort)
+    || Set.exists (Formula.term_sort_env_of phi) ~f:(fun (x, sort) ->
+           (not (universal_function x))
+           && SeqAxiomEncoding.mentions_seq_sort sort)
+  in
+  let rec walk = function
+    | Formula.Atom (Atom.App (Predicate.Var (p, _), _, _), _) -> add p
+    | Formula.Atom _ -> ()
+    | Formula.UnaryOp (Formula.Not, _, _) -> ()
+    | Formula.Bind (_, _, body, _) -> walk body
+    | Formula.BinaryOp (_, phi1, phi2, _) ->
+        walk phi1;
+        walk phi2
+    | Formula.LetFormula (_, _, _, body, _) -> walk body
+    | Formula.LetRec (_, body, _) -> walk body
+  in
+  List.iter phis ~f:(fun phi -> if heavy phi then walk (Formula.nnf_of phi));
+  List.rev_map !found ~f:Ident.name_of_tvar
+
+(* [nested_universal_heads phis envs] is the names of the unknowns of [envs]
+   every positive occurrence of which (in the negation normal form of [phis])
+   lies beneath a universal quantifier nested inside an assertion -- not one
+   of its outer universal prefix -- and which have at least one such
+   occurrence.  An unknown with a positive occurrence directly under the outer
+   prefix (an ordinary clause head) is not reported, nor is one occurring only
+   negatively.  The order is the order of first occurrence; [define_true] then
+   keeps only the Boolean-valued ones of the ordinary kind.
+
+   The shape it is for.  A program verifier states a library function's
+   contract about a closure argument as a requirement on every element the
+   function may pass it: the caller's clause demands
+   [forall x. elem(x) => pre(x, ..)] where [pre] is the closure's
+   precondition, and the closure's own definition assumes [pre] as a premise.
+   Such a precondition is never a head at the top of a clause, so it is not
+   among the program-point unknowns; [true] is the definition that discharges
+   every such demand, and a solution of the rest then only has to hold where
+   the closure is entered with nothing assumed.  The heads selection
+   ([quantified_clause_heads]) also reaches it when the caller's clause ranges
+   over sequences, but together with every program-point unknown of the
+   caller, and defining those as [true] too can make the problem
+   unsatisfiable (a path whose goal is reachable once nothing constrains the
+   values along it); this selection defines the preconditions alone.  Only the
+   formula structure is walked: a formula embedded in a term is not entered.
+   Like every selection of the true-precondition probe it decides only what is
+   tried: the probe reads only a [sat] of the re-read problem. *)
+let nested_universal_heads phis (envs : SMT.Problem.envs) =
+  let open Ast.LogicOld in
+  let nested = ref [] (* global-ok: local to one call, not module-level *) in
+  let top = ref [] (* global-ok: local to one call, not module-level *) in
+  let add acc pvar =
+    let tvar = Ident.pvar_to_tvar pvar in
+    if
+      Map.Poly.mem envs.exi_senv tvar
+      && not (List.mem !acc tvar ~equal:Ident.tvar_equal)
+    then acc := tvar :: !acc
+  in
+  (* [inner]: beneath a universal that is not part of the outer prefix *)
+  let rec walk ~inner = function
+    | Formula.Atom (Atom.App (Predicate.Var (p, _), _, _), _) ->
+        add (if inner then nested else top) p
+    | Formula.Atom _ -> ()
+    | Formula.UnaryOp (Formula.Not, _, _) -> ()
+    | Formula.Bind (Formula.Forall, _, body, _) -> walk ~inner:true body
+    | Formula.Bind (_, _, body, _) -> walk ~inner body
+    | Formula.BinaryOp (_, phi1, phi2, _) ->
+        walk ~inner phi1;
+        walk ~inner phi2
+    | Formula.LetFormula (_, _, _, body, _) -> walk ~inner body
+    | Formula.LetRec (_, body, _) -> walk ~inner body
+  in
+  let rec prefix = function
+    | Formula.Bind (Formula.Forall, _, body, _) -> prefix body
+    | phi -> phi
+  in
+  List.iter phis ~f:(fun phi -> walk ~inner:false (prefix (Formula.nnf_of phi)));
+  List.rev !nested
+  |> List.filter ~f:(fun x -> not (List.mem !top x ~equal:Ident.tvar_equal))
+  |> List.map ~f:Ident.name_of_tvar
+
 (* [unknown_mention_tests unknown_tvar] is a pair of tests, of a formula and
    of a term, answering whether a free variable or a free predicate variable
    of it names an unknown ([unknown_tvar] of its name):
@@ -395,9 +525,22 @@ let unknown_mention_tests_scoped unknown_tvar =
    linear in a clause's length (its [occurrences_linear]) instead of the one
    that rebuilds a side condition per disjunction it passes; both give the
    same relaxation up to the numbering of fresh variables (see
-   [occurrences_linear]).  Process-wide, set by the solver from its configuration
-   (PCSat's [probes.relax_linear_walk]). *)
+   [occurrences_linear]).  A parser operation scopes the choice in inherited
+   domain-local storage; this reference is the fallback for direct callers. *)
 let lower_bound_linear_walk = ref false
+
+let lower_bound_linear_walk_key : bool option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_lower_bound_linear_walk enabled f =
+  let saved = Domain.DLS.get lower_bound_linear_walk_key in
+  Domain.DLS.set lower_bound_linear_walk_key (Some enabled);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set lower_bound_linear_walk_key saved)
+
+let lower_bound_linear_walk_enabled () =
+  Option.value (Domain.DLS.get lower_bound_linear_walk_key)
+    ~default:!lower_bound_linear_walk
 
 (* Whether [lower_bound_relax]'s one-point elimination ([close]) keeps each condition's
    substituted form and substitutes only into the conditions that mention the variable just
@@ -444,20 +587,32 @@ let rec one_point_by_rescan ?(subst = Ast.LogicOld.Formula.subst) ~point conds =
    the variable free: in any other the rescan's substitution changes nothing, so the forms and
    hence the points agree with the rescan's at every step.  Contract: the same list as
    [one_point_by_rescan], provided [Formula.subst] returns a formula equal to its argument when the
-   substituted variable is not free in it. *)
+   substituted variable is not free in it, and [point c = Some (y, t)] only for a [t] whose free
+   variables are free in [c] (a side of [c]'s equation, as every caller's is). *)
 let one_point_incremental ?(subst = Ast.LogicOld.Formula.subst) ~point conds =
   let open Ast.LogicOld in
   let forms = Array.of_list conds in
   let n = Array.length forms in
   let alive = Array.create ~len:n true in
+  (* a superset of each position's free variables, kept up to date without
+     walking the form again: after [y := t] it is the old set without [y]
+     and with [t]'s.  A superset only makes a substitution be applied where
+     it changes nothing, which by the contract below is the identity; the
+     forms grow along a chain of equations, and walking each to find its
+     free variables at every step made the elimination quadratic again *)
+  let fvs = Array.map forms ~f:Formula.fvs_of in
   let occurs = Hashtbl.Poly.create () in
   let index j =
-    Set.iter (Formula.fvs_of forms.(j)) ~f:(fun v ->
-        Hashtbl.add_multi occurs ~key:v ~data:j)
+    Set.iter fvs.(j) ~f:(fun v -> Hashtbl.add_multi occurs ~key:v ~data:j)
   in
   let points = ref Int.Set.empty in
+  (* each position's [point] answer on its current form, kept beside it:
+     [point] walks the form, which grows along a chain, so asking it again
+     when the position is taken would walk it twice *)
+  let answers = Array.create ~len:n None in
   let classify j =
-    if Option.is_some (point forms.(j)) then points := Set.add !points j
+    answers.(j) <- point forms.(j);
+    if Option.is_some answers.(j) then points := Set.add !points j
     else points := Set.remove !points j
   in
   for j = 0 to n - 1 do
@@ -468,18 +623,23 @@ let one_point_incremental ?(subst = Ast.LogicOld.Formula.subst) ~point conds =
     match Set.min_elt !points with
     | None -> ()
     | Some i ->
-        let y, t = Option.value_exn (point forms.(i)) in
+        let y, t = Option.value_exn answers.(i) in
         alive.(i) <- false;
         points := Set.remove !points i;
         let sub = Map.Poly.singleton y t in
-        let tvs_t = Term.fvs_of t in
+        (* a superset of [t]'s free variables without walking [t]: the
+           position's form is the equation of [y] and [t], so its set minus
+           [y] covers them ([point] answers only where [y] does not occur
+           in [t]) *)
+        let tvs_t = Set.remove fvs.(i) y in
         let touched = Hashtbl.find_multi occurs y in
         Hashtbl.remove occurs y;
         List.iter
           (List.dedup_and_sort touched ~compare:Int.compare)
           ~f:(fun j ->
-            if alive.(j) && Set.mem (Formula.fvs_of forms.(j)) y then (
+            if alive.(j) && Set.mem fvs.(j) y then (
               forms.(j) <- subst sub forms.(j);
+              fvs.(j) <- Set.union (Set.remove fvs.(j) y) tvs_t;
               Set.iter tvs_t ~f:(fun v -> Hashtbl.add_multi occurs ~key:v ~data:j);
               classify j));
         loop ()
@@ -1045,7 +1205,7 @@ let lower_bound_relax ?(print = fun _ -> ()) ?(rounds = 2) ?(max_size = 4000)
       !acc
     in
     let occurrences =
-      if !lower_bound_linear_walk then occurrences_linear
+      if lower_bound_linear_walk_enabled () then occurrences_linear
       else occurrences_quadratic
     in
     (* the seconds [close] spends splitting its conditions, in the one-point
@@ -1760,12 +1920,17 @@ let define_true_sexps names sexps =
    define the unknowns its premises apply (one step; see
    [goal_congruence_definitions]).  [Bodies_or_goal_congruence
    { keep_quantifier_free }]: those either [Bodies] or [Goal_congruence]
-   chooses. *)
+   chooses.  [Goal_cone_reach]: those applied in a goal's premises (extended
+   as for [Goal_cone_congruence]) that the definitions applied in its
+   conclusion reach through their bodies, transitively, without being applied
+   in the conclusion themselves; not closed further (see
+   [goal_congruence_definitions] with [reach]). *)
 type opaque_selection =
   | Bodies of { keep_quantifier_free : bool }
   | Goal_congruence
   | Goal_cone_congruence
   | Bodies_or_goal_congruence of { keep_quantifier_free : bool }
+  | Goal_cone_reach
 
 (* [goal_congruence_definitions ~cone ~unknowns ~defined sexps]: the names in
    [defined] applied both in a premise and in the conclusion of some goal
@@ -1789,8 +1954,17 @@ type opaque_selection =
    the defining clauses' own premise unknowns are not followed.  Any subset of the eligible definitions may
    be made universal (the argument at [opaque_definitions_sexps] holds for
    each one separately), so this chooses what to abstract, not whether the
-   answer may be read. *)
-let goal_congruence_definitions ~cone ~unknowns ~defined sexps =
+   answer may be read.
+   With [reach] (used with [cone]), the conclusion side is not the names
+   applied in the conclusion but the names in [defined] that their bodies
+   reach, transitively, minus the names applied in the conclusion; the result
+   is the premise names among those, and is not closed under bodies.  The
+   shape it is for: a premise lemma [forall a. P(a) /\ C(a) -> Q(..)] about
+   an inner object's predicates [P], [C], and a conclusion about an outer
+   object's [P'], [C'] whose bodies apply [P], [C]; with [P], [C] atomic and
+   [P'], [C'] unfolded, the conclusion's facts instantiate the lemma. *)
+let goal_congruence_definitions ?(reach = false) ~cone ~unknowns ~defined
+    sexps =
   let module S = Ppx_sexp_conv_lib.Sexp in
   let rec atoms acc = function
     | S.Atom a -> Set.add acc a
@@ -1852,8 +2026,31 @@ let goal_congruence_definitions ~cone ~unknowns ~defined sexps =
                   | None -> acc
                   | Some names -> Set.union acc names)
           in
-          Set.union acc (Set.inter premise_names (names_in (c :: negated))))
+          let conclusion_names = names_in (c :: negated) in
+          let conclusion_side =
+            if not reach then conclusion_names
+            else
+              (* the names the conclusion's definitions reach through their
+                 bodies, transitively, without the conclusion's own *)
+              let rec grow seen = function
+                | [] -> seen
+                | n :: rest ->
+                    let next =
+                      match Map.find defined n with
+                      | None -> []
+                      | Some body ->
+                          Set.to_list (Set.diff (names_in [ body ]) seen)
+                    in
+                    grow (List.fold next ~init:seen ~f:Set.add) (next @ rest)
+              in
+              Set.diff
+                (grow conclusion_names (Set.to_list conclusion_names))
+                conclusion_names
+          in
+          Set.union acc (Set.inter premise_names conclusion_side))
   in
+  if reach then both
+  else
   let rec close chosen = function
     | [] -> chosen
     | n :: rest ->
@@ -1875,8 +2072,12 @@ let goal_congruence_definitions ~cone ~unknowns ~defined sexps =
    A definition is eligible when it has at least one parameter, its body
    reaches no unknown (a [declare-fun], [declare-dep-exists-fun] or
    [declare-rel] name), directly or through the bodies of the definitions it
-   applies; of the eligible ones, [selection] ([opaque_selection]) says which
-   are replaced.
+   applies, and it is not a Bool-valued definition whose body reaches a
+   universal of another result sort in an input that declares a plain Bool
+   [declare-fun] (such an unknown's default dependency set takes every
+   Bool-valued universal declared before it, so it would gain the new [f]
+   without the universals [f]'s body reads); of the eligible ones,
+   [selection] ([opaque_selection]) says which are replaced.
    What a body reaches is over-approximated by every atom it contains, bound
    names included, which only makes fewer definitions eligible and fewer
    dependencies added.
@@ -1939,6 +2140,29 @@ let opaque_definitions_sexps ~selection sexps =
           Set.add acc name
       | _ -> acc)
   in
+  (* The universals whose result sort is not [Bool].  A plain
+     [declare-fun p (...) Bool] read for synthesis depends on every
+     Bool-valued universal declared before it (the reader's default
+     dependency set), so a Bool-valued definition made universal here enters
+     that set although [p] does not hold the non-Bool universals its body
+     reads: with [Y : Int -> Int], [d x := exists z. Y z = x] and the clauses
+     [d x <=> P x], the input is unsatisfiable ([P] cannot follow [Y]) while
+     the result, where [P] may read the new universal [d], is satisfiable.
+     Such a definition is therefore kept whenever the input declares a plain
+     Bool [declare-fun]; keeping a definition only makes the result weaker
+     in what it may answer, never wrong. *)
+  let non_bool_universals =
+    List.fold sexps ~init:String.Set.empty ~f:(fun acc -> function
+      | S.List [ S.Atom "declare-forall-fun"; S.Atom name; _; ret ]
+        when not (Stdlib.( = ) ret (S.Atom "Bool")) ->
+          Set.add acc name
+      | _ -> acc)
+  in
+  let has_plain_bool_unknown =
+    List.exists sexps ~f:(function
+      | S.List [ S.Atom "declare-fun"; S.Atom _; _; S.Atom "Bool" ] -> true
+      | _ -> false)
+  in
   (* the atoms each definition reaches, its own body's and those of the
      definitions it applies, in input order *)
   let reach = String.Table.create () in
@@ -1957,7 +2181,7 @@ let opaque_definitions_sexps ~selection sexps =
   let by_body ~keep_quantifier_free body =
     (not keep_quantifier_free) || has_quantifier body
   in
-  let by_goal ~cone () =
+  let by_goal ?(reach = false) ~cone () =
     let defined =
       List.fold sexps ~init:String.Map.empty ~f:(fun acc -> function
         | S.List [ S.Atom "define-fun"; S.Atom name; S.List (_ :: _); _; body ]
@@ -1965,7 +2189,7 @@ let opaque_definitions_sexps ~selection sexps =
             Map.set acc ~key:name ~data:body
         | _ -> acc)
     in
-    Set.mem (goal_congruence_definitions ~cone ~unknowns ~defined sexps)
+    Set.mem (goal_congruence_definitions ~reach ~cone ~unknowns ~defined sexps)
   in
   let selected =
     match selection with
@@ -1980,17 +2204,32 @@ let opaque_definitions_sexps ~selection sexps =
     | Bodies_or_goal_congruence { keep_quantifier_free } ->
         let chosen = by_goal ~cone:false () in
         fun name body -> by_body ~keep_quantifier_free body || chosen name
+    | Goal_cone_reach ->
+        let chosen = by_goal ~reach:true ~cone:true () in
+        fun name _body -> chosen name
   in
   let opaque = String.Table.create () in
+  (* the eligible, selected definitions kept only because of the Bool
+     guard above, reported on stderr when [COAR_TRACE_OPAQUE_GUARD] is set
+     (a firing count; nothing else reads it) *)
+  let guard_kept = ref [] in
   (* in input order, so that a dependency set is extended only by the
      definitions made universal before it *)
   let rewrite = function
     | S.List [ S.Atom "define-fun"; S.Atom name; S.List (_ :: _ as params); ret; body ]
       as sexp -> (
         let r = Option.value (Hashtbl.find reach name) ~default:String.Set.empty in
-        if
+        let ineligible =
           Set.exists r ~f:(Set.mem unknowns) || not (selected name body)
-        then sexp
+        in
+        let kept_by_bool_guard =
+          has_plain_bool_unknown
+          && Stdlib.( = ) ret (S.Atom "Bool")
+          && Set.exists r ~f:(Set.mem non_bool_universals)
+        in
+        if (not ineligible) && kept_by_bool_guard then
+          guard_kept := name :: !guard_kept;
+        if ineligible || kept_by_bool_guard then sexp
         else
           match
             List.map params ~f:(function
@@ -2038,7 +2277,24 @@ let opaque_definitions_sexps ~selection sexps =
     let rewritten =
       List.rev @@ List.fold sexps ~init:[] ~f:(fun acc c -> rewrite c :: acc)
     in
-    (rewritten, List.sort (Hashtbl.keys opaque) ~compare:String.compare)
+    let names = List.sort (Hashtbl.keys opaque) ~compare:String.compare in
+    if Option.is_some (Sys.getenv "COAR_TRACE_OPAQUE_GUARD") then
+      eprintf
+        "[opaque-definitions guard] selection %s: %d made universal, %d kept \
+         by the Bool guard%s\n%!"
+        (match selection with
+        | Bodies { keep_quantifier_free } ->
+            sprintf "Bodies(keep_quantifier_free=%b)" keep_quantifier_free
+        | Goal_congruence -> "Goal_congruence"
+        | Goal_cone_congruence -> "Goal_cone_congruence"
+        | Bodies_or_goal_congruence { keep_quantifier_free } ->
+            sprintf "Bodies_or_goal_congruence(keep_quantifier_free=%b)"
+              keep_quantifier_free
+        | Goal_cone_reach -> "Goal_cone_reach")
+        (List.length names) (List.length !guard_kept)
+        (if List.is_empty !guard_kept then ""
+         else ": " ^ String.concat ~sep:" " (List.rev !guard_kept));
+    (rewritten, names)
 
 (* [opaque_definitions_of_file ~selection file]: the names
    [opaque_definitions_sexps] would make universal in [file], read without
@@ -2080,7 +2336,10 @@ let premise_unknowns_of (senv : (Ident.tvar, 'a) Map.Poly.t) =
   Set.filter (Atomic.get premise_names) ~f:(Map.Poly.mem senv)
 
 (* the counter the fresh names of [name_quantified_premises] are drawn from *)
-let premise_counter = ref 0
+let premise_counter = Atomic.make 0 (* global-ok: process-wide semantic fresh-name namespace *)
+
+let fresh_premise_name () =
+  sprintf "pdef$%d" (Atomic.fetch_and_add premise_counter 1)
 
 (* [name_quantified_premises phis envs] is [(phis', envs', names)]: every quantified PREMISE of
    [phis] that would multiply a clause is replaced by an application of a fresh unknown of the
@@ -2138,8 +2397,7 @@ let premise_definitions phis (envs : SMT.Problem.envs) =
     || Map.Poly.mem envs.fenv x
   in
   let rec fresh () =
-    let name = sprintf "pdef$%d" !premise_counter in
-    incr premise_counter;
+    let name = fresh_premise_name () in
     if taken name then fresh () else name
   in
   (* whether the clausal form of [not phi] (with [neg]) or of [phi] multiplies: a conjunction
@@ -2265,7 +2523,9 @@ let premise_definitions phis (envs : SMT.Problem.envs) =
     are read as defined to be [true] ([define_true] above), and their names
     are recorded in [defined_true]; with [define_true_witness_causing], so are
     the unknowns [witness_causing_unknowns] reports, beside the named ones; with
-    [define_true_all], so is every unknown the file declares (the targets are
+    [define_true_quantified_heads], so are those [quantified_clause_heads]
+    reports; with [define_true_nested_heads], so are those
+    [nested_universal_heads] reports; with [define_true_all], so is every unknown the file declares (the targets are
     still only the Boolean-valued unknowns of the ordinary kind) *)
 (* The last reading of a file by [from_smt2_file] that applied none of its optional
    transformations (no unknown defined as [true] or by a lower bound, no relaxation, the
@@ -2285,23 +2545,44 @@ type plain_read = {
   law_reaches_dependents : bool;
   law_dedup_premises : bool;
   onepoint_constructor_binders : bool;
+  fold_inlined_selector_reads : bool;
+  skolem_body_variables_only : bool;
+  pointwise_before_skolem : bool;
   name_quantified_premises : bool;
   premise_witness_disjuncts : bool;
+  pin_indexed_relations : bool;
 }
 
 let last_plain_read : plain_read option ref = ref None
+
+let last_plain_read_key : plain_read option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_last_plain_read value =
+  Domain.DLS.set last_plain_read_key value;
+  last_plain_read := value
+
+let get_last_plain_read () = Domain.DLS.get last_plain_read_key
 
 (* Whether a reading records, in [last_relaxable], which unknowns the lower-bound relaxation
    would relax in it.  Off by default (the record costs a walk of the assertions in negation
    normal form); process-wide, set before the readings it should cover. *)
 let record_relaxable = ref false
 
+let record_relaxable_key : bool option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_record_relaxable enabled =
+  Domain.DLS.set record_relaxable_key (Some enabled);
+  record_relaxable := enabled
+
+let record_relaxable_enabled () =
+  Option.value (Domain.DLS.get record_relaxable_key) ~default:!record_relaxable
+
 type relaxable = {
   file : string;
-  switches : bool * bool * bool * bool * bool;
-      (** [law_reaches_dependents], [law_dedup_premises], [onepoint_constructor_binders],
-          [name_quantified_premises] and [SMT.Smtlib2.premise_witness_disjuncts] at the
-          reading's start *)
+  switches : Common.ReaderPolicy.t;
+      (** the complete reader policy at the reading's start *)
   defined : string list;  (** the unknowns the reading defined as [true], sorted *)
   targets : string list;
       (** the witness-causing unknowns of the assertions as read with [defined] defined that
@@ -2313,6 +2594,18 @@ type relaxable = {
    [true]-definitions and before any relaxation or premise naming *)
 let last_relaxable : relaxable option ref = ref None
 
+(* A reading and the probes it spawns own this observation.  The reference remains an
+   observation point for direct, sequential callers; production readers and consumers use the
+   inherited domain-local value so an overlapping reading cannot erase their record. *)
+let last_relaxable_key : relaxable option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_last_relaxable value =
+  Domain.DLS.set last_relaxable_key value;
+  last_relaxable := value
+
+let get_last_relaxable () = Domain.DLS.get last_relaxable_key
+
 (* [relaxable_known ~file ~defined ~switches] is [Some targets] when the last recorded reading
    read [file] under [switches] with exactly [defined] defined as [true] (in any order): a
    reading of [file] that defines [defined] (a [define_true_names] reading, before its
@@ -2320,7 +2613,7 @@ let last_relaxable : relaxable option ref = ref None
    [define_true_sexps] to the same s-expressions under the same reader switches, so its
    witness-causing targets are [targets]; [None] otherwise *)
 let relaxable_known ~file ~defined ~switches =
-  match !last_relaxable with
+  match get_last_relaxable () with
   | Some r
     when String.equal r.file file
          && Stdlib.( = ) r.switches switches
@@ -2331,11 +2624,22 @@ let relaxable_known ~file ~defined ~switches =
 
 (* the reader switches [relaxable] keys a record by, as they stand now *)
 let relaxable_switches () =
-  ( !SMT.Smtlib2.law_reaches_dependents,
-    !SMT.Smtlib2.law_dedup_premises,
-    !Problem.onepoint_constructor_binders,
-    !name_quantified_premises,
-    !SMT.Smtlib2.premise_witness_disjuncts )
+  let legacy : Common.ReaderPolicy.t =
+    {
+      law_reaches_dependents = !SMT.Smtlib2.law_reaches_dependents;
+      law_dedup_premises = !SMT.Smtlib2.law_dedup_premises;
+      onepoint_constructor_binders = !Problem.onepoint_constructor_binders;
+      fold_inlined_selector_reads = !SMT.Smtlib2.fold_inlined_selector_reads;
+      skolem_body_variables_only = !Problem.skolem_body_variables_only;
+      pointwise_before_skolem = !Problem.pointwise_before_skolem;
+      name_quantified_premises = !name_quantified_premises;
+      premise_witness_disjuncts = !SMT.Smtlib2.premise_witness_disjuncts;
+      law_pin_indexed_relations = !SMT.Smtlib2.law_pin_indexed_relations;
+    }
+  in
+  Option.value
+    (Common.ReaderPolicy.current ())
+    ~default:legacy
 
 (* Whether a plain reading (as [last_plain_read] records one) also keeps its assertions as read,
    for [forced_true_of_last_read].  Off by default: the assertions are as large as the problem,
@@ -2346,6 +2650,18 @@ let keep_plain_assertions = ref false
 (* the file, assertions and environments of the last plain reading, when [keep_plain_assertions]
    asked for them; cleared by every reading and by [forced_true_of_last_read] *)
 let last_plain_assertions = ref None
+
+type plain_assertions =
+  string * Ast.LogicOld.Formula.t list * SMT.Problem.envs
+
+let last_plain_assertions_key : plain_assertions option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_last_plain_assertions value =
+  Domain.DLS.set last_plain_assertions_key value;
+  last_plain_assertions := value
+
+let get_last_plain_assertions () = Domain.DLS.get last_plain_assertions_key
 
 (* [forced_true_of_last_read ~file ~valid]: the unknowns a reading of [file] with
    [~define_forced_true:valid] would define as [true] -- [define_true_targets] of
@@ -2380,15 +2696,31 @@ type least_definition_base = {
 
 let keep_least_definition_base = ref false
 let least_definition_base : least_definition_base option ref = ref None
+let least_definition_base_key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_least_definition_base value =
+  Domain.DLS.set least_definition_base_key value;
+  least_definition_base := value
+
+let get_least_definition_base () = Domain.DLS.get least_definition_base_key
 
 (* the unguarded witness targets of the plain reading [forced_true_of_last_read] last examined,
    with its file, for the [define_true_known] reading that follows it *)
 let unguarded_of_last_read : (string * Ident.tvar list) option ref = ref None
+let unguarded_of_last_read_key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_unguarded_of_last_read value =
+  Domain.DLS.set unguarded_of_last_read_key value;
+  unguarded_of_last_read := value
+
+let get_unguarded_of_last_read () = Domain.DLS.get unguarded_of_last_read_key
 
 let forced_true_of_last_read ~file ~valid =
-  let kept = !last_plain_assertions in
-  last_plain_assertions := None;
-  unguarded_of_last_read := None;
+  let kept = get_last_plain_assertions () in
+  set_last_plain_assertions None;
+  set_unguarded_of_last_read None;
   match kept with
   | Some (f, phis, envs) when String.(f = file) ->
       let known =
@@ -2401,9 +2733,9 @@ let forced_true_of_last_read ~file ~valid =
              (define_true_targets (unguarded_witness_unknowns phis envs) envs)
          in
          if List.is_empty known && List.is_empty unguarded then
-           least_definition_base :=
-             Some { file = f; defined = []; phis; envs }
-         else unguarded_of_last_read := Some (f, unguarded));
+           set_least_definition_base
+             (Some { file = f; defined = []; phis; envs })
+         else set_unguarded_of_last_read (Some (f, unguarded)));
       Some known
   | _ -> None
 
@@ -2422,7 +2754,9 @@ let least_definition_problem ?(print = fun _ -> ()) ~rounds ~lower_bound_defined
   Problem.make ~skolem_pred:true phis envs
 
 let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [])
-    ?(define_true_witness_causing = false) ?(define_true_all = false)
+    ?(define_true_witness_causing = false)
+    ?(define_true_quantified_heads = false)
+    ?(define_true_nested_heads = false) ?(define_true_all = false)
     ?(defined_true = ref [])
     ?(define_forced_true : (Ast.LogicOld.Formula.t -> bool) option)
     ?(define_true_known : Ident.tvar list option)
@@ -2439,11 +2773,19 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
     ?(dep_map = Map.Poly.empty) ?(kind_map = Map.Poly.empty)
     ?(fenv = Map.Poly.empty) ?(dtenv = Map.Poly.empty)
     ?(opaque_definitions : (opaque_selection * string list ref) option)
-    filename =
+    ?(goal_candidate : GoalRestatedPremise.witness option)
+    ?(goal_carried : GoalRestatedPremise.witness list = []) filename =
+  (* The pin registry belongs to this reading.  Goal probes spawned after it
+     inherit the completed list; a later file must not inherit its names. *)
+  SMT.Smtlib2.reset_pinned_relations ();
   let plain =
     Option.is_none opaque_definitions
+    && Option.is_none goal_candidate
+    && List.is_empty goal_carried
     && List.is_empty define_true_names
     && (not define_true_witness_causing)
+    && (not define_true_quantified_heads)
+    && (not define_true_nested_heads)
     && (not define_true_all)
     && Option.is_none define_forced_true
     && Option.is_none define_true_known
@@ -2456,25 +2798,18 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
     && Map.is_empty dep_map && Map.is_empty kind_map && Map.is_empty fenv
     && Map.is_empty dtenv
   in
-  last_plain_read := None;
-  last_plain_assertions := None;
-  least_definition_base := None;
-  let switches_at_start =
-    ( !SMT.Smtlib2.law_reaches_dependents,
-      !SMT.Smtlib2.law_dedup_premises,
-      !Problem.onepoint_constructor_binders )
-  in
-  let name_premises_at_start = !name_quantified_premises in
-  let witness_premises_at_start = !SMT.Smtlib2.premise_witness_disjuncts in
-  let relaxable_switches_at_start = relaxable_switches () in
-  last_relaxable := None;
+  set_last_plain_read None;
+  set_last_plain_assertions None;
+  set_least_definition_base None;
+  let policy_at_start = relaxable_switches () in
+  set_last_relaxable None;
   let record_relaxable_now phis envs defined =
-    if !record_relaxable then
-      last_relaxable :=
-        Some
+    if record_relaxable_enabled () then
+      set_last_relaxable
+        (Some
           {
             file = filename;
-            switches = relaxable_switches_at_start;
+            switches = policy_at_start;
             defined =
               List.dedup_and_sort ~compare:String.compare
                 (List.map defined ~f:Ident.name_of_tvar);
@@ -2482,7 +2817,7 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
               List.map ~f:Ident.name_of_tvar
               @@ Map.Poly.keys
                    (define_true_targets (witness_causing_unknowns phis envs) envs);
-          }
+          })
   in
   let sexps =
     Common.PhaseTime.with_phase "parse" @@ fun () ->
@@ -2506,6 +2841,21 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
         let sexps, names = opaque_definitions_sexps ~selection sexps in
         made := names;
         sexps
+  in
+  (* [goal_candidate = Some w]: [w.pred] defined as its goal-derived candidate
+     ([GoalRestatedPremise.define_pred_sexps]); a solution of this reading,
+     with [w.pred := w.body] added, is one of the input *)
+  let sexps =
+    match goal_candidate with
+    | None -> sexps
+    | Some w -> GoalRestatedPremise.define_pred_sexps w sexps
+  in
+  (* [goal_carried = ws]: each [w.pred] defined as its carried candidate
+     ([GoalRestatedPremise.define_preds_sexps]); a solution of this reading,
+     with the definitions added, is one of the input *)
+  let sexps =
+    if List.is_empty goal_carried then sexps
+    else GoalRestatedPremise.define_preds_sexps goal_carried sexps
   in
   let read sexps =
     let phis, envs =
@@ -2533,8 +2883,9 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
            caller fail -- is written and switched off.  Elsewhere in this
            code base the opposite decision was taken for the same situation
            (the assumed bit-vector width): when the input carries no
-           information, make the default a setting the user sees
-           ([--bv-default]) rather than a guess.  Nothing reports the guess
+           information, make the default a setting the user sees (the
+           [Bit_vector] reading's [default_width] in the configuration)
+           rather than a guess.  Nothing reports the guess
            here, so a `.clp`/`.smt2` file whose sort really is not integer is
            solved as if it were. *)
         ~default:(if false then None else Some Ast.LogicOld.T_int.SInt (*ToDo*))
@@ -2550,7 +2901,7 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
   (* [name_quantified_premises]: the last step before [Problem.make], so that every other
      transformation reads the premises as written *)
   let name_premises phis envs =
-    if not name_premises_at_start then (phis, envs)
+    if not policy_at_start.name_quantified_premises then (phis, envs)
     else
       let phis, envs, names = premise_definitions phis envs in
       add_premise_names (Set.Poly.of_list names);
@@ -2572,16 +2923,19 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
       record_relaxable_now phis envs known;
       (* a base kept for the least-definition probe holds the assertions before premise naming,
          which the probe's own steps do not apply, so none is kept while naming is on *)
-      (if !keep_least_definition_base && not name_premises_at_start then
-         match !unguarded_of_last_read with
+      (if
+         !keep_least_definition_base
+         && not policy_at_start.name_quantified_premises
+       then
+         match get_unguarded_of_last_read () with
          | Some (f, unguarded)
            when String.(f = filename)
                 && List.for_all unguarded ~f:(fun x ->
                        List.mem known x ~equal:Ident.tvar_equal) ->
-             least_definition_base :=
-               Some { file = filename; defined = known; phis; envs }
+             set_least_definition_base
+               (Some { file = filename; defined = known; phis; envs })
          | _ -> ());
-      unguarded_of_last_read := None;
+      set_unguarded_of_last_read None;
       let phis, envs = name_premises phis envs in
       Ast.LogicOld.set_input_assertions phis;
       let pcsp = Problem.make ~skolem_pred phis envs in
@@ -2591,10 +2945,33 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
   let phis, envs = read sexps in
   read_stage "assertions read";
   if plain && !keep_plain_assertions then
-    last_plain_assertions := Some (filename, phis, envs);
+    set_last_plain_assertions (Some (filename, phis, envs));
   let define_true_names =
     if not define_true_witness_causing then define_true_names
     else define_true_names @ witness_causing_unknowns phis envs
+  in
+  let define_true_names =
+    if not define_true_quantified_heads then define_true_names
+    else
+      let heads = quantified_clause_heads phis envs in
+      (* one event per reading where this selection adds an unknown the other
+         selections did not name: the census of where the switch acts *)
+      if
+        List.exists heads ~f:(fun h ->
+            not (List.mem define_true_names h ~equal:String.equal))
+      then Common.PhaseTime.event "read/quantified-heads-added";
+      define_true_names @ heads
+  in
+  let define_true_names =
+    if not define_true_nested_heads then define_true_names
+    else
+      let heads = nested_universal_heads phis envs in
+      (* the census of where this selection acts, as for the heads above *)
+      if
+        List.exists heads ~f:(fun h ->
+            not (List.mem define_true_names h ~equal:String.equal))
+      then Common.PhaseTime.event "read/nested-heads-added";
+      define_true_names @ heads
   in
   let define_true_names =
     if not define_true_all then define_true_names
@@ -2707,20 +3084,25 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
         Problem.make ~skolem_pred phis envs)
   in
   read_stage "problem made";
-  (let reach, dedup, onepoint = switches_at_start in
-   if plain then
-     last_plain_read :=
-       Some
+  (if plain then
+     set_last_plain_read
+       (Some
          {
            file = filename;
            inline;
            skolem_pred;
-           law_reaches_dependents = reach;
-           law_dedup_premises = dedup;
-           onepoint_constructor_binders = onepoint;
-           name_quantified_premises = name_premises_at_start;
-           premise_witness_disjuncts = witness_premises_at_start;
-         });
+           law_reaches_dependents = policy_at_start.law_reaches_dependents;
+           law_dedup_premises = policy_at_start.law_dedup_premises;
+           onepoint_constructor_binders =
+             policy_at_start.onepoint_constructor_binders;
+           fold_inlined_selector_reads =
+             policy_at_start.fold_inlined_selector_reads;
+           skolem_body_variables_only = policy_at_start.skolem_body_variables_only;
+           pointwise_before_skolem = policy_at_start.pointwise_before_skolem;
+           name_quantified_premises = policy_at_start.name_quantified_premises;
+           premise_witness_disjuncts = policy_at_start.premise_witness_disjuncts;
+           pin_indexed_relations = policy_at_start.law_pin_indexed_relations;
+         }));
   pcsp
 
 let from_gzipped_smt2_file ~print ~inline ?(skolem_pred = false)
@@ -2768,7 +3150,8 @@ let from_gzipped_smt2_file ~print ~inline ?(skolem_pred = false)
          opposite decision was taken for the same situation (the assumed
          bit-vector width): when the input carries no information, make the
          default a
-         setting the user sees ([--bv-default]) rather than a guess.  Nothing
+         setting the user sees (the [Bit_vector] reading's [default_width]
+         in the configuration) rather than a guess.  Nothing
          reports the guess here, so a `.clp`/`.smt2` file whose sort really is
          not integer is solved as if it were. *)
       ~default:(if false then None else Some Ast.LogicOld.T_int.SInt (*ToDo*))
@@ -2776,16 +3159,14 @@ let from_gzipped_smt2_file ~print ~inline ?(skolem_pred = false)
   in
   Problem.make ~skolem_pred phis envs
 
-let from_clp_file ~print filename =
-  let res =
-    In_channel.with_file filename ~f:(fun ic ->
-        let lexbuf = Lexing.from_channel ic in
-        Lexing.set_filename lexbuf filename;
-        try LPParser.parser_main_logic_program LPLexer.token lexbuf
-        with e ->
-          LexingHelper.print_error_information lexbuf;
-          raise e)
-  in
+(* [of_clp_clauses ~print clauses]: the problem whose constraints are the
+   clauses [body => head] of [clauses], each closed universally over its free
+   variables, with the unknowns' kinds read from their names as a [.clp] file
+   states them: a name beginning [FN_] is functional (the last argument a
+   total function of the others), one beginning [WF_] a well-founded
+   relation, every other one ordinary.  Assumes each unknown is applied with
+   one sort list throughout; fails when it is not. *)
+let of_clp_clauses ~print res =
   let phis =
     List.map res ~f:(fun (head, body) -> LogicOld.Formula.mk_imply body head)
   in
@@ -2829,6 +3210,16 @@ let from_clp_file ~print filename =
       ( Map.of_set_exn @@ Logic.of_old_sort_env_set
         @@ LogicOld.Formula.term_sort_env_of phi,
         ExtTerm.of_old_formula phi ))
+
+let from_clp_file ~print filename =
+  of_clp_clauses ~print
+  @@ In_channel.with_file filename ~f:(fun ic ->
+         let lexbuf = Lexing.from_channel ic in
+         Lexing.set_filename lexbuf filename;
+         try LPParser.parser_main_logic_program LPLexer.token lexbuf
+         with e ->
+           LexingHelper.print_error_information lexbuf;
+           raise e)
 
 (* A known solution for some of a problem's unknowns, written as SMT-LIB2
    [define-fun]s in the scope of the problem's own declarations, so that a
@@ -2913,3 +3304,143 @@ let oracle_of_smt2_file ~print ~problem_file oracle_file =
           failwith
           @@ sprintf "[oracle_of_smt2_file] %s: %s was not defined" oracle_file
                name)
+
+(* [candidate_formula ~print sexps w]: [w.body] read as a formula, closed by a [forall] over
+   [w.params] (the input's commands with its assertions left out and its unknowns defined, then
+   the one assertion of the candidate); [None] when it does not read as one formula *)
+let candidate_formula ~print sexps (w : GoalRestatedPremise.witness) =
+  let module S = Ppx_sexp_conv_lib.Sexp in
+  let decls =
+    List.filter (GoalRestatedPremise.defined_sexps w sexps) ~f:(function
+      | S.List (S.Atom ("assert" | "check-sat" | "get-model" | "exit") :: _) -> false
+      | _ -> true)
+  in
+  let cand =
+    S.List
+      [
+        S.Atom "assert";
+        S.List
+          [
+            S.Atom "forall";
+            S.List (List.map w.params ~f:(fun (x, s) -> S.List [ S.Atom x; s ]));
+            w.body;
+          ];
+      ]
+  in
+  let phis, envs =
+    SMT.Smtlib2.toplevel ~print ~inline:true []
+      {
+        decl_reading = SMT.Problem.Synthesize;
+        lifted_universals = Map.Poly.empty;
+        candidates = Map.Poly.empty;
+        uni_sort = Set.Poly.empty;
+        uni_senv = Map.Poly.empty;
+        exi_senv = Map.Poly.empty;
+        dep_map = Map.Poly.empty;
+        kind_map = Map.Poly.empty;
+        fenv = Map.Poly.empty;
+        dtenv = Map.Poly.empty;
+      }
+      (decls @ [ cand ])
+  in
+  let phis =
+    Typeinf.typeinf ~print
+      ~rigid:(SMT.Smtlib2.rigid_of envs.uni_sort)
+      ~default:(Some Ast.LogicOld.T_int.SInt) ~to_sus:true phis
+  in
+  match phis with [ phi ] -> Some phi | _ -> None
+
+(* [pin_witness w]: [w] over the symbols of the problem as read when the reader replaced relations by
+   functions ([SMT.Smtlib2.pinned_relations_here ()], each [(r, f)]): every application [(r a b)] in
+   [w.body] becomes [(= b (f a))] and [r] leaves [w.deps].  This is the reader's own rewrite applied
+   to the candidate, so the candidate is the same function of the universals in every lawful
+   interpretation (the law pins [r] to [lambda x i. i = f(x)]), and its dependency set matches the
+   unknown's arguments in the problem read (the reader dropped [r] from them and kept [f], which
+   it requires to be there).  [w] unchanged when no relation was replaced, when [r] is not in
+   [w.deps] or [f] is not, or when [r] would still occur in the body (an occurrence other than a
+   full application): a candidate the caller then refuses for its arity, as before. *)
+let pin_witness (w : GoalRestatedPremise.witness) =
+  let module S = Ppx_sexp_conv_lib.Sexp in
+  List.fold (SMT.Smtlib2.pinned_relations_here ()) ~init:w
+    ~f:(fun (w : GoalRestatedPremise.witness) (r, f) ->
+      if
+        (not (List.mem w.deps r ~equal:String.equal))
+        || not (List.mem w.deps f ~equal:String.equal)
+      then w
+      else
+        let rec subst = function
+          | S.List [ S.Atom r'; a; b ] when String.equal r' r ->
+              S.List [ S.Atom "="; subst b; S.List [ S.Atom f; subst a ] ]
+          | S.List xs -> S.List (List.map xs ~f:subst)
+          | a -> a
+        in
+        let rec mentions = function
+          | S.Atom a -> String.equal a r
+          | S.List xs -> List.exists xs ~f:mentions
+        in
+        let body = subst w.body in
+        if mentions body then w
+        else
+          { w with body; deps = List.filter w.deps ~f:(fun d -> not (String.equal d r)) })
+
+let sexps_of_smt2_file filename =
+  In_channel.with_file filename ~f:(fun ic ->
+      let lexbuf = Lexing.from_channel ic in
+      Lexing.set_filename lexbuf filename;
+      SMT.Parser.program SMT.Lexer.token lexbuf)
+
+(* [goal_restated_premise ~print file]: [Some (w, phi)] when [GoalRestatedPremise.find] proves,
+   on the s-expressions of [file], that [w.pred := w.body] with every other unknown [true] is a
+   model of the input; [phi] is [candidate_formula]'s, from which the caller builds the solution
+   term.  [None] otherwise, or when the candidate does not read as one formula.  Reading sets the
+   reader's process-wide record of the input assertions; the caller puts it back. *)
+let goal_restated_premise ~print filename =
+  let sexps = sexps_of_smt2_file filename in
+  match Option.map ~f:pin_witness (GoalRestatedPremise.find sexps) with
+  | None -> None
+  | Some w -> (
+      match candidate_formula ~print sexps w with
+      | Some phi -> Some (w, phi)
+      | None ->
+          Common.PhaseTime.event "goal-restated-premise/not-answered:read";
+          None)
+
+(* [goal_candidates ~print file]: for each unknown the goal of [file] applies
+   ([GoalRestatedPremise.find_all ~restated:false]), its goal-derived candidate
+   and [candidate_formula]'s reading of it, in the order the goal applies them;
+   a candidate that does not read as one formula is left out (event
+   [goal-candidate/not-read]).  Nothing here says a candidate is part of a
+   model: the caller solves the input with the candidate defined.  Reading sets
+   the reader's process-wide record of the input assertions; the caller puts it
+   back. *)
+let goal_candidates ~print filename =
+  let sexps = sexps_of_smt2_file filename in
+  GoalRestatedPremise.find_all ~restated:false sexps
+  |> List.map ~f:pin_witness
+  |> List.filter_map ~f:(fun w ->
+         match candidate_formula ~print sexps w with
+         | Some phi -> Some (w, phi)
+         | None ->
+             Common.PhaseTime.event "goal-candidate/not-read";
+             None)
+
+(* [goal_carried_candidates ~max_conjuncts ~print file]: for each unknown the goal of [file]
+   applies, the candidates [GoalRestatedPremise.carried_all] carries back from it, each with
+   [candidate_formula]'s reading; a set with a candidate that does not read as one formula is left
+   out whole (event [goal-candidate/carry-not-read]).  Nothing here says a set is part of a model:
+   the caller solves the input with the set defined.  Reading sets the reader's process-wide
+   record of the input assertions; the caller puts it back. *)
+let goal_carried_candidates ~max_conjuncts ~print filename =
+  let sexps = sexps_of_smt2_file filename in
+  GoalRestatedPremise.carried_all ~max_conjuncts sexps
+  |> List.map ~f:(List.map ~f:pin_witness)
+  |> List.filter_map ~f:(fun ws ->
+         let read =
+           List.map ws ~f:(fun w ->
+               Option.map (candidate_formula ~print sexps w) ~f:(fun phi -> (w, phi)))
+         in
+         if List.is_empty read || List.exists read ~f:Option.is_none then (
+           if not (List.is_empty read) then
+             Common.PhaseTime.event "goal-candidate/carry-not-read";
+           None)
+         else Some (List.filter_opt read))

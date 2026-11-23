@@ -1,0 +1,17 @@
+# Mode 0 emits a and leaves for the absorbing mode 1 when a fresh draw y ~ U[0, 1] is at most 0.1; mode 1 emits b forever.
+# By hand: the number of a-steps is geometric with success probability 0.1, finite with probability 1, so
+# Pr(F G b) = 1, Pr(G F a) = 0 and Pr(F G !b) = 0.
+# Query Pr(G F a) <= 0.01 (value 0). Expected: valid.
+int s
+real y
+s := 0
+while (true) {
+  if (s = 0) {
+    y := unif_c(0, 1)
+    if (y <= 0.1) { s := 1 } else { skip }
+    event(a)
+  } else {
+    event(b)
+  }
+}
+?Omega["G F a"] <= 0.01

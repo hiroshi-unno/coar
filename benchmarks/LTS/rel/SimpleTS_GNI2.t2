@@ -1,0 +1,9 @@
+// The program of benchmarks/pfwnCSP/cav2021rel/SimpleTS_GNI2_sat.clp:
+//   x = high; while (*) { if (*) x++; else x--; }; return x;
+// (each step moves x up or down, so any integer is reachable and the
+// high input is hidden); the result is x at location 2.
+START: 0;
+FROM: 0; x := high; TO: 1;
+FROM: 1; x := x + 1; TO: 1;
+FROM: 1; x := x - 1; TO: 1;
+FROM: 1; skip; TO: 2;

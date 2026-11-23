@@ -1,0 +1,14 @@
+[
+    "SPACER",
+    {
+        "preprocessor": [
+            "Filename",
+            "./config/pcsat/preprocessor/disable.json"
+        ],
+        "enable_global_guidance": false,
+        "check_validity": true,
+        "solution_needed": true,
+        "free_constants": ["Exists_zero_witness"],
+        "verbose": true
+    }
+]

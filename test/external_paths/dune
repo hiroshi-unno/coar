@@ -1,0 +1,50 @@
+(executable
+ (name polyqent_paths)
+ (modules polyqent_paths)
+ (libraries core external_process_test CoAR.PolyQEnt CoAR.pCSP))
+
+(executable
+ (name optimathsat_output)
+ (modules optimathsat_output)
+ (libraries core external_process_test CoAR.OptiMathSAT CoAR.ast))
+
+(executable
+ (name trecs_output)
+ (modules trecs_output)
+ (libraries core external_process_test CoAR.TRecS CoAR.HOMC))
+
+(executable
+ (name horsat2_output)
+ (modules horsat2_output)
+ (libraries core external_process_test CoAR.HorSat2 CoAR.HOMC))
+(library
+ (name external_process_test)
+ (modules process_lifetime)
+ (libraries unix))
+
+(library
+ (name stand_in)
+ (modules stand_in)
+ (libraries unix))
+
+(executable
+ (name stand_in_run)
+ (modules stand_in_run)
+ (libraries stand_in))
+
+(executable
+ (name wrapper_answers)
+ (modules wrapper_answers)
+ (libraries stand_in))
+
+(executable
+ (name command_lifetime)
+ (modules command_lifetime)
+ (libraries external_process_test CoAR.common))
+
+(executable
+ (name command_status)
+ (modules command_status)
+ (libraries core unix CoAR.common CoAR.ast CoAR.Z3Smt
+  CoAR.PCSat.coordination CoAR.PCSat CoAR.PCSat.common
+  CoAR.pCSP CoAR.PCSat.validation))

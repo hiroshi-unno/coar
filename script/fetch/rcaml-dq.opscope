@@ -1,0 +1,6 @@
+# Programs script/gen_rcaml_dq_corpus.py dumps with `op_poly_instances_in_scope` (under every encoding it is asked
+# for; the field acts only under per-operation polymorphism, the oppoly and oppolyrv encodings).  Each handler clause
+# checked once over its operation's universal calls a predicate-polymorphic helper (list append) on the state it is
+# handed, whose refinement is made in that universal's scope; the helper's copies are then made in that scope too.
+benchmarks/OCaml/safety/pred_poly/ghost_free_queue_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_queue_1_invalid.ml

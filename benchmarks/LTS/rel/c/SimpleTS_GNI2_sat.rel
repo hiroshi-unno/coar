@@ -1,0 +1,8 @@
+; the C form of ../SimpleTS_GNI2_sat.rel (copies written in C, translated by clang and llvm2lts)
+; termination-sensitive GNI of "x = high; while (*) { if (*) x++; else x--; };
+; return x;" with no relation between the inputs, as
+; benchmarks/pfwnCSP/cav2021rel/SimpleTS_GNI2_sat.clp states it.  The property
+; holds: copy 2 can reach any integer in finitely many steps and stop.
+(property tsgni)
+(copies (P1 "SimpleTS_GNI2.c") (P2 "SimpleTS_GNI2.c"))
+(post (= x_1 x_2))

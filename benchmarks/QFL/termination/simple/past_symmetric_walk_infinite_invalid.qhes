@@ -1,0 +1,5 @@
+/* The symmetric random walk terminates almost surely from x = 1 but its expected runtime is infinite (null
+   recurrence): the finiteness query is false and must never be answered valid. */
+X 1.0 < oo
+where
+X (x : real) : real =mu if x > 0.0 then 1.0 + 0.5 * X (x - 1.0) + 0.5 * X (x + 1.0) else 0.0;

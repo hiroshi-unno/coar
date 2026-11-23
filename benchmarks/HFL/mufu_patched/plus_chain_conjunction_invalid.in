@@ -1,0 +1,13 @@
+/* A patched copy of MuFU's input/testing/ex3.in (github.com/phaysaal/MuFU-Transformer at
+   e0922629d67efc3fff2c93a28dd32aae8039afdc; Copyright (c) 2021 Mahmudul Faisal Al Ameen, MIT licence, whose
+   notice is LICENSE beside this file).  The only edit: `y=u` is written `y = u` (spaces added) in the bodies of Plus and NotPlus.
+   Why: without spaces, a reader whose lexer has the ASCII least-fixpoint marker `=u` (MuHFL's dialect) reads `y=u` as `y` followed by that marker; MuFU's own lexer has no such marker and reads `y = u`, which the spacing states for every reader.
+   Expected: invalid. The formula is the universal closure of Plus x y u /\ Plus u z v, and Plus x y u holds only when x >= 0 and u = x + y, so x = -1 falsifies it (a transformation example of the authors' SCP 2024 Table 2, not a validity claim).
+   Everything below this comment is upstream's text with that edit applied. */
+%HES
+
+G x y u z v =v Plus x y u /\ Plus u z v.
+Plus x y u =μ (x=0 /\ y = u) \/ (x>0 /\ Plus (x-1) y (u-1)).
+NotPlus x y u =v (x<>0 \/ y = u) /\ (x<=0 \/ NotPlus (x-1) y (u-1)).
+
+/* G x y z v u w =v ((NotPlus x y u \/ NotPlus u z v) \/ ∃w.(Plus y z w /\ Plus x w v)) /\ ((NotPlus y z w \/ NotPlus x w v) \/ ∃u.(Plus x y u /\ Plus u z v)). */

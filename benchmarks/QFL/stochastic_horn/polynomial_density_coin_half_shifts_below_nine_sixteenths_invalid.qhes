@@ -1,0 +1,13 @@
+/* A draw z with density 2z on [0, 1]: for z <= 1/2 the run stops safely, otherwise an adversary shifts x by
+   some w in [0, 1/2] and the run repeats; x >= 1 is failure.  Start x = 0.
+   Exact value: the run continues with probability 1 - (1/2)^2 = 3/4.  V(x) = (3/4)^n(x) with n(x) the number of
+   shifts of 1/2 needed to reach 1 (n(x) = ceil(2(1 - x)) for x < 1) is a fixed point (V is nondecreasing, so the
+   adversary shifts by 1/2), hence above the least one; the strategy w = 1/2 fails from x with probability
+   exactly V(x), hence below it.  From 0 two shifts are needed: 9/16. */
+/* The bound 11/20 fails; the sibling polynomial_density_coin_half_shifts_nine_sixteenths_valid.qhes asks 9/16. */
+P 0.0 <= 0.55
+s.t.
+P (x : real) : real =mu
+  if x >= 1.0 then 1.0
+  else (rnd z in [0.0, 1.0] ~ (2.0 * z).
+          if z <= 0.5 then 0.0 else (sup w. if 0.0 <= w and w <= 0.5 then P (x + w) else 0.0));

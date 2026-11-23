@@ -136,7 +136,9 @@ let separator ~real xs pos neg =
    given parameters -- together with a line for the trace; or the reason
    there is none. *)
 let guarded_body ~real xs members =
-  let same t1 t2 = try Stdlib.(t1 = t2) with _ -> false in
+  let same t1 t2 =
+    try Stdlib.(t1 = t2) with Invalid_argument _ -> false
+  in
   let classes =
     List.fold members ~init:[] ~f:(fun classes (point, body_of) ->
         let body = body_of xs in

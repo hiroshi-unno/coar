@@ -1,0 +1,9 @@
+// SAS 2019 (Kobayashi, Nishikawa, Igarashi, Unno), Example 5: the program P1
+//   0 -> x := *; goto 1
+//   1 -> if 0 >= x then goto 0 else goto 2
+//   2 -> x := x - 1; goto 1
+START: 0;
+FROM: 0; x := nondet(); TO: 1;
+FROM: 1; assume(0 >= x); TO: 0;
+FROM: 1; assume(x >= 1); TO: 2;
+FROM: 2; x := x - 1; TO: 1;

@@ -1,0 +1,11 @@
+/* After Abate, Giacobbe and Roy, Quantitative Supermartingale Certificates, CAV 2025,
+   https://doi.org/10.1007/978-3-031-98679-6_1 (read as arXiv 2504.05065), Appendix I and Table 1.
+   Becoming Rich Once (I.3): the same walk from 50; (x >= 10) U (x >= 100) fails once x <= 9. Exact value, gambler's
+   ruin between 9 and 100: (1 - (49/51)^41)/(1 - (49/51)^91) = 0.827783, computed here.
+   Asked: the paper's upper bound 1.000 (Table 1, d = 2), above the exact value: valid. */
+X 50.0 <= 1.000
+s.t.
+X (x : real) : real =mu
+  if x >= 100.0 then 1.0
+  else if x <= 9.0 then 0.0
+  else 0.51 * X (x + 1.0) + 0.49 * X (x - 1.0);

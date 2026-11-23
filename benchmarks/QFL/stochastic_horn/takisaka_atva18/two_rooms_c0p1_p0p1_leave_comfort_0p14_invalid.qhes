@@ -1,0 +1,42 @@
+/* Takisaka, Oyabu, Urabe and Hasuo, Ranking and Repulsing Supermartingales for Reachability in Probabilistic
+   Programs, ATVA 2018, https://doi.org/10.1007/978-3-030-01090-4_28, Section 7, benchmark (b) "room temperature
+   control" (after Abate et al.), parameters c = 0.1, p = 0.1, Table 3 (Prog. III, L-gamma-SclSubM, gamma = 0.999);
+   the journal version is TOPLAS 43(2), 2021, https://doi.org/10.1145/3450967, Table 3.  The model is the authors'
+   Experiment2/b_2.pp (github.com/takisaka/Impl_newSupermartingale, GPL-2.0), written here by hand.
+   Two rooms with temperatures x1, x2, outside temperature x0 = 6.  Each round, with nu1, nu2 independent and
+   uniform on [-0.1, 0.1] and the controller sigma(x) = 19.5 - x:
+     x1' = x1 + 0.0375 x0 - 0.0375 x1 + 0.0625 x2 - 0.0625 x1 + 0.1 (19.5 - x1) + nu1
+     x2' = x2 + 0.025 x0 - 0.025 x2 + 0.0625 x1' - 0.0625 x2 + 0.1 (19.5 - x2) + nu2
+   (x2' reads the updated x1', as the model does).  After each round the run fails (the model's terminal region C,
+   marked by `[x1 < 17]`, `[x1 > 22]`, `[x2 < 16]`, `[x2 > 23]`) when a temperature leaves the comfort range
+   [17, 22] x [16, 23].  The loop runs while t <= 100 (101 rounds; the paper's text says "a time limit of 100").
+   The start (x1, x2) is chosen adversarially in [17, 22] x [16, 23] (`ndet`), so the question takes the supremum.
+   Question: the failure probability is at most 0.14.
+   Label invalid, from the paper: Prog. III certifies the LOWER bound P(reach C) >= 0.148 (ATVA Table 3) and
+   >= 0.510 (TOPLAS Table 3, gamma = 1 - 10^-6) at every start in the box, so the supremum is above 0.14.  The paper's
+   bound assumes its user-supplied invariant; a Monte Carlo check here (200 000 runs from each of six starts
+   including the four corners and (19.5, 19.5)) failed every run within the 101 rounds (the uncontrolled
+   equilibrium is x1 ~ 16.05 < 17), so the value is close to 1. */
+Init <= 0.14
+s.t.
+Init : real =mu sup y1. sup y2.
+  if 17.0 <= y1 and y1 <= 22.0 and 16.0 <= y2 and y2 <= 23.0 then P y1 y2 0.0 else 0.0;
+P (x1 : real) (x2 : real) (t : real) : real =mu
+  if t <= 100.0 then
+    (rnd n1 in [-0.1, 0.1]. rnd n2 in [-0.1, 0.1].
+      if x1 + 0.0375 * 6.0 - 0.0375 * x1 + 0.0625 * x2 - 0.0625 * x1 + 0.1 * (19.5 - x1) + n1 < 17.0
+         or x1 + 0.0375 * 6.0 - 0.0375 * x1 + 0.0625 * x2 - 0.0625 * x1 + 0.1 * (19.5 - x1) + n1 > 22.0
+      then 1.0
+      else if x2 + 0.025 * 6.0 - 0.025 * x2
+                + 0.0625 * (x1 + 0.0375 * 6.0 - 0.0375 * x1 + 0.0625 * x2 - 0.0625 * x1 + 0.1 * (19.5 - x1) + n1)
+                - 0.0625 * x2 + 0.1 * (19.5 - x2) + n2 < 16.0
+           or x2 + 0.025 * 6.0 - 0.025 * x2
+                + 0.0625 * (x1 + 0.0375 * 6.0 - 0.0375 * x1 + 0.0625 * x2 - 0.0625 * x1 + 0.1 * (19.5 - x1) + n1)
+                - 0.0625 * x2 + 0.1 * (19.5 - x2) + n2 > 23.0
+      then 1.0
+      else P (x1 + 0.0375 * 6.0 - 0.0375 * x1 + 0.0625 * x2 - 0.0625 * x1 + 0.1 * (19.5 - x1) + n1)
+             (x2 + 0.025 * 6.0 - 0.025 * x2
+                + 0.0625 * (x1 + 0.0375 * 6.0 - 0.0375 * x1 + 0.0625 * x2 - 0.0625 * x1 + 0.1 * (19.5 - x1) + n1)
+                - 0.0625 * x2 + 0.1 * (19.5 - x2) + n2)
+             (t + 1.0))
+  else 0.0;

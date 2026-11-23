@@ -1575,7 +1575,7 @@ module Make (Config : Config.ConfigType) = struct
            (one that skips a clause), which can answer [sat] for a program
            violating its property, so the program is refused instead. *)
         (if is_rec then
-           match RecCallGuard.check vbs with
+           match RCaml.HandledRecGuard.check vbs with
            | Ok () -> ()
            | Error reason ->
                Common.Refusal.refuse
@@ -1626,6 +1626,11 @@ module Make (Config : Config.ConfigType) = struct
                   | _ -> assert false)
         in
         let maps, next1s =
+          let group_rec_vars =
+            MBcgen.recursive_group_vars
+              (if is_rec then Recursive else Nonrecursive)
+              (List.map defs ~f:(fun (senv, _, _) -> Map.key_set senv))
+          in
           let senv_bounds =
             if is_rec then
               let pat_senvs = List.map defs (* assume distinct *) ~f:fst3 in
@@ -1634,15 +1639,10 @@ module Make (Config : Config.ConfigType) = struct
           in
           let eff_constrss, opsig_constrss, next1s =
             List.unzip3
-            @@ List.map defs ~f:(fun (senv, expr, c) ->
-                let old_rec_vars = !MBcgen.rec_vars in
-                MBcgen.rec_vars :=
-                  if is_rec then Map.key_set senv else Set.Poly.empty;
-                let res =
-                  cgen_expr eff_map envs.fenv envs.dtenv senv_bounds expr c
-                in
-                MBcgen.rec_vars := old_rec_vars;
-                res)
+            @@ List.map defs ~f:(fun (_senv, expr, c) ->
+                MBcgen.with_rec_vars group_rec_vars
+                  (fun () ->
+                    cgen_expr eff_map envs.fenv envs.dtenv senv_bounds expr c))
           in
           let omap, smap, emap =
             let eff_constrs = Set.Poly.union_list eff_constrss in
@@ -1701,7 +1701,7 @@ module Make (Config : Config.ConfigType) = struct
               let ref_id =
                 Map.Poly.map !MBcgen.ref_id ~f:(Term.subst_sorts_sort stheta)
               in
-              try Map.force_merge ref_id stheta
+              try MBcsol.merge_sort_substs ref_id stheta
               with exn_ when not (Common.Timer.is_async exn_) ->
                 failwith
                 @@ sprintf "fail to force merge:\nref_id: %s\nstheta: %s"

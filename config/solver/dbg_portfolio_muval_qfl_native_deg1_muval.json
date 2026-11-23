@@ -1,0 +1,19 @@
+[
+    "Portfolio",
+    {
+        "stages": [
+            {
+                "solver": [
+                    "Filename",
+                    "./config/solver/dbg_muval_qfl_native_deg1.json"
+                ]
+            },
+            {
+                "solver": [
+                    "Filename",
+                    "./config/solver/dbg_muval.json"
+                ]
+            }
+        ]
+    }
+]

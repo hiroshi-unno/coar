@@ -29,6 +29,7 @@
   CoAR.pGCL
   CoAR.SGCL
   CoAR.BTOR2
+  CoAR.FixpointSolver
   CoAR.Athena
   CoAR.LLVMWitness
   ; the direct LLVM frontend is optional: without the LLVM 19 bindings the
@@ -39,3 +40,11 @@
    (CoAR.LLVMFront -> llvmEntry.llvm.ml)
    (-> llvmEntry.none.ml)))
  (modules problemKind solver llvmEntry))
+
+; The witness composer (lib/athenaWitness) is a dune project of its own, built
+; with `dune build --root lib/athenaWitness`: it needs yaml and cmdliner, which
+; CoAR does not depend on, and an (optional) executable still fails a bare
+; `dune build` whose libraries are missing, so the repository's build leaves it
+; out.
+
+(data_only_dirs athenaWitness)

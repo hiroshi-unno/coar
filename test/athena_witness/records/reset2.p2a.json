@@ -1,0 +1,289 @@
+{
+  "input": {
+    "path": "reset2.c",
+    "sha256": "ca245d84b53854cd8e531a847681e568192a71764b87444097515ecb92f6d133",
+    "frama_c": "33.0 (Arsenic)",
+    "args": [],
+    "machdep": "gcc_x86_64"
+  },
+  "mode": "assume-safety",
+  "wrap_integers": "unsigned",
+  "check_overflow": false,
+  "check_data_race": false,
+  "unbounded_regions": true,
+  "dropped_globals": [],
+  "integers": {
+    "reading": "int",
+    "eva": "used",
+    "bv_sites": [],
+    "wraps": {
+      "kept": 0,
+      "nonneg": 0,
+      "elided": [],
+      "ext_elided": 1
+    },
+    "rescued": 0
+  },
+  "scalar_cells": [],
+  "uninit": "keep",
+  "uninit_targets": [],
+  "uninit_parameters": [],
+  "uninit_generators": [],
+  "uninit_elided": [],
+  "violations": [],
+  "memtrack": null,
+  "region_exhausted": null,
+  "end_points": [],
+  "memtrack_points": [],
+  "regions": [],
+  "objects": [],
+  "pointers": [],
+  "names": [
+    {
+      "name": "main",
+      "original": "main",
+      "kind": "function",
+      "role": "program"
+    },
+    {
+      "name": "i",
+      "original": "i",
+      "kind": "local",
+      "role": "program",
+      "function": "main",
+      "type": {
+        "kind": "int",
+        "width": 32,
+        "signed": true
+      }
+    },
+    {
+      "name": "j",
+      "original": "j",
+      "kind": "local",
+      "role": "program",
+      "function": "main",
+      "type": {
+        "kind": "int",
+        "width": 32,
+        "signed": true
+      }
+    }
+  ],
+  "statements": [
+    {
+      "input": 2,
+      "output": [
+        2
+      ]
+    },
+    {
+      "input": 3,
+      "output": [
+        3
+      ]
+    },
+    {
+      "input": 4,
+      "output": [
+        4
+      ]
+    },
+    {
+      "input": 5,
+      "output": [
+        5
+      ]
+    },
+    {
+      "input": 6,
+      "output": [
+        6
+      ]
+    },
+    {
+      "input": 8,
+      "output": [
+        8
+      ]
+    },
+    {
+      "input": 9,
+      "output": [
+        9
+      ]
+    },
+    {
+      "input": 10,
+      "output": [
+        10
+      ]
+    },
+    {
+      "input": 12,
+      "output": [
+        12
+      ]
+    }
+  ],
+  "source_map": {
+    "input_file": "reset2.c",
+    "statements": [
+      {
+        "output_line": 2,
+        "output_column": 3,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 2,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 3,
+        "output_column": 3,
+        "function": "main",
+        "role": "loop-head",
+        "input": {
+          "line": 3,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 3,
+        "output_column": 3,
+        "function": "main",
+        "role": "branch",
+        "input": {
+          "line": 3,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": false
+      },
+      {
+        "output_line": 4,
+        "output_column": 5,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 4,
+          "column": 5,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 5,
+        "output_column": 5,
+        "function": "main",
+        "role": "loop-head",
+        "input": {
+          "line": 5,
+          "column": 5,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 5,
+        "output_column": 5,
+        "function": "main",
+        "role": "branch",
+        "input": {
+          "line": 5,
+          "column": 5,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": false
+      },
+      {
+        "output_line": 6,
+        "output_column": 7,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 6,
+          "column": 7,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 8,
+        "output_column": 5,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 8,
+          "column": 5,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 9,
+        "output_column": 5,
+        "function": "main",
+        "role": "branch",
+        "input": {
+          "line": 9,
+          "column": 5,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": false
+      },
+      {
+        "output_line": 10,
+        "output_column": 7,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 10,
+          "column": 7,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      },
+      {
+        "output_line": 12,
+        "output_column": 3,
+        "function": "main",
+        "role": "other",
+        "input": {
+          "line": 12,
+          "column": 3,
+          "function": "main"
+        },
+        "property": null,
+        "callee": null,
+        "cond_negated": null
+      }
+    ]
+  },
+  "rejected": []
+}

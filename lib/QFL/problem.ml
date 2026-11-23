@@ -9,7 +9,33 @@ module Debug = Debug.Make ((val Debug.Config.disable))
 
 type kind = LB | UB
 
+(* [Finite { params; left; name; args }]: [forall params. left => name args <
+   oo], written so in [.qhes].  Its meaning: the least solution of the system
+   is finite at every state the query names.  It is defined before [check] so
+   that a record expression or field of [check] and [dist_check] is read as
+   before (the type checker takes the last type declaring a label). *)
+type finite = {
+  params : sort_env_list;
+  left : Formula.t option;
+  name : Ident.tvar;
+  args : Term.t list;
+}
+
+(* A bound query [check] states
+     [exists eparams. econstr /\ forall params. left => name args R bound]
+   with [R] one of [<=], [<], [>=], [>] ([kind], [strict]).  The existential
+   parameters [eparams] are chosen by the solver (parameter synthesis: some
+   values satisfying [econstr] make the bound hold at every instance of the
+   universal ones); the universal parameters [params] range over every value
+   satisfying the precondition [left].  The two quantifiers are different
+   questions and neither is read as the other.  The existential ones are
+   outermost: one choice serves every instance.  With [eparams = []] and
+   [econstr = true] the query is the universal bound query.  The almost-sure
+   satisfaction of an omega-regular property, once a separate query, is the
+   lower bound [F e >= 1]. *)
 type check = {
+  eparams : sort_env_list;
+  econstr : Formula.t;
   params : sort_env_list;
   left : Formula.t option;
   kind : kind;
@@ -27,19 +53,45 @@ type dist_check = {
 }
 
 type query =
-  | ASAT of (Ident.tvar * Term.t list) option * sort_env_list * Formula.t
-  (* almost sure satisfaction of omega regular properties *)
   | Check (* bounds checking *) of check
   | DistCheck (* distribution bounds checking *) of dist_check
+  | Finite (* finiteness of the least solution at the query's states *) of finite
 
 type t = { preds : Pred.t list; query : query }
 type solution = Valid | Invalid | Unknown | Timeout
 
 let make preds query = { preds; query }
+
+(* [check_of_finite f]: the upper-bound check whose obligations, with the
+   query's own obligation dropped, are what a finiteness query asks: a
+   pre-fixpoint with real (so finite) values at every state the obligations
+   range over bounds the least solution there (Park).  [bound] is a
+   placeholder ([0]) that no obligation reads; only a caller that drops the
+   query's obligation may use this record. *)
+let check_of_finite (f : finite) : check =
+  {
+    eparams = [];
+    econstr = Formula.mk_true ();
+    params = f.params;
+    left = f.left;
+    kind = UB;
+    name = f.name;
+    args = f.args;
+    bound = T_real.rzero ();
+    strict = false;
+  }
+
+let finite_of_check (c : check) : finite =
+  { params = c.params; left = c.left; name = c.name; args = c.args }
+
 let flip_solution = function Valid -> Invalid | Invalid -> Valid | x -> x
 
+(* [has_eparams q]: the query has existential parameters or a constraint on
+   them *)
+let has_eparams (q : check) =
+  (not (List.is_empty q.eparams)) || not (Formula.is_true q.econstr)
+
 let formula_of_query = function
-  | ASAT _ -> failwith "ASAT not implemented"
   | Check query ->
       let right =
         (if query.strict then
@@ -55,9 +107,19 @@ let formula_of_query = function
         | None -> right
         | Some left -> Formula.mk_imply left right
       in
-      if List.is_empty query.params then body
-      else Formula.forall query.params body
+      let univ =
+        if List.is_empty query.params then body
+        else Formula.forall query.params body
+      in
+      if not (has_eparams query) then univ
+      else
+        Formula.exists query.eparams
+          (if Formula.is_true query.econstr then univ
+           else Formula.mk_and query.econstr univ)
   | DistCheck _ -> failwith "DistCheck not implemented"
+  | Finite _ ->
+      Common.Refusal.refuse
+        "a finiteness query (< oo) is not a first-order formula"
 
 let simplify_formula phi = Evaluator.simplify @@ Normalizer.normalize phi
 
@@ -114,19 +176,28 @@ let str_of_solution = function
   | Timeout -> "timeout"
 
 let str_of_query ?(fsub = None) = function
-  | ASAT (None, param_senv, param_constr) ->
-      sprintf "ASAT (%s) | %s"
-        (str_of_sort_env_list Term.str_of_sort param_senv)
-        (Formula.str_of param_constr)
-  | ASAT (Some (var, args), param_senv, param_constr) ->
-      sprintf "ASAT (%s %s) (%s) | %s" (Ident.name_of_tvar var)
-        (String.concat_map_list ~sep:" " ~f:Term.str_of args)
-        (str_of_sort_env_list Term.str_of_sort param_senv)
-        (Formula.str_of param_constr)
   | Check query -> (
       let q = formula_of_query (Check query) in
       Formula.str_of
       @@ match fsub with None -> q | Some fsub -> Formula.subst_funcs fsub q)
+  | Finite (f : finite) ->
+      let head =
+        sprintf "%s < oo"
+          (Term.str_of
+             (Term.mk_fvar_app f.name
+                (List.map f.args ~f:(Fn.const T_real.SReal))
+                T_real.SReal f.args))
+      in
+      let body =
+        match f.left with
+        | None -> head
+        | Some left -> sprintf "%s => %s" (Formula.str_of left) head
+      in
+      if List.is_empty f.params then body
+      else
+        sprintf "forall %s. %s"
+          (str_of_sort_env_list Term.str_of_sort f.params)
+          body
   | DistCheck query ->
       let dist =
         Term.mk_fvar_app query.name
@@ -173,10 +244,13 @@ let level_of qfl tvar =
   if found then lv else failwith "level_of: not found"
 
 let simplify_query = function
-  | ASAT (init, param_senv, param_constr) ->
-      ASAT (init, param_senv, Evaluator.simplify param_constr)
   | Check query ->
-      Check { query with bound = Evaluator.simplify_term query.bound }
+      Check
+        {
+          query with
+          bound = Evaluator.simplify_term query.bound;
+          econstr = Evaluator.simplify query.econstr;
+        }
   | DistCheck query ->
       DistCheck
         {
@@ -185,6 +259,7 @@ let simplify_query = function
           params = query.params;
           bound = Evaluator.simplify query.bound;
         }
+  | Finite f -> Finite f
 
 let simplify qfl =
   {
@@ -197,7 +272,11 @@ let fvars_of pred =
     | Term.FunApp (LogicOld.FVar (f, _, _), _, _) -> Some f
     | _ -> None)
 
-let unfold qfl =
+(* [keep pred]: [pred] is never inlined (default: none is kept).  A caller
+   whose bodies carry a free variable that stands for a universally quantified
+   choice keeps those bodies as equations: inlining one under another body's
+   integral would move the quantifier outside the integral. *)
+let unfold ?(keep = fun _ -> false) qfl =
   let fvars = Set.Poly.of_list @@ Pred.pvars_of_list qfl.preds in
   let fs =
     Set.inter fvars @@ Set.Poly.union_list
@@ -206,8 +285,9 @@ let unfold qfl =
   let preds, funs =
     List.partition_map qfl.preds ~f:(fun pred ->
         if
-          (not (Set.mem fs pred.name))
-          || (Set.is_empty @@ Set.inter fvars @@ Pred.fvs_of pred)
+          (not (keep pred))
+          && ((not (Set.mem fs pred.name))
+             || (Set.is_empty @@ Set.inter fvars @@ Pred.fvs_of pred))
         then Second (pred.name, (pred.args, pred.body))
         else First pred)
   in
@@ -249,11 +329,10 @@ let nth i qfl =
               { pred with body = Term.map_term true ~f pred.body });
         query =
           (match qfl.query with
-          | ASAT (init, param_senv, param_constr) ->
-              ASAT (init, param_senv, Formula.map_term ~f param_constr)
           | Check query ->
               Check { query with bound = Term.map_term true ~f query.bound }
-          | DistCheck query -> DistCheck query (*ToDo*));
+          | DistCheck query -> DistCheck query (*ToDo*)
+          | Finite f -> Finite f);
       }
     in
     if !found then Some res else None
@@ -262,7 +341,6 @@ let nth i qfl =
 let unroll qfl n =
   let get_unroll_func_and_base qfl =
     match qfl.query with
-    | ASAT _ -> failwith "lower_bounds_by_unroll: ASAT not supported"
     | Check query -> (
         match
           Map.Poly.find
@@ -304,7 +382,6 @@ let replace_bound_with qfl bound' =
     qfl with
     query =
       (match qfl.query with
-      | ASAT _ -> failwith "not implemented for ASAT"
       | Check query -> Check { query with bound = bound' }
       | _ -> failwith "not implemented");
   }

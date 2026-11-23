@@ -51,13 +51,19 @@ let rec bvs pat acc =
    translation has no alias form, and reading [q as y] as the bare variable [y]
    would make the case match every value.  A case whose alias covers a pattern
    that cannot be rebuilt as an expression (a constant, an or-pattern, a
-   record, ...) is left as it is, and the pattern translation refuses it. *)
-let alias_part_count = ref 0
+   record, ...) is left as it is, and the pattern translation refuses it.
+   An alias of a bare wildcard, [_ as y], is the variable [y] itself and is
+   rewritten to it with no [let]: OCaml types a constrained variable pattern
+   [(y : t)] that way, and wrapping the case's body in [let y = ...] would hide
+   the shape a handler clause is read by (an operation clause [Op (y : t) ->
+   Some (fun k -> ...)] must keep its [Some (fun k -> ...)] body, or the effect
+   generator cannot read the clause). *)
+let alias_part_count =
+  Atomic.make 0 (* global-ok: process-wide fresh-name supply *)
 
 let desugar_case_aliases (ts : structure) : structure =
   let mk_var_pat (p : pattern) =
-    incr alias_part_count;
-    let name = sprintf "alias_part%d" !alias_part_count in
+    let name = sprintf "alias_part%d" (Atomic.fetch_and_add alias_part_count 1 + 1) in
     let id = Ident.create_local name in
     ( {
         p with
@@ -117,6 +123,8 @@ let desugar_case_aliases (ts : structure) : structure =
   let rec strip in_alias env (p : pattern) =
     match p.pat_desc with
     | Tpat_any when in_alias -> (fst (mk_var_pat p), [])
+    | Tpat_alias ({ pat_desc = Tpat_any; _ }, y, name, uid, _) ->
+        ({ p with pat_desc = Tpat_var (y, name, uid) }, [])
     | Tpat_alias (q, y, _, _, _) ->
         let q', binds = strip true env q in
         (q', binds @ [ (y, q', expr_of env q') ])
@@ -428,8 +436,18 @@ module Make (Config : Config.ConfigType) = struct
             with Stdlib.Not_found -> raise NoTypeExpansion
           in
           (*let params = List.map params ~f:(sort_of_type_expr ~lift ~env dtenv) in*)
-          assert (List.is_empty args);
-          let sort = sort_of_type_expr ~lift ~env dtenv ty in
+          let sort =
+            if List.is_empty args then sort_of_type_expr ~lift ~env dtenv ty
+            else
+              (* a parameterised abbreviation ([type 'a t = 'a list = ...]) is
+                 read at its arguments: OCaml's own head expansion substitutes
+                 them for the parameters (the expansion [ty] above is the
+                 body with the parameters free) *)
+              let whole = Types.Transient_expr.type_expr repr in
+              let expanded = Ctype.expand_head env whole in
+              if Types.eq_type expanded whole then raise NoTypeExpansion
+              else sort_of_type_expr ~lift ~env dtenv expanded
+          in
           Debug.print
           @@ lazy
                (sprintf
@@ -624,6 +642,7 @@ module Make (Config : Config.ConfigType) = struct
     Ast.Rtype.(
       is_fsym name || is_psym name || is_unop name || is_binop name
       || is_stdlib_model name)
+    || String.equal name GhostParams.inst_name
 
   let content_of attr =
     match attr.Parsetree.attr_payload with
@@ -648,9 +667,9 @@ module Make (Config : Config.ConfigType) = struct
     | Some attr ->
         let content = content_of attr in
         (match config with
-        | Some config -> Ast.Rtype.cgen_config := config
+        | Some config -> Ast.Rtype.set_cgen_config config
         | None -> ());
-        (match renv with Some renv -> Ast.Rtype.renv_ref := renv | None -> ());
+        (match renv with Some renv -> Ast.Rtype.set_renv renv | None -> ());
         (match dtenv with Some dtenv -> set_dtenv dtenv | None -> ());
         (* using RtypeParser.comp_ty insted of RtypeParser.val_ty
            because menher says "Warning: symbol val_ty is never accepted." *)
@@ -732,6 +751,16 @@ module Make (Config : Config.ConfigType) = struct
 
   let is_hrec = ref false
   let rec_vars = ref Set.Poly.empty
+
+  let with_rec_vars vars f =
+    let saved = !rec_vars in
+    rec_vars := vars;
+    Exn.protect ~f ~finally:(fun () -> rec_vars := saved)
+
+  let recursive_group_vars rec_flag vars =
+    match rec_flag with
+    | Asttypes.Recursive -> Set.Poly.union_list vars
+    | Asttypes.Nonrecursive -> Set.Poly.empty
 
   (* [atp_ops str] reads the annotated ATP reading off a typed structure: it
      returns the constructors that occur as the argument of [perform_atp] and
@@ -1376,6 +1405,31 @@ module Make (Config : Config.ConfigType) = struct
                     | _ -> failwith "handling @ 2")
                 | _ -> failwith "handling @ 3"
               in
+              (* [sig_tr] contains the signature of every tail-resumptive
+                 clause, and every answer type of the construct (each ATM
+                 clause's initial one, the return clause's, the construct's
+                 own) contains [sig_tr]: the side condition
+                 [C.Sigma <: Sigma_i] of (HT_Handle) in Sekiyama, Dal Lago and
+                 Unno, OOPSLA 2025, Fig. 3.  Why: a tail-resumptive clause is
+                 woven into the resumption with the handlers of the
+                 resumption's answer type, so the operations it performs must
+                 have handlers there.  Only for the CPS translation
+                 ([for_cps_trans]) under [Annotated], the selective
+                 translation's reading; [Off] keeps its earlier constraints.
+                 RCaml runs this generator under [Annotated] too (its
+                 default) and weaves no clause into a resumption, so the
+                 bound is not its rule; there it only removes typings: a
+                 recursive function that calls itself under its own handler,
+                 whose ATP clause performs its operation again, was left with
+                 no effect typing and refused before its assertion was
+                 checked. *)
+              let sig_tr = Sort.mk_fresh_empty_open_opsig () in
+              let tr_bound oconstrs sup sub =
+                match config.atp_operations with
+                | Annotated when config.for_cps_trans ->
+                    Set.add oconstrs (sup, sub)
+                | Off | Annotated -> oconstrs
+              in
               (* effc *)
               let ( econstrss_op,
                     oconstrss_op,
@@ -1576,7 +1630,9 @@ module Make (Config : Config.ConfigType) = struct
                                 ( econstrs,
                                   (* [N]'s operations are the handling
                                      construct's *)
-                                  Set.add oconstrs (c0.op_sig, op_sig_gen),
+                                  tr_bound
+                                    (Set.add oconstrs (c0.op_sig, op_sig_gen))
+                                    sig_tr op_sig_gen,
                                   next,
                                   op_name,
                                   ATPHandler,
@@ -1611,7 +1667,20 @@ module Make (Config : Config.ConfigType) = struct
                                 | _ -> false (*ToDo*)
                               in
                               (*ToDo: support generic handlers in RCaml *)
+                              (* Under [Annotated] the clause of an ATP
+                                 operation was taken by the branch above, so a
+                                 clause reaching this one handles an ATM
+                                 operation and is an ATM clause whatever its
+                                 shape: reading a tail-resumptive-looking clause
+                                 of an operation called with [perform] as ATP
+                                 gave its operation two sorts (a clause sort
+                                 without a continuation, a call sort with one),
+                                 and the unification failed.  The clause kind is
+                                 the operation's kind, as the call's is. *)
                               config.for_cps_trans
+                              && (match config.atp_operations with
+                                 | Off -> true
+                                 | Annotated -> false)
                               && List.is_empty args (* no handler parameters *)
                               &&
                               match body with
@@ -1757,8 +1826,12 @@ module Make (Config : Config.ConfigType) = struct
                                          senv_clause)
                                       (Term.str_of_sort op_sort));
                             ( econstrs,
-                              Set.add oconstrs (c0.op_sig, op_sig_gen)
-                              (* ToDo: generate other constraints on op_sig_gen *),
+                              (let oconstrs =
+                                 Set.add oconstrs (c0.op_sig, op_sig_gen)
+                                 (* ToDo: generate other constraints on op_sig_gen *)
+                               in
+                               if is_atp then oconstrs
+                               else tr_bound oconstrs c_ini.op_sig sig_tr),
                               next,
                               op_name,
                               op_kind,
@@ -2041,7 +2114,9 @@ module Make (Config : Config.ConfigType) = struct
                   c_b )
               in
               ( Set.Poly.union_list (econstrs_b :: econstrs_r :: econstrss),
-                Set.Poly.union_list (oconstrs_b :: oconstrs_r :: oconstrss),
+                tr_bound
+                  (Set.Poly.union_list (oconstrs_b :: oconstrs_r :: oconstrss))
+                  c_r.op_sig sig_tr,
                 f#f_handling (next_b, c_b) (next_r, x_r, c_r)
                 @@ List.zip4_exn names kinds nexts clauses )
           | Texp_apply (e, [ (_, Arg e') ]) when is_ is_continue e -> (
@@ -2247,6 +2322,11 @@ module Make (Config : Config.ConfigType) = struct
                     let pat = pattern_of dtenv ~sort:(Some sort) vb.vb_pat in
                     (Ast.Pattern.senv_of pat sort, pat, vb.vb_expr, sort))
               in
+              let group_rec_vars =
+                recursive_group_vars rec_flag
+                @@ List.map defs ~f:(fun (_, pat, _, _) ->
+                       Ast.Pattern.tvars_of pat)
+              in
               let ( pats,
                     econstrss,
                     oconstrss,
@@ -2267,16 +2347,12 @@ module Make (Config : Config.ConfigType) = struct
                 List.unzip8
                 @@ List.map defs ~f:(fun (_, pat, expr, sort) ->
                     let evar = Sort.mk_fresh_evar () in
-                    let old_rec_vars = !rec_vars in
-                    (rec_vars :=
-                       match rec_flag with
-                       | Recursive -> Ast.Pattern.tvars_of pat
-                       | Nonrecursive -> Set.Poly.empty);
                     let econstrs, oconstrs, next =
-                      call_fold senv_bounds expr
-                        { op_sig = c0.op_sig; val_type = sort; cont_eff = evar }
+                      with_rec_vars group_rec_vars
+                        (fun () ->
+                          call_fold senv_bounds expr
+                            { op_sig = c0.op_sig; val_type = sort; cont_eff = evar })
                     in
-                    rec_vars := old_rec_vars;
                     ( pat,
                       econstrs,
                       oconstrs,

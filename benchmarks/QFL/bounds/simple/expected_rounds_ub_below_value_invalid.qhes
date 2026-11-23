@@ -1,0 +1,9 @@
+// The expected number of rounds of a loop that stops with probability 1/2 per
+// round: X x = 2 for x >= 1 (and 0 below), a value above 1, so the fragment of
+// [0,1]-valued systems does not apply.  The upper bound 1.5 at x = 5 is below
+// the value 2: invalid, refuted by a lower-bound certificate of the strict
+// negation X 5 > 1.5 (the post-fixed point 2 on x >= 1, with the ranking 2 of
+// the difference system X x = 0.5 X x).
+X 5.0 <= 1.5
+s.t.
+X (x : real) : real =mu if x >= 1.0 then 1.0 + 0.5 * X x else 0.0;

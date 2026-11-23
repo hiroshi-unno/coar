@@ -1988,9 +1988,13 @@ module Old = struct
     @@ List.map ~f:LogicOld.Formula.mk_atom
     @@ Set.to_list atoms
 
+  let model_value ~eval ~f t =
+    match eval t with
+    | v -> f v
+    | exception exn when not (Common.Timer.is_async exn) -> None
+
   let model_of ~f model =
-    Map.Poly.filter_map model ~f:(fun t ->
-        match Evaluator.eval_term t with v -> f v | exception _ -> None)
+    Map.Poly.filter_map model ~f:(model_value ~eval:Evaluator.eval_term ~f)
 
   (* one theory's sequence of choices, given that theory's reader, selection,
      substitution and term conversion *)

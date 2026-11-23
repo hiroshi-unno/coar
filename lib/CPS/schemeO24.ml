@@ -144,6 +144,11 @@ let const _st = function
   | Bool true -> TTerm "tt"
   | Bool false -> TTerm "ff"
   | Unit -> TTerm "unit"
+  | Int n -> refuse "an integer constant %s (HORS has finite data only)" (Z.to_string n)
+  | Prim
+      (( "IAdd" | "ISub" | "IMul" | "INeg" | "IEq" | "INeq" | "ILt" | "ILe"
+       | "IGt" | "IGe" ) as p) ->
+      refuse "the integer primitive %s (HORS has finite data only)" p
   | Prim p -> TNt (Ident.Tvar p)
 
 let fun_ st (b : binder) (body : comp) k =

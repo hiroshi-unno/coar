@@ -1,0 +1,7 @@
+; AG(x = 1) from x = 0.  Read at START (the default): x = 0 there: invalid.
+; Read at the targets of START's transitions, where T2 places its checks
+; (initial_location = Start_targets, config/solver/muval_t2_ctl.json): x = 1
+; from location 1 on: valid.
+(lts "start_location.t2")
+(init (= x 0))
+(ctl "[AG](x == 1)")

@@ -1,8 +1,11 @@
-# SPROUT (CAV 2025) Table 2 protocols: the file under benchmarks/sprout/examples/sprout/, its Table 2 row name,
+# SPROUT (CAV 2025) Table 2 protocols: the file under benchmarks/upstream/sprout/examples/sprout/, its Table 2 row name,
 # the number of participants |P| and the ground truth Impl. (Y implementable, N not), all four read from
 # examples/create_table2.sh and examples/table2_empty.txt of nyu-acsys/sprout at the pinned commit.
 # Exception: Impl. of symbolic-two-bidder-no2 (N) and higher-lower-ultimate (Y) is the CAV 2025 paper's Table 2;
 # table2_empty.txt has the two entries swapped (checked against the protocols by the paper's definition, 2026-10-22).
+# Exception: fwd-auth-no is Y although the CAV 2025 Table 2 says N (decided 2026-11-08): checked against the OOPSLA 2025
+# definitions by hand and by an independent product-CHC checker, p can tell a
+# failed login from the credentials it sent itself; the N holds only for a projection that cannot use data.
 # Columns are separated by one TAB.
 calculator	Calculator	2	Y
 fibonacci	Fibonacci	2	Y
@@ -33,7 +36,7 @@ symbolic-send-validity-no	symbolic-send-validity-no	4	N
 symbolic-receive-validity-yes	symbolic-receive-validity-yes	3	Y
 symbolic-receive-validity-no	symbolic-receive-validity-no	3	N
 fwd-auth-yes	fwd-auth-yes	3	Y
-fwd-auth-no	fwd-auth-no	3	N
+fwd-auth-no	fwd-auth-no	3	Y
 symbolic-two-bidder-no2	symbolic-two-bidder-no2	3	N
 higher-lower-ultimate	higher-lower-ultimate	3	Y
 higher-lower-winning	higher-lower-winning	3	Y

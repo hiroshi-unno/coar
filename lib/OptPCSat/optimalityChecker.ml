@@ -40,10 +40,17 @@ let pnt (Tvar ident) (Tvar t) = Tvar (sprintf "%s_%s" ident t)
 let pn (Tvar ident) i = Tvar (sprintf "%s%d" ident i)
 let base_pf = pn (Tvar "FN")
 let base_ptseitin = pn (Tvar "PTsetin_")
-let id = Atomic.make None
+(* The instance id selects a Z3 solver-pool entry.  Optimality checks can run
+   in sibling domains, so it belongs to the check's domain rather than to the
+   process-wide module.  A child inherits the caller's current check until it
+   installs its own id. *)
+let id_key : int option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let current_id () = Domain.DLS.get id_key
 
 let set_id new_id =
-  Atomic.set id new_id;
+  Domain.DLS.set id_key new_id;
   Debug.set_id new_id
 
 let is_ptseitin (Tvar var) = String.is_prefix ~prefix:"PTsetin" var
@@ -86,7 +93,7 @@ let simple_check ~is_max p exi_senv theta =
     ExtTerm.to_old_fml exi_senv (Map.Poly.of_alist_exn param_senv) phi
   in
   let phi = if is_max then phi else LogicOld.Formula.mk_neg phi in
-  try Z3Smt.Z3interface.is_valid ~id:(Atomic.get id) Map.Poly.empty phi
+  try Z3Smt.Z3interface.is_valid ~id:(current_id ()) Map.Poly.empty phi
   with exn_ when not (Common.Timer.is_async exn_) -> false
 
 let dnf_clause_to_formula (ps, ns, phi) =
@@ -138,7 +145,7 @@ let dnf_of_pure_formula exi_senv pure_phi =
   |> Set.Poly.map ~f:dnf_clause_to_formula
   |> Set.fold ~init:Set.Poly.empty ~f:inner
   |> Set.Poly.map ~f:merge_get_leq
-(* |> Set.Poly.map ~f:(Z3Smt.Z3interface.simplify ~id:(Atomic.get id) (LogicOld.get_fenv ()) ~timeout:(Some 20000)) *)
+(* |> Set.Poly.map ~f:(Z3Smt.Z3interface.simplify ~id:(current_id ()) (LogicOld.get_fenv ()) ~timeout:(Some 20000)) *)
 
 (* assume phi is pure formula*)
 let apply_qelim_on_pure_formula bound exi_senv uni_senv phi =
@@ -161,7 +168,7 @@ let apply_qelim_on_pure_formula bound exi_senv uni_senv phi =
     |> List.sort ~compare:Stdlib.compare
   in
   let phi'' =
-    Z3Smt.Z3interface.qelim ~id:(Atomic.get id) ~fenv:(LogicOld.get_fenv ())
+    Z3Smt.Z3interface.qelim ~id:(current_id ()) ~fenv:(LogicOld.get_fenv ())
     @@ Formula.mk_exists fvs phi'
   in
   assert (Fn.non Formula.is_bind phi'');
@@ -219,7 +226,7 @@ let apply_qelim bound exi_senv uni_senv pred_phi pure_phi =
 let check exi_senv uni_senv cond phi =
   Evaluator.check
     ~cond:(ExtTerm.to_old_fml exi_senv uni_senv cond)
-    (Z3Smt.Z3interface.is_valid ~id:(Atomic.get id) (LogicOld.get_fenv ()))
+    (Z3Smt.Z3interface.is_valid ~id:(current_id ()) (LogicOld.get_fenv ()))
     (ExtTerm.to_old_fml exi_senv uni_senv phi)
 
 let inters sets =
@@ -292,8 +299,8 @@ let is_elimable_pair fnsols_senv phi0 (v, term) =
     ret)
   @@
   let fenv = get_fenv () in
-  Z3Smt.Z3interface.is_valid ~id:(Atomic.get id) fenv
-  @@ Z3Smt.Z3interface.qelim ~id:(Atomic.get id) ~fenv phi
+  Z3Smt.Z3interface.is_valid ~id:(current_id ()) fenv
+  @@ Z3Smt.Z3interface.qelim ~id:(current_id ()) ~fenv phi
 
 let simple_get_eq_pair_with_dnf fnsols_senv v dnf check_flag phi0 =
   let open Ast.LogicOld in
@@ -334,7 +341,7 @@ let simple_get_eq_pair_with_dnf fnsols_senv v dnf check_flag phi0 =
         else
           Z3Smt.Z3interface.check_sat
             ~timeout:(Z3Smt.Z3interface.armed_budget_ms ())
-            ~id:(Atomic.get id) (get_fenv ()) [ phi ]
+            ~id:(current_id ()) (get_fenv ()) [ phi ]
       with
       | `Sat models -> (
           match Option.bind v_sort ~f:(fun s -> model_find models (v, s)) with
@@ -527,7 +534,7 @@ let merge_eqs_with v args exi_senv uni_senv pure_phi phi_map =
                 match Set.choose @@ affine_roots v1 t1 with
                 | Some affine
                   when Evaluator.is_valid
-                         (Z3Smt.Z3interface.is_valid ~id:(Atomic.get id)
+                         (Z3Smt.Z3interface.is_valid ~id:(current_id ())
                             (get_fenv ()))
                          (Formula.eq affine term) ->
                     Some (atm, T_bool.mk_eq (mk_term v) (mk_term v1))

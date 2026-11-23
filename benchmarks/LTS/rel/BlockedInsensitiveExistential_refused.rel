@@ -1,0 +1,11 @@
+; an insensitive existential copy blocked at its start (shape S2 of the
+; relational encoding's theory, section on blocked states): copy 3 has no move
+; from any start pre admits, so no witness run of it exists and the property
+; fails; the encoding can let copy 2 diverge and never schedule copy 3.  -p
+; ltsrel assumes that no copy other than an insensitive universal one has a
+; blocked state and declines this specification ("not supported").
+(copies (P1 "TwoSteps.t2" forall insensitive)
+        (P2 "MaybeDiverge.t2" exists insensitive)
+        (P3 "PositiveOrBlocked.t2" exists insensitive))
+(pre (<= x_3 0))
+(post false)

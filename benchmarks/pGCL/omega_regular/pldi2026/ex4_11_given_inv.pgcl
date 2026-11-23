@@ -1,0 +1,23 @@
+# Source: Kura and Unno, PLDI 2026, https://doi.org/10.1145/3808257, Example 4.11 (the chain of Example 3.8, as in
+# arXiv 2512.00270, Example F.1). Written from the paper's program: while (true) { if x >= 1 then x := x - 1 else (x
+# := 2; while (prob(1/2)) { x := 2 * x }) }, l0 the outer loop and l1 the inner one; Streett pair (A, B) = ({(l0, x) |
+# floor x >= 2}, {(l0, x) | floor x = 1}). Asked from every x at l0 (the file's invariant x >= 0 at l0 (and x >= 2 at
+# l1, which every run satisfies: l1 is entered with x = 2 and doubles)); a start outside it is accepted (the file's
+# Y), a run that emits b for ever. The file also asks from every state of l1; a program starts only at its entry, so
+# those starts are not encoded.
+real x
+real k
+while (true) {
+  if (x >= 0.0) { if (x >= 2.0) { event(c) } else { if (x >= 1.0) { event(b) } else { event(d) } } } else { while (true) { event(b) } }
+  if (x >= 1.0) {
+    x := x - 1.0
+  } else {
+    x := 2.0
+    k := 1.0
+    while (k = 1.0) {
+      event(d)
+      { x := 2.0 * x } [1/2] { k := 0.0 }
+    }
+  }
+}
+?Omega["G F c -> G F b"] >= 1

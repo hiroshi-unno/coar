@@ -19,7 +19,9 @@
             "gen_ref_pred_for_ref_types": false,
             "gen_ref_pred_for_tup_elems": false,
             "gen_ref_pred_for_dt_params": true,
-            "gen_ref_type_temp_for_constructors": false,
+            "constructor_field_refinement": [
+                "Simple_fields"
+            ],
             "never_fail": false,
             "can_fail_only_at_total_apps": false,
             "can_cause_temp_eff_only_at_total_apps": false,

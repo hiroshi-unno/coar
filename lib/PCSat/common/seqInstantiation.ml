@@ -2,6 +2,63 @@ open Core
 open Common
 open Common.Ext
 
+type candidate_policy = {
+  cfg_onepoint_split_forms : bool;
+  cfg_contextual_ite_extra_form : bool;
+  cfg_instantiate_element_binders : bool;
+  cfg_instantiate_index_map_binders : bool;
+  cfg_seq_array_view_candidates : bool;
+  cfg_pointwise_array_witnesses : bool;
+  cfg_pointwise_seq_literals : bool;
+  cfg_witness_forms : bool;
+  cfg_single_index_map_witness_forms : bool;
+  cfg_drop_array_hypotheses : bool;
+  cfg_unwrap_embedded_formulas_before_instantiation : bool;
+  cfg_skolemize_positive_universals_before_instantiation : bool;
+  cfg_cancel_forced_sequence_binders_before_instantiation : bool;
+  cfg_offset_int_candidates : bool;
+  cfg_array_read_int_candidates : bool;
+  cfg_index_map_shift_candidates : bool;
+  cfg_index_map_join_candidates : bool;
+  cfg_literal_range_int_candidates : bool;
+  cfg_recfun_predecessor_int_candidates : bool;
+  cfg_nested_focus_forms : bool;
+  cfg_element_candidates_through_constructors : bool;
+  cfg_bool_binder_candidates : bool;
+  cfg_split_seq_prefix_over_concat : bool;
+  cfg_split_seq_prefix_focus_only : bool;
+  cfg_offset_int_candidates_chain_only : bool;
+  cfg_chain_candidates_free_only : bool;
+  cfg_chain_concat_candidates : bool;
+  cfg_chain_focus_forms : bool;
+  cfg_chain_focus_push_witnesses : bool;
+  cfg_case_split_index_forms : bool;
+  cfg_index_case_max_size_ratio : float option;
+  cfg_lazy_plain_form : bool;
+  cfg_piece_max_nodes : int option;
+  cfg_piece_max_int_input_nodes : int option;
+  cfg_chain_assoc_match_forms : bool;
+  cfg_prepend_unit_candidates : bool;
+  cfg_pointwise_concat_candidates : bool;
+  cfg_singleton_extension_candidates : bool;
+  cfg_uncapped_conjunction_pieces : bool;
+}
+
+(* The mutable switches documented below are compatibility fallbacks for
+   direct helper callers. A configured coordinator installs this complete
+   record in inherited domain-local storage, so their historical comments'
+   "process-wide" describes only the fallback cell, not solver operation
+   ownership. *)
+
+let candidate_policy_key : candidate_policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_candidate_policy policy = Domain.DLS.set candidate_policy_key (Some policy)
+let configured_candidate_policy () = Domain.DLS.get candidate_policy_key
+
+let configured_candidate field fallback =
+  Option.value_map (configured_candidate_policy ()) ~default:!fallback ~f:field
+
 (* Sequence binders instantiated where that only STRENGTHENS the validity
    question.
 
@@ -60,9 +117,33 @@ open Ast.LogicOld
    is a form being built or a question being asked.  Set by the coordinator
    to its debug printer; the default does nothing, and no answer reads it. *)
 let form_built_trace : (float -> Formula.t option -> unit) ref =
+  (* global-ok: fallback for direct helper callers outside a solver operation *)
   ref (fun _ _ -> ())
 
-let clause_trace : (string Lazy.t -> unit) ref = ref (fun _ -> ())
+let clause_trace : (string Lazy.t -> unit) ref =
+  (* global-ok: fallback for direct helper callers outside a solver operation *)
+  ref (fun _ -> ())
+
+type trace_policy = {
+  form_built : float -> Formula.t option -> unit;
+  clause : string Lazy.t -> unit;
+}
+
+let trace_policy_key = Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+let configured_trace_policy () = Domain.DLS.get trace_policy_key
+
+let with_trace_policy policy f =
+  let previous = Domain.DLS.get trace_policy_key in
+  Domain.DLS.set trace_policy_key (Some policy);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set trace_policy_key previous)
+
+let form_built_trace_here () =
+  Option.value_map (configured_trace_policy ()) ~default:!form_built_trace
+    ~f:(fun p -> p.form_built)
+
+let clause_trace_here () =
+  Option.value_map (configured_trace_policy ()) ~default:!clause_trace
+    ~f:(fun p -> p.clause)
 
 (* Measurement only: with COAR_SEQINST_TIMING=<file> set, [instantiate] and
    [instantiate_deep_unsimplified] append one line each to <file> giving the
@@ -76,13 +157,40 @@ let instr_file =
   | Some f -> Some f
 
 let instr_tag = ref ""
+(* Fallbacks for direct component callers.  A solver operation uses the
+   inherited domain-local values below so concurrent questions cannot relabel
+   one another's measurement rows or combine their candidate times. *)
 let instr_candidates_s = ref 0.
+
+let instr_tag_key = Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+let instr_candidates_s_key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let instr_tag_here () =
+  Option.value (Domain.DLS.get instr_tag_key) ~default:!instr_tag
+
+let set_instr_tag tag = Domain.DLS.set instr_tag_key (Some tag)
+
+let with_instr_tag tag f =
+  let saved = Domain.DLS.get instr_tag_key in
+  Domain.DLS.set instr_tag_key (Some tag);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set instr_tag_key saved)
+
+let instr_candidates_s_here () =
+  Option.value (Domain.DLS.get instr_candidates_s_key)
+    ~default:!instr_candidates_s
+
+let set_instr_candidates_s secs =
+  Domain.DLS.set instr_candidates_s_key (Some secs)
+
+let add_instr_candidates_s secs =
+  set_instr_candidates_s (instr_candidates_s_here () +. secs)
 
 let instr_line line =
   Option.iter instr_file ~f:(fun file ->
       Out_channel.with_file file ~append:true ~f:(fun oc ->
           Out_channel.output_string oc
-            (sprintf "%s\tpid=%d\t%s\n" !instr_tag
+            (sprintf "%s\tpid=%d\t%s\n" (instr_tag_here ())
                (Core_unix.getpid () |> Pid.to_int)
                line)))
 
@@ -310,14 +418,13 @@ let concat_matches ~same_array ~others x se ~reads body =
    this module are. *)
 let chain_concat_candidates = ref false
 
-(* Whether a caller outside the zero-unknown verdict that asks [prove_valid]
-   (the validator's Houdini pre-pass) first passes the clause and each form
-   through [Ast.Evaluator.elim_onepoint_and_split_binders], as the verdict
-   does when its configuration says so.  The rewrite is an equivalence in
-   every model, so it changes which forms are proved, never what a proof
-   means.  Set by the coordinator from the same configuration field;
-   read by nothing in this module. *)
+(* A caller outside the zero-unknown verdict applies the same one-point
+   rewrite before asking [prove_valid]. *)
 let onepoint_split_forms = ref false
+
+let onepoint_split_forms_enabled () =
+  configured_candidate (fun p -> p.cfg_onepoint_split_forms)
+    onepoint_split_forms
 
 let max_chain_concat_candidates = 4
 
@@ -458,7 +565,7 @@ let chain_apps_free_only whole =
     most [max_chain_concat_candidates] terms.  [whole_chains], when given,
     must be [select_chains whole]; a caller asking about many binders of one
     [whole] passes it so that the chains are listed once. *)
-let chain_concat_candidates_for ?whole_chains ~whole ~bound x se body =
+let chain_concat_candidates_for ?free_only_apps ?whole_chains ~whole ~bound x se body =
   let is_x = function
     | Term.Var (y, _, _) -> Ast.Ident.tvar_equal x y
     | _ -> false
@@ -469,7 +576,10 @@ let chain_concat_candidates_for ?whole_chains ~whole ~bound x se body =
             if is_x a then Some (h, j, args) else None))
   in
   let apps =
-    if !chain_candidates_free_only then chain_apps_free_only whole
+    if (configured_candidate (fun p -> p.cfg_chain_candidates_free_only) chain_candidates_free_only) then
+      match free_only_apps with
+      | Some apps -> Lazy.force apps
+      | None -> chain_apps_free_only whole
     else
       match whole_chains with
       | Some chains -> Lazy.force chains
@@ -573,8 +683,36 @@ let is_unit = function
     [[e] ++ u] the step prepends, which the clause itself never writes (for an
     iterator, the item [next] returned before the items the law ranges over).
     At most [max_prepend_unit_candidates] terms. *)
-let prepend_unit_candidates_for ~whole x se body =
-  let free = Formula.tvs_of whole in
+(* What the extra candidate rules below read off the piece [whole] alone,
+   computed once per piece and shared by every binder of one pass
+   ([make_whole_info]; [instantiate_with] builds one per pass).  Each field is
+   exactly what a rule computed afresh per binder, so a rule given it returns
+   what it returned without it.  Why: on an instantiated layout clause the
+   rules asked about some 4,600 sequence binders per run, and reading the
+   whole piece again for each (its free variables, its ground concatenations
+   and units, its atoms and quantified blocks, the chain applications free of
+   bound variables) was most of the 120 s spent building first forms. *)
+type whole_info = {
+  wi_free : Ast.Ident.tvar_set Lazy.t;  (** [Formula.tvs_of whole] *)
+  wi_for_seq : Sort.t -> Term.t list * Term.t list * (Ast.Ident.tvar_set * Term.t list list) list;
+      (** for a sequence sort: the ground concatenations and the ground units
+          of [whole] of that sort ([prepend_unit_candidates_for]'s targets and
+          units), and each atom of [atoms_anywhere whole] with its variables
+          and its reads of that sort grouped by index
+          ([pointwise_concat_candidates_for]'s groups before the atoms
+          mentioning the binder are left out); memoised per sort *)
+  wi_blocks : (Ast.Ident.tvar_set * Ast.Ident.tvar_set * Atom.t list * (Term.t * Term.t) list Lazy.t) list Lazy.t;
+      (** each block of [blocks_of whole] as the variables of its matrix, the
+          variables it binds, [atoms_anywhere] of its matrix, and the reads of
+          those atoms at a variable it binds
+          ([relational_pointwise_candidates_for]) *)
+  wi_free_only_apps : (Term.t * Term.t list) list Lazy.t;  (** [chain_apps_free_only whole] *)
+}
+
+let prepend_unit_candidates_for ?info ~whole x se body =
+  let free =
+    match info with Some i -> Lazy.force i.wi_free | None -> Formula.tvs_of whole
+  in
   let is_x = function
     | Term.Var (y, _, _) -> Ast.Ident.tvar_equal x y
     | _ -> false
@@ -592,16 +730,19 @@ let prepend_unit_candidates_for ~whole x se body =
       | _ -> false)
     |> List.map ~f:(fun t -> List.tl_exn (flatten_concat t))
   in
-  let targets =
-    Set.to_list
-    @@ Formula.filtered_terms_of whole ~f:(fun t ->
-        is_seq t && ground t
-        && match t with Term.FunApp (T_seq.SqConcat _, _, _) -> true | _ -> false)
-  in
-  let units =
-    Set.to_list
-    @@ Formula.filtered_terms_of whole ~f:(fun t ->
-        is_seq t && is_unit t && ground t)
+  let targets, units =
+    match info with
+    | Some i ->
+        let targets, units, _ = i.wi_for_seq (T_seq.SSeq se) in
+        (targets, units)
+    | None ->
+        ( Set.to_list
+          @@ Formula.filtered_terms_of whole ~f:(fun t ->
+              is_seq t && ground t
+              && match t with Term.FunApp (T_seq.SqConcat _, _, _) -> true | _ -> false),
+          Set.to_list
+          @@ Formula.filtered_terms_of whole ~f:(fun t ->
+              is_seq t && is_unit t && ground t) )
   in
   let matches =
     List.concat_map patterns ~f:(fun rest ->
@@ -645,8 +786,10 @@ let prepend_unit_candidates_for ~whole x se body =
     over), it is a candidate only once that universal is skolemized
     ([skolemize_positive_universals]).  At most
     [max_pointwise_concat_candidates] terms, products taken in order. *)
-let pointwise_concat_candidates_for ~whole x se body =
-  let free = Formula.tvs_of whole in
+let pointwise_concat_candidates_for ?info ~whole x se body =
+  let free =
+    match info with Some i -> Lazy.force i.wi_free | None -> Formula.tvs_of whole
+  in
   let is_seq t = Stdlib.( = ) (Term.sort_of t) (T_seq.SSeq se) in
   let ground t = Set.is_subset (Term.tvs_of t) ~of_:free in
   let mentions_x t = Set.mem (Term.tvs_of t) x in
@@ -670,6 +813,12 @@ let pointwise_concat_candidates_for ~whole x se body =
     in
     (* for each atom of [whole] not mentioning [x], its reads grouped by index *)
     let groups =
+      match info with
+      | Some i ->
+          let _, _, per_atom = i.wi_for_seq (T_seq.SSeq se) in
+          List.concat_map per_atom ~f:(fun (tvs, gs) ->
+              if Set.mem tvs x then [] else gs)
+      | None ->
       List.concat_map (atoms_anywhere whole) ~f:(fun a ->
           if Set.mem (Atom.tvs_of a) x then []
           else
@@ -705,6 +854,203 @@ let pointwise_concat_candidates_for ~whole x se body =
               (product ~limit:max_pointwise_concat_candidates choices)
               ~f:(concat_right se)))
       max_pointwise_concat_candidates
+
+(* Whether a positive sequence existential is also offered the concatenations
+   of [relational_pointwise_candidates_for].  Set by the coordinator;
+   scoped to the active solver domain.  The reference remains the fallback
+   for direct component callers. *)
+let relational_pointwise_candidates =
+  ref false
+(* global-ok: a fallback for direct callers; solver operations read the inherited domain-local choice *)
+
+let relational_pointwise_candidates_key : bool option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_relational_pointwise_candidates enabled =
+  Domain.DLS.set relational_pointwise_candidates_key (Some enabled)
+
+let relational_pointwise_candidates_enabled () =
+  Option.value (Domain.DLS.get relational_pointwise_candidates_key)
+    ~default:!relational_pointwise_candidates
+
+let with_relational_pointwise_candidates enabled f =
+  let saved = Domain.DLS.get relational_pointwise_candidates_key in
+  Domain.DLS.set relational_pointwise_candidates_key (Some enabled);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set relational_pointwise_candidates_key saved)
+
+let max_relational_pointwise_candidates = 8
+
+(** every quantified block of [phi] (its binders and its matrix), outermost
+    first; a block's matrix holds its inner blocks *)
+let rec blocks_of = function
+  | Formula.Bind (_, senv, p, _) -> (senv, p) :: blocks_of p
+  | Formula.UnaryOp (_, p, _) -> blocks_of p
+  | Formula.BinaryOp (_, p, q, _) -> blocks_of p @ blocks_of q
+  | Formula.Atom _ | Formula.LetRec _ | Formula.LetFormula _ -> []
+
+(** Candidate witnesses [u1 ++ ... ++ um] for the sequence binder [x]
+    (element sort [se]) of a positive existential whose [body] reads [x]
+    pointwise ([seq.nth x k]) and mentions a sequence [w1 ++ ... ++ wm] of
+    ANY element sort over free variables of [whole] (the piece).  Each [u_i]
+    is found in a quantified block of [whole] whose matrix does not mention
+    [x] (a premise of the piece, at either polarity):
+    - for [w_i] not a singleton, a sequence [u] of [x]'s sort over free
+      variables, read in the block at a variable [k] the block binds, beside
+      a read [w_i[k]] anywhere in the same block (not necessarily the same
+      atom): the premise [forall k j. 0 <= k < len w_i /\ R(w_i[k], j) =>
+      u[k] = j] puts the two reads in two atoms joined by [j];
+    - for [w_i = unit e], [unit t] for each free variable [t] of sort [se]
+      (not [e]) of an atom of the block that mentions a variable the block
+      binds which an atom mentioning [e] also mentions: the premise
+      [forall j. R(e, j) => j = t] names the element [t] that stands to [e]
+      as the goal's items stand to [w]'s.
+    Why: the weights [ws ++ unit w] of a list's fields after one push
+    witness [exists ts. len ts = len (fs ++ unit f) /\ forall i j.
+    R((fs ++ unit f)[i], j) => ts[i] = j], the fields being of another sort
+    than the weights; [pointwise_concat_candidates_for] looks for [w_i] of
+    [x]'s sort and for both reads in one atom, and does not read the
+    element's premise, so the witness is written nowhere it looks.
+    Contract: each candidate is a term of [x]'s sort whose variables are
+    free in [whole]; the relation is not compared with the goal's, since any
+    term is a sound instance, so the rule changes which instances are asked
+    and never their soundness.  At most [max_relational_pointwise_candidates]
+    terms, products taken in order. *)
+(* In a forked copy, whose account is off, the event below is printed on
+   stderr once per copy rather than once per binder. *)
+let relational_event_printed_in_copy = ref false (* global-ok: a print latch; each forked copy has a heap of its own *)
+
+let relational_pointwise_candidates_for ?info ~whole x se body =
+  let free =
+    match info with Some i -> Lazy.force i.wi_free | None -> Formula.tvs_of whole
+  in
+  let sort = T_seq.SSeq se in
+  let ground t = Set.is_subset (Term.tvs_of t) ~of_:free in
+  let mentions_x t = Set.mem (Term.tvs_of t) x in
+  let reads_x_pointwise =
+    not
+      (Set.is_empty
+         (Formula.filtered_terms_of body ~f:(function
+           | Term.FunApp (T_seq.SqNth _, [ Term.Var (y, _, _); _ ], _) ->
+               Ast.Ident.tvar_equal x y
+           | _ -> false)))
+  in
+  if not reads_x_pointwise then []
+  else
+    let wholes =
+      Set.to_list
+      @@ Formula.filtered_terms_of body ~f:(fun t ->
+          T_seq.is_sseq (Term.sort_of t)
+          && ground t
+          && match t with
+             | Term.FunApp (T_seq.SqConcat _, _, _) -> true
+             | _ -> false)
+    in
+    (* each block not mentioning [x]: what it binds, its atoms, and (with
+       [info]) the reads [related_seq] takes of it, which depend on the block
+       alone *)
+    let blocks =
+      match info with
+      | Some i ->
+          List.filter_map (Lazy.force i.wi_blocks) ~f:(fun (ptvs, bvs, atoms, reads) ->
+              if Set.mem ptvs x then None else Some (bvs, atoms, Some reads))
+      | None ->
+      List.filter_map (blocks_of whole) ~f:(fun (senv, p) ->
+          if Set.mem (Formula.tvs_of p) x then None
+          else
+            Some
+              ( Set.Poly.of_list (List.map senv ~f:fst),
+                atoms_anywhere p, None ))
+    in
+    let bound_var bvs = function
+      | Term.Var (k, _, _) -> Set.mem bvs k
+      | _ -> false
+    in
+    let related_seq w =
+      List.concat_map blocks ~f:(fun (bvs, atoms, block_reads) ->
+          let reads =
+            match block_reads with
+            | Some r -> Lazy.force r
+            | None ->
+            List.concat_map atoms ~f:(fun a ->
+                Set.to_list
+                @@ Atom.filtered_terms_of a ~f:(function
+                  | Term.FunApp (T_seq.SqNth _, [ _; k ], _) -> bound_var bvs k
+                  | _ -> false))
+            |> List.filter_map ~f:(function
+              | Term.FunApp (T_seq.SqNth _, [ s; k ], _) -> Some (s, k)
+              | _ -> None)
+          in
+          List.concat_map reads ~f:(fun (s, k) ->
+              if not (Stdlib.( = ) s w) then []
+              else
+                List.filter_map reads ~f:(fun (u, k') ->
+                    if
+                      Stdlib.( = ) k k'
+                      && (not (Stdlib.( = ) u w))
+                      && Stdlib.( = ) (Term.sort_of u) sort
+                      && ground u && not (mentions_x u)
+                    then Some u
+                    else None)))
+      |> dedup_terms
+    in
+    let related_elem e =
+      let has_e a =
+        not
+          (Set.is_empty
+             (Atom.filtered_terms_of a ~f:(fun t -> Stdlib.( = ) t e)))
+      in
+      List.concat_map blocks ~f:(fun (bvs, atoms, _) ->
+          let linked =
+            Set.inter bvs
+              (Set.Poly.union_list
+                 (List.map (List.filter atoms ~f:has_e) ~f:Atom.tvs_of))
+          in
+          if Set.is_empty linked then []
+          else
+            List.concat_map atoms ~f:(fun a ->
+                if
+                  has_e a
+                  || Set.is_empty (Set.inter (Atom.tvs_of a) linked)
+                then []
+                else
+                  Set.to_list (Atom.term_sort_env_of a)
+                  |> List.filter_map ~f:(fun (y, s) ->
+                         let t = Term.mk_var y s in
+                         if
+                           Stdlib.( = ) s se
+                           && Set.mem free y
+                           && not (Stdlib.( = ) t e)
+                         then Some (T_seq.mk_unit se t)
+                         else None)))
+      |> dedup_terms
+    in
+    let related w =
+      match w with
+      | Term.FunApp (T_seq.SqUnit _, [ e ], _) -> related_elem e
+      | _ -> related_seq w
+    in
+    let candidates =
+      List.take
+        (dedup_terms
+        @@ List.concat_map wholes ~f:(fun wt ->
+            let ws = flatten_concat wt in
+            let choices = List.map ws ~f:related in
+            if List.length ws < 2 || List.exists choices ~f:List.is_empty then
+              []
+            else
+              List.map
+                (product ~limit:max_relational_pointwise_candidates choices)
+                ~f:(concat_right se)))
+        max_relational_pointwise_candidates
+    in
+    (* a diagnostic only: the phase report counts the binders offered at
+       least one such candidate (in a forked copy, one stderr line per copy) *)
+    if not (List.is_empty candidates) then (
+      PhaseTime.event_here ~in_copy:(not !relational_event_printed_in_copy)
+        "relational-pointwise-candidates";
+      if !PhaseTime.in_child then relational_event_printed_in_copy := true);
+    candidates
 
 (* Whether a positive sequence existential whose element sort has exactly one
    value is also offered one-item extensions of the clause's sequences of
@@ -810,17 +1156,99 @@ let by_size =
 (** the candidates of the two switchable rules above, for a positive
     existential ([with_extra]) only: the prepend terms, then the pointwise
     concatenations *)
-let extra_rule_candidates ~with_extra ~whole x se body =
+(** the [whole_info] of [whole]: every field lazy (the sort-indexed one
+    memoised per sort), each the computation the rule makes per binder.
+    Contract: a rule given [~info] with [~whole] must be given
+    [make_whole_info whole] for that same [whole] (as [instantiate_with] does
+    for its pass); it then returns exactly the list it returns without
+    [info], in the same order.  Pure: it draws no fresh name and asks no
+    solver, so sharing it across binders changes no question asked. *)
+let make_whole_info whole =
+  let free = lazy (Formula.tvs_of whole) in
+  let atoms = lazy (atoms_anywhere whole) in
+  let by_sort = ref [] (* global-ok: local to one [make_whole_info] value *) in
+  let for_seq sort =
+    match List.Assoc.find !by_sort sort ~equal:Stdlib.( = ) with
+    | Some r -> r
+    | None ->
+        let free = Lazy.force free in
+        let is_seq t = Stdlib.( = ) (Term.sort_of t) sort in
+        let ground t = Set.is_subset (Term.tvs_of t) ~of_:free in
+        let targets =
+          Set.to_list
+          @@ Formula.filtered_terms_of whole ~f:(fun t ->
+              is_seq t && ground t
+              && match t with Term.FunApp (T_seq.SqConcat _, _, _) -> true | _ -> false)
+        in
+        let units =
+          Set.to_list
+          @@ Formula.filtered_terms_of whole ~f:(fun t ->
+              is_seq t && is_unit t && ground t)
+        in
+        let per_atom =
+          List.map (Lazy.force atoms) ~f:(fun a ->
+              let reads =
+                Set.to_list
+                @@ Atom.filtered_terms_of a ~f:(function
+                  | Term.FunApp (T_seq.SqNth _, [ s; _ ], _) -> is_seq s
+                  | _ -> false)
+                |> List.filter_map ~f:(function
+                  | Term.FunApp (T_seq.SqNth _, [ s; k ], _) -> Some (s, k)
+                  | _ -> None)
+              in
+              ( Atom.tvs_of a,
+                List.map reads ~f:(fun (_, k) ->
+                    List.filter_map reads ~f:(fun (s, k') ->
+                        if Stdlib.( = ) k k' then Some s else None)) ))
+        in
+        let r = (targets, units, per_atom) in
+        by_sort := (sort, r) :: !by_sort;
+        r
+  in
+  let blocks =
+    lazy
+      (List.map (blocks_of whole) ~f:(fun (senv, p) ->
+           let bvs = Set.Poly.of_list (List.map senv ~f:fst) in
+           let atoms = atoms_anywhere p in
+           let bound_var = function
+             | Term.Var (k, _, _) -> Set.mem bvs k
+             | _ -> false
+           in
+           let reads =
+             lazy
+               (List.concat_map atoms ~f:(fun a ->
+                    Set.to_list
+                    @@ Atom.filtered_terms_of a ~f:(function
+                      | Term.FunApp (T_seq.SqNth _, [ _; k ], _) -> bound_var k
+                      | _ -> false))
+               |> List.filter_map ~f:(function
+                 | Term.FunApp (T_seq.SqNth _, [ s; k ], _) -> Some (s, k)
+                 | _ -> None))
+           in
+           (Formula.tvs_of p, bvs, atoms, reads)))
+  in
+  {
+    wi_free = free;
+    wi_for_seq = for_seq;
+    wi_blocks = blocks;
+    wi_free_only_apps = lazy (chain_apps_free_only whole);
+  }
+
+let extra_rule_candidates ?info ~with_extra ~whole x se body =
   if not with_extra then []
   else
-    (if !prepend_unit_candidates then prepend_unit_candidates_for ~whole x se body
+    (if (configured_candidate (fun p -> p.cfg_prepend_unit_candidates) prepend_unit_candidates) then prepend_unit_candidates_for ?info ~whole x se body
      else [])
     @
-    (if !pointwise_concat_candidates then
-       pointwise_concat_candidates_for ~whole x se body
+    (if (configured_candidate (fun p -> p.cfg_pointwise_concat_candidates) pointwise_concat_candidates) then
+       pointwise_concat_candidates_for ?info ~whole x se body
      else [])
     @
-    if !singleton_extension_candidates then
+    (if relational_pointwise_candidates_enabled () then
+       relational_pointwise_candidates_for ?info ~whole x se body
+     else [])
+    @
+    if (configured_candidate (fun p -> p.cfg_singleton_extension_candidates) singleton_extension_candidates) then
       singleton_extension_candidates_for ~whole se
     else []
 
@@ -955,11 +1383,15 @@ let rec mentions_comprehension = function
     a fresh array outside them; [None] when no bounded range is read, or
     when [t] builds an array by comprehension any other way.  A term without
     a lambda or a constant array is returned as it is. *)
-let guard_array_witness ~body x t =
+let guard_array_witness ?ranges ~body x t =
   match t with
   | Term.FunApp (T_array.ALambda ((k, (T_int.SInt as si)), se), [ u ], _)
     when not (mentions_comprehension u) -> (
-      match witness_read_ranges ~body x with
+      match
+        match ranges with
+        | Some r -> Lazy.force r
+        | None -> witness_read_ranges ~body x
+      with
       | [] -> None
       | ranges ->
           let k' = Ast.Ident.mk_fresh_tvar () in
@@ -1314,6 +1746,8 @@ let instantiate_with ?(extra = fun _ -> []) ?budget ~pool ~reads phi =
      took longer than a checker's run *)
   let whole_chains = lazy (select_chains whole) in
   let whole_free = lazy (Formula.tvs_of whole) in
+  (* what the extra rules read off [whole] alone, read once for the pass *)
+  let info = make_whole_info whole in
   (* candidate instances for the sequence binder [x], each a term and the
      bindings of [others] its match gave (empty for a term that was not got
      by matching) *)
@@ -1345,7 +1779,7 @@ let instantiate_with ?(extra = fun _ -> []) ?budget ~pool ~reads phi =
             (* at either sound polarity: a premise's universal is refuted
                by its instance at a pointwise literal as a goal's
                existential is proved by one *)
-            (if !pointwise_seq_literals then (
+            (if (configured_candidate (fun p -> p.cfg_pointwise_seq_literals) pointwise_seq_literals) then (
                let ls =
                  pointwise_seq_literal_candidates
                    ~free:(Lazy.force whole_free) x se body
@@ -1361,11 +1795,16 @@ let instantiate_with ?(extra = fun _ -> []) ?budget ~pool ~reads phi =
                  PhaseTime.event "pointwise-seq-literal-offered";
                ls)
              else [])
-            @ (if with_extra && !chain_concat_candidates then
-               chain_concat_candidates_for ~whole_chains ~whole ~bound x se
-                 body
+            @ (if with_extra && (configured_candidate (fun p -> p.cfg_chain_concat_candidates) chain_concat_candidates) then
+               Common.PhaseTime.with_phase "seq-chain-candidates" (fun () ->
+                   chain_concat_candidates_for
+                     ~free_only_apps:info.wi_free_only_apps ~whole_chains ~whole
+                     ~bound x se body)
              else [])
-            @ extra_rule_candidates ~with_extra ~whole x se body,
+            @ (* a phase of its own, so that a run's report says where the
+                 piece-wide reading [info] serves the rules *)
+              Common.PhaseTime.with_phase "seq-extra-rules" (fun () ->
+                  extra_rule_candidates ~info ~with_extra ~whole x se body),
             concat_matches ~same_array:true ~others x se ~reads body,
             concat_matches ~same_array:false ~others x se ~reads body )
       | None -> ([], [], [], [])
@@ -1420,7 +1859,7 @@ let instantiate_with ?(extra = fun _ -> []) ?budget ~pool ~reads phi =
            positive existential and only with [pointwise_array_witnesses] *)
         let pointwise =
           if
-            !pointwise_array_witnesses
+            (configured_candidate (fun p -> p.cfg_pointwise_array_witnesses) pointwise_array_witnesses)
             && Stdlib.( = ) binder Formula.Exists
             && pos
           then
@@ -1440,7 +1879,7 @@ let instantiate_with ?(extra = fun _ -> []) ?budget ~pool ~reads phi =
         let seqs, others =
           List.partition_tf senv ~f:(fun (x, s) ->
               Option.is_some (elem_of_seq s)
-              || !seq_array_view_candidates
+              || (configured_candidate (fun p -> p.cfg_seq_array_view_candidates) seq_array_view_candidates)
                  && Stdlib.( = ) binder Formula.Exists
                  && array_view_sort ~pool s
               || not (List.is_empty (pointwise_of x)))
@@ -1465,7 +1904,7 @@ let instantiate_with ?(extra = fun _ -> []) ?budget ~pool ~reads phi =
                          here (a pool term is ground in the whole formula, but
                          a binder may reuse a name) *)
                       List.filter_map
-                        ((if !seq_array_view_candidates then
+                        ((if (configured_candidate (fun p -> p.cfg_seq_array_view_candidates) seq_array_view_candidates) then
                             array_view_candidates ~pool se
                           else [])
                         @ pointwise_of x)
@@ -1484,7 +1923,7 @@ let instantiate_with ?(extra = fun _ -> []) ?budget ~pool ~reads phi =
                               ~with_extra:(Stdlib.( = ) binder Formula.Exists)
                               ~bound ~others x s body)
                       in
-                      instr_candidates_s := !instr_candidates_s +. secs;
+                      add_instr_candidates_s secs;
                       cs)
                   ~f:(fun (t, binds) -> ((x, t), binds)))
           in
@@ -1554,6 +1993,9 @@ let instantiate_with ?(extra = fun _ -> []) ?budget ~pool ~reads phi =
     seconds per binder over some 1,500 binders.  Without [max_nodes], every
     quantifier takes up to [max_instances_per_quantifier] instances in every
     pass, as it always has. *)
+(* the switch of the pool line below, read once at start-up *)
+let pool_trace = Option.is_some (Sys.getenv "COAR_SEQINST_POOL")
+
 let instantiate ?extra ?max_nodes ?(rounds = 2) phi =
   let free = Formula.tvs_of phi in
   let budget = Option.map max_nodes ~f:ref in
@@ -1564,17 +2006,26 @@ let instantiate ?extra ?max_nodes ?(rounds = 2) phi =
     let pool = ground_sequences ~free source in
     let reads = reads_of ~pool source in
     let phi' = instantiate_with ?extra ?budget ~pool ~reads phi in
+    (* [COAR_SEQINST_POOL] set (instrument only): one line per pass with the
+       candidate pool's size, the reads drawn from it and the sizes in and
+       out; nothing else changes *)
+    if pool_trace then
+      Stdlib.prerr_endline
+        (sprintf "[seqinst-pool] round=%d pool=%d reads=%d in=%d out=%d"
+           (rounds - n + 1) (List.length pool) (List.length reads)
+           (Formula.ast_size phi) (Formula.ast_size phi'));
     if n <= 1 || exhausted () then phi'
     else loop (n - 1) (Formula.mk_and phi phi')
   in
   match instr_file with
   | None -> loop rounds phi
   | Some _ ->
-      instr_candidates_s := 0.;
+      set_instr_candidates_s 0.;
       let r, secs = instr_time (fun () -> loop rounds phi) in
       instr_line
         (sprintf "inst\tsecs=%.4f\tcand=%.4f\tin=%d\tout=%d" secs
-           !instr_candidates_s (Formula.ast_size phi) (Formula.ast_size r));
+           (instr_candidates_s_here ()) (Formula.ast_size phi)
+           (Formula.ast_size r));
       r
 
 (** Variants of the sequence terms of [phi] with their variables replaced by
@@ -1895,7 +2346,7 @@ let split_seq_prefix_over_concat = ref false
 let split_seq_prefix_focus_only = ref false
 
 let split_prefixes ?(focus = false) phi =
-  if !split_seq_prefix_over_concat && (focus || not !split_seq_prefix_focus_only)
+  if (configured_candidate (fun p -> p.cfg_split_seq_prefix_over_concat) split_seq_prefix_over_concat) && (focus || not (configured_candidate (fun p -> p.cfg_split_seq_prefix_focus_only) split_seq_prefix_focus_only))
   then Ast.Evaluator.rewrite_seq_prefix_over_concat phi
   else phi
 
@@ -2023,17 +2474,72 @@ let instantiate_int_skolem_by_structure = ref true
    existentials are the same formulas in every piece; on a Rust-derived clause
    of 64 pieces the integer step built those instances (14,000 nodes to
    307,000) once per piece, 11 s of a 120 s budget. *)
-let share_replayed_int_instances = ref false
+type sharing_policy = {
+  premise_instances : bool;
+  replayed_int_instances : bool;
+  deep_shapes : bool;
+}
+
+(* Legacy defaults for direct component callers outside a configured ladder. *)
+let share_premise_instances =
+  ref false (* global-ok: legacy default for unconfigured direct callers *)
+
+let share_replayed_int_instances =
+  ref false (* global-ok: legacy default for unconfigured direct callers *)
+
+let share_deep_shapes =
+  ref false (* global-ok: legacy default for unconfigured direct callers *)
+
+let sharing_policy_key : sharing_policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_sharing_policy policy = Domain.DLS.set sharing_policy_key (Some policy)
+let configured_sharing_policy () = Domain.DLS.get sharing_policy_key
+
+let current_sharing_policy () =
+  Option.value (configured_sharing_policy ())
+    ~default:
+      {
+        premise_instances = !share_premise_instances;
+        replayed_int_instances = !share_replayed_int_instances;
+        deep_shapes = !share_deep_shapes;
+      }
+
+let with_sharing_policy policy f =
+  let saved = configured_sharing_policy () in
+  Domain.DLS.set sharing_policy_key (Some policy);
+  Timer.protect ~finally:(fun () -> Domain.DLS.set sharing_policy_key saved) f
+
+let share_replayed_int_instances_enabled () =
+  Option.value_map (configured_sharing_policy ())
+    ~default:!share_replayed_int_instances ~f:(fun p -> p.replayed_int_instances)
 
 (* the memo's counts since the process started: reuses, and instances built
    with the memo consulted *)
-let int_memo_hits = ref 0
-let int_memo_misses = ref 0
+let int_memo_hits = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
+let int_memo_misses = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
 
 (* entries stored at one replay position (their building drew replayed
    names), and builds not stored because a process-global counter moved *)
-let int_memo_positional = ref 0
-let int_memo_unstored = ref 0
+let int_memo_positional = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
+let int_memo_unstored = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
+
+let int_memo_counts () =
+  ( Atomic.get int_memo_hits,
+    Atomic.get int_memo_misses,
+    Atomic.get int_memo_positional,
+    Atomic.get int_memo_unstored )
+
+let reset_int_memo_counts () =
+  Atomic.set int_memo_hits 0;
+  Atomic.set int_memo_misses 0;
+  Atomic.set int_memo_positional 0;
+  Atomic.set int_memo_unstored 0
+
+let note_int_memo_hit () = Atomic.incr int_memo_hits
+let note_int_memo_miss () = Atomic.incr int_memo_misses
+let note_int_memo_positional () = Atomic.incr int_memo_positional
+let note_int_memo_unstored () = Atomic.incr int_memo_unstored
 
 (* per domain: the replay scope the table is for, and the table, keyed by the
    existential, its candidates, the budget left and the replay position, with
@@ -2057,8 +2563,9 @@ let int_memo_stats =
 
 let print_int_memo_stats () =
   if Lazy.force int_memo_stats then
+    let hits, misses, positional, unstored = int_memo_counts () in
     eprintf "int-memo hits=%d misses=%d positional=%d unstored=%d\n%!"
-      !int_memo_hits !int_memo_misses !int_memo_positional !int_memo_unstored
+      hits misses positional unstored
 
 let reset_int_memo () =
   print_int_memo_stats ();
@@ -2086,7 +2593,7 @@ let reset_int_memo () =
     the replay is moved on by the number of names drawn.  Outside a replay, or
     with the switch off, [compute ()] alone. *)
 let instantiated_with_memo ~phi ~choices ~budget compute =
-  if not !share_replayed_int_instances then compute ()
+  if not (share_replayed_int_instances_enabled ()) then compute ()
   else
     match Ast.Ident.replay_position () with
     | None -> compute ()
@@ -2095,7 +2602,8 @@ let instantiated_with_memo ~phi ~choices ~budget compute =
         if not (Option.equal String.equal !current (Some scope)) then (
           Hashtbl.clear table;
           current := Some scope);
-        if (!int_memo_hits + !int_memo_misses) mod 25 = 24 then
+        let hits, misses, _, _ = int_memo_counts () in
+        if (hits + misses) mod 25 = 24 then
           print_int_memo_stats ();
         let left = Option.map budget ~f:( ! ) in
         (* an entry whose building drew no name at all is stored at position
@@ -2108,21 +2616,21 @@ let instantiated_with_memo ~phi ~choices ~budget compute =
           | None -> Hashtbl.find table here
         with
         | Some (instances, left', draws) ->
-            incr int_memo_hits;
+            note_int_memo_hit ();
             (match (budget, left') with Some b, Some l -> b := l | _ -> ());
             if draws > 0 then Ast.Ident.skip_replayed_fresh_names draws;
             instances
         | None ->
-            incr int_memo_misses;
+            note_int_memo_miss ();
             let global0 = Ast.Ident.fresh_stamp () - pos in
             let instances = compute () in
             (match Ast.Ident.replay_position () with
             | Some (scope', pos') when String.equal scope scope' ->
                 if Ast.Ident.fresh_stamp () - pos' <> global0 then
-                  incr int_memo_unstored
+                  note_int_memo_unstored ()
                 else
                   let draws = pos' - pos in
-                  if draws > 0 then incr int_memo_positional;
+                  if draws > 0 then note_int_memo_positional ();
                   Hashtbl.set table
                     ~key:(if draws = 0 then anywhere else here)
                     ~data:(instances, Option.map budget ~f:( ! ), draws)
@@ -2335,7 +2843,7 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
        [a[u]] of the same array in [source] outside every binder *)
     let as_array_index =
       lazy (
-      if not !array_read_int_candidates then []
+      if not (configured_candidate (fun p -> p.cfg_array_read_int_candidates) array_read_int_candidates) then []
       else
         let free t = Set.is_empty (Set.inter (Term.tvs_of t) bound) in
         let shifts =
@@ -2393,7 +2901,7 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
        positions of a sequence of literal length, such as the one visited
        item of a filter's step *)
     let as_literal_range =
-      if not !literal_range_int_candidates then []
+      if not (configured_candidate (fun p -> p.cfg_literal_range_int_candidates) literal_range_int_candidates) then []
       else
         let own =
           List.filter (Formula.conjuncts_list_of body) ~f:(fun c ->
@@ -2433,7 +2941,7 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
        position; appended after every other rule's candidates *)
     let census = Lazy.force recfun_predecessor_census in
     let existing =
-      if not ((!recfun_predecessor_int_candidates || census) && offers_offsets)
+      if not (((configured_candidate (fun p -> p.cfg_recfun_predecessor_int_candidates) recfun_predecessor_int_candidates) || census) && offers_offsets)
       then existing
       else
         let fenv = get_fenv () in
@@ -2458,7 +2966,7 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
            adds a term, [would-offer] when it is off and the census variable
            is set (then nothing is added) *)
         if List.is_empty preds then existing
-        else if !recfun_predecessor_int_candidates then (
+        else if (configured_candidate (fun p -> p.cfg_recfun_predecessor_int_candidates) recfun_predecessor_int_candidates) then (
           Common.PhaseTime.event "recfun-predecessor-int-offered";
           existing @ preds)
         else (
@@ -2515,7 +3023,7 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
                  over a closure's states [mut c d] read at [mut(s, s')] *)
               match i with
               | Term.FunApp (T_dt.DTCons (name, _, _), args, _)
-                when !element_candidates_through_constructors ->
+                when (configured_candidate (fun p -> p.cfg_element_candidates_through_constructors) element_candidates_through_constructors) ->
                   List.concat
                   @@ List.mapi args ~f:(fun p a ->
                       if not (is_x a) then []
@@ -2535,26 +3043,91 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
     |> dedup_terms
   in
   let is_element_sort = function
-    | Sort.SVar _ | T_dt.SUS _ -> !instantiate_element_binders
+    | Sort.SVar _ | T_dt.SUS _ -> (configured_candidate (fun p -> p.cfg_instantiate_element_binders) instantiate_element_binders)
     | _ -> false
   in
   let is_array_sort = function
     | T_array.SArray (T_int.SInt, T_int.SInt) ->
-        !instantiate_element_binders || !instantiate_index_map_binders
-    | T_array.SArray _ -> !instantiate_element_binders
+        (configured_candidate (fun p -> p.cfg_instantiate_element_binders) instantiate_element_binders) || (configured_candidate (fun p -> p.cfg_instantiate_index_map_binders) instantiate_index_map_binders)
+    | T_array.SArray _ -> (configured_candidate (fun p -> p.cfg_instantiate_element_binders) instantiate_element_binders)
     | _ -> false
   in
   (* Candidates for an array binder: the arrays of its sort the clause
      mentions outside the quantifier.  An array a clause states by an equation
      is removed before this by the one-point rule. *)
+  (* The terms of [source] outside every binder whose sort is [sort], each once
+     (first occurrences, in order), with their variables.  They depend on the
+     source and the sort alone, and [array_candidates] is asked once per array
+     binder, every binder of a pass over the same source: collecting and
+     deduplicating the whole source anew for each binder was most of an
+     instantiation's time on a clause with thousands of array binders (a pass
+     over a large source, repeated per binder).  Kept for the last source
+     asked, compared physically, so a pass over another source starts afresh.
+     Filtering this list by the binder's variables gives exactly the list the
+     per-binder collection gave: the filter is a property of the term, so it
+     commutes with keeping first occurrences. *)
+  let terms_of_sort_memo = ref None (* global-ok: local to one [instantiate_int] call *) in
+  let terms_of_sort source sort =
+    let by_sort =
+      match !terms_of_sort_memo with
+      | Some (src, by_sort) when phys_equal src source -> by_sort
+      | _ ->
+          let by_sort = ref [] in
+          terms_of_sort_memo := Some (source, by_sort);
+          by_sort
+    in
+    match List.Assoc.find !by_sort sort ~equal:Stdlib.( = ) with
+    | Some ts -> ts
+    | None ->
+        let ts =
+          collect source ~f:(fun t ->
+              if Stdlib.( = ) (Term.sort_of t) sort then Some t else None)
+          |> dedup_terms
+          |> List.map ~f:(fun t -> (t, Term.tvs_of t))
+        in
+        by_sort := (sort, ts) :: !by_sort;
+        ts
+  in
+  (* The source's part of the index-map shift lengths, by one reading of
+     [source] kept for the last source asked (compared physically, as
+     [terms_of_sort]): the concatenations outside every binder, each with its
+     variables and its proper prefixes' normalised lengths (forced when first
+     asked), then the sequences whose length the source states, each length
+     with the sequence's variables.  Both depend on the source alone; which
+     of them a binder may use is decided per binder, in this order. *)
+  let shift_lens_memo = ref None (* global-ok: local to one [instantiate_int] call *) in
+  let shift_lens_of_source source =
+    match !shift_lens_memo with
+    | Some (src, r) when phys_equal src source -> r
+    | _ ->
+        let concats =
+          collect source ~f:(function
+            | Term.FunApp (T_seq.SqConcat se, _, _) as u ->
+                Some
+                  ( Term.tvs_of u,
+                    lazy
+                      (let ops = flatten_concat u in
+                       List.init
+                         (* [flatten_concat] drops empty operands, so a chain of empty
+                            sequences has no operand and no proper prefix *)
+                         (Int.max 0 (List.length ops - 1))
+                         ~f:(fun p -> norm (len_of se (List.take ops (p + 1))))) )
+            | _ -> None)
+        in
+        let lens =
+          collect source ~f:(function
+            | Term.FunApp (T_seq.SqLen _, [ u ], _) as l -> Some (l, Term.tvs_of u)
+            | _ -> None)
+        in
+        shift_lens_memo := Some (source, (concats, lens));
+        (concats, lens)
+  in
   let array_candidates ~source ~bound ~body x sort =
-    collect source ~f:(fun t ->
-        if
-          Stdlib.( = ) (Term.sort_of t) sort
-          && Set.is_empty (Set.inter (Term.tvs_of t) bound)
-        then Some t
-        else None)
-    |> dedup_terms
+    (* the ranges [body] reads [x] in, read once for every witness of this
+       binder ([guard_array_witness] depends on [body] and [x] alone) *)
+    let ranges = lazy (witness_read_ranges ~body x) in
+    List.filter_map (terms_of_sort source sort) ~f:(fun (t, tvs) ->
+        if Set.is_empty (Set.inter tvs bound) then Some t else None)
     |> fun ts ->
     List.take ts 4
     @
@@ -2573,7 +3146,7 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
        item over an inner sequence [t ++ [x]] needs ([t] the items refused
        before it) -- and the identity *)
     (match sort with
-    | T_array.SArray (T_int.SInt, T_int.SInt) when !index_map_shift_candidates
+    | T_array.SArray (T_int.SInt, T_int.SInt) when (configured_candidate (fun p -> p.cfg_index_map_shift_candidates) index_map_shift_candidates)
       ->
         let shift d =
           let k = Ast.Ident.mk_fresh_tvar () in
@@ -2592,23 +3165,43 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
                 let ops = flatten_concat u in
                 Some
                   (List.init
-                     (List.length ops - 1)
+                     (* [flatten_concat] drops empty operands, so a chain of empty
+                        sequences has no operand and no proper prefix *)
+                     (Int.max 0 (List.length ops - 1))
                      ~f:(fun p -> norm (len_of se (List.take ops (p + 1)))))
             | _ -> None)
           |> List.concat
         in
+        (* the first [max_index_map_shift_candidates] distinct terms of
+           [prefix_lens body @ prefix_lens source @ <the lengths [source]
+           states of free sequences>], in that order -- what [List.take] of
+           [dedup_terms] of that list is -- with the source's part read off
+           [shift_lens_of_source] rather than by two readings of [source] per
+           binder, and the scan stopped once enough terms are found *)
         let lens =
-          dedup_terms
-          @@ prefix_lens body
-          @ prefix_lens source
-          @ collect source ~f:(function
-              | Term.FunApp (T_seq.SqLen _, [ u ], _) as l when free u -> Some l
-              | _ -> None)
+          Common.PhaseTime.with_phase "index-map-shift-lens" @@ fun () ->
+          let seen = Common.Ext.Hashtbl.PolyDeep.create () in
+          let acc = ref [] and n = ref 0 in
+          let add t =
+            if !n < max_index_map_shift_candidates && not (Hashtbl.mem seen t)
+            then (
+              Hashtbl.set seen ~key:t ~data:();
+              acc := t :: !acc;
+              incr n)
+          in
+          List.iter (prefix_lens body) ~f:add;
+          let concats, src_lens = shift_lens_of_source source in
+          let free_tvs tvs = Set.is_empty (Set.inter tvs bound) in
+          List.iter concats ~f:(fun (tvs, ls) ->
+              if !n < max_index_map_shift_candidates && free_tvs tvs then
+                List.iter (Lazy.force ls) ~f:add);
+          List.iter src_lens ~f:(fun (l, tvs) ->
+              if !n < max_index_map_shift_candidates && free_tvs tvs then add l);
+          List.rev !acc
         in
-        List.map (List.take lens max_index_map_shift_candidates) ~f:(fun l ->
-            shift (Some l))
+        List.map lens ~f:(fun l -> shift (Some l))
         @ [ shift None ]
-        |> List.filter_map ~f:(guard_array_witness ~body x)
+        |> List.filter_map ~f:(guard_array_witness ~ranges ~body x)
     | _ -> [])
     @
     (* [index_map_join_candidates]: for an index map [Int -> Int], the joins
@@ -2616,7 +3209,7 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
        of the binder's body, the second shifted by the length of a prefix of
        another *)
     match sort with
-    | T_array.SArray (T_int.SInt, T_int.SInt) when !index_map_join_candidates
+    | T_array.SArray (T_int.SInt, T_int.SInt) when (configured_candidate (fun p -> p.cfg_index_map_join_candidates) index_map_join_candidates)
       ->
         let free u = Set.is_empty (Set.inter (Term.tvs_of u) bound) in
         (* [collect] does not look under a binder, and here both the
@@ -2659,7 +3252,9 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
           | Term.FunApp (T_seq.SqConcat se, _, _) ->
               let ops = flatten_concat u in
               List.init
-                (List.length ops - 1)
+                (* [flatten_concat] drops empty operands, so a chain of empty
+                   sequences has no operand and no proper prefix *)
+                (Int.max 0 (List.length ops - 1))
                 ~f:(fun p -> norm (len_of se (List.take ops (p + 1))))
           | _ -> []
         in
@@ -2731,7 +3326,7 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
                             List.filter_map maps ~f:(fun h ->
                                 if Stdlib.( = ) g h then None
                                 else Some (join g h c d)))))))
-        |> List.filter_map ~f:(guard_array_witness ~body x)
+        |> List.filter_map ~f:(guard_array_witness ~ranges ~body x)
         |> fun ts -> List.take ts max_index_map_join_candidates
     | _ -> []
   in
@@ -2756,9 +3351,10 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
         if
           not
             (List.for_all senv ~f:(fun (_, s) ->
-                 Stdlib.( = ) s T_int.SInt || is_element_sort s
+                 Term.is_int_sort s || is_element_sort s
                  || is_array_sort s
-                 || (!bool_binder_candidates && Stdlib.( = ) s T_bool.SBool)))
+                 || ((configured_candidate (fun p -> p.cfg_bool_binder_candidates) bool_binder_candidates)
+                    && Term.is_bool_sort s)))
         then if keep then phi else Formula.mk_false ()
         else
           let bound = Set.Poly.of_list (List.map senv ~f:fst) in
@@ -2833,7 +3429,7 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
        extraction bound read outside every binder (reads first) and [u] a
        sequence whose length occurs there; nothing unless switched on *)
     let offsets =
-      if not !offset_int_candidates then []
+      if not (configured_candidate (fun p -> p.cfg_offset_int_candidates) offset_int_candidates) then []
       else
         let is_literal = function
           | Term.FunApp (T_int.Int _, [], _) -> true
@@ -2856,7 +3452,12 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
             | _ -> None)
         in
         let lens =
-          if not !offset_int_candidates_chain_only then lens
+          if
+            not
+              (configured_candidate
+                 (fun p -> p.cfg_offset_int_candidates_chain_only)
+                 offset_int_candidates_chain_only)
+          then lens
           else
             let operands = chain_operands base in
             List.filter lens ~f:(fun (_, u) ->
@@ -2873,6 +3474,10 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
     (* each offset with its free variables, computed when first asked *)
     let offsets = List.map offsets ~f:(fun t -> (t, lazy (Term.tvs_of t))) in
     let chains = chains_of source in
+    (* a pass asks no solver question, so a caller's strict deadline is
+       read here ([SolveDeadline.check_ladder]: only under
+       [SolveDeadline.with_every_read]) *)
+    SolveDeadline.check_ladder ();
     let r =
       Common.PhaseTime.with_phase "int-inst" @@ fun () ->
       inst ~keep ~reads ~units ~offsets ~chains ~source target
@@ -3141,16 +3746,16 @@ let unwrap_embedded_formulas_before_instantiation = ref true
     itself when both are off. *)
 let prepare_piece piece =
   let piece =
-    if !unwrap_embedded_formulas_before_instantiation then
+    if (configured_candidate (fun p -> p.cfg_unwrap_embedded_formulas_before_instantiation) unwrap_embedded_formulas_before_instantiation) then
       unwrap_embedded_formulas piece
     else piece
   in
   let piece =
-    if !skolemize_positive_universals_before_instantiation then
+    if (configured_candidate (fun p -> p.cfg_skolemize_positive_universals_before_instantiation) skolemize_positive_universals_before_instantiation) then
       skolemize_positive_universals piece
     else piece
   in
-  if !cancel_forced_sequence_binders_before_instantiation then
+  if (configured_candidate (fun p -> p.cfg_cancel_forced_sequence_binders_before_instantiation) cancel_forced_sequence_binders_before_instantiation) then
     cancel_forced_sequence_binders piece
   else piece
 
@@ -3489,11 +4094,39 @@ let chained_app_pairs apps =
             then Some (h, j, a1, a2)
             else None))
 
+type matched_policy = {
+  forms : bool;
+  hyp_budget : int option;
+  aligned_hyps : bool;
+  element_candidates : bool;
+  chain_join_candidates : bool;
+  chain_join_direct_reads : bool;
+  chain_join_forms_first : bool;
+  last_index_candidates : bool;
+  collections_only : bool;
+  chain_join_focused : bool;
+  assoc_open : bool;
+  max_form_size : int option;
+  max_chain_join_focus_size : int option;
+  bound_before_ranking : bool;
+  goal_directed : bool;
+}
+
+let matched_policy_key : matched_policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_matched_policy policy = Domain.DLS.set matched_policy_key (Some policy)
+let configured_matched_policy () = Domain.DLS.get matched_policy_key
+
 (* Whether [match_pattern] also matches a concatenation modulo
    associativity (see [match_concat_operands]).  Set by the coordinator from
    its configuration ([zero_unknown.matched_instances.assoc_open]);
    process-wide, as [matched_instance_forms] is. *)
 let assoc_concat_matching = ref false
+
+let assoc_concat_matching_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!assoc_concat_matching ~f:(fun p -> p.assoc_open)
 
 let is_concat_term = function
   | Term.FunApp (T_seq.SqConcat _, [ _; _ ], _) -> true
@@ -3508,7 +4141,7 @@ let is_concat_term = function
     the instantiated pattern EQUAL to [t] in every model (both sides
     flatten to the same operands), so every instance it yields is an
     instance of the pattern's quantifier as any other is. *)
-let rec match_pattern ?(assoc = !assoc_concat_matching) ~vars sub p t =
+let rec match_pattern ?(assoc = assoc_concat_matching_enabled ()) ~vars sub p t =
   let plain =
     match (p, t) with
     | Term.Var (v, _, _), _ when Set.mem vars v -> (
@@ -3654,8 +4287,8 @@ let focused_variants ?(keep_scalar = false) focused =
       (Ast.Evaluator.simplify
       @@ Ast.Evaluator.rewrite_seq_read_over_concat
       @@ split_prefixes ~focus:true
-      @@ instantiate_int ~equated:!nested_focus_forms
-           ~nested:!nested_focus_forms ~keep_first:!nested_focus_forms
+      @@ instantiate_int ~equated:(configured_candidate (fun p -> p.cfg_nested_focus_forms) nested_focus_forms)
+           ~nested:(configured_candidate (fun p -> p.cfg_nested_focus_forms) nested_focus_forms) ~keep_first:(configured_candidate (fun p -> p.cfg_nested_focus_forms) nested_focus_forms)
            ~keep_scalar
       @@ Ast.Evaluator.simplify
       @@ Formula.nnf_of (right_nest_concats (Lazy.force focused)))
@@ -3815,7 +4448,7 @@ let chain_focus_forms_of ?(pushed_only = false) piece =
           if List.exists senv ~f:(fun (y, _) -> Ast.Ident.tvar_equal x y) then
             let sub = Map.Poly.singleton x t in
             let sub =
-              if not !chain_focus_push_witnesses then sub
+              if not (configured_candidate (fun p -> p.cfg_chain_focus_push_witnesses) chain_focus_push_witnesses) then sub
               else
                 match
                   push_witnesses ~piece ~x ~s:(List.nth_exn a1 j) senv body
@@ -3873,7 +4506,7 @@ let chain_focus_forms_of ?(pushed_only = false) piece =
   |> Fn.flip List.take max_focus_forms
   |> fun cs ->
   if pushed_only then
-    if not !chain_focus_push_witnesses then []
+    if not (configured_candidate (fun p -> p.cfg_chain_focus_push_witnesses) chain_focus_push_witnesses) then []
     else
       List.filter_map cs ~f:(fun c ->
           let x, _, _ = c in
@@ -4025,6 +4658,10 @@ let assoc_match_forms_of piece =
 
 let matched_instance_forms = ref false
 
+let matched_instance_forms_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!matched_instance_forms ~f:(fun p -> p.forms)
+
 (* The largest estimated size, in formula nodes, of the instances one
    matched-instance form may build, when [Some n]; unbounded when [None].
    The estimate is the sum, over every existential the form instantiates,
@@ -4043,6 +4680,10 @@ let matched_instance_forms = ref false
    process-wide, as [matched_instance_forms] is. *)
 let max_matched_form_size : int option ref = ref None
 
+let current_max_matched_form_size () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!max_matched_form_size ~f:(fun p -> p.max_form_size)
+
 (* Whether [matched_instance_form] tests its size bound for an existential
    before ranking that existential's substitutions
    ([rank_by_ground_agreement]) rather than after.  The ranking only
@@ -4058,6 +4699,10 @@ let max_matched_form_size : int option ref = ref None
    once, discarded the form.  Set by the coordinator; process-wide, as
    [max_matched_form_size] is. *)
 let matched_bound_before_ranking = ref false
+
+let matched_bound_before_ranking_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!matched_bound_before_ranking ~f:(fun p -> p.bound_before_ranking)
 
 exception Matched_form_too_large
 
@@ -4083,9 +4728,21 @@ let skip_too_large form =
    route spent 209 s, of which 146 s went to 10,790 searches made after
    their pass's budget of 64 instances was spent, against 35 s for the
    1,804 searches whose answer was used.
-   Set by the preprocessor from its configuration; process-wide, as the
-   other switches of this module are. *)
+   The reference is a direct-helper fallback; configured preprocessing
+   overrides it in inherited domain-local storage. *)
 let skip_spent_budget_searches = ref false
+
+let skip_spent_policy_key : bool option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_skip_spent_policy enabled f =
+  let previous = Domain.DLS.get skip_spent_policy_key in
+  Domain.DLS.set skip_spent_policy_key (Some enabled);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set skip_spent_policy_key previous)
+
+let skip_spent_policy () =
+  Option.value (Domain.DLS.get skip_spent_policy_key)
+    ~default:!skip_spent_budget_searches
 
 (* how many searches [skip_spent_budget_searches] skipped, in this process;
    read by the tests *)
@@ -4147,6 +4804,10 @@ let skipped_spent_searches = ref 0
    coordinator from its configuration; process-wide, as
    [matched_instance_forms] is. *)
 let goal_directed_instances = ref false
+
+let goal_directed_instances_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!goal_directed_instances ~f:(fun p -> p.goal_directed)
 
 let max_matched_instances = 8
 let max_partial_matches = 64
@@ -4281,6 +4942,16 @@ let ground_funapps_one_pass phi =
    [max_matched_form_size] is. *)
 let ground_funapps_linear = ref false
 
+let ground_funapps_linear_key : bool option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_ground_funapps_linear enabled =
+  Domain.DLS.set ground_funapps_linear_key (Some enabled)
+
+let ground_funapps_linear_enabled () =
+  Option.value (Domain.DLS.get ground_funapps_linear_key)
+    ~default:!ground_funapps_linear
+
 (* the CPU seconds spent in [ground_funapps] and its calls, for a census *)
 let ground_funapps_cpu = ref 0.
 let ground_funapps_calls = ref 0
@@ -4293,7 +4964,7 @@ let ground_funapps phi =
   Option.iter !ground_funapps_observer ~f:(fun f -> f phi);
   let t0 = Stdlib.Sys.time () in
   let r =
-    if !ground_funapps_linear then ground_funapps_one_pass phi
+    if ground_funapps_linear_enabled () then ground_funapps_one_pass phi
     else ground_funapps_quadratic phi
   in
   let dt = Stdlib.Sys.time () -. t0 in
@@ -4303,7 +4974,7 @@ let ground_funapps phi =
      so a run shows which one it used and what it cost *)
   if !Common.PhaseTime.on then
     Common.PhaseTime.add
-      (if !ground_funapps_linear then "ground-funapps-one-pass-cpu"
+      (if ground_funapps_linear_enabled () then "ground-funapps-one-pass-cpu"
        else "ground-funapps-quadratic-cpu")
       dt;
   r
@@ -4312,6 +4983,10 @@ let ground_funapps phi =
    scalar binders out (its [open_scalars]).  Set by the coordinator with
    [assoc_concat_matching]; process-wide. *)
 let open_scalar_matches = ref false
+
+let open_scalar_matches_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!open_scalar_matches ~f:(fun p -> p.assoc_open)
 
 (** whether [f] is an arithmetic operation, an interpreted symbol that
     E-matching keeps out of its triggers *)
@@ -4385,12 +5060,25 @@ let pattern_matches ~ground senv body =
       | [] -> None
       | ms -> Some (p, List.take ms max_partial_matches))
 
+(* [COAR_MF_MERGE_CHECK] (instrument only): [matched_substitutions_of_matches]
+   also computes each kept merge the way it was computed before [merge_new]
+   and prints a line when the two differ; the count of agreements is printed
+   at exit *)
+let merge_new_agree = Atomic.make 0 (* global-ok: a process-wide instrument count, printed once at exit *)
+
+let merge_new_check =
+  Option.is_some (Stdlib.Sys.getenv_opt "COAR_MF_MERGE_CHECK")
+  && (Stdlib.at_exit (fun () ->
+          Stdlib.Printf.eprintf "[mf-merge-check] agree=%d\n%!"
+            (Atomic.get merge_new_agree));
+      true)
+
 (** [matched_substitutions] (below) with its first stage, [pattern_matches
     ~ground senv body], given as [matches]: the search reads [ground] only
     through that list. *)
 let matched_substitutions_of_matches ?(extra = []) ?(anchors = [])
     ?(arith_patterns_last = false) ?(max = max_matched_instances)
-    ?(open_scalars = !open_scalar_matches) ~matches senv _body =
+    ?(open_scalars = open_scalar_matches_enabled ()) ~matches senv _body =
   let vars = Set.Poly.of_list (List.map senv ~f:fst) in
   let equal_sub = Map.Poly.equal Stdlib.( = ) in
   let candidates =
@@ -4433,6 +5121,47 @@ let matched_substitutions_of_matches ?(extra = []) ?(anchors = [])
            | `Left t | `Right t | `Both (t, _) -> Some t))
     else None
   in
+  (* [merge_new s1 s2]: [merge s1 s2] when that is defined and binds a
+     variable [s1] does not, [None] otherwise.  The merge's domain is the
+     union of the two, so it is larger than [s1] exactly when [s2] has a key
+     [s1] lacks; the two searches below keep a merge only then, and this
+     reads that off [s2] in the pass that checks agreement, building the
+     merged map only for a merge they keep (the same map [merge] builds) *)
+  let merge_new_fast s1 s2 =
+    let adds = ref false in
+    if
+      Map.Poly.for_alli s2 ~f:(fun ~key ~data ->
+          match Map.Poly.find s1 key with
+          | Some t -> Stdlib.( = ) t data
+          | None ->
+              adds := true;
+              true)
+      && !adds
+    then
+      Some
+        (Map.Poly.merge s1 s2 ~f:(fun ~key:_ -> function
+           | `Left t | `Right t | `Both (t, _) -> Some t))
+    else None
+  in
+  let merge_new s1 s2 =
+    let r = merge_new_fast s1 s2 in
+    if merge_new_check then (
+      let r' =
+        match merge s1 s2 with
+        | Some s' when Map.Poly.length s' > Map.Poly.length s1 -> Some s'
+        | _ -> None
+      in
+      if
+        match (r, r') with
+        | None, None -> true
+        | Some a, Some b ->
+            Map.Poly.equal Stdlib.( = ) a b
+            && Stdlib.( = ) (Map.Poly.to_alist a) (Map.Poly.to_alist b)
+        | _ -> false
+      then Atomic.incr merge_new_agree
+      else eprintf "[mf-merge-check] DISAGREE\n%!");
+    r
+  in
   let found = ref [] and steps = ref 0 in
   let record s =
     if not (List.exists !found ~f:(equal_sub s)) then found := s :: !found
@@ -4446,9 +5175,8 @@ let matched_substitutions_of_matches ?(extra = []) ?(anchors = [])
     | ms :: rest ->
         incr steps;
         List.iter ms ~f:(fun m ->
-            match merge sub m with
-            | Some sub' when Map.Poly.length sub' > Map.Poly.length sub ->
-                search ~max ~max_steps sub' rest
+            match merge_new sub m with
+            | Some sub' -> search ~max ~max_steps sub' rest
             | _ -> ());
         search ~max ~max_steps sub rest
   in
@@ -4498,9 +5226,8 @@ let matched_substitutions_of_matches ?(extra = []) ?(anchors = [])
       | ms :: rest ->
           incr steps;
           List.iter ms ~f:(fun m ->
-              match merge sub m with
-              | Some sub' when Map.Poly.length sub' > Map.Poly.length sub ->
-                  search_open sub' rest
+              match merge_new sub m with
+              | Some sub' -> search_open sub' rest
               | _ -> ());
           search_open sub rest
     in
@@ -4533,6 +5260,11 @@ let matched_substitutions ?extra ?anchors ?arith_patterns_last ?max
    Set by the coordinator from its configuration; process-wide, as
    [matched_instance_forms] is. *)
 let matched_instance_element_candidates = ref false
+
+let matched_instance_element_candidates_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!matched_instance_element_candidates ~f:(fun p ->
+      p.element_candidates)
 
 (* at most this many element-equation candidates per binder *)
 let max_element_candidates = 8
@@ -4606,11 +5338,20 @@ let element_equation_candidates_for ~whole ~ground ~bound x se body =
    Set by the coordinator from its configuration; process-wide. *)
 let matched_instance_chain_join_candidates = ref false
 
+let matched_instance_chain_join_candidates_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!matched_instance_chain_join_candidates ~f:(fun p ->
+      p.chain_join_candidates)
+
 (* Whether [chain_join_candidates_for] also joins two chains whose shared end
    element is written as a direct equation [u[i] = w[0]] (either way round)
    rather than through a common term.  Set by the coordinator from its
    configuration; process-wide.  Off by default. *)
 let chain_join_direct_reads = ref false
+
+let chain_join_direct_reads_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!chain_join_direct_reads ~f:(fun p -> p.chain_join_direct_reads)
 
 (* Whether [matched_forms] lists a piece's chain-join forms before its other
    matched forms instead of after them.  Only the order of the questions
@@ -4630,6 +5371,10 @@ let chain_join_direct_reads = ref false
    form was proved (in process within 5 s, or by the external retry in
    3 s).  Set by the coordinator; process-wide.  Off by default *)
 let chain_join_forms_first = ref false
+
+let chain_join_forms_first_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!chain_join_forms_first ~f:(fun p -> p.chain_join_forms_first)
 
 (* at most this many chain-join candidates per binder *)
 let max_chain_join_candidates = 4
@@ -4732,7 +5477,7 @@ let chain_join_candidates_for ~whole ~bound x se body =
             | _ -> [])
     in
     let direct =
-      if !chain_join_direct_reads then direct_joins ()
+      if chain_join_direct_reads_enabled () then direct_joins ()
       else (
         (* act census (instrument only): would the direct reads add a join *)
         if
@@ -4748,10 +5493,19 @@ let chain_join_candidates_for ~whole ~bound x se body =
    ([last_index_candidates_for]).  Set by the coordinator; process-wide. *)
 let matched_instance_last_index_candidates = ref false
 
+let matched_instance_last_index_candidates_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!matched_instance_last_index_candidates ~f:(fun p ->
+      p.last_index_candidates)
+
 (* Whether the matched-instance forms also ask [matched_instance_form] with
    [collections_only] (see there), after the forms without it.  Set by the
    coordinator; process-wide. *)
 let matched_instance_collections_only = ref false
+
+let matched_instance_collections_only_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!matched_instance_collections_only ~f:(fun p -> p.collections_only)
 
 (* at most this many last-index candidates per binder *)
 let max_last_index_candidates = 4
@@ -5065,7 +5819,8 @@ let subs_memo_key : subs_memo option ref Stdlib.Domain.DLS.key =
 
 (* the process-wide switches [matched_substitutions] reads: its default for
    [open_scalars], and [match_pattern]'s for [assoc] *)
-let memo_switches () = [ !open_scalar_matches; !assoc_concat_matching ]
+let memo_switches () =
+  [ open_scalar_matches_enabled (); assoc_concat_matching_enabled () ]
 
 let with_subs_memo f =
   let cell = Stdlib.Domain.DLS.get subs_memo_key in
@@ -5110,7 +5865,7 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
     ?prefer ?(rounds = 1)
     ?(per_pass = max_matched_instances_per_pass) ?(skolemize_last = true)
     ?(keep_as_is = []) ?(per_existential = max_matched_instances)
-    ?(max_size = !max_matched_form_size) ?(between = Fn.id) piece =
+    ?(max_size = current_max_matched_form_size ()) ?(between = Fn.id) piece =
   (* the estimated size of the instances built so far, over every pass *)
   let estimate = ref 0 in
   last_matched_form_estimate := 0;
@@ -5124,10 +5879,10 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
     let phi = ph "mf-nnf" (fun () -> Formula.nnf_of phi) in
     let whole = phi in
     let whole_chains = lazy (ph "mf-chains" (fun () -> select_chains whole)) in
-    !clause_trace
+    (clause_trace_here ())
       (lazy (sprintf "matched form: pass on %d nodes" (Formula.ast_size phi)));
     let ground = ph "mf-ground" (fun () -> ground_funapps phi) in
-    !clause_trace
+    (clause_trace_here ())
       (lazy (sprintf "matched form: %d ground terms" (List.length ground)));
     let bound_of senv = Set.Poly.of_list (List.map senv ~f:fst) in
     (* every atom of the pass's formula, either polarity, all of whose
@@ -5170,10 +5925,14 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
     let memo = lazy !(Stdlib.Domain.DLS.get subs_memo_key) in
     let search ?(extra = []) ?(anchors = []) ?(arith_patterns_last = false)
         ~max senv body =
-      let matches = pattern_matches ~ground senv body in
+      let matches =
+        Common.PhaseTime.with_phase "mf-match" (fun () ->
+            pattern_matches ~ground senv body)
+      in
       let compute () =
-        matched_substitutions_of_matches ~extra ~anchors ~arith_patterns_last
-          ~max ~matches senv body
+        Common.PhaseTime.with_phase "mf-search" (fun () ->
+            matched_substitutions_of_matches ~extra ~anchors
+              ~arith_patterns_last ~max ~matches senv body)
       in
       match Lazy.force memo with
       | None -> compute ()
@@ -5184,19 +5943,56 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
               (arith_patterns_last, max, memo_switches ()),
               List.map matches ~f:(fun (p, ms) -> (p, List.map ms ~f:alist)) )
           in
-          match Hashtbl.find table key with
+          match
+            Common.PhaseTime.with_phase "mf-lookup" (fun () ->
+                Hashtbl.find table key)
+          with
           | Some subs ->
               Common.PhaseTime.event_here "mf-subs-memo-hit";
               subs
           | None ->
               let subs = compute () in
+              (* [COAR_MF_MISS_TRACE] set: one stderr line per miss with
+                 digests of the existential and of the first stage's matches,
+                 so that misses repeated across scopes can be counted; a
+                 diagnostic, nothing else changes *)
+              if Option.is_some (Sys.getenv "COAR_MF_MISS_TRACE") then begin
+                let d x = Md5.to_hex (Md5.digest_string x) in
+                let sub_str s =
+                  String.concat ~sep:","
+                    (List.map (alist s) ~f:(fun (x, t) ->
+                         Ast.Ident.name_of_tvar x ^ ":=" ^ Term.str_of t))
+                in
+                Stdlib.Printf.eprintf "[mf-miss] body %s matches %s extra %s n %d text %s\n%!"
+                  (d (Formula.str_of body
+                     ^ String.concat_map_list ~sep:";" senv ~f:(fun (x, _) ->
+                           Ast.Ident.name_of_tvar x)))
+                  (d (String.concat_map_list ~sep:"|" matches ~f:(fun (p, ms) ->
+                          Term.str_of p ^ ":"
+                          ^ String.concat_map_list ~sep:";" ms ~f:sub_str)))
+                  (d (String.concat_map_list ~sep:";" extra ~f:(fun (x, t) ->
+                          Ast.Ident.name_of_tvar x ^ "=" ^ Term.str_of t)))
+                  (List.length subs)
+                  (String.prefix
+                     (String.concat_map_list ~sep:"," senv ~f:(fun (x, _) ->
+                          Ast.Ident.name_of_tvar x)
+                     ^ ". " ^ Formula.str_of body)
+                     600)
+              end;
               Hashtbl.set table ~key ~data:subs;
               subs)
     in
     let subs_of ?(ranked = false) senv body =
+      Common.PhaseTime.with_phase "mf-extra" @@ fun () ->
       let chain =
-        extra_of (chain_concat_candidates_for ~whole ~whole_chains) senv body
-        @ (if !matched_instance_last_index_candidates then
+        extra_of (chain_concat_candidates_for ?free_only_apps:None ~whole ~whole_chains) senv body
+        @ (if relational_pointwise_candidates_enabled () then
+             extra_of
+               (fun ~bound:_ x se body ->
+                 relational_pointwise_candidates_for ~whole x se body)
+               senv body
+           else [])
+        @ (if matched_instance_last_index_candidates_enabled () then
              List.concat_map senv ~f:(fun (k, s) ->
                  if Term.is_int_sort s then
                    List.map
@@ -5205,7 +6001,7 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
                  else [])
            else [])
         @
-        if !matched_instance_element_candidates then
+        if matched_instance_element_candidates_enabled () then
           extra_of
             (fun ~bound x se body ->
               pointwise_definition_candidates_for ~bound x se body)
@@ -5230,7 +6026,7 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
           ~max:search_max senv body
       in
       if
-        (not !matched_instance_element_candidates)
+        (not (matched_instance_element_candidates_enabled ()))
         || List.length base >= per_existential
       then base
       else
@@ -5293,7 +6089,7 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
        the existential, so a subterm occurring twice takes two entries. *)
     let plan =
       ref
-        (if not !goal_directed_instances then []
+        (if not (goal_directed_instances_enabled ()) then []
          else
            let rec collect acc = function
              | Formula.BinaryOp ((Formula.And | Formula.Or), p, q, _) ->
@@ -5341,7 +6137,7 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
                    dealt := true))
            done;
            List.mapi entries ~f:(fun k (e, subs) ->
-               !clause_trace
+               (clause_trace_here ())
                  (lazy
                    (sprintf "matched form: planned existential %d of %d: %d substitutions, share %d: %s"
                       k (List.length entries) (List.length subs) share.(k)
@@ -5375,7 +6171,7 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
         when collections_only && not (binds_collection senv) ->
           phi
       | Formula.Bind (Formula.Exists, senv, _, _)
-        when !skip_spent_budget_searches && !budget <= 0
+        when skip_spent_policy () && !budget <= 0
              && not (is_planned phi) ->
           (* the general branch below with no substitution taken, which is
              what it takes once the budget is spent (see
@@ -5388,7 +6184,7 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
             Formula.or_of [ phi ]
           else Formula.or_of []
       | Formula.Bind (Formula.Exists, senv, body, _) ->
-          !clause_trace
+          (clause_trace_here ())
             (lazy
               (sprintf "matched form: existential over %d nodes"
                  (Formula.ast_size body)));
@@ -5404,13 +6200,13 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
                   !budget,
                   false )
           in
-          !clause_trace
+          (clause_trace_here ())
             (lazy (sprintf "matched form: %d substitutions" (List.length subs)));
           (* the bound tested before the ranking: the number the cuts below
              keep is that of the unranked list, the ranking being a
              permutation, so this raises exactly when the test after the
              cuts would, with the same estimate *)
-          (if !matched_bound_before_ranking then
+          (if matched_bound_before_ranking_enabled () then
              let kept = Int.min (rank_cut (List.length subs)) (Int.max 0 limit) in
              if kept > 0 then
                match max_size with
@@ -5433,7 +6229,7 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
                     (rank_by_ground_agreement ~prefer ~ground senv body subs)
                     per_existential
           in
-          !clause_trace (lazy "matched form: substitutions ranked");
+          (clause_trace_here ()) (lazy "matched form: substitutions ranked");
           let subs = List.take subs (max 0 limit) in
           if not planned then budget := !budget - List.length subs;
           if not (List.is_empty subs) then (
@@ -5479,7 +6275,7 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
       loop ~fresh:(Set.diff (Formula.fvs_of p') (Formula.fvs_of p)) (n - 1) p'
   in
   let instantiated = loop rounds piece in
-  !clause_trace
+  (clause_trace_here ())
     (lazy
       (sprintf "matched form: instantiated, %d nodes"
          (Formula.ast_size instantiated)));
@@ -5490,7 +6286,7 @@ let matched_instance_form ?(keep_scalar = false) ?(collections_only = false)
     in
     ph "mf-final-simplify" (fun () -> Ast.Evaluator.simplify r)
   in
-  !clause_trace (lazy "matched form: read split and simplified");
+  (clause_trace_here ()) (lazy "matched form: read split and simplified");
   result
 
 (** [piece] with each earlier piece [e] of the same clause beside it as a
@@ -5645,6 +6441,14 @@ let aligned_hypotheses ~earlier piece =
 let matched_instance_hyp_budget : int option ref = ref None
 let matched_instance_aligned_hyps = ref false
 
+let current_matched_instance_hyp_budget () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!matched_instance_hyp_budget ~f:(fun p -> p.hyp_budget)
+
+let matched_instance_aligned_hyps_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!matched_instance_aligned_hyps ~f:(fun p -> p.aligned_hyps)
+
 (** the earlier-pieces form of [piece].  By default [with_earlier_pieces] in
     two rounds of [matched_instance_form].  With
     [matched_instance_aligned_hyps], the piece's own matched-instance form in
@@ -5660,8 +6464,8 @@ let matched_instance_aligned_hyps = ref false
     extra instances were seen to stop the solver where the first alone
     decided the question.  Either way at most [matched_instance_hyp_budget]
     instances a pass.  A list of forms, to be asked in order. *)
-let earlier_pieces_form ?(aligned = !matched_instance_aligned_hyps)
-    ?(hyp_budget = !matched_instance_hyp_budget) ~earlier piece =
+let earlier_pieces_form ?(aligned = matched_instance_aligned_hyps_enabled ())
+    ?(hyp_budget = current_matched_instance_hyp_budget ()) ~earlier piece =
   let per_pass = hyp_budget in
   if aligned then
     let hyps = aligned_hypotheses ~earlier piece in
@@ -5728,6 +6532,10 @@ let join_splits phi =
    process-wide. *)
 let chain_join_focused = ref false
 
+let chain_join_focused_enabled () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!chain_join_focused ~f:(fun p -> p.chain_join_focused)
+
 (** the chain-join forms of a prepared [piece]: for each positive existential
     binding sequences of which one has a chain join
     ([chain_join_candidates_for]), the piece with that existential replaced
@@ -5763,6 +6571,11 @@ let chain_join_focused = ref false
    with no question asked.  Set by the coordinator; process-wide, as
    [max_matched_form_size] is. *)
 let max_chain_join_focus_size : int option ref = ref None
+
+let current_max_chain_join_focus_size () =
+  Option.value_map (configured_matched_policy ())
+    ~default:!max_chain_join_focus_size ~f:(fun p ->
+      p.max_chain_join_focus_size)
 
 let chain_join_forms_of ?(per_existential = 1)
     ?(per_pass = max_matched_instances_per_pass) piece =
@@ -5808,19 +6621,19 @@ let chain_join_forms_of ?(per_existential = 1)
                    (List.concat_map pairs ~f:(fun pair ->
                         law_instances pair senv body)))
          in
-         !clause_trace
+         (clause_trace_here ())
            (lazy (sprintf "chain-join form: focused built, %d nodes" (Formula.ast_size f)));
-         (match !max_chain_join_focus_size with
+         (match current_max_chain_join_focus_size () with
          | Some bound ->
              let size = Formula.ast_size f in
-             !clause_trace
+             (clause_trace_here ())
                (lazy (sprintf "chain-join form: focused (size %d)" size));
              if size > bound then raise Matched_form_too_large
          | None -> ());
          observe "chain-join" (List.map (Map.Poly.keys sub) ~f:(fun x -> (x, 1))) [ f ];
-         if !chain_join_focused then
+         if chain_join_focused_enabled () then
            let step name g =
-             !clause_trace
+             (clause_trace_here ())
                (lazy
                  (sprintf "chain-join form: %s, %d nodes" name
                     (Formula.ast_size g)));
@@ -5863,14 +6676,14 @@ let chain_join_forms_of ?(per_existential = 1)
     [None], which the callers skip. *)
 let matched_forms ?aligned ?hyp_budget ~earlier piece =
   let joins =
-    if !matched_instance_chain_join_candidates then chain_join_forms_of piece
+    if matched_instance_chain_join_candidates_enabled () then chain_join_forms_of piece
     else []
   in
   let joins_first, joins_after =
-    if !chain_join_forms_first then (joins, []) else ([], joins)
+    if chain_join_forms_first_enabled () then (joins, []) else ([], joins)
   in
   (* counted only: a piece whose forms this switch reorders *)
-  if !chain_join_forms_first && not (List.is_empty joins) then
+  if chain_join_forms_first_enabled () && not (List.is_empty joins) then
     Common.PhaseTime.event_here "chain-join-first/reordered";
   List.map ~f:skip_too_large
   @@ joins_first
@@ -5878,7 +6691,7 @@ let matched_forms ?aligned ?hyp_budget ~earlier piece =
       lazy (matched_instance_form piece);
       lazy (matched_instance_form ~keep_scalar:true piece);
     ]
-  @ (if !matched_instance_collections_only then
+  @ (if matched_instance_collections_only_enabled () then
        [ lazy (matched_instance_form ~collections_only:true piece) ]
      else [])
   @ joins_after
@@ -5936,14 +6749,14 @@ let rec pieces phi =
   | Formula.BinaryOp (Formula.And, p, q, _) -> (
       let ps = pieces p and qs = pieces q in
       match List.length ps + List.length qs with
-      | n when n <= max_pieces || !uncapped_conjunction_pieces -> ps @ qs
+      | n when n <= max_pieces || (configured_candidate (fun p -> p.cfg_uncapped_conjunction_pieces) uncapped_conjunction_pieces) -> ps @ qs
       | _ -> [ phi ])
   | Formula.BinaryOp (Formula.Or, p, q, _) ->
       let ps = pieces p and qs = pieces q in
       if List.length ps * List.length qs <= max_pieces then
         List.concat_map ps ~f:(fun p ->
             List.map qs ~f:(fun q -> Formula.mk_or p q))
-      else if !pointwise_concat_candidates || !uncapped_conjunction_pieces then
+      else if (configured_candidate (fun p -> p.cfg_pointwise_concat_candidates) pointwise_concat_candidates) || (configured_candidate (fun p -> p.cfg_uncapped_conjunction_pieces) uncapped_conjunction_pieces) then
         one_side_pieces p ps q qs
       else [ phi ]
   | _ -> [ phi ]
@@ -6000,10 +6813,9 @@ let checked_against_unshared build =
         | None -> ()
       in
       let unshared =
-        share_replayed_int_instances := false;
-        Exn.protect
-          ~f:(fun () -> Result.try_with build)
-          ~finally:(fun () -> share_replayed_int_instances := true)
+        with_sharing_policy
+          { (current_sharing_policy ()) with replayed_int_instances = false }
+          (fun () -> Result.try_with build)
       in
       (match unshared with
       | Error e when Timer.is_async e -> raise e
@@ -6038,7 +6850,7 @@ let instantiate_deep_unsimplified ?extra ?equated ?max_nodes ?max_int_input
     | _ -> phi
   in
   let step name phi =
-    !clause_trace
+    (clause_trace_here ())
       (lazy (sprintf "deep form: %s (size %d)" name (Formula.ast_size phi)));
     phi
   in
@@ -6058,7 +6870,10 @@ let instantiate_deep_unsimplified ?extra ?equated ?max_nodes ?max_int_input
     @@ ph "deep-seq" (fun p -> right_nest_concats (instantiate ?extra ?max_nodes p)) piece
   in
   let build () =
-    if Lazy.force int_memo_check && !share_replayed_int_instances then
+    if
+      Lazy.force int_memo_check
+      && share_replayed_int_instances_enabled ()
+    then
       checked_against_unshared build
     else build ()
   in
@@ -6121,7 +6936,9 @@ let instantiate_deep ?extra ?equated ?max_nodes ?split_reads piece =
    the same; the fresh names it draws and the replay position it leaves are
    those of that build; [Deep_form_too_large] is raised exactly when that
    build raises it. *)
-let share_deep_shapes = ref false
+let share_deep_shapes_enabled () =
+  Option.value_map (configured_sharing_policy ()) ~default:!share_deep_shapes
+    ~f:(fun p -> p.deep_shapes)
 
 (* counts since the process started: forms reused, forms built for sharing,
    pieces built without sharing because a check declined them *)
@@ -6205,8 +7022,15 @@ let deep_shape_length_check = ref true
 let deep_shape_lengths_fit ~vs ~rest ~read_vars =
   (not !deep_shape_length_check)
   || List.is_empty vs
-  || (not !index_map_shift_candidates)
-     && ((not !offset_int_candidates) || !offset_int_candidates_chain_only)
+  || (not (configured_candidate (fun p -> p.cfg_index_map_shift_candidates) index_map_shift_candidates))
+     &&
+     ((not
+         (configured_candidate
+            (fun p -> p.cfg_offset_int_candidates)
+            offset_int_candidates))
+     || configured_candidate
+          (fun p -> p.cfg_offset_int_candidates_chain_only)
+          offset_int_candidates_chain_only)
      &&
      let free = Formula.tvs_of (Formula.or_of rest) in
      List.for_all vs ~f:(fun v -> Set.mem free v && not (Set.mem read_vars v))
@@ -6352,14 +7176,14 @@ let instantiate_deep_shaped ?equated ?max_nodes ?max_int_input piece =
   let plain () =
     instantiate_deep_unsimplified ?equated ?max_nodes ?max_int_input piece
   in
-  if not !share_deep_shapes then plain ()
+  if not (share_deep_shapes_enabled ()) then plain ()
   else
     match Ast.Ident.replay_position () with
     | None -> plain ()
     | Some (scope, pos0) -> (
         let declined why =
           incr deep_shape_declined;
-          !clause_trace (lazy ("deep shape: declined, " ^ why));
+          (clause_trace_here ()) (lazy ("deep shape: declined, " ^ why));
           plain ()
         in
         let lits, rest =
@@ -6429,7 +7253,7 @@ let instantiate_deep_shaped ?equated ?max_nodes ?max_int_input piece =
                 match finish form mid ~draws with
                 | Some f ->
                     incr deep_shape_hits;
-                    !clause_trace (lazy "deep shape: reused");
+                    (clause_trace_here ()) (lazy "deep shape: reused");
                     f
                 | None -> declined "merge or placeholder (reuse)")
             | None -> (
@@ -6511,7 +7335,7 @@ let instantiate_deep_shaped ?equated ?max_nodes ?max_int_input piece =
                             ~data:(form, mid, draws)
                     | _ -> ());
                     incr deep_shape_builds;
-                    !clause_trace
+                    (clause_trace_here ())
                       (lazy
                         (sprintf
                            "deep shape: built (%d literals, premise part of \
@@ -6542,7 +7366,8 @@ let instantiate_deep_first ?equated ?max_nodes ?max_int_input piece =
   let shaped () =
     instantiate_deep_shaped ?equated ?max_nodes ?max_int_input piece
   in
-  if not (Lazy.force deep_shape_check && !share_deep_shapes) then shaped ()
+  if not (Lazy.force deep_shape_check && share_deep_shapes_enabled ()) then
+    shaped ()
   else
     match Ast.Ident.replay_position () with
     | None -> shaped ()
@@ -6555,13 +7380,12 @@ let instantiate_deep_first ?equated ?max_nodes ?max_int_input piece =
           | None -> ()
         in
         let unshared =
-          share_deep_shapes := false;
-          Exn.protect
-            ~f:(fun () ->
+          with_sharing_policy
+            { (current_sharing_policy ()) with deep_shapes = false }
+            (fun () ->
               Result.try_with (fun () ->
                   instantiate_deep_unsimplified ?equated ?max_nodes
                     ?max_int_input piece))
-            ~finally:(fun () -> share_deep_shapes := true)
         in
         (match unshared with
         | Error e when Timer.is_async e -> raise e
@@ -6709,7 +7533,9 @@ let single_index_map_witness_forms_of piece =
    instantiation of the whole clause ([shared_pieces]) before instantiating
    each piece on its own.  Set by the coordinator from its configuration;
    process-wide, as [instantiate_element_binders] is. *)
-let share_premise_instances = ref false
+let share_premise_instances_enabled () =
+  Option.value_map (configured_sharing_policy ())
+    ~default:!share_premise_instances ~f:(fun p -> p.premise_instances)
 
 (** The pieces of [nnf] (a clause in negation normal form, simplified, as
     [prove_valid] splits it) instantiated ONCE: [instantiate_deep] of the
@@ -6757,19 +7583,36 @@ let shared_pieces nnf = pieces (instantiate_deep (prepare_piece nnf))
     ([proved_by_syntax]). *)
 
 let force_traced form =
-  if not (Lazy.is_val form) then !clause_trace (lazy "building a form");
+  if not (Lazy.is_val form) then (clause_trace_here ()) (lazy "building a form");
   let started = Common.Clock.now_float () in
   let r = Lazy.force form in
-  !form_built_trace
+  (form_built_trace_here ())
     (Time_float.Span.to_sec (Time_float.diff (Common.Clock.now_float ()) started))
     r;
   r
 
 (* Whether a form that is literally [true] is taken as proved without being
    asked ([first_proved_with]).  Set by the coordinator from its configuration
-   ([zero_unknown.external.proof_shortcuts]); process-wide, as the other form
-   switches are.  [false] asks it like any other form. *)
+   ([zero_unknown.external.proof_shortcuts]); a configured solver installs an
+   inherited domain-local value around its work.  [false] asks it like any
+   other form. *)
 let true_forms_proved = ref false
+(* global-ok: legacy default for direct callers outside a configured solver *)
+
+let true_forms_proved_key : bool option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_true_forms_proved value = Domain.DLS.set true_forms_proved_key (Some value)
+
+let configured_true_forms_proved () = Domain.DLS.get true_forms_proved_key
+
+let with_true_forms_proved value f =
+  let saved = configured_true_forms_proved () in
+  Domain.DLS.set true_forms_proved_key (Some value);
+  Timer.protect ~finally:(fun () -> Domain.DLS.set true_forms_proved_key saved) f
+
+let true_forms_proved_enabled () =
+  Option.value (configured_true_forms_proved ()) ~default:!true_forms_proved
 
 (* How many forms [first_proved_with] took as proved because they were
    literally [true], in this process; read by the tests *)
@@ -6782,7 +7625,7 @@ let true_forms_taken = ref 0
    the external solver's retry ([undecided_piece_prover]) as its largest
    built form, which spent a process start to have [(assert false)] proved. *)
 let proved_by_syntax form =
-  !true_forms_proved && Formula.is_true form
+  true_forms_proved_enabled () && Formula.is_true form
   && (incr true_forms_taken;
       true)
 
@@ -6931,9 +7774,9 @@ let piece_max_nodes : int option ref = ref None
 let piece_max_int_input_nodes : int option ref = ref None
 
 let piece_forms_with_first_lead ?(earlier = []) piece =
-  let max_nodes = !piece_max_nodes in
+  let max_nodes = (configured_candidate (fun p -> p.cfg_piece_max_nodes) piece_max_nodes) in
   let earlier_pieces = earlier in
-  let step name = !clause_trace (lazy ("piece forms: " ^ name)) in
+  let step name = (clause_trace_here ()) (lazy ("piece forms: " ^ name)) in
   let piece = prepare_piece piece in
   step "prepared";
   (* with [lazy_plain_form], the plain instantiation is built when its turn
@@ -6945,12 +7788,12 @@ let piece_forms_with_first_lead ?(earlier = []) piece =
      rarely reached, took two to three seconds each under load, most of a
      120 s budget with the questions taking under a second in all *)
   let plain = lazy (right_nest_concats (instantiate ?max_nodes piece)) in
-  if not !lazy_plain_form then (
+  if not (configured_candidate (fun p -> p.cfg_lazy_plain_form) lazy_plain_form) then (
     ignore (Lazy.force plain : Formula.t);
     step "plain instantiation built");
-  let witness = if !witness_forms then [ lazy (witness_form piece) ] else [] in
+  let witness = if (configured_candidate (fun p -> p.cfg_witness_forms) witness_forms) then [ lazy (witness_form piece) ] else [] in
   let drop =
-    if !drop_array_hypotheses then [ lazy (drop_array_hypotheses_form piece) ]
+    if (configured_candidate (fun p -> p.cfg_drop_array_hypotheses) drop_array_hypotheses) then [ lazy (drop_array_hypotheses_form piece) ]
     else []
   in
   (* with [chain_focus_push_witnesses], the chain-focused forms whose
@@ -6958,39 +7801,43 @@ let piece_forms_with_first_lead ?(earlier = []) piece =
      first: a few kilobytes each, and on a loop's history step they are the
      forms that decide, while the forms before them run to their budget *)
   let pushed =
-    if !chain_focus_push_witnesses then
+    if (configured_candidate (fun p -> p.cfg_chain_focus_push_witnesses) chain_focus_push_witnesses) then
       chain_focus_forms_of ~pushed_only:true piece
     else []
   in
   (* the chain-focused and associativity-matched forms, last *)
   let focused =
-    (if !chain_focus_forms then chain_focus_forms_of piece else [])
-    @ if !chain_assoc_match_forms then assoc_match_forms_of piece else []
+    (if (configured_candidate (fun p -> p.cfg_chain_focus_forms) chain_focus_forms) then chain_focus_forms_of piece else [])
+    @ if (configured_candidate (fun p -> p.cfg_chain_assoc_match_forms) chain_assoc_match_forms) then assoc_match_forms_of piece else []
   in
   step "focused forms listed";
   (* the matched-instance form, first: it is small, and a piece it proves
      costs no deep form *)
   let matched =
-    if !matched_instance_forms then matched_forms ~earlier:earlier_pieces piece
+    if matched_instance_forms_enabled () then matched_forms ~earlier:earlier_pieces piece
     else []
   in
   step "matched forms listed";
   (* the contextual-ite form, after every other one *)
   let contextual =
-    if !contextual_ite_extra_form then
+    if
+      configured_candidate
+        (fun p -> p.cfg_contextual_ite_extra_form)
+        contextual_ite_extra_form
+    then
       [ lazy (contextual_ite_form ~plain:(Lazy.force plain) piece) ]
     else []
   in
   (* the single index-map witness forms, before the deep ones: small, and
      a piece one proves costs no deep form *)
   let singles =
-    if !single_index_map_witness_forms then
+    if (configured_candidate (fun p -> p.cfg_single_index_map_witness_forms) single_index_map_witness_forms) then
       List.map (single_index_map_witness_forms_of piece)
         ~f:(Lazy.map ~f:Option.some)
     else []
   in
   let first, deep =
-    deep_forms_with_first ?max_nodes ?max_int_input:!piece_max_int_input_nodes
+    deep_forms_with_first ?max_nodes ?max_int_input:(configured_candidate (fun p -> p.cfg_piece_max_int_input_nodes) piece_max_int_input_nodes)
       piece
   in
   step "deep forms listed";
@@ -7035,12 +7882,38 @@ let piece_forms ?earlier piece = snd (piece_forms_with_first ?earlier piece)
 (* Whether [prove_valid] asks the first forms of a clause's pieces in groups
    ([PieceGroups]) before asking them one by one.  Set by the coordinator from
    its configuration; process-wide, as [instantiate_element_binders] is. *)
+type grouping_policy = {
+  group_forms : bool;
+  share_simplify : bool;
+  max_nodes : int option;
+  replay_names : bool;
+  open_groups : bool;
+  lead_before : bool;
+  lead_under_open : bool;
+  lead_unasked : bool;
+  lead_open_min_nodes : int option;
+}
+
+let grouping_policy_key : grouping_policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_grouping_policy policy = Domain.DLS.set grouping_policy_key (Some policy)
+let configured_grouping_policy () = Domain.DLS.get grouping_policy_key
+
 let group_piece_forms = ref false
+
+let group_piece_forms_enabled () =
+  Option.value_map (configured_grouping_policy ()) ~default:!group_piece_forms
+    ~f:(fun p -> p.group_forms)
 
 (* Whether [PieceGroups] groups the pieces' first forms before their last
    simplification and simplifies each grouped question once, instead of
    grouping the simplified forms.  Set by the coordinator; process-wide. *)
 let share_piece_simplify = ref false
+
+let share_piece_simplify_enabled () =
+  Option.value_map (configured_grouping_policy ()) ~default:!share_piece_simplify
+    ~f:(fun p -> p.share_simplify)
 
 (* A last attempt at a piece no form proved, after its last form
    ([prove_valid], [PieceGroups]): [Some prove] asks [prove] about the piece's
@@ -7080,6 +7953,20 @@ let lemma_before_retry = ref false
    the coordinator ([zero_unknown.lemmas (Lemmas after_form_timeout)]);
    process-wide. *)
 let lemma_after_form_timeout = ref false
+
+(* [lemma_first]: when [Some test], a piece for which [test piece] holds is
+   asked of [lemma_application_prover] before any of its forms, instead of
+   after them.  Each reads only a proof, so the order changes what a piece
+   costs and never what is proved of it; a piece the route does not prove
+   goes on to its forms as without it.  Set by the coordinator
+   ([zero_unknown.lemmas (Lemmas route_first_on_partial)]); process-wide. *)
+let lemma_first : (Formula.t -> bool) option ref = ref None (* global-ok: a process-wide config switch, set once by the coordinator as its siblings *)
+
+(* how [lemma_first]'s early attempt is run: given the attempt, run it (the
+   coordinator bounds its questions); a failed early attempt leaves the
+   piece's later attempt, after its forms, as it was.  Process-wide, set with
+   [lemma_first]. *)
+let lemma_first_bounded : ((unit -> bool) -> bool) ref = ref (fun f -> f ()) (* global-ok: a process-wide config switch, set once by the coordinator as its siblings *)
 
 (* The budget of the caller of [prove_valid], for the two last attempts
    ([lemma_application_prover], [undecided_piece_prover]).  Each prover is set
@@ -7138,6 +8025,52 @@ let undecided_piece_proved = ref 0
    coordinator from its configuration; process-wide, as
    [undecided_piece_prover] is. *)
 let cvc5_on_undecided_form = ref false
+
+type proof_route_policy = {
+  lemma_first : (Formula.t -> bool) option;
+  lemma_first_bounded : (unit -> bool) -> bool;
+  lemma_before_retry : bool;
+  lemma_after_form_timeout : bool;
+  lemma_application_prover : (Formula.t -> bool) option;
+  undecided_piece_prover : (Formula.t -> bool) option;
+  cvc5_on_undecided_form : bool;
+}
+
+let proof_route_policy_key : proof_route_policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_proof_route_policy policy =
+  Domain.DLS.set proof_route_policy_key (Some policy)
+
+let configured_proof_route_policy () = Domain.DLS.get proof_route_policy_key
+
+let lemma_first_here () =
+  Option.value_map (configured_proof_route_policy ()) ~default:!lemma_first
+    ~f:(fun p -> p.lemma_first)
+
+let lemma_first_bounded_here () =
+  Option.value_map (configured_proof_route_policy ())
+    ~default:!lemma_first_bounded ~f:(fun p -> p.lemma_first_bounded)
+
+let lemma_before_retry_here () =
+  Option.value_map (configured_proof_route_policy ())
+    ~default:!lemma_before_retry ~f:(fun p -> p.lemma_before_retry)
+
+let lemma_after_form_timeout_here () =
+  Option.value_map (configured_proof_route_policy ())
+    ~default:!lemma_after_form_timeout ~f:(fun p -> p.lemma_after_form_timeout)
+
+let lemma_application_prover_here () =
+  Option.value_map (configured_proof_route_policy ())
+    ~default:!lemma_application_prover ~f:(fun p -> p.lemma_application_prover)
+
+let undecided_piece_prover_here () =
+  Option.value_map (configured_proof_route_policy ())
+    ~default:!undecided_piece_prover ~f:(fun p -> p.undecided_piece_prover)
+
+let cvc5_on_undecided_form_here () =
+  Option.value_map (configured_proof_route_policy ())
+    ~default:!cvc5_on_undecided_form ~f:(fun p -> p.cvc5_on_undecided_form)
 
 (* How many forms [cvc5_on_undecided_form] handed over, and how many of them
    were proved, in this process; read by the coordinator's trace and the
@@ -7367,7 +8300,7 @@ let index_cases_outcome ~ask phi =
               | _ -> `Undecided)
         in
         let asked forms =
-          !clause_trace
+          (clause_trace_here ())
             (lazy
               (sprintf "index cases: %s against seq.len %s" (Term.str_of i)
                  (Term.str_of u)));
@@ -7375,7 +8308,7 @@ let index_cases_outcome ~ask phi =
           | `Not_proved -> candidates rest
           | (`Proved | `Undecided) as r -> r
         in
-        match !index_case_max_size_ratio with
+        match (configured_candidate (fun p -> p.cfg_index_case_max_size_ratio) index_case_max_size_ratio) with
         | None -> asked (List.map lits ~f:(fun lit -> lazy (case_form phi lit)))
         | Some ratio -> (
             let bound = ratio *. Float.of_int (Lazy.force size) in
@@ -7399,7 +8332,7 @@ let index_cases_outcome ~ask phi =
             match build [] lits with
             | Ok forms -> asked (List.map forms ~f:(fun (f, _) -> Lazy.from_val f))
             | Error sizes ->
-                !clause_trace
+                (clause_trace_here ())
                   (lazy
                     (sprintf
                        "index cases: %s against seq.len %s skipped, case \
@@ -7434,9 +8367,24 @@ let prove_by_index_cases ~ask phi =
    whole", at the cost of that budget once per piece.  Only the time a proof
    is found at changes: a proof by cases is still three [`Valid] answers,
    and a form not proved by cases is asked whole with its own budget. *)
-let index_case_ask :
-    (Formula.t -> [ `Valid | `Invalid of unit | `Undecided ]) option ref =
-  ref None
+type index_case_asker =
+  Formula.t -> [ `Valid | `Invalid of unit | `Undecided ]
+
+let index_case_ask : index_case_asker option ref =
+  ref None (* global-ok: direct-helper fallback; configured ladder operations override it in inherited DLS *)
+
+let index_case_ask_key : index_case_asker option option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_index_case_ask asker = Domain.DLS.set index_case_ask_key (Some asker)
+
+let with_index_case_ask asker f =
+  let saved = Domain.DLS.get index_case_ask_key in
+  Domain.DLS.set index_case_ask_key (Some asker);
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set index_case_ask_key saved)
+
+let index_case_ask_here () =
+  Option.value (Domain.DLS.get index_case_ask_key) ~default:!index_case_ask
 
 (** [ask] wrapped so that the first [max_case_split_forms] forms with a split
     candidate are asked by cases ([index_cases_outcome]) before being asked
@@ -7459,7 +8407,7 @@ let ask_with_index_cases ~ask =
   let split = ref 0 in
   let stalled = ref false in
   let outcome phi =
-    match !index_case_ask with
+    match index_case_ask_here () with
     | None -> index_cases_outcome ~ask phi
     | Some ask_short -> index_cases_outcome ~ask:ask_short phi
   in
@@ -7475,7 +8423,7 @@ let ask_with_index_cases ~ask =
       | `Not_proved -> ask phi
       | `Undecided ->
           stalled := true;
-          !clause_trace
+          (clause_trace_here ())
             (lazy "index cases: a case left undecided, no more cases asked");
           ask phi)
     else ask phi
@@ -7501,11 +8449,11 @@ let lead_forms_unasked_proved = ref 0
     [best_built_form] is taken over all [forms]. *)
 let piece_proved ?second_pass ?piece ?(lead = 0) ~ask forms =
   let ask_first =
-    if !case_split_index_forms then ask_with_index_cases ~ask else ask
+    if (configured_candidate (fun p -> p.cfg_case_split_index_forms) case_split_index_forms) then ask_with_index_cases ~ask else ask
   in
   let lemma_tried = ref false in
   let lemma () =
-    match (!lemma_application_prover, piece) with
+    match (lemma_application_prover_here (), piece) with
     | Some prove, Some piece when not !lemma_tried && last_attempt_allowed ()
       ->
         lemma_tried := true;
@@ -7513,7 +8461,7 @@ let piece_proved ?second_pass ?piece ?(lead = 0) ~ask forms =
     | _ -> false
   in
   let on_timeout =
-    if !lemma_after_form_timeout then Some lemma else None
+    if lemma_after_form_timeout_here () then Some lemma else None
   in
   (* the forms already handed to [undecided_piece_prover] as they came back
      undecided, compared physically: the last attempt does not ask one again *)
@@ -7524,19 +8472,19 @@ let piece_proved ?second_pass ?piece ?(lead = 0) ~ask forms =
      (the second pass re-asks a deferred form) *)
   let on_undecided form r =
     let undecided = match r with `Timeout | `Unknown _ -> true | _ -> false in
-    match !undecided_piece_prover with
+    match undecided_piece_prover_here () with
     | Some prove
-      when undecided && !cvc5_on_undecided_form && last_attempt_allowed ()
+      when undecided && cvc5_on_undecided_form_here () && last_attempt_allowed ()
            && not (List.mem !handed form ~equal:phys_equal) ->
         handed := form :: !handed;
         incr undecided_form_asked;
-        !clause_trace
+        (clause_trace_here ())
           (lazy
             (sprintf "undecided form (size %d) handed to the external prover"
                (Formula.ast_size form)));
         let proved = prove form in
         if proved then incr undecided_form_proved;
-        !clause_trace
+        (clause_trace_here ())
           (lazy
             (sprintf "undecided form: %s"
                (if proved then "proved by the external prover"
@@ -7545,7 +8493,15 @@ let piece_proved ?second_pass ?piece ?(lead = 0) ~ask forms =
     | _ -> false
   in
   let lead_forms, rest = List.split_n forms (max lead 0) in
-  ((not (List.is_empty lead_forms))
+  (match (lemma_first_here (), piece) with
+   | Some test, Some p when test p ->
+       Common.PhaseTime.event_here "lemma-first";
+       let proved = lemma_first_bounded_here () lemma in
+       (* the later, unbounded attempt stays available *)
+       if not proved then lemma_tried := false;
+       proved
+   | _ -> false)
+  || ((not (List.is_empty lead_forms))
    && Common.PhaseTime.with_phase "group-lead-forms" (fun () ->
           first_proved_formula ?second_pass ~on_undecided ~ask:ask_first
             lead_forms)
@@ -7553,8 +8509,8 @@ let piece_proved ?second_pass ?piece ?(lead = 0) ~ask forms =
        true))
   || first_proved_formula ?second_pass ?on_timeout ~on_undecided ~ask:ask_first
        rest
-  || (!lemma_before_retry && lemma ())
-  || (match !undecided_piece_prover with
+  || (lemma_before_retry_here () && lemma ())
+  || (match undecided_piece_prover_here () with
      | None -> false
      | Some _ when not (last_attempt_allowed ()) -> false
      | Some prove -> (
@@ -7564,18 +8520,18 @@ let piece_proved ?second_pass ?piece ?(lead = 0) ~ask forms =
          | Some form when List.mem !handed form ~equal:phys_equal -> false
          | Some form ->
              incr undecided_piece_asked;
-             !clause_trace
+             (clause_trace_here ())
                (lazy
                  (sprintf "undecided piece: its largest form (size %d) asked once more"
                     (Formula.ast_size form)));
              let proved = prove form in
              if proved then incr undecided_piece_proved;
-             !clause_trace
+             (clause_trace_here ())
                (lazy
                  (sprintf "undecided piece: %s"
                     (if proved then "proved by the last attempt" else "still undecided")));
              proved))
-  || ((not !lemma_before_retry) && lemma ())
+  || ((not (lemma_before_retry_here ())) && lemma ())
 
 (* What the grouping did in this process: grouped questions asked, how many of
    them were proved, and how many pieces those proved.  Read by the coordinator
@@ -7605,6 +8561,10 @@ let group_questions_skipped = ref 0
    [group_piece_forms] is. *)
 let group_question_max_nodes : int option ref = ref None
 
+let current_group_question_max_nodes () =
+  Option.value_map (configured_grouping_policy ())
+    ~default:!group_question_max_nodes ~f:(fun p -> p.max_nodes)
+
 (* Whether [PieceGroups.prove] lists each piece's forms and builds its first
    form with the fresh names replayed from one scope per clause
    ([Ast.Ident.with_replayed_fresh_names]), so that the pieces' first forms
@@ -7619,6 +8579,10 @@ let group_question_max_nodes : int option ref = ref None
    then spelled alike, and the grouping compares them as they are. *)
 let replay_piece_names = ref false
 
+let replay_piece_names_enabled () =
+  Option.value_map (configured_grouping_policy ()) ~default:!replay_piece_names
+    ~f:(fun p -> p.replay_names)
+
 (* Whether [PieceGroups.prove] lets a piece join any open group rather than
    only the group of the pieces just before it.  Set by the coordinator from
    its configuration; process-wide, as [group_piece_forms] is.  Why: a
@@ -7629,6 +8593,10 @@ let replay_piece_names = ref false
    questions, each re-simplifying, converting and asking the family's common
    part, where three would do. *)
 let group_open_pieces = ref false
+
+let group_open_pieces_enabled () =
+  Option.value_map (configured_grouping_policy ()) ~default:!group_open_pieces
+    ~f:(fun p -> p.open_groups)
 
 (* Whether [PieceGroups.prove] asks a piece's forms that come before its deep
    forms (the push-witness and matched-instance forms) before it builds the
@@ -7645,6 +8613,10 @@ let group_open_pieces = ref false
    [lead_forms_under_open_grouping] is set too.  Set by the coordinator from
    its configuration; process-wide, as [group_piece_forms] is. *)
 let lead_forms_before_grouping = ref false
+
+let lead_forms_before_grouping_enabled () =
+  Option.value_map (configured_grouping_policy ())
+    ~default:!lead_forms_before_grouping ~f:(fun p -> p.lead_before)
 
 (* Whether [lead_forms_before_grouping] also acts with [group_open_pieces]:
    each piece is then listed for open grouping as the consecutive path lists
@@ -7664,6 +8636,10 @@ let lead_forms_before_grouping = ref false
    file, at the edge of its budget, lost answers.  Set by the
    coordinator from its configuration; process-wide. *)
 let lead_forms_under_open_grouping = ref false
+
+let lead_forms_under_open_grouping_enabled () =
+  Option.value_map (configured_grouping_policy ())
+    ~default:!lead_forms_under_open_grouping ~f:(fun p -> p.lead_under_open)
 
 (* How many pieces [lead_forms_before_grouping] settled before grouping in
    this process; read by the coordinator's trace and by the tests *)
@@ -7701,6 +8677,10 @@ let lead_forms_pieces_proved = ref 0
    configuration; process-wide, as [group_piece_forms] is. *)
 let lead_forms_for_unasked_groups = ref false
 
+let lead_forms_for_unasked_groups_enabled () =
+  Option.value_map (configured_grouping_policy ())
+    ~default:!lead_forms_for_unasked_groups ~f:(fun p -> p.lead_unasked)
+
 (* With [group_open_pieces], the size, in formula nodes, past which a grouped
    question is judged unlikely to pay: a group of two or more pieces whose
    grouped question (built, and simplified with [share_piece_simplify], as it
@@ -7735,6 +8715,10 @@ let lead_forms_for_unasked_groups = ref false
    which is built anyway, is the shape that separates the two cases.  Set by the coordinator from
    its configuration; process-wide, as [group_piece_forms] is. *)
 let lead_forms_open_min_nodes : int option ref = ref None
+
+let current_lead_forms_open_min_nodes () =
+  Option.value_map (configured_grouping_policy ())
+    ~default:!lead_forms_open_min_nodes ~f:(fun p -> p.lead_open_min_nodes)
 
 (* How many groups [lead_forms_open_min_nodes] led in this process; read by
    the coordinator's trace and by the tests *)
@@ -8100,7 +9084,7 @@ module PieceGroups = struct
     (* with [replay_piece_names], the scope every piece's forms are listed
        and its first form built in ([with_replayed_fresh_names]) *)
     let scope =
-      if !replay_piece_names then Some (Ast.Ident.fresh_replay_scope ())
+      if replay_piece_names_enabled () then Some (Ast.Ident.fresh_replay_scope ())
       else None
     in
     let in_scope : 'a. (unit -> 'a) -> 'a =
@@ -8135,7 +9119,7 @@ module PieceGroups = struct
           let q =
             Common.PhaseTime.with_phase "group-question-build" @@ fun () ->
             let q = question_entries common disjs in
-            if !share_piece_simplify then Ast.Evaluator.simplify q else q
+            if share_piece_simplify_enabled () then Ast.Evaluator.simplify q else q
           in
           let each_piece ~lead =
             Common.PhaseTime.with_phase "group-each-piece" @@ fun () ->
@@ -8148,10 +9132,10 @@ module PieceGroups = struct
             | None -> false
           in
           if past_lead_bound then incr lead_forms_open_gated_groups;
-          match !group_question_max_nodes with
+          match current_group_question_max_nodes () with
           | Some bound when Lazy.force size > bound ->
               incr group_questions_skipped;
-              !clause_trace
+              (clause_trace_here ())
                 (lazy
                   (sprintf
                      "grouped question over %d pieces not asked: %d nodes, \
@@ -8160,7 +9144,7 @@ module PieceGroups = struct
               each_piece ~lead:(unasked_lead || past_lead_bound)
           | _ when past_lead_bound ->
               incr group_questions_skipped;
-              !clause_trace
+              (clause_trace_here ())
                 (lazy
                   (sprintf
                      "grouped question over %d pieces not asked: %d nodes, \
@@ -8172,7 +9156,7 @@ module PieceGroups = struct
               each_piece ~lead:true
           | _ ->
               incr group_questions_asked;
-              !clause_trace
+              (clause_trace_here ())
                 (lazy
                   (sprintf "grouped question over %d pieces"
                      (List.length members)));
@@ -8189,13 +9173,14 @@ module PieceGroups = struct
     (* a piece's forms and the first form the grouping compares, built in
        [in_scope] *)
     let first_form_of ~forms unsimplified =
-      if !share_piece_simplify then
+      if share_piece_simplify_enabled () then
         try Some (Lazy.force unsimplified) with Deep_form_too_large -> None
       else match forms with f :: _ -> Lazy.force f | [] -> None
     in
     (* also the number of lead forms at the head of the forms *)
     let first_form (earlier, piece) =
-      !clause_trace (lazy "a piece's first form, for grouping");
+      (clause_trace_here ()) (lazy "a piece's first form, for grouping");
+      SolveDeadline.check_ladder ();
       Common.PhaseTime.with_phase "group-first-form" @@ fun () ->
       in_scope @@ fun () ->
       let unsimplified, forms, n = piece_forms_with_first_lead ~earlier piece in
@@ -8219,7 +9204,7 @@ module PieceGroups = struct
        would ask those of pieces never reached once one piece fails *)
     let lead_open = ref true in
     let lead_or_first_form ?(stage = true) ((earlier, piece) as ep) =
-      if not (stage && !lead_forms_before_grouping && !lead_open) then
+      if not (stage && lead_forms_before_grouping_enabled () && !lead_open) then
         let forms, first, n = first_form ep in
         `Forms (forms, first, 0, n)
       else
@@ -8234,17 +9219,17 @@ module PieceGroups = struct
                  (* asked as [piece_proved] asks a piece's forms, with the
                     index cases when that switch is on *)
                  let ask =
-                   if !case_split_index_forms then ask_with_index_cases ~ask
+                   if (configured_candidate (fun p -> p.cfg_case_split_index_forms) case_split_index_forms) then ask_with_index_cases ~ask
                    else ask
                  in
                  first_proved_formula ?second_pass ~ask lead)
         then (
           incr lead_forms_pieces_proved;
-          !clause_trace (lazy "a piece proved by a form before its deep ones, not grouped");
+          (clause_trace_here ()) (lazy "a piece proved by a form before its deep ones, not grouped");
           `Proved)
         else (
           lead_open := false;
-          !clause_trace (lazy "a piece's first form, for grouping");
+          (clause_trace_here ()) (lazy "a piece's first form, for grouping");
           `Forms
             ( rest,
               (Common.PhaseTime.with_phase "group-first-form" @@ fun () ->
@@ -8282,7 +9267,7 @@ module PieceGroups = struct
               let disjs, total, common', c =
                 Common.PhaseTime.with_phase "group-align" @@ fun () ->
                 let disjs =
-                  if !replay_piece_names then entries_of (Formula.disjuncts_list_of f)
+                  if replay_piece_names_enabled () then entries_of (Formula.disjuncts_list_of f)
                   else
                     entries_of (Formula.disjuncts_list_of (align ~keep ~ref_keys f))
                 in
@@ -8327,15 +9312,15 @@ module PieceGroups = struct
       let groups = ref [] (* the oldest group first *) in
       (* [intern_piece_disjuncts]: the entry of every disjunct met so far in
          the clause's first forms, by structure *)
-      let interning = !intern_piece_disjuncts && !replay_piece_names in
+      let interning = !intern_piece_disjuncts && replay_piece_names_enabled () in
       let interned = Hashtbl.PolyDeep.create () in
       let try_join (earlier, piece) =
         match
           lead_or_first_form
             ~stage:
-              (!lead_forms_under_open_grouping
-              && (not !lead_forms_for_unasked_groups)
-              && Option.is_none !lead_forms_open_min_nodes)
+              (lead_forms_under_open_grouping_enabled ()
+              && not (lead_forms_for_unasked_groups_enabled ())
+              && Option.is_none (current_lead_forms_open_min_nodes ()))
             (earlier, piece)
         with
         | `Proved -> `Proved
@@ -8360,7 +9345,7 @@ module PieceGroups = struct
                  else entries_of (Formula.disjuncts_list_of f))
             in
             let entries_towards ref_keys =
-              if !replay_piece_names then Lazy.force as_built
+              if replay_piece_names_enabled () then Lazy.force as_built
               else
                 entries_of (Formula.disjuncts_list_of (align ~keep ~ref_keys f))
             in
@@ -8424,7 +9409,7 @@ module PieceGroups = struct
                         disjs ) ]);
             `Grouped
       in
-      let unasked_lead = !lead_forms_for_unasked_groups in
+      let unasked_lead = lead_forms_for_unasked_groups_enabled () in
       List.for_all ps ~f:(fun ep ->
           match try_join ep with
           | `Alone (forms, n, piece) ->
@@ -8432,10 +9417,11 @@ module PieceGroups = struct
                 ~lead:(if unasked_lead then n else 0) ~ask forms
           | `Grouped | `Proved -> true)
       && List.for_all !groups ~f:(fun (members, _, common) ->
-             ask_group ~unasked_lead ?lead_bound:!lead_forms_open_min_nodes
+             ask_group ~unasked_lead
+               ?lead_bound:(current_lead_forms_open_min_nodes ())
                (List.rev members) common)
     in
-    if !group_open_pieces then go_open ()
+    if group_open_pieces_enabled () then go_open ()
     else go [] (Hashtbl.Poly.create ()) [] ps
 end
 
@@ -8489,18 +9475,18 @@ let prove_valid ?second_pass ?(schedule = false) ?(proved = fun _ -> ())
     (let secs =
        Time_float.Span.to_sec (Time_float.diff (Common.Clock.now_float ()) started)
      in
-     !clause_trace
+     (clause_trace_here ())
        (lazy
          (sprintf "clause %d: %d pieces, split in %.2f s" i
             (List.length ps) secs)));
     (* the clause instantiated once and split, first; a form of it not
        proved sends the clause to its pieces, as with the switch off *)
-    (!share_premise_instances
+    (share_premise_instances_enabled ()
     && List.length ps > 1
     && List.for_all (shared_pieces nnf) ~f:(fun q ->
            first_proved_formula ?second_pass ~ask [ Lazy.from_val (Some q) ]))
     ||
-    if !group_piece_forms && List.length ps > 1 then
+    if group_piece_forms_enabled () && List.length ps > 1 then
       (* the integer step's memo holds this clause's instances, and the
          deep-shape table its shared forms; nothing reuses them once its
          pieces are proved or given up *)
@@ -8981,7 +9967,15 @@ let word_piece_proved ?two_rounds_first ~ask p =
   first_proved_formula ~ask:(word_ask_form ~ask)
     (lazy (Some p) :: word_forms ?two_rounds_first p)
 
+(* Both word-form entries below open one [with_subs_memo] scope for the
+   question: its pieces' matched-instance forms instantiate the same
+   hypotheses against the same ground terms, as [prove]'s pieces do, and
+   outside a scope every form repeated its substitution searches -- 882 of
+   them, about three minutes, in one elimination question of a Rust-derived
+   clause.  Exact by the memo's contract: a hit returns the list the search
+   would recompute. *)
 let valid_by_word_forms ?two_rounds_first ?(note = fun _ -> ()) ~ask phi =
+  with_subs_memo @@ fun () ->
   let phi =
     Common.PhaseTime.with_phase "w-onepoint" (fun () ->
         Ast.Evaluator.elim_onepoint_and_split_binders phi)
@@ -9027,7 +10021,7 @@ let rec pieces_with_residual phi :
   | Formula.BinaryOp (Formula.And, p, q, _) -> (
       let ps, rp = pieces_with_residual p and qs, rq = pieces_with_residual q in
       match List.length ps + List.length qs with
-      | n when n <= max_pieces || !uncapped_conjunction_pieces ->
+      | n when n <= max_pieces || (configured_candidate (fun p -> p.cfg_uncapped_conjunction_pieces) uncapped_conjunction_pieces) ->
           let np = List.length ps in
           ( ps @ qs,
             fun flags ->
@@ -9063,7 +10057,7 @@ let rec pieces_with_residual phi :
                      in
                      if List.is_empty is then None
                      else Some (Formula.mk_or (Formula.and_of is) q_j))) )
-      else if !pointwise_concat_candidates || !uncapped_conjunction_pieces then
+      else if (configured_candidate (fun p -> p.cfg_pointwise_concat_candidates) pointwise_concat_candidates) || (configured_candidate (fun p -> p.cfg_uncapped_conjunction_pieces) uncapped_conjunction_pieces) then
         let kept xs flags =
           Formula.and_of
             (List.filter_map (List.zip_exn xs flags) ~f:(fun (x, f) ->
@@ -9101,6 +10095,7 @@ let rec pieces_with_residual phi :
     any route is a proof of [phi], and a countermodel of [psi] is one of
     [phi].  [`Ask_whole] says nothing. *)
 let words_by_pieces ?two_rounds_first ?(note = fun _ -> ()) ~ask phi =
+  with_subs_memo @@ fun () ->
   let question_size = Formula.ast_size phi in
   let phi =
     Common.PhaseTime.with_phase "w-onepoint" (fun () ->

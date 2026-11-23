@@ -1,0 +1,101 @@
+; ModuleID = 'float_exact_global_safe_true.c'
+source_filename = "float_exact_global_safe_true.c"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-linux-gnu"
+
+@.str = private unnamed_addr constant [2 x i8] c"0\00", align 1, !dbg !0
+@.str.1 = private unnamed_addr constant [4 x i8] c"t.c\00", align 1, !dbg !7
+@.str.2 = private unnamed_addr constant [12 x i8] c"reach_error\00", align 1, !dbg !12
+@g = dso_local global float 2.500000e-01, align 4, !dbg !17
+@h = dso_local global double 0.000000e+00, align 8, !dbg !21
+
+; Function Attrs: noinline nounwind uwtable
+define dso_local void @reach_error() #0 !dbg !33 {
+  call void @__assert_fail(ptr noundef @.str, ptr noundef @.str.1, i32 noundef 3, ptr noundef @.str.2) #2, !dbg !36
+  unreachable, !dbg !36
+}
+
+; Function Attrs: nocallback noreturn nounwind
+declare void @__assert_fail(ptr noundef, ptr noundef, i32 noundef, ptr noundef) #1
+
+; Function Attrs: noinline nounwind uwtable
+define dso_local i32 @main() #0 !dbg !37 {
+  %1 = alloca i32, align 4
+  store i32 0, ptr %1, align 4
+  %2 = load float, ptr @g, align 4, !dbg !41
+  %3 = fmul float %2, 4.000000e+00, !dbg !43
+  %4 = fcmp une float %3, 1.000000e+00, !dbg !44
+  br i1 %4, label %8, label %5, !dbg !45
+
+5:                                                ; preds = %0
+  %6 = load double, ptr @h, align 8, !dbg !46
+  %7 = fcmp une double %6, 0.000000e+00, !dbg !47
+  br i1 %7, label %8, label %9, !dbg !48
+
+8:                                                ; preds = %5, %0
+  call void @reach_error(), !dbg !49
+  br label %9, !dbg !49
+
+9:                                                ; preds = %8, %5
+  ret i32 0, !dbg !50
+}
+
+attributes #0 = { noinline nounwind uwtable "frame-pointer"="all" "min-legal-vector-width"="0" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #1 = { nocallback noreturn nounwind "frame-pointer"="all" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #2 = { nocallback noreturn nounwind }
+
+!llvm.dbg.cu = !{!19}
+!llvm.module.flags = !{!25, !26, !27, !28, !29, !30, !31}
+!llvm.ident = !{!32}
+
+!0 = !DIGlobalVariableExpression(var: !1, expr: !DIExpression())
+!1 = distinct !DIGlobalVariable(scope: null, file: !2, line: 3, type: !3, isLocal: true, isDefinition: true)
+!2 = !DIFile(filename: "float_exact_global_safe_true.c", directory: ".", checksumkind: CSK_MD5, checksum: "e2aa344613caeabe2606b3feccfa2ca6")
+!3 = !DICompositeType(tag: DW_TAG_array_type, baseType: !4, size: 16, elements: !5)
+!4 = !DIBasicType(name: "char", size: 8, encoding: DW_ATE_signed_char)
+!5 = !{!6}
+!6 = !DISubrange(count: 2)
+!7 = !DIGlobalVariableExpression(var: !8, expr: !DIExpression())
+!8 = distinct !DIGlobalVariable(scope: null, file: !2, line: 3, type: !9, isLocal: true, isDefinition: true)
+!9 = !DICompositeType(tag: DW_TAG_array_type, baseType: !4, size: 32, elements: !10)
+!10 = !{!11}
+!11 = !DISubrange(count: 4)
+!12 = !DIGlobalVariableExpression(var: !13, expr: !DIExpression())
+!13 = distinct !DIGlobalVariable(scope: null, file: !2, line: 3, type: !14, isLocal: true, isDefinition: true)
+!14 = !DICompositeType(tag: DW_TAG_array_type, baseType: !4, size: 96, elements: !15)
+!15 = !{!16}
+!16 = !DISubrange(count: 12)
+!17 = !DIGlobalVariableExpression(var: !18, expr: !DIExpression())
+!18 = distinct !DIGlobalVariable(name: "g", scope: !19, file: !2, line: 8, type: !24, isLocal: false, isDefinition: true)
+!19 = distinct !DICompileUnit(language: DW_LANG_C11, file: !2, producer: "Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, globals: !20, splitDebugInlining: false, nameTableKind: None)
+!20 = !{!0, !7, !12, !17, !21}
+!21 = !DIGlobalVariableExpression(var: !22, expr: !DIExpression())
+!22 = distinct !DIGlobalVariable(name: "h", scope: !19, file: !2, line: 8, type: !23, isLocal: false, isDefinition: true)
+!23 = !DIBasicType(name: "double", size: 64, encoding: DW_ATE_float)
+!24 = !DIBasicType(name: "float", size: 32, encoding: DW_ATE_float)
+!25 = !{i32 7, !"Dwarf Version", i32 5}
+!26 = !{i32 2, !"Debug Info Version", i32 3}
+!27 = !{i32 1, !"wchar_size", i32 4}
+!28 = !{i32 8, !"PIC Level", i32 2}
+!29 = !{i32 7, !"PIE Level", i32 2}
+!30 = !{i32 7, !"uwtable", i32 2}
+!31 = !{i32 7, !"frame-pointer", i32 2}
+!32 = !{!"Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)"}
+!33 = distinct !DISubprogram(name: "reach_error", scope: !2, file: !2, line: 3, type: !34, scopeLine: 3, flags: DIFlagPrototyped, spFlags: DISPFlagDefinition, unit: !19)
+!34 = !DISubroutineType(types: !35)
+!35 = !{null}
+!36 = !DILocation(line: 3, column: 26, scope: !33)
+!37 = distinct !DISubprogram(name: "main", scope: !2, file: !2, line: 9, type: !38, scopeLine: 9, flags: DIFlagPrototyped, spFlags: DISPFlagDefinition, unit: !19)
+!38 = !DISubroutineType(types: !39)
+!39 = !{!40}
+!40 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+!41 = !DILocation(line: 9, column: 22, scope: !42)
+!42 = distinct !DILexicalBlock(scope: !37, file: !2, line: 9, column: 22)
+!43 = !DILocation(line: 9, column: 24, scope: !42)
+!44 = !DILocation(line: 9, column: 31, scope: !42)
+!45 = !DILocation(line: 9, column: 39, scope: !42)
+!46 = !DILocation(line: 9, column: 42, scope: !42)
+!47 = !DILocation(line: 9, column: 44, scope: !42)
+!48 = !DILocation(line: 9, column: 22, scope: !37)
+!49 = !DILocation(line: 9, column: 52, scope: !42)
+!50 = !DILocation(line: 9, column: 67, scope: !37)

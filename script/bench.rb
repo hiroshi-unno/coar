@@ -2,7 +2,7 @@
 # coding: utf-8
 
 # usage:
-# e.g.) ./bench.rb --bin './_build/default/main.exe' --args '--algorithm rec-limit --format smt-lib2 --valid' --bench './benchmarks/chc-comp18'
+# e.g.) ./bench.rb --bin './_build/default/main.exe' --args '--algorithm rec-limit --format smt-lib2 --valid' --bench './benchmarks/upstream/chc-comp18'
 
 require 'open3'
 require 'timeout'
@@ -100,7 +100,7 @@ end
 
 params = ARGV.getopts('', 'bin:./_build/default/main.exe',
                       'args: --format smt-lib2',
-                      'bench:./benchmarks/chc-comp18/lia',
+                      'bench:./benchmarks/upstream/chc-comp18/lia',
                       'recursive',
                       'timeout:',
                       'ext:.smt2',

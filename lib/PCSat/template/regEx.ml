@@ -71,10 +71,12 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
 
   let str_of () = sprintf "depth : %d" !param.depth
   let in_space () = true (* TODO *)
-  let adjust_quals_terms = Fn.id
+  let adjust_quals_terms = Vocabulary.Adjust.identity
 
   let update_hspace hspace =
-    HypSpace.qualifiers_of ~fenv:Arg.fenv !param.depth hspace
+    Vocabulary.complete ~fenv:Arg.fenv !param.depth hspace
+
+  let reads_generated_qualifiers () = true
 
   let kind_cert_template () = None
 

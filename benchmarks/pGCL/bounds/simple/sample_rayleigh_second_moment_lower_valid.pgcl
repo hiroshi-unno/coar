@@ -1,0 +1,4 @@
+# x is drawn from rayleigh(4): E[x^2] = 2 * 4^2 = 32.  Expected: valid (the exact value).
+real x;
+x := rayleigh(4);
+?Ex [x * x] >= 32

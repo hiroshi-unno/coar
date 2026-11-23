@@ -1,0 +1,17 @@
+// The program of benchmarks/pfwnCSP/cav2021rel/TI_GNI_*.clp; the result is x
+// at location 3.
+//   if (high) {
+//     x = *;
+//     if (x >= low) { return x; } else { return low; }
+//   } else {
+//     x = low;
+//     while (*) { x++; }
+//     return x;
+//   }
+START: 0;
+FROM: 0; assume(high != 0); x := nondet(); TO: 1;
+FROM: 1; assume(x >= low); TO: 3;
+FROM: 1; assume(x < low); x := low; TO: 3;
+FROM: 0; assume(high == 0); x := low; TO: 2;
+FROM: 2; x := x + 1; TO: 2;
+FROM: 2; skip; TO: 3;

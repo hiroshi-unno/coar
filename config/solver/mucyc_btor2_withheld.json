@@ -1,0 +1,15 @@
+[
+    "MuCyc",
+    {
+        "frontend": {
+            "btor2_unwitnessed": ["Withheld"]
+        },
+        "pcsp_solver": [
+            "Filename",
+            "./config/solver/spacer_sol.json"
+        ],
+        "refinement_strategy": [
+            "Solve"
+        ]
+    }
+]

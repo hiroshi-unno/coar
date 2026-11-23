@@ -1,0 +1,5 @@
+true => W_main_0
+s.t.
+W_main_1 (x1:int): bool =mu T_g_0 x1;
+T_g_0 (x2:int): bool =nu W_main_1 x2;
+W_main_0: bool =mu forall (n1:int). W_main_1 n1;

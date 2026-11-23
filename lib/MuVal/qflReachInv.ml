@@ -129,12 +129,8 @@ and refine_atom env ~neg = function
 (* every application of a function in [recursive] in [t], with its arguments
    and its path condition (innermost last) *)
 let rec apps_of ~recursive path t =
-  match QFL.Unif.let_unif t with
-  | Some (r, body) ->
-      let rv = Term.mk_var r T_real.SReal in
-      apps_of ~recursive
-        (path @ [ Formula.geq rv (T_real.rzero ()); Formula.leq rv (T_real.rone ()) ])
-        body
+  match QFL.Moments.let_sample t with
+  | Some (_, range, body) -> apps_of ~recursive (path @ range) body
   | None -> (
       match t with
       | Term.FunApp (T_bool.IfThenElse, [ c; t1; t2 ], _) ->
@@ -144,6 +140,11 @@ let rec apps_of ~recursive path t =
           @ apps_of ~recursive (path @ [ Formula.mk_neg phi ]) t2
       | Term.FunApp (FVar (name, _, _), args, _) when Set.mem recursive name ->
           ((name, args), path) :: List.concat_map args ~f:(apps_of ~recursive path)
+      (* a nullary function of the system is read as a variable; without
+         this case a step into it (such as an accepting or rejecting sink)
+         was not an application, so the function counted as unreached and
+         got the invariant [false] with no closure obligation to refute it *)
+      | Term.Var (name, _, _) when Set.mem recursive name -> [ ((name, []), path) ]
       | Term.FunApp (_, args, _) -> List.concat_map args ~f:(apps_of ~recursive path)
       | _ -> [])
 
@@ -166,6 +167,42 @@ let box_formulas args box =
         Option.to_list (Option.map itv.lo ~f:(fun l -> Formula.geq v (T_real.mk_real l)))
         @ Option.to_list
             (Option.map itv.hi ~f:(fun h -> Formula.leq v (T_real.mk_real h))))
+
+(* [closed ~is_valid ~preds ~query_apps ~body_apps inv]: whether the family
+   [inv] (per recursive function, its invariant as a conjunction over the
+   function's formal arguments, [None] for the empty set) contains every
+   query application point and is closed under the equations: for each
+   application [Y t] in the body of [X] with path condition [path], [inv X /\
+   path => inv Y [t / args of Y]] is proved valid by [is_valid].  An
+   application under a function whose invariant is empty needs no proof.
+   [query_apps] and [body_apps] are the applications [apps_of] returns.
+   This is the whole soundness argument of every reachable-state analysis
+   here: whatever an abstract interpretation computed, the family is used
+   only after this check succeeds. *)
+let closed ~is_valid ~(preds : QFL.Pred.t list) ~query_apps ~body_apps inv =
+  let obligation hyps ((name, args), path) =
+    let pred =
+      List.find_exn preds ~f:(fun (p : QFL.Pred.t) ->
+          Ident.tvar_equal p.name name)
+    in
+    let concl =
+      match inv name with None -> [ Formula.mk_false () ] | Some fs -> fs
+    in
+    let sub =
+      Map.Poly.of_alist_exn @@ List.zip_exn (List.map pred.args ~f:fst) args
+    in
+    Formula.mk_imply
+      (Formula.and_of (hyps @ path))
+      (Formula.and_of (List.map concl ~f:(Formula.subst sub)))
+  in
+  let obligations =
+    List.map query_apps ~f:(obligation [])
+    @ List.concat_map body_apps ~f:(fun ((p : QFL.Pred.t), apps) ->
+          match inv p.name with
+          | None -> [] (* the empty set: closure is vacuous *)
+          | Some fs -> List.map apps ~f:(obligation fs))
+  in
+  List.for_all obligations ~f:is_valid
 
 (* [compute ~is_valid ~recursive preds query_params query_left query_head]:
    [Some inv] with [inv name] the box of [name] ([None] for a function the
@@ -246,35 +283,20 @@ let compute ~is_valid ~(preds : QFL.Pred.t list) ~query_params ~query_left
     | None -> [ Formula.mk_false () ]
     | Some box -> box_formulas args box
   in
-  let obligation hyps ((name, args), path) =
-    let pred =
-      List.find_exn preds ~f:(fun (p : QFL.Pred.t) ->
-          Ident.tvar_equal p.name name)
-    in
-    let concl =
-      match inv name with
-      | None -> [ Formula.mk_false () ]
-      | Some box -> box_formulas pred.args box
-    in
-    let sub =
-      Map.Poly.of_alist_exn @@ List.zip_exn (List.map pred.args ~f:fst) args
-    in
-    Formula.mk_imply
-      (Formula.and_of (hyps @ path))
-      (Formula.and_of (List.map concl ~f:(Formula.subst sub)))
-  in
   if
     (not (List.for_all preds ~f:(fun p -> real_args p.args)))
     || Map.Poly.for_all st ~f:(List.for_all ~f:(equal_itv top))
        && Map.length st = List.length preds
   then None (* nothing to restrict, or an argument the boxes do not read *)
   else
-    let obligations =
-      List.map query_apps ~f:(obligation [])
-      @ List.concat_map body_apps ~f:(fun ((p : QFL.Pred.t), apps) ->
-          match inv p.name with
-          | None -> [] (* the empty set: closure is vacuous *)
-          | Some box -> List.map apps ~f:(obligation (box_formulas p.args box)))
+    let inv_formulas name =
+      Option.map (inv name) ~f:(fun box ->
+          let pred =
+            List.find_exn preds ~f:(fun (p : QFL.Pred.t) ->
+                Ident.tvar_equal p.name name)
+          in
+          box_formulas pred.args box)
     in
-    if List.for_all obligations ~f:is_valid then Some (guard, str_of st)
+    if closed ~is_valid ~preds ~query_apps ~body_apps inv_formulas then
+      Some (guard, str_of st)
     else None

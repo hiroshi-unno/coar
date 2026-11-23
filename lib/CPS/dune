@@ -9,5 +9,19 @@
   CoAR.ast
   CoAR.automata
   CoAR.HOMC
-  CoAR.RCaml)
- (modules cpsLang cpsAnnot cpsElab cpsScheme schemeO24 cpsHors pipeline))
+  CoAR.RCaml
+  CoAR.muCLP
+  CoAR.c
+  zarith)
+ (modules
+  cpsLang
+  cpsAnnot
+  cpsElab
+  cpsScheme
+  schemeO24
+  epcf
+  schemeO25
+  cpsHors
+  cpsEpcf
+  cpsBuchi
+  pipeline))

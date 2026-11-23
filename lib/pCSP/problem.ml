@@ -393,6 +393,31 @@ let dtenv_of_def pcsp =
       >> LogicOld.DTEnv.of_formula
       >> LogicOld.DTEnv.force_merge ret)
 
+(* [datatypes_used pcsp]: the datatypes [pcsp]'s constraints mention
+   ([dtenv_of_def], stable clauses included) and those its unknowns' sorts
+   mention, an argument or the result of each.  Unlike [dtenv_of], which a
+   reader fills and a problem a solver builds from formulas leaves empty, this
+   is computed from the problem itself, so it holds every datatype a solver
+   context must declare to convert the problem's constraints and the
+   templates of its unknowns; and unlike the process-global environment it
+   holds nothing the problem does not mention (that environment carries
+   datatypes seeded into every process and those of every input read).  A
+   datatype is given with its definition, so declaring it declares its
+   mutually recursive group and the datatypes its constructors' fields need.
+   Raises as [LogicOld.DTEnv.force_merge] when two occurrences under one
+   instance key are different datatypes. *)
+let datatypes_used pcsp =
+  let sort_terms =
+    Map.Poly.fold (senv_of pcsp) ~init:[] ~f:(fun ~key:_ ~data acc ->
+        let args, ret = Sort.args_ret_of data in
+        List.fold (args @ [ ret ]) ~init:acc ~f:(fun acc sort ->
+            let sort = ExtTerm.to_old_sort sort in
+            let t = LogicOld.Term.mk_var (Ident.Tvar "dt_probe") sort in
+            LogicOld.Formula.eq t t :: acc))
+  in
+  LogicOld.DTEnv.force_merge (dtenv_of_def pcsp)
+    (LogicOld.DTEnv.of_formulas sort_terms)
+
 let map_params ~f = function
   | Raw (phis, params) -> Raw (phis, f params)
   | Cnf (cls, params) -> Cnf (cls, f params)
@@ -407,6 +432,28 @@ let update_params_dtenv pcsp =
     {
       (params_of pcsp) with
       dtenv = LogicOld.DTEnv.force_merge (dtenv_of pcsp) @@ dtenv_of_def pcsp;
+    }
+
+(* [with_used_datatypes pcsp]: [pcsp] whose datatype environment also holds
+   [datatypes_used pcsp] and the datatypes of the process-global function
+   environment's definitions.  For a problem a solver builds from formulas,
+   whose environment a reader never filled: a consumer that declares only
+   [dtenv_of] -- a solver context, a printer, a CHC backend -- then sees the
+   datatypes the constraints, the unknowns and the size functions it also
+   declares are over.  Only declarations are added: the constraints, the
+   unknowns and their kinds are unchanged.  Nothing else of the
+   process-global datatype environment is added, since that environment
+   holds datatypes seeded into every process, and a solver context declaring
+   datatypes it never uses is a different context to search in. *)
+let with_used_datatypes pcsp =
+  let used =
+    LogicOld.DTEnv.force_merge (datatypes_used pcsp)
+      (LogicOld.datatypes_of_fenv (LogicOld.get_fenv ()))
+  in
+  update_params pcsp
+    {
+      (params_of pcsp) with
+      dtenv = LogicOld.DTEnv.force_merge (dtenv_of pcsp) used;
     }
 
 let set_params_sol_space pcsp sol_space =
@@ -483,6 +530,17 @@ let known_functions_read_by_constraints ~applied_only fenv pcsp =
            phi)
   @@ Set.to_list @@ formulas_of pcsp
 
+(* [prune_unreached_definitions pcsp]: [pcsp] with its own function
+   environment cut to the definitions its constraints reach (and the size
+   functions); run when PCSat's [recursive_functions.definitions.prune_unreached]
+   is set.  Not meaning-preserving in general: an omitted recursive definition
+   can constrain a symbol the constraints use without applying the function (an
+   unused [b x = (b x xor p)] forces [p] false), so a solution of the pruned
+   problem is one of the original, but a refutation of it (a counterexample
+   model, an [unsat]) need not be.  Preservation needs a model of the omitted
+   equations extending every model of the kept ones; this walk does not check
+   it, so a caller that reads a refutation of the result checks it first (PCSat
+   keeps the original unless [Z3interface.omission_extends_models] holds). *)
 let prune_unreached_definitions pcsp =
   let params = params_of pcsp in
   let fenv = params.Params.fenv in
@@ -573,7 +631,13 @@ let is_cnf = function Raw _ -> false | Cnf _ -> true
    above silently returned the problem unreduced.  A caller that would rather
    pass such a problem through untouched wants [map_if_raw]. *)
 let map_raw_exn ~f = function
-  | Raw (phis, params) -> Raw (f phis, params)
+  | Raw (phis, params) ->
+      (* [params] is read before [f] runs, so that the problem given is not
+         kept reachable for the field read after [f] returns: [f] usually
+         builds a new formula set from [phis], and the input's is then
+         collectable while [f] still runs *)
+      let params = Stdlib.Sys.opaque_identity params in
+      Raw (f phis, params)
   | _cnf -> failwith "cnf not supported"
 
 (* maps a raw problem and returns a clausified one unchanged, which is what
@@ -721,7 +785,7 @@ let map_old ~f pcsp =
      too, so formulas that share subterms convert to formulas that share their
      images (same values, same fresh names) *)
   ExtTerm.with_shared_datatype_conversion @@ fun () ->
-  if Atomic.get ExtTerm.share_term_conversion_terms then
+  if ExtTerm.term_conversion_terms_enabled () then
     ExtTerm.with_shared_term_conversion @@ fun () -> map ~f pcsp
   else map ~f pcsp
 
@@ -760,7 +824,7 @@ let map_old_list ~f pcsp =
   let in_order g l = List.rev @@ List.fold l ~init:[] ~f:(fun acc x -> g x :: acc) in
   let scoped g =
     ExtTerm.with_shared_datatype_conversion @@ fun () ->
-    if Atomic.get ExtTerm.share_term_conversion_terms then
+    if ExtTerm.term_conversion_terms_enabled () then
       ExtTerm.with_shared_term_conversion g
     else g ()
   in
@@ -822,8 +886,13 @@ let map_old_changed ~f pcsp =
         changed := true;
         ExtTerm.of_old x
   in
+  (* in one exact term-conversion scope ([ExtTerm.with_exact_term_conversion]):
+     equal formulas and the same fresh-name draws, with a subterm the clauses
+     share converted once; converting each clause of a reduced fixpoint
+     problem as a tree held gigabytes (an SV-COMP termination input, in the
+     tester normal form) *)
   let pcsp' =
-    ExtTerm.with_shared_datatype_conversion @@ fun () -> map pcsp ~f:g
+    ExtTerm.with_exact_term_conversion @@ fun () -> map pcsp ~f:g
   in
   if !changed then pcsp' else pcsp
 
@@ -852,18 +921,145 @@ let alpha_canonical_key phi =
              Ident.Tvar (sprintf "%s%d" prefix !cnt))
            phi)
 
+(* [alpha_canonical_size phi]: the node count ([LogicOld.Formula.ast_size]) of
+   [phi] with its binders renamed as [alpha_canonical_key] renames them, with
+   the sum of a structural hash of each of its atoms (each hash reads at most
+   100 meaningful nodes of one atom, so the sum sees every atom however large
+   the formula).  Two formulas with the same [alpha_canonical_key] have the
+   same pair, under the key's own assumption that two formulas printed alike
+   are equal: a "norm" key is the print of the renamed formula, so the renamed
+   formulas are equal; a "raw" key is the print of the formula itself, so the
+   formulas are equal and so are their renamings (the renaming is a function
+   of the formula: its counter starts afresh at each call).  A walk of the
+   formula, without the printing that is most of a key's cost.  A size alone
+   was too coarse: clauses generated from one shape differ in a constant or a
+   symbol and have equal sizes, so nearly every key was printed anyway. *)
+let alpha_canonical_size phi =
+  let cnt = ref 0 in (* global-ok: local to one call *)
+  let renamed =
+    LogicOld.Formula.aconv_tvar_norm
+      (fun () ->
+        Int.incr cnt;
+        Ident.Tvar (sprintf "#dk%d" !cnt))
+      phi
+  in
+  let sum = ref 0 in (* global-ok: local to one call *)
+  LogicOld.Formula.iter_atom renamed ~f:(fun a ->
+      sum := !sum + Stdlib.Hashtbl.hash_param 100 1000 a);
+  (LogicOld.Formula.ast_size renamed, !sum)
+
+(* [keep_first_per_key ~fingerprint ~key xs]: the elements of [xs], in order,
+   whose [key] no earlier kept element has -- what folding [xs] with the set
+   of kept keys gives -- with [key x] computed only for an element whose
+   [fingerprint] some earlier kept element shares (each kept element's key at
+   most once, when it is first needed).
+   Contract: the plain fold's list whenever two elements with equal keys have
+   equal fingerprints ([alpha_canonical_size] beside [alpha_canonical_key]);
+   [fingerprint] is called once per element, [key] at most once per element.
+   Why: the keys of the alpha-variant dedups print each formula twice, and on a
+   Rust-derived problem of 1,284 large clauses the two dedups of one
+   preprocessing spent 27 s printing keys that no other clause shared. *)
+let keep_first_per_key ~fingerprint ~key xs =
+  let buckets = Hashtbl.Poly.create () in (* global-ok: local to one call *)
+  List.filter xs ~f:(fun x ->
+      let fp = fingerprint x in
+      match Hashtbl.find buckets fp with
+      | None ->
+          Hashtbl.set buckets ~key:fp ~data:[ lazy (key x) ];
+          true
+      | Some ks ->
+          let k = key x in
+          if List.exists ks ~f:(fun l -> String.equal (Lazy.force l) k) then
+            false
+          else (
+            Hashtbl.set buckets ~key:fp ~data:(Lazy.from_val k :: ks);
+            true))
+
+let rec has_a_quantifier_in = function
+  | Logic.Bin ((Logic.Forall | Logic.Exists), _, _, _, _) -> true
+  | Logic.Bin (_, _, _, t, _) -> has_a_quantifier_in t
+  | Logic.App (t1, t2, _) -> has_a_quantifier_in t1 || has_a_quantifier_in t2
+  | Logic.Let (_, _, t1, t2, _) ->
+      has_a_quantifier_in t1 || has_a_quantifier_in t2
+  | _ -> false
+
+(* [dedup_formula ~print exi_senv (uni_senv, phi0)]: [phi0] with every
+   disjunct dropped that is an alpha-variant of an earlier one (by
+   [alpha_canonical_key], in the order of [LogicOld.Formula.disjuncts_of] on
+   its conversion to the old representation).  A formula that loses no
+   disjunct, or has no quantifier, is returned physically as it came.  A
+   function of its arguments alone: whatever conversion scopes are open,
+   the value is the same (they change only sharing). *)
+let dedup_formula ~print exi_senv =
+  let canonical_key = alpha_canonical_key in
+  let check = Option.is_some (Sys.getenv "COAR_CHECK_DEDUP_ROUND_TRIP") in
+  let round_trip uni_senv phi =
+    ExtTerm.of_old
+      ( Map.of_set_exn @@ Map.to_set @@ to_old_sort_env_map uni_senv,
+        ExtTerm.to_old_fml exi_senv uni_senv phi )
+  in
+  (* a formula that loses no disjunct is returned as it came, not as its
+     round trip through the other term representation; on a formula with
+     no quantifier the round trip is not made at all, as for a problem with
+     none above.  [COAR_CHECK_DEDUP_ROUND_TRIP] compares each such formula
+     with its round trip and reports how many differ. *)
+  let unchanged uni_senv phi =
+    if check then
+      Common.PhaseTime.event
+        (let senv', phi' = round_trip uni_senv phi in
+         if
+           Map.Poly.equal Stdlib.( = ) senv' uni_senv
+           && Stdlib.( = ) phi' phi
+         then
+           "dedup-round-trip-identical"
+         else "dedup-round-trip-differs");
+    (uni_senv, phi)
+  in
+  fun (uni_senv, phi0) ->
+    if not (has_a_quantifier_in phi0) then unchanged uni_senv phi0
+    else
+      let old_senv, phi =
+        Common.PhaseTime.with_phase "to-old" @@ fun () ->
+        ( Map.of_set_exn @@ Map.to_set @@ to_old_sort_env_map uni_senv,
+          ExtTerm.to_old_fml exi_senv uni_senv phi0 )
+      in
+      let disjuncts = Set.to_list @@ LogicOld.Formula.disjuncts_of phi in
+      if List.length disjuncts <= 1 then unchanged uni_senv phi0
+      else
+        (* the first disjunct of each key, in order; a key is printed only
+           for a disjunct whose renamed size an earlier kept one shares *)
+        let kept =
+          keep_first_per_key ~fingerprint:alpha_canonical_size
+            ~key:canonical_key disjuncts
+        in
+        if List.length kept = List.length disjuncts then
+          unchanged uni_senv phi0
+        else (
+          print
+          @@ lazy
+               (sprintf
+                  "dropped %d of %d disjuncts that differ only in binder \
+                   names"
+                  (List.length disjuncts - List.length kept)
+                  (List.length disjuncts));
+          Common.PhaseTime.with_phase "of-old" (fun () ->
+              ExtTerm.of_old (old_senv, LogicOld.Formula.or_of kept)))
+
+let with_dedup_scopes f =
+  ExtTerm.with_shared_datatype_conversion @@ fun () ->
+  (if ExtTerm.term_conversion_terms_enabled () then
+     ExtTerm.with_shared_term_conversion
+   else fun f -> f ())
+    f
+
+let dedup_alpha_equivalent_disjuncts_of_formula ?(print = fun _ -> ())
+    exi_senv senv_phi =
+  with_dedup_scopes @@ fun () -> dedup_formula ~print exi_senv senv_phi
+
 let dedup_alpha_equivalent_disjuncts ?(print = fun _ -> ()) pcsp =
   (* the walk costs a round trip through the other term representation, so do
      not pay it for a problem that states no premise with a quantifier, which is
      every ordinary CHC *)
-  let rec has_a_quantifier_in = function
-    | Logic.Bin ((Logic.Forall | Logic.Exists), _, _, _, _) -> true
-    | Logic.Bin (_, _, _, t, _) -> has_a_quantifier_in t
-    | Logic.App (t1, t2, _) -> has_a_quantifier_in t1 || has_a_quantifier_in t2
-    | Logic.Let (_, _, t1, t2, _) ->
-        has_a_quantifier_in t1 || has_a_quantifier_in t2
-    | _ -> false
-  in
   let has_a_quantifier =
     match pcsp with
     | Raw (phis, _) -> Set.exists phis ~f:(snd >> has_a_quantifier_in)
@@ -872,67 +1068,9 @@ let dedup_alpha_equivalent_disjuncts ?(print = fun _ -> ()) pcsp =
   in
   if not has_a_quantifier then pcsp
   else
-    let canonical_key = alpha_canonical_key in
     let exi_senv = (params_of pcsp).senv in
-    let check = Option.is_some (Sys.getenv "COAR_CHECK_DEDUP_ROUND_TRIP") in
-    let round_trip uni_senv phi =
-      ExtTerm.of_old
-        ( Map.of_set_exn @@ Map.to_set @@ to_old_sort_env_map uni_senv,
-          ExtTerm.to_old_fml exi_senv uni_senv phi )
-    in
-    (* a formula that loses no disjunct is returned as it came, not as its
-       round trip through the other term representation; on a formula with
-       no quantifier the round trip is not made at all, as for a problem with
-       none above.  [COAR_CHECK_DEDUP_ROUND_TRIP] compares each such formula
-       with its round trip and reports how many differ. *)
-    let unchanged uni_senv phi =
-      if check then
-        Common.PhaseTime.event
-          (let senv', phi' = round_trip uni_senv phi in
-           if
-             Map.Poly.equal Stdlib.( = ) senv' uni_senv
-             && Stdlib.( = ) phi' phi
-           then
-             "dedup-round-trip-identical"
-           else "dedup-round-trip-differs");
-      (uni_senv, phi)
-    in
-    ExtTerm.with_shared_datatype_conversion @@ fun () ->
-    (if Atomic.get ExtTerm.share_term_conversion_terms then
-       ExtTerm.with_shared_term_conversion
-     else fun f -> f ())
-    @@ fun () ->
-    map pcsp ~f:(fun (uni_senv, phi0) ->
-        if not (has_a_quantifier_in phi0) then unchanged uni_senv phi0
-        else
-          let old_senv, phi =
-            Common.PhaseTime.with_phase "to-old" @@ fun () ->
-            ( Map.of_set_exn @@ Map.to_set @@ to_old_sort_env_map uni_senv,
-              ExtTerm.to_old_fml exi_senv uni_senv phi0 )
-          in
-          let disjuncts = Set.to_list @@ LogicOld.Formula.disjuncts_of phi in
-          if List.length disjuncts <= 1 then unchanged uni_senv phi0
-          else
-            let kept =
-              List.rev @@ snd
-              @@ List.fold disjuncts ~init:(Set.Poly.empty, [])
-                   ~f:(fun (seen, acc) d ->
-                     let key = canonical_key d in
-                     if Set.mem seen key then (seen, acc)
-                     else (Set.add seen key, d :: acc))
-            in
-            if List.length kept = List.length disjuncts then
-              unchanged uni_senv phi0
-            else (
-              print
-              @@ lazy
-                   (sprintf
-                      "dropped %d of %d disjuncts that differ only in binder \
-                       names"
-                      (List.length disjuncts - List.length kept)
-                      (List.length disjuncts));
-              Common.PhaseTime.with_phase "of-old" (fun () ->
-                  ExtTerm.of_old (old_senv, LogicOld.Formula.or_of kept))))
+    with_dedup_scopes @@ fun () ->
+    map pcsp ~f:(dedup_formula ~print exi_senv)
 
 (* [dedup_alpha_equivalent_clauses pcsp] is [(pcsp', n)]: [pcsp] in clausal
    form with [n] clauses removed, each of which prints, with its sort
@@ -958,23 +1096,33 @@ let dedup_alpha_equivalent_clauses pcsp =
   match pcsp with
   | Raw _ -> (pcsp, 0)
   | Cnf (cls, params) ->
-      let key ((uni_senv, _, _, _) as c) =
-        let senv =
-          String.concat ~sep:";"
-          @@ List.map (Map.Poly.to_alist uni_senv) ~f:(fun (x, s) ->
-                 Ident.name_of_tvar x ^ ":" ^ ExtTerm.str_of_sort s)
-        in
-        senv ^ "|" ^ alpha_canonical_key (Clause.to_old_formula params.senv c)
+      (* each clause with its sort environment's print; its key is that print
+         joined to its formula's [alpha_canonical_key] in the old
+         representation, and its fingerprint that print with the renamed
+         formula's size, equal for two clauses of equal keys
+         ([alpha_canonical_size]).  The formula is converted again for a key,
+         rather than kept from the fingerprint, so that no more than one
+         converted formula is alive at a time, as before *)
+      let items =
+        List.map (Set.to_list cls) ~f:(fun ((uni_senv, _, _, _) as c) ->
+            ( c,
+              String.concat ~sep:";"
+              @@ List.map (Map.Poly.to_alist uni_senv) ~f:(fun (x, s) ->
+                     Ident.name_of_tvar x ^ ":" ^ ExtTerm.str_of_sort s) ))
       in
-      let _, kept, dropped =
-        Set.fold cls ~init:(Set.Poly.empty, [], 0)
-          ~f:(fun (seen, kept, dropped) c ->
-            let k = key c in
-            if Set.mem seen k then (seen, kept, dropped + 1)
-            else (Set.add seen k, c :: kept, dropped))
+      let kept =
+        keep_first_per_key items
+          ~fingerprint:(fun (c, senv) ->
+            (senv, alpha_canonical_size (Clause.to_old_formula params.senv c)))
+          ~key:(fun (c, senv) ->
+            senv ^ "|"
+            ^ alpha_canonical_key (Clause.to_old_formula params.senv c))
       in
+      let dropped = List.length items - List.length kept in
       if dropped = 0 then (pcsp, 0)
-      else (Cnf (ClauseSet.canon (Set.Poly.of_list kept), params), dropped)
+      else
+        ( Cnf (ClauseSet.canon (Set.Poly.of_list (List.map kept ~f:fst)), params),
+          dropped )
 
 let concat_map ~f = function
   | Raw (phis, params) -> Raw (Set.concat_map ~f phis, params)
@@ -1065,6 +1213,25 @@ let str_of_solution ?(print_witness = false) = function
       sprintf "out_space: %s"
       @@ String.concat_map_list ~sep:"," pvs ~f:Ident.name_of_tvar
   | Timeout -> "timeout"
+
+(* A one-word account of an [Unsat] payload, for diagnostics: which case it
+   is, and for a recorded refutation its conclusion and its number of nodes.
+   Total; reads nothing but the payload's tags and the node list's length. *)
+let str_of_refutation_kind = function
+  | None -> "none"
+  | Some (Formula _) -> "formula"
+  | Some (External _) -> "external"
+  | Some (Counterexample _) -> "counterexample"
+  | Some (Proof r) ->
+      sprintf "proof:%s:%d-nodes"
+        (match r.Refutation.conclusion with
+        | Refutation.Conflict _ -> "conflict"
+        | Refutation.Labeling -> "labeling"
+        | Refutation.Propagation _ -> "propagation"
+        | Refutation.FalseConstraint _ -> "false-constraint"
+        | Refutation.Countermodel _ -> "countermodel"
+        | Refutation.External _ -> "external")
+        (List.length r.nodes)
 
 (* [counterexample_holds c]: every instance of [c.derivation] holds under
    [c.model] -- its formula part, and each body application's arguments
@@ -1241,7 +1408,7 @@ let add_clauses clauses = function
    for the whole problem: a subformula many formulas share is put in normal
    form, and tested for unknowns, once (the same results) *)
 let with_shared_normal_forms f =
-  if Atomic.get ExtTerm.share_term_conversion then
+  if ExtTerm.term_conversion_formulas_enabled () then
     ExtTerm.with_shared_nnf_cnf f
   else f ()
 
@@ -1534,7 +1701,31 @@ let svs_of = function
 
 (* every sort variable of the clauses becomes [Int], except the universally
    quantified sorts recorded in the problem's [dq_universals]: those stand for
-   every non-empty type, and instantiating one would solve a special case *)
+   every non-empty type, and instantiating one would solve a special case.
+
+   The substitution is applied to each clause's universal sort environment as
+   well as to its formula.  A clause's variables take their sorts from that
+   environment when the clause is converted back from the old representation
+   ([map_old]), so substituting only in the formula left a variable at the
+   sort variable while the symbols applied to it -- a datatype tester or
+   constructor whose datatype carries the sort variable as a parameter --
+   moved to [Int]: a program whose datatype has a type parameter that nothing
+   fixes (a phantom parameter, such as ['a] in
+   [type 'a r = Done | Next of int * (unit -> 'a r)]) produced the tester
+   [is_Done] at [r(int)] applied to a variable of sort [r('a)], and Z3
+   refused the first validity question asked of it ("sort mismatch").
+   The unknowns' declarations take the substitution too, for the same reason:
+   an unknown declared at [r('a)] whose definition the predicate eliminator
+   substitutes into a clause brings its parameters at [r('a)] next to clause
+   terms already at [r(int)].
+   Guarantees: every sort variable the substitution replaces in the formulas
+   is replaced in the clauses' environments and in the unknowns' declarations
+   too, so a variable, an unknown's parameter and the symbols applied to them
+   agree; an environment entry or a declaration that mentions no replaced
+   sort variable is kept as it is; every datatype instance the formulas
+   mention after the substitution is in the problem's datatype environment
+   (an entry already there is kept).  [COAR_SVAR_INT_TRACE] prints each
+   environment entry and declaration the pass changes (a firing census). *)
 let instantiate_svars_to_int pcsp =
   let keep =
     Set.Poly.of_list (params_of pcsp).Params.dq_universals.forall_sorts
@@ -1544,8 +1735,145 @@ let instantiate_svars_to_int pcsp =
     @@ Set.Poly.map (Set.diff (svs_of pcsp) keep) ~f:(fun svar ->
            (svar, LogicOld.T_int.SInt))
   in
-  map_old pcsp ~f:(fun (uni_senv, phi) ->
-      (uni_senv, LogicOld.Formula.subst_sorts sub phi))
+  let trace = Option.is_some (Sys.getenv "COAR_SVAR_INT_TRACE") in
+  let subst_svars = Set.Poly.of_list (Map.Poly.keys sub) in
+  let subst_decl ~key sort =
+    let old = ExtTerm.to_old_sort sort in
+    if Set.are_disjoint (LogicOld.Term.svs_of_sort old) subst_svars then sort
+    else
+      let old' = LogicOld.Term.subst_sorts_sort sub old in
+      if trace then
+        eprintf "[instantiate_svars_to_int] decl %s : %s := %s\n%!"
+          (Ident.name_of_tvar key)
+          (LogicOld.Term.str_of_sort old)
+          (LogicOld.Term.str_of_sort old');
+      ExtTerm.of_old_sort old'
+  in
+  let params = params_of pcsp in
+  let pcsp =
+    update_params pcsp
+      {
+        params with
+        senv =
+          Map.Poly.mapi params.senv ~f:(fun ~key ~data -> subst_decl ~key data);
+      }
+  in
+  let pcsp =
+    map_old pcsp ~f:(fun (uni_senv, phi) ->
+        let uni_senv' =
+          Map.Poly.mapi uni_senv ~f:(fun ~key ~data ->
+              if Set.are_disjoint (LogicOld.Term.svs_of_sort data) subst_svars
+              then data
+              else
+                let data' = LogicOld.Term.subst_sorts_sort sub data in
+                if trace then
+                  eprintf "[instantiate_svars_to_int] env %s : %s := %s\n%!"
+                    (Ident.name_of_tvar key)
+                    (LogicOld.Term.str_of_sort data)
+                    (LogicOld.Term.str_of_sort data');
+                data')
+        in
+        (uni_senv', LogicOld.Formula.subst_sorts sub phi))
+  in
+  if Map.Poly.is_empty sub then pcsp
+  else
+    (* the instances the substitution made ([r(int)] from [r('a)]) join the
+       problem's datatype environment, which a printer declares to the solver
+       before writing any clause; an instance already there is kept *)
+    let params = params_of pcsp in
+    let dtenv =
+      Map.Poly.merge_skewed params.dtenv (dtenv_of_def pcsp)
+        ~combine:(fun ~key:_ kept _ -> kept)
+    in
+    if trace then
+      Map.Poly.iter_keys dtenv ~f:(fun name ->
+          if not (Map.Poly.mem params.dtenv name) then
+            eprintf "[instantiate_svars_to_int] dtenv + %s\n%!" name);
+    update_params pcsp { params with dtenv }
+
+(* [fix_svars_by_applications pcsp] gives a sort variable the sort at which a
+   clause applies an unknown declared at it.
+
+   A sort variable that a program leaves ungeneralised (an OCaml weak type
+   variable, say the parameter type of a top-level value defined by an
+   application) is one type, fixed by its first use.  A frontend that
+   instantiates such a variable at a use -- an annotation that asks about the
+   value at [int] -- gives the use's terms the concrete sort while the unknowns
+   declared from the value's type keep the variable, and the problem is then
+   ill-sorted: an unknown declared at ['a] is applied to an [Int] term, which
+   an SMT solver refuses ("sort mismatch") when the problem is written out or
+   solved.  This pass reads, for every application of an unknown whose
+   declared argument sort is a bare sort variable outside [keep], the sort of
+   the term supplied there, and when every such application of that variable
+   supplies one and the same concrete sort, substitutes it for the variable
+   everywhere: in the unknowns' declarations, in each clause's universal
+   environment and in the clauses themselves.
+   Guarantees: on a problem in which every application's argument sorts equal
+   the unknown's declared sorts, nothing is found and the problem is returned
+   unchanged (physically).  A variable supplied two different concrete sorts
+   is left as it is (no single sort makes both uses well-sorted), and so is
+   one of the problem's [dq_universals.forall_sorts], which stands for every
+   type and must not be instantiated.
+   Not handled: a sort variable nested inside a declared sort (['a list]
+   applied to an [int list] term); only bare positions are read. *)
+let fix_svars_by_applications pcsp =
+  let keep =
+    Set.Poly.of_list (params_of pcsp).Params.dq_universals.forall_sorts
+  in
+  let declared_svars =
+    Map.Poly.fold (params_of pcsp).Params.senv ~init:Set.Poly.empty
+      ~f:(fun ~key:_ ~data acc ->
+        Set.union acc (LogicOld.Term.svs_of_sort (ExtTerm.to_old_sort data)))
+  in
+  (* the common case, an unknown declared at no sort variable, converts no
+     clause *)
+  if Set.is_empty (Set.diff declared_svars keep) then pcsp
+  else
+  let supplied =
+    Set.fold (old_formulas_of pcsp) ~init:Map.Poly.empty ~f:(fun acc phi ->
+        let pos, neg = LogicOld.Formula.atoms_of phi in
+        Set.fold (Set.union pos neg) ~init:acc ~f:(fun acc atm ->
+            match atm with
+            | LogicOld.Atom.App (LogicOld.Predicate.Var (_, sorts), args, _)
+              when List.length sorts = List.length args ->
+                List.fold2_exn sorts args ~init:acc ~f:(fun acc sort arg ->
+                    match sort with
+                    | LogicOld.Sort.SVar svar when not (Set.mem keep svar) -> (
+                        match LogicOld.Term.sort_of arg with
+                        | LogicOld.Sort.SVar _ -> acc
+                        | sort' -> Map.Poly.add_multi acc ~key:svar ~data:sort')
+                    | _ -> acc)
+            | _ -> acc))
+  in
+  let sub =
+    Map.Poly.filter_map supplied ~f:(fun sorts ->
+        match List.dedup_and_sort ~compare:Stdlib.compare sorts with
+        | [ sort ] -> Some sort
+        | _ -> None)
+  in
+  if Map.Poly.is_empty sub then pcsp
+  else (
+    (* the census of the problems this pass changes reads this line *)
+    if Option.is_some (Sys.getenv "COAR_SVAR_FIX_TRACE") then
+      Map.Poly.iteri sub ~f:(fun ~key ~data ->
+          eprintf "[fix_svars_by_applications] %s := %s\n%!"
+            (Ident.name_of_svar key) (LogicOld.Term.str_of_sort data));
+    let subst_sort sort =
+      let old = ExtTerm.to_old_sort sort in
+      if
+        Set.are_disjoint (LogicOld.Term.svs_of_sort old)
+          (Set.Poly.of_list (Map.Poly.keys sub))
+      then sort
+      else ExtTerm.of_old_sort (LogicOld.Term.subst_sorts_sort sub old)
+    in
+    let pcsp =
+      map_old pcsp ~f:(fun (uni_senv, phi) ->
+          ( Map.Poly.map uni_senv ~f:(LogicOld.Term.subst_sorts_sort sub),
+            LogicOld.Formula.subst_sorts sub phi ))
+    in
+    let params = params_of pcsp in
+    update_params pcsp
+      { params with senv = Map.Poly.map params.senv ~f:subst_sort })
 
 let elim_ite =
   map_old ~f:(fun (uni_senv, phi) ->
@@ -1784,7 +2112,280 @@ let default_solution_of_unused params tvar sort =
 
 let share_unused_params_fvs = Atomic.make false
 
-let remove_unused_params pcsp =
+let preprocessing_policy_key : (bool * bool) option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_preprocessing_policy ~share_unused_fvs ~linear_triv_fn f =
+  let previous = Domain.DLS.get preprocessing_policy_key in
+  Domain.DLS.set preprocessing_policy_key (Some (share_unused_fvs, linear_triv_fn));
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set preprocessing_policy_key previous)
+
+let share_unused_fvs_policy () =
+  match Domain.DLS.get preprocessing_policy_key with
+  | Some (enabled, _) -> enabled
+  | None -> Atomic.get share_unused_params_fvs
+
+(* An instrument (census only, nothing it computes is used): with
+   [COAR_UNUSED_PARAMS_CENSUS] set, one line on stderr per call of
+   [remove_unused_params]: the innermost open phase (when the phase account
+   is on), the number of formulas (or clauses), how many of them are
+   physically the same value as one of the previous call on this domain, how
+   many are only structurally equal to one, their tree sizes (the nodes the
+   walk reads), the unknowns before and after, and the call's time.  The
+   previous call's formulas are kept alive by the instrument, per domain. *)
+let unused_params_census =
+  Option.is_some (Sys.getenv "COAR_UNUSED_PARAMS_CENSUS")
+
+module UnusedCensusPhys = Stdlib.Hashtbl.Make (struct
+  type t = Stdlib.Obj.t
+
+  let equal = phys_equal
+  let hash = Common.Ext.Hashtbl.phys_hash
+end)
+
+let unused_census_prev :
+    (unit UnusedCensusPhys.t * (int, term list) Stdlib.Hashtbl.t) option ref
+    Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> ref None)
+
+let unused_census_call = Atomic.make 0 (* global-ok: a per-process count of an instrument's lines *)
+
+let unused_census_line pcsp pcsp' secs =
+  let terms =
+    match pcsp with
+    | Raw (phis, _) -> List.map (Set.to_list phis) ~f:snd
+    | Cnf (cls, _) ->
+        List.map (Set.to_list cls) ~f:(fun (_, _, _, phi) -> phi)
+  in
+  let deep t = Stdlib.Hashtbl.hash_param 64 256 t in
+  (* a term holding a closure ([FunLit]) cannot be compared; it counts as
+     not equal *)
+  let struct_eq a b = try Poly.equal a b with Invalid_argument _ -> false in
+  let prev = Stdlib.Domain.DLS.get unused_census_prev in
+  let same = ref 0 and equal = ref 0 and nodes = ref 0 in
+  let same_nodes = ref 0 and equal_nodes = ref 0 in
+  let phys = UnusedCensusPhys.create 1024 in
+  let strct = Stdlib.Hashtbl.create 1024 in
+  List.iter terms ~f:(fun t ->
+      let size = ExtTerm.ast_size t in
+      nodes := !nodes + size;
+      (match !prev with
+      | Some (pphys, pstrct) ->
+          if UnusedCensusPhys.mem pphys (Stdlib.Obj.repr t) then (
+            incr same;
+            same_nodes := !same_nodes + size)
+          else if
+            List.exists
+              (Option.value ~default:[]
+                 (Stdlib.Hashtbl.find_opt pstrct (deep t)))
+              ~f:(struct_eq t)
+          then (
+            incr equal;
+            equal_nodes := !equal_nodes + size)
+      | None -> ());
+      UnusedCensusPhys.replace phys (Stdlib.Obj.repr t) ();
+      let h = deep t in
+      Stdlib.Hashtbl.replace strct h
+        (t :: Option.value ~default:[] (Stdlib.Hashtbl.find_opt strct h)));
+  (* the nodes read, in the set's order, until every unknown is seen (the
+     stable clauses' unknowns counted as seen); -1 when some is never seen *)
+  let prefix_nodes =
+    let senv = (params_of pcsp).Params.senv in
+    let seen =
+      ref
+        (Set.filter (ClauseSet.pvs_of (stable_clauses_of pcsp))
+           ~f:(Map.Poly.mem senv))
+    in
+    let all = Map.Poly.length senv in
+    let n = ref 0 in
+    let rec go = function
+      | [] -> if Set.length !seen >= all then !n else -1
+      | t :: rest ->
+          if Set.length !seen >= all then !n
+          else (
+            n := !n + ExtTerm.ast_size t;
+            seen :=
+              Set.union !seen (Term.fvs_within (Map.Poly.mem senv) t);
+            go rest)
+    in
+    go terms
+  in
+  prev := Some (phys, strct);
+  eprintf
+    "[unused-params] call=%d domain=%d path=%s kind=%s formulas=%d same=%d \
+     equal=%d nodes=%d same_nodes=%d equal_nodes=%d prefix_nodes=%d stable=%d \
+     senv=%d->%d secs=%.4f\n\
+     %!"
+    (Atomic.fetch_and_add unused_census_call 1)
+    (Stdlib.Domain.self () :> int)
+    (Common.PhaseTime.current_path ())
+    (match pcsp with Raw _ -> "raw" | Cnf _ -> "cnf")
+    (List.length terms) !same !equal !nodes !same_nodes !equal_nodes
+    prefix_nodes
+    (Set.length (params_of pcsp).Params.stable_clauses)
+    (Map.Poly.length (params_of pcsp).Params.senv)
+    (Map.Poly.length (params_of pcsp').Params.senv)
+    secs
+
+(* The unknowns of a problem that [remove_unused_params] keeps: those of the
+   stable clauses, and those with a free occurrence in a formula (a raw
+   problem) or a clause (its formula and its atoms).  [unused_params_mem_plain]
+   is the definition, a set of free variables per formula; with
+   [share_unused_params_fvs] the set is cut down to the unknowns' names
+   ([Logic.Term.fvs_within]), the same membership. *)
+let unused_params_mem_plain bpvs pcsp =
+  match pcsp with
+  | Raw (phis, params) ->
+      let fvs_of =
+        if share_unused_fvs_policy () then
+          Term.fvs_within (Map.Poly.mem params.Params.senv)
+        else Term.fvs_of
+      in
+      Set.mem @@ Set.union bpvs @@ Set.concat_map phis ~f:(snd >> fvs_of)
+  | Cnf (cnf, _) -> Set.mem @@ Set.union bpvs @@ ClauseSet.fvs_of cnf
+
+(* [unused_params_mem bpvs pcsp] holds of an unknown of [pcsp] (a key of its
+   [senv]) exactly when [unused_params_mem_plain bpvs pcsp] does; on other
+   names it says nothing that is read ([remove_unused_params] asks it only
+   of the keys).
+
+   For each formula (in clausal form: each clause, its formula and its atoms)
+   it takes the names of the unknowns with a free occurrence there that is
+   neither a dummy term nor a name of the function environment (the
+   conditions [Term.fvs_of] drops a variable on), in one walk that tests a
+   name against a string hash table of the unknowns' names and pushes a
+   binder exactly when [Term.fvs_within] pushes it (its variable is an
+   unknown).  An unknown is kept when it is in [bpvs] or in some formula's
+   names.
+
+   The names of a formula are remembered, per domain, from one call to the
+   next, keyed by the formula's physical identity: the passes between two
+   calls return most formulas as they were (two thirds of them, by nodes, on
+   the input below).  A remembered list is used only when the function
+   environment and the dummy-term list are physically the ones it was read
+   under and every unknown of this call was an unknown of that call; it is
+   then cut down to this call's unknowns.  The names of a formula are a
+   function of the formula, the set of unknowns, the function environment
+   and the dummy terms, and with fewer unknowns the free occurrences of an
+   unknown that remains are the same (a binder of it is pushed in both
+   walks), so the cut list is the list a walk would give.  The table holds
+   only the formulas of the domain's last call, and holds them weakly (an
+   ephemeron table): an entry goes when nothing else holds its formula, and
+   then no later call can present that formula, so every lookup answers as a
+   table that kept it would.  Why weakly: the predicate elimination converts
+   its input to the other term representation and works on that copy for
+   minutes, while its input's formulas were kept alive by this table alone
+   until the next call, at the end of the round (1.5 GB per solving domain
+   on [memory-model/4SB]).
+
+   Why: on an SV-COMP input ([memory-model/4SB]) whose PCSat preprocessing
+   reads problems of billions of tree nodes after each stage, the membership
+   test of the whole [senv] map (a polymorphic comparison of names, about
+   eight per variable occurrence) was three quarters of this function's
+   time, and this function a third of the run. *)
+module UnusedParamsPhys = Stdlib.Ephemeron.K1.Make (struct
+  type t = Stdlib.Obj.t
+
+  let equal = phys_equal
+  let hash = Common.Ext.Hashtbl.phys_hash
+end)
+
+type unused_params_memo = {
+  keys : (string, unit) Stdlib.Hashtbl.t;
+  fenv : Stdlib.Obj.t;
+  dummies : Stdlib.Obj.t;
+  names : string list UnusedParamsPhys.t;
+}
+
+let unused_params_memo : unused_params_memo option ref Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> ref None)
+
+let unused_params_mem bpvs pcsp =
+  let senv = (params_of pcsp).Params.senv in
+  let keys : (string, unit) Stdlib.Hashtbl.t =
+    Stdlib.Hashtbl.create (max 16 (Map.Poly.length senv))
+  in
+  Map.Poly.iter_keys senv ~f:(fun (Ident.Tvar name) ->
+      Stdlib.Hashtbl.replace keys name ());
+  let is_key (Ident.Tvar name) = Stdlib.Hashtbl.mem keys name in
+  if Map.Poly.for_alli senv ~f:(fun ~key ~data:_ -> Set.mem bpvs key) then
+    fun x -> Set.mem bpvs x
+  else
+    let fenv = Stdlib.Obj.repr (LogicOld.get_fenv ()) in
+    let dummies = Stdlib.Obj.repr (Atomic.get LogicOld.dummy_term_senv) in
+    let cell = Stdlib.Domain.DLS.get unused_params_memo in
+    let reusable =
+      match !cell with
+      | Some m ->
+          phys_equal m.fenv fenv && phys_equal m.dummies dummies
+          && Stdlib.Hashtbl.fold (fun k () ok -> ok && Stdlib.Hashtbl.mem m.keys k)
+               keys true
+      | None -> false
+    in
+    let names_tbl = UnusedParamsPhys.create 1024 in
+    let found : (string, unit) Stdlib.Hashtbl.t = Stdlib.Hashtbl.create 64 in
+    let names_of_terms (terms : term list) =
+      let local : (string, unit) Stdlib.Hashtbl.t = Stdlib.Hashtbl.create 16 in
+      let rec go bound = function
+        | Var ((Ident.Tvar name as var), _) ->
+            if
+              Stdlib.Hashtbl.mem keys name
+              && (not (Stdlib.Hashtbl.mem local name))
+              && (not (List.mem bound var ~equal:Ident.tvar_equal))
+              && (not (LogicOld.is_dummy_term var None))
+              && not (Map.Poly.mem (LogicOld.get_fenv ()) var)
+            then Stdlib.Hashtbl.replace local name ()
+        | Con _ -> ()
+        | App (t1, t2, _) ->
+            go bound t1;
+            go bound t2
+        | Bin (_, var, _, t1, _) ->
+            go (if is_key var then var :: bound else bound) t1
+        | Let (var, _, t1, t2, _) ->
+            go bound t1;
+            go (if is_key var then var :: bound else bound) t2
+        | TyApp (t1, _, _) | TyLam (_, t1, _) -> go bound t1
+      in
+      List.iter terms ~f:(go []);
+      Stdlib.Hashtbl.fold (fun k () acc -> k :: acc) local []
+    in
+    let visit (node : Stdlib.Obj.t) terms =
+      let names =
+        match
+          if reusable then
+            UnusedParamsPhys.find_opt
+              (Option.value_exn !cell).names node
+          else None
+        with
+        | Some names -> List.filter names ~f:(Stdlib.Hashtbl.mem keys)
+        | None -> names_of_terms (Lazy.force terms)
+      in
+      UnusedParamsPhys.replace names_tbl node names;
+      List.iter names ~f:(fun k -> Stdlib.Hashtbl.replace found k ())
+    in
+    (match pcsp with
+    | Raw (phis, _) ->
+        Set.iter phis ~f:(fun (_, t) ->
+            visit (Stdlib.Obj.repr t) (lazy [ t ]))
+    | Cnf (cls, _) ->
+        Set.iter cls ~f:(fun ((_, ps, ns, phi) as cl) ->
+            visit (Stdlib.Obj.repr cl)
+              (lazy ((phi :: Set.to_list ps) @ Set.to_list ns))));
+    cell := Some { keys; fenv; dummies; names = names_tbl };
+    fun (Ident.Tvar name as x) ->
+      Set.mem bpvs x || (Map.Poly.mem senv x && Stdlib.Hashtbl.mem found name)
+
+let rec remove_unused_params pcsp =
+  if unused_params_census then (
+    let t0 = Common.PhaseTime.now () in
+    let pcsp' = remove_unused_params_plain pcsp in
+    let secs = Common.PhaseTime.now () -. t0 in
+    unused_census_line pcsp pcsp' secs;
+    pcsp')
+  else remove_unused_params_plain pcsp
+
+and remove_unused_params_plain pcsp =
   let pcsp' =
     let bpvs = ClauseSet.pvs_of @@ stable_clauses_of pcsp in
     (* a dropped predicate gets no solution here: whether it is unconstrained
@@ -1799,24 +2400,22 @@ let remove_unused_params pcsp =
         Params.senv = Map.Poly.filter_keys ~f:mem params.Params.senv;
       }
     in
+    let senv = (params_of pcsp).Params.senv in
+    (* with COAR_SHARE_CHECK set, each call also computes the definition and
+       prints whether the two kept the same unknowns *)
+    let mem =
+      LogicOld.share_checked "unused-params"
+        ~plain:(fun () ->
+          let mem = unused_params_mem_plain bpvs pcsp in
+          List.filter (Map.Poly.keys senv) ~f:mem)
+        ~shared:(fun () ->
+          let mem = unused_params_mem bpvs pcsp in
+          List.filter (Map.Poly.keys senv) ~f:mem)
+      |> Set.Poly.of_list |> Set.mem
+    in
     match pcsp with
-    | Raw (phis, params) ->
-        (* with [share_unused_params_fvs], only the parameters' free
-           occurrences are collected, in one walk of each formula with no set
-           built at a node: the same membership test for every parameter *)
-        let fvs_of =
-          if Atomic.get share_unused_params_fvs then
-            Term.fvs_within (Map.Poly.mem params.Params.senv)
-          else Term.fvs_of
-        in
-        let mem =
-          Set.mem @@ Set.union bpvs
-          @@ Set.concat_map phis ~f:(snd >> fvs_of)
-        in
-        Raw (phis, with_defaults params mem)
-    | Cnf (cnf, params) ->
-        let mem = Set.mem @@ Set.union bpvs @@ ClauseSet.fvs_of cnf in
-        Cnf (cnf, with_defaults params mem)
+    | Raw (phis, params) -> Raw (phis, with_defaults params mem)
+    | Cnf (cnf, params) -> Cnf (cnf, with_defaults params mem)
   in
   let partial_sol_targets =
     let pvs = pvs_of pcsp' in
@@ -2047,6 +2646,252 @@ let decompose_uniq pcsp =
         sol_for_eliminated = Map.force_merge params.Params.sol_for_eliminated defs;
       }
 
+(* Replace each functional unknown [P(x, r)] whose result the clauses read
+   only through finitely many cells by one ordinary "choice" unknown per cell:
+
+     P(x, r)  :=  C_0(x) /\ r = v_0  \/  ...  \/  C_n(x) /\ r = v_n
+     together with the totality constraint  forall x. C_0(x) \/ ... \/ C_n(x)
+
+   where [v_k] is a representative of cell [k].  [P] qualifies when it occurs
+   in no head and in no pure part, and in every clause each application
+   [P(t, r)] has a variable [r] (integer) that occurs nowhere else in the
+   clause except in atoms [r op k] / [k op r] of the pure part, with [op] one
+   of = <> < <= > >= and [k] an integer literal.  The literals [k] of all its
+   clauses cut the integers into points and open intervals; two pieces on
+   which every such atom has the same truth value are one cell.
+
+   Equisatisfiable (argued).  Within a cell every clause is constant in [r]
+   (its only occurrences are atoms constant there), so a clause instance at
+   [r] in cell [k] holds iff it holds at [v_k].  Given a solution [f] of the
+   original ([P] total and single-valued, read as [r = f(x)]), put
+   [C_k(x) := f(x) in cell k]: totality holds, and a decoded clause with
+   [C_k(x)] and [r = v_k] holds since the original one holds at [r = f(x)],
+   which lies in the same cell.  Conversely, given a decoded solution, the
+   recorded definition [r = v_k] for the first [k] with [C_k(x)] (and [v_n]
+   when none) is total and single-valued, and each original clause instance
+   at [r = f(x)] is a decoded instance at [v_k], which holds.  So [sat] and
+   [unsat] both transfer; the recorded definition is what the final answer
+   gives [P].
+
+   Why it exists: the choice is then made per counterexample by the
+   labelling, as for any disjunctive head, instead of by guessing the whole
+   function as a guarded template whose guards and branches must fit the
+   other unknowns' candidates at once.  On the relational termination inputs
+   whose angelic copy chooses "step or stop" by such an unknown, the template
+   never settled while the invariant and the ranking had to fit it.
+   [max_cells] bounds the number of cells; a [P] with more keeps its
+   template. *)
+let decode_finite_fn_choices ?(max_cells = 4) pcsp =
+  let fns = fnpvs_of pcsp in
+  if Set.is_empty fns then pcsp
+  else
+    let exi_senv = senv_of pcsp in
+    let cls = clauses_of (to_cnf (to_nnf pcsp)) in
+    (* [p] -> the atoms [r op k] its clauses read, as (psym, k, r on the left) *)
+    let reads = Hashtbl.Poly.create () in
+    let refused = Hash_set.Poly.create () in
+    let refuse p why =
+      if not (Hash_set.mem refused p) then (
+        Hash_set.add refused p;
+        Common.PhaseTime.event ("fn-choice-decode/refused-" ^ why))
+    in
+    Set.iter cls ~f:(fun cl ->
+        let _, ps, ns, phi = Clause.to_old_clause exi_senv cl in
+        let pvar_of a =
+          match a with
+          | LogicOld.Atom.App (LogicOld.Predicate.Var (pv, _), args, _) ->
+              Some (Ident.pvar_to_tvar pv, args)
+          | _ -> None
+        in
+        Set.iter ps ~f:(fun a ->
+            match pvar_of a with
+            | Some (p, _) when Set.mem fns p -> refuse p "head"
+            | _ -> ());
+        Set.iter (LogicOld.Formula.pvs_of phi) ~f:(fun pv ->
+            let p = Ident.pvar_to_tvar pv in
+            if Set.mem fns p then refuse p "pure");
+        let apps = Set.to_list ns in
+        List.iteri apps ~f:(fun i a ->
+            match pvar_of a with
+            | Some (p, args) when Set.mem fns p && not (Hash_set.mem refused p)
+              -> (
+                match List.last args with
+                | Some (LogicOld.Term.Var (r, s, _))
+                  when Stdlib.(s = LogicOld.T_int.SInt) ->
+                    let others =
+                      List.filteri apps ~f:(fun j _ -> j <> i)
+                      @ Set.to_list ps
+                    in
+                    let elsewhere =
+                      List.exists (List.drop_last_exn args) ~f:(fun t ->
+                          Set.mem (LogicOld.Term.tvs_of t) r)
+                      || List.exists others ~f:(fun b ->
+                          Set.mem (LogicOld.Atom.tvs_of b) r)
+                    in
+                    if elsewhere then refuse p "result-elsewhere"
+                    else
+                      let pos, neg = LogicOld.Formula.atoms_of phi in
+                      Set.iter (Set.union pos neg) ~f:(fun atm ->
+                          if Set.mem (LogicOld.Atom.tvs_of atm) r then
+                            let ok =
+                              match atm with
+                              | LogicOld.Atom.App
+                                  (LogicOld.Predicate.Psym sym, [ t1; t2 ], _)
+                                when match sym with
+                                     | LogicOld.T_bool.Eq | LogicOld.T_bool.Neq
+                                     | LogicOld.T_int.Lt | LogicOld.T_int.Leq
+                                     | LogicOld.T_int.Gt | LogicOld.T_int.Geq ->
+                                         true
+                                     | _ -> false -> (
+                                  let is_r = function
+                                    | LogicOld.Term.Var (x, _, _) ->
+                                        Ident.tvar_equal x r
+                                    | _ -> false
+                                  in
+                                  match (t1, t2) with
+                                  | _ when is_r t1 && LogicOld.T_int.is_int t2 ->
+                                      Some (sym, LogicOld.T_int.let_int t2, true)
+                                  | _ when is_r t2 && LogicOld.T_int.is_int t1 ->
+                                      Some (sym, LogicOld.T_int.let_int t1, false)
+                                  | _ -> None)
+                              | _ -> None
+                            in
+                            match ok with
+                            | None -> refuse p "read-shape"
+                            | Some rd ->
+                                Hashtbl.Poly.update reads p ~f:(function
+                                  | None -> [ rd ]
+                                  | Some l -> rd :: l))
+                | _ -> refuse p "result-not-int-var")
+            | _ -> ()));
+    (* the truth value at [v] of a read [r op k] ([left]: [r] on the left) *)
+    let holds v (sym, k, left) =
+      let a, b = if left then (v, k) else (k, v) in
+      match sym with
+      | LogicOld.T_bool.Eq -> Z.equal a b
+      | LogicOld.T_bool.Neq -> not (Z.equal a b)
+      | LogicOld.T_int.Lt -> Z.lt a b
+      | LogicOld.T_int.Leq -> Z.leq a b
+      | LogicOld.T_int.Gt -> Z.gt a b
+      | LogicOld.T_int.Geq -> Z.geq a b
+      | _ -> assert false
+    in
+    (* the representatives of the cells: one per point [k] and one per
+       non-empty open interval between and beyond them, merged by truth
+       vector *)
+    let cells_of rds =
+      let ks =
+        List.dedup_and_sort ~compare:Z.compare
+          (List.map rds ~f:(fun (_, k, _) -> k))
+      in
+      let pieces =
+        match ks with
+        | [] -> [ Z.zero ]
+        | k0 :: _ ->
+            let rec go = function
+              | [] -> []
+              | [ k ] -> [ k; Z.succ k ]
+              | k :: (k' :: _ as rest) ->
+                  if Z.(gt (k' - k) one) then k :: Z.succ k :: go rest
+                  else k :: go rest
+            in
+            Z.pred k0 :: go ks
+      in
+      List.fold pieces ~init:[] ~f:(fun acc v ->
+          let vec = List.map rds ~f:(holds v) in
+          if List.exists acc ~f:(fun (vec', _) -> List.equal Bool.equal vec vec')
+          then acc
+          else acc @ [ (vec, v) ])
+      |> List.map ~f:snd
+    in
+    let decoded =
+      Set.to_list fns
+      |> List.filter_map ~f:(fun p ->
+          if Hash_set.mem refused p then None
+          else
+            let sorts = Sort.args_of (Map.Poly.find_exn exi_senv p) in
+            match List.last sorts with
+            | Some s when Stdlib.(s = IntTerm.SInt) ->
+                let vs =
+                  cells_of (Option.value ~default:[] (Hashtbl.find reads p))
+                in
+                if List.length vs > max_cells then (
+                  refuse p "too-many-cells";
+                  None)
+                else Some (p, sorts, vs)
+            | _ ->
+                refuse p "result-not-int";
+                None)
+    in
+    if List.is_empty decoded then pcsp
+    else
+      let defs, sols, new_senv, totals =
+        List.fold decoded
+          ~init:(Map.Poly.empty, Map.Poly.empty, Map.Poly.empty, [])
+          ~f:(fun (defs, sols, senv, totals) (p, sorts, vs) ->
+            Common.PhaseTime.event "fn-choice-decode/decoded";
+            let xs = List.map sorts ~f:(fun s -> (Ident.mk_fresh_tvar (), s)) in
+            let args, (r, _) = List.rest_last xs in
+            let base =
+              let n = Ident.name_of_tvar p in
+              (* not "FN_"-prefixed: a choice unknown is ordinary *)
+              "Choice_"
+              ^ (if String.is_prefix n ~prefix:"FN_" then String.drop_prefix n 3
+                 else n)
+            in
+            let cs =
+              List.mapi vs ~f:(fun k _ ->
+                  Ident.mk_fresh_tvar_avoiding
+                    ~prefix:(sprintf "%s_cell%d_" base k)
+                    ~taken:(fun v ->
+                      Map.Poly.mem exi_senv v || Map.Poly.mem senv v)
+                    ())
+            in
+            let app c = ExtTerm.mk_var_app c (List.map args ~f:(fst >> ExtTerm.mk_var)) in
+            let is v =
+              BoolTerm.eq_of IntTerm.SInt (Term.mk_var r) (IntTerm.mk_int v)
+            in
+            let def =
+              Term.mk_lambda xs
+                (BoolTerm.or_of
+                   (List.map2_exn cs vs ~f:(fun c v -> BoolTerm.and_of [ app c; is v ])))
+            in
+            let n = List.length vs in
+            let sol =
+              Term.mk_lambda xs
+                (BoolTerm.or_of
+                   (List.mapi (List.zip_exn cs vs) ~f:(fun k (c, v) ->
+                        let earlier =
+                          List.map (List.take cs k) ~f:(app >> BoolTerm.neg_of)
+                        in
+                        BoolTerm.and_of
+                          (earlier @ (if k < n - 1 then [ app c ] else []) @ [ is v ]))))
+            in
+            let total =
+              (Map.Poly.of_alist_exn args, BoolTerm.or_of (List.map cs ~f:app))
+            in
+            let senv =
+              List.fold cs ~init:senv ~f:(fun senv c ->
+                  Map.Poly.set senv ~key:c
+                    ~data:(Sort.mk_fun (List.map args ~f:snd @ [ BoolTerm.SBool ])))
+            in
+            ( Map.Poly.set defs ~key:p ~data:def,
+              Map.Poly.set sols ~key:p ~data:sol,
+              senv,
+              total :: totals ))
+      in
+      let pcsp' = subst ~elim:true defs pcsp in
+      let pcsp' = add_formulas (Set.Poly.of_list totals) pcsp' in
+      let params = params_of pcsp' in
+      update_params pcsp'
+        {
+          params with
+          Params.senv = Map.force_merge params.Params.senv new_senv;
+          kind_map =
+            Kind.add_kinds (Map.Poly.key_set new_senv) Kind.Ord params.Params.kind_map;
+          sol_for_eliminated = Map.force_merge params.Params.sol_for_eliminated sols;
+        }
+
 (* The [Prop] position of an admissible or integrable unknown, relativised to
    the non-negative reals.
 
@@ -2256,7 +3101,106 @@ let mmap ~f pcsp =
             (uni_senv, Set.Poly.map ps ~f, Set.Poly.map ns ~f, phi))
         |> ClauseSet.to_formula ))
 
-let elim_unsat_wf_predicates ~print pcsp =
+(* [map_atoms_in_place ~heads ~f pcsp]: every application of an unknown in
+   [heads] in every formula of [pcsp] replaced by [f] of it, the rest of each
+   formula kept as it is, with no clausal form built.
+   Assumes: [f] returns its argument or a closed Boolean term ([false] here),
+   and returns [false] only for an atom that is false under every
+   interpretation of the unknowns the problem admits.
+   Guarantees: each formula is the old one with some such atoms replaced by
+   [false], so it has the same truth value as the old one under every
+   admissible interpretation and every assignment of its variables (a
+   replacement by an equal value, at any position and under any binder: the
+   replacing term is closed, so nothing is captured); the problem therefore
+   has the same solutions.  [mmap] reaches the same atoms through the clausal
+   form of the formula and returns that clausal form; this returns the formula
+   itself.  The atoms it reaches are a superset of [mmap]'s: [mmap] skips one
+   under a quantifier (such a subformula is a pure part of the clausal form)
+   and compares the arguments of one under a [let] after the clausal form has
+   inserted the [let] into each argument, with fresh names; here the
+   arguments are compared as written, which denote equal values in the same
+   scope whenever they are equal.  A binder that binds a name in [heads]
+   shadows that unknown and its body is left as it is (no replacement is
+   needed for the meaning to be kept).
+   Preserves physical sharing: a subterm met twice is rewritten once (a table
+   keyed by physical identity), and a node none of whose children changed is
+   returned itself.  Why: [mmap]'s clausal form of a disjunction is the
+   product of its operands' clause sets; on the non-termination side of a
+   path-composed transition system it took the problem from about 50 MB to
+   about 540 MB of heap in under nine seconds while replacing nothing, and
+   every later pass walked the product (each unused-parameter sweep about
+   4.5 s, the eliminator's variable refresh 19 s and 3 GB more as it copied
+   the shared clauses one by one). *)
+let map_atoms_in_place ~heads ~f pcsp =
+  let module Tbl = Stdlib.Hashtbl.Make (struct
+    type t = term
+
+    let equal = phys_equal
+    let hash = Common.Ext.Hashtbl.phys_hash
+  end) in
+  let tbl = Tbl.create 1024 in
+  let is_head_app t =
+    match ExtTerm.let_apps t with
+    | Var (x, _), _ :: _ -> Set.mem heads x
+    | _ -> false
+  in
+  let rec go t =
+    match t with
+    | Var _ | Con _ -> t
+    | _ -> (
+        match Tbl.find_opt tbl t with
+        | Some r -> r
+        | None ->
+            let r =
+              match t with
+              | App _ when is_head_app t -> f t
+              | App (t1, t2, info) ->
+                  let t1' = go t1 and t2' = go t2 in
+                  if phys_equal t1 t1' && phys_equal t2 t2' then t
+                  else App (t1', t2', info)
+              | Bin (b, x, s, body, info) ->
+                  if Set.mem heads x then t
+                  else
+                    let body' = go body in
+                    if phys_equal body body' then t
+                    else Bin (b, x, s, body', info)
+              | Let (x, s, def, body, info) ->
+                  let def' = go def in
+                  let body' = if Set.mem heads x then body else go body in
+                  if phys_equal def def' && phys_equal body body' then t
+                  else Let (x, s, def', body', info)
+              | TyApp (t1, s, info) ->
+                  let t1' = go t1 in
+                  if phys_equal t1 t1' then t else TyApp (t1', s, info)
+              | TyLam (v, t1, info) ->
+                  let t1' = go t1 in
+                  if phys_equal t1 t1' then t else TyLam (v, t1', info)
+              | Var _ | Con _ -> t
+            in
+            Tbl.add tbl t r;
+            r)
+  in
+  map pcsp ~f:(fun (uni_senv, phi) -> (uni_senv, go phi))
+
+(* the rewrite of the three [elim_unsat_*_predicates] below: through the
+   clausal form ([mmap], the default), or in place ([map_atoms_in_place],
+   with [~in_place:true]); the same atoms are replaced either way, up to the
+   superset described above.  Reached only when the problem has an unknown of
+   the kind, which is where the two differ (in the problem's shape at least),
+   and an act census reports it then on either route *)
+(* the firing event of the in-place route (an instrument): [unsat-kinds-in-place],
+   once per process *)
+let unsat_kinds_in_place_fired = Atomic.make false (* global-ok: a once-per-process trace flag *)
+
+let map_kinded_atoms ~in_place ~heads ~f pcsp =
+  Common.ActCensus.note "unsat_kinds_in_place";
+  if in_place then (
+    if not (Atomic.exchange unsat_kinds_in_place_fired true) then
+      Common.PhaseTime.event "unsat-kinds-in-place";
+    map_atoms_in_place ~heads ~f pcsp)
+  else mmap ~f pcsp
+
+let elim_unsat_wf_predicates ?(in_place = false) ~print pcsp =
   (* kind_map legitimately holds kinds for predicates not (yet) in senv, e.g.
      every NWF/Parity tag pair; ask senv which are actually present *)
   if Fn.non Set.is_empty (wfpvs_of pcsp) then
@@ -2272,10 +3216,10 @@ let elim_unsat_wf_predicates ~print pcsp =
         else term)
       else term
     in
-    mmap pcsp ~f:replace_wf_term
+    map_kinded_atoms ~in_place ~heads:(wfpvs_of pcsp) ~f:replace_wf_term pcsp
   else pcsp
 
-let elim_unsat_nwf_predicates ~print pcsp =
+let elim_unsat_nwf_predicates ?(in_place = false) ~print pcsp =
   if Fn.non Set.is_empty (nwfpvs_of pcsp) then
     let replace_nwf_term term =
       let pv, args = ExtTerm.let_var_app term in
@@ -2296,10 +3240,11 @@ let elim_unsat_nwf_predicates ~print pcsp =
             else term
       else term
     in
-    mmap pcsp ~f:replace_nwf_term
+    map_kinded_atoms ~in_place ~heads:(nwfpvs_of pcsp) ~f:replace_nwf_term
+      pcsp
   else pcsp
 
-let elim_unsat_parity_predicates ~print pcsp =
+let elim_unsat_parity_predicates ?(in_place = false) ~print pcsp =
   if Fn.non Set.is_empty (paritypvs_of pcsp) then
     let replace_parity_term term =
       let pv, args = ExtTerm.let_var_app term in
@@ -2323,7 +3268,8 @@ let elim_unsat_parity_predicates ~print pcsp =
             else term
       else term
     in
-    mmap pcsp ~f:replace_parity_term
+    map_kinded_atoms ~in_place ~heads:(paritypvs_of pcsp)
+      ~f:replace_parity_term pcsp
   else pcsp
 
 let elim_triv_nwf_predicate pcsp =
@@ -2499,11 +3445,16 @@ let elim_triv_parity_predicate pcsp =
    over large argument terms, and the k^2 walks were most of a 150 s pass. *)
 let triv_fn_linear = Atomic.make false
 
+let linear_triv_fn_policy () =
+  match Domain.DLS.get preprocessing_policy_key with
+  | Some (_, enabled) -> enabled
+  | None -> Atomic.get triv_fn_linear
+
 let triv_fn_trace = Option.is_some (Stdlib.Sys.getenv_opt "COAR_TRIV_FN_TRACE")
 
 let elim_triv_fn_predicate pcsp =
   if Fn.non Set.is_empty (fnpvs_of pcsp) then
-    let linear = Atomic.get triv_fn_linear in
+    let linear = linear_triv_fn_policy () in
     let unknown_names = Map.Poly.key_set @@ senv_of pcsp in
     let ph = Common.PhaseTime.with_phase in
     (* the functional body atoms kept: [fnns] are the clause's, [phi], [ps]
@@ -2870,6 +3821,103 @@ let elim_fn_feeding_fn_predicate pcsp =
      holds at every [y].  [w] occurs nowhere else, so this [f] is
      unconstrained otherwise.
    So [sat] and [unsat] both transfer. *)
+(* A definition of a witness removed by [restore_witness_universal_once]: a
+   functional (total, single-valued) relation [w(xs, y)] that chooses, for
+   each argument tuple, a [y] with [forall E. psi] where one exists.
+
+   [psi]'s free variables are [y], the variables [D] that are whole arguments
+   of the witness atom [w(ins, y)], the bound [E] and constants of the
+   problem; [P(xs, y)] is [forall E. psi] with each variable of [D] read at
+   the first parameter position it occupies in [ins] (on the atom's own
+   arguments, that is the variable itself, so [P] holds there exactly when
+   [forall E. psi] does).  With a well-founded strict order [<<] on the result
+   sort,
+
+     w(xs, y) := (P(xs, y) /\ forall z. P(xs, z) => not (z << y))
+                 \/ (not (exists z. P(xs, z)) /\ y = c)
+
+   is single-valued (the [<<]-least element of a non-empty set is unique, and
+   the second disjunct holds only where the set is empty) and total (a
+   non-empty set has a [<<]-least element by well-foundedness).  It satisfies
+   every replaced clause [not w(ins, y) \/ R \/ psi]: where [P] has an
+   element [w] gives one, so [psi] holds; where it has none the restored
+   clause [R \/ exists y. forall E. psi] -- implied by the replaced ones in
+   every model, see below -- gives [R].  The witness occurs nowhere else, so
+   any model of the remaining problem is one of the original with [w]
+   interpreted this way.
+
+   The orders: on [Int], every non-negative value precedes every negative
+   one, the non-negatives ascending and the negatives descending (so [0, 1,
+   2, ..., -1, -2, ...]: a set's least element is its least non-negative
+   member, else its greatest negative one); on [Bool], [false << true].  No
+   other result sort has one here ([Real] has no well-founded order a
+   formula expresses), and [None] is returned. *)
+let witness_choice_def ~sort ~ins ~y ~e_bound ~psi =
+  let xs = List.map (Sort.args_of sort) ~f:(fun s -> (Ident.mk_fresh_tvar (), s)) in
+  match (List.drop_last xs, List.last xs) with
+  | None, _ | _, None -> None
+  | Some xins, Some (yv, ys) -> (
+      if List.length xins <> List.length ins then None
+      else
+        let better =
+          match ys with
+          | IntTerm.SInt ->
+            Some
+              ( (fun z w ->
+                let zero = ExtTerm.mk_int Z.zero in
+                BoolTerm.or_of
+                  [
+                    BoolTerm.and_of
+                      [
+                        ExtTerm.geq_of z zero;
+                        BoolTerm.or_of [ ExtTerm.lt_of w zero; ExtTerm.lt_of z w ];
+                      ];
+                    BoolTerm.and_of
+                      [ ExtTerm.lt_of z zero; ExtTerm.lt_of w zero; ExtTerm.gt_of z w ];
+                  ]),
+                ExtTerm.mk_int Z.zero )
+          | BoolTerm.SBool ->
+            Some
+              ( (fun z w -> BoolTerm.and_of [ BoolTerm.neg_of z; w ]),
+                BoolTerm.mk_bool false )
+          | _ -> None
+        in
+        match better with
+        | None -> None
+        | Some (better, c) ->
+            let sub_d =
+              List.fold2_exn ins xins ~init:Map.Poly.empty
+                ~f:(fun m a (x, _) ->
+                  if ExtTerm.is_var a then
+                    let v = fst (ExtTerm.let_var a) in
+                    if Map.Poly.mem m v then m
+                    else Map.Poly.set m ~key:v ~data:(ExtTerm.mk_var x)
+                  else m)
+            in
+            let p t =
+              BoolTerm.forall e_bound
+                (ExtTerm.subst (Map.Poly.set sub_d ~key:y ~data:t) psi)
+            in
+            let z = Ident.mk_fresh_tvar () in
+            let zt = ExtTerm.mk_var z and yt = ExtTerm.mk_var yv in
+            Some
+              (Term.mk_lambda xs
+                 (BoolTerm.or_of
+                    [
+                      BoolTerm.and_of
+                        [
+                          p yt;
+                          BoolTerm.forall [ (z, ys) ]
+                            (BoolTerm.imply_of (p zt)
+                               (BoolTerm.neg_of (better zt yt)));
+                        ];
+                      BoolTerm.and_of
+                        [
+                          BoolTerm.neg_of (BoolTerm.exists [ (z, ys) ] (p zt));
+                          BoolTerm.eq_of ys yt c;
+                        ];
+                    ])))
+
 let restore_witness_universal_once pcsp =
   let fns = fnpvs_of pcsp in
   let exi_senv = senv_of pcsp in
@@ -3081,10 +4129,16 @@ let restore_witness_universal_once pcsp =
                         @@ Logic.BoolTerm.forall (bound e)
                         @@ Logic.BoolTerm.and_of phis
                       in
+                      let def =
+                        Option.bind (Map.Poly.find exi_senv pv) ~f:(fun sort ->
+                            witness_choice_def ~sort ~ins ~y
+                              ~e_bound:(bound e) ~psi:(Logic.BoolTerm.and_of phis))
+                      in
                       Some
                         ( cis,
                           senv,
-                          (Set.Poly.of_list ps0, Set.Poly.of_list ns0, restored) )
+                          (Set.Poly.of_list ps0, Set.Poly.of_list ns0, restored),
+                          def )
                     else None))
   in
   match
@@ -3092,8 +4146,8 @@ let restore_witness_universal_once pcsp =
         Set.find_map fns ~f:(fun pv ->
             Option.map (candidate pv) ~f:(fun c -> (pv, c))))
   with
-  | None -> (pcsp, false)
-  | Some (_pv, (cis, senv, (ps0, ns0, restored))) ->
+  | None -> (pcsp, None)
+  | Some (pv, (cis, senv, (ps0, ns0, restored), def)) ->
       (* rebuild every formula from its clauses, with the members of the group
          replaced by the restored clause, kept with the first member's
          formula *)
@@ -3127,17 +4181,37 @@ let restore_witness_universal_once pcsp =
                 @@ List.map by_formula ~f:(fun (_, c) -> Clause.canon c),
                 params )
       in
-      (pcsp', true)
+      (* the witness leaves the problem here, so its definition is recorded
+         now: the printed model must define it, and a definition filled in
+         later for an unconstrained predicate ([y = 0]) knows nothing of the
+         clauses it came from and violated them *)
+      let pcsp' =
+        match def with
+        | None -> pcsp'
+        | Some d ->
+            let params = params_of pcsp' in
+            update_params pcsp'
+              {
+                params with
+                Params.sol_for_eliminated =
+                  Map.Poly.set params.Params.sol_for_eliminated ~key:pv ~data:d;
+              }
+      in
+      (pcsp', Some (pv, Option.is_some def))
 
+(* Returns the problem and the witnesses removed, in order, each with
+   whether a definition was recorded for it; one without (its result sort has
+   no order [witness_choice_def] can express) can only be answered by saying
+   that a witness exists. *)
 let restore_witness_universals pcsp =
-  let rec go pcsp n =
-    if n <= 0 then pcsp
+  let rec go pcsp removed n =
+    if n <= 0 then (pcsp, List.rev removed)
     else
       match restore_witness_universal_once pcsp with
-      | pcsp', true -> go pcsp' (n - 1)
-      | _, false -> pcsp
+      | pcsp', Some r -> go pcsp' (r :: removed) (n - 1)
+      | _, None -> (pcsp, List.rev removed)
   in
-  go pcsp 64
+  go pcsp [] 64
 
 (** assume pcsp is cnf *)
 let merge_clauses pcsp =
@@ -3225,6 +4299,142 @@ let check_valid is_valid pcsp sol =
    applications, by [elim_constructor_points]. *)
 let onepoint_constructor_binders = ref true
 
+(* Off unless a caller switches it on for the process (PCSat, when its
+   preprocessor's [clauses.merge_pointwise_universals] is on): before [make]
+   skolemises, the clause in negation normal form is given the exact
+   sequence rewrites the preprocessor applies to the existentials it still
+   sees -- singleton element reads ([Evaluator.read_singleton_elements]), the
+   elimination of pointwise-defined sequence existentials with merged
+   universals and split concatenation reads
+   ([Evaluator.eliminate_pointwise_defined_sequences ~merge_universals]), and
+   the elimination of sequence existentials read only through their length
+   ([Evaluator.elim_seq_existentials]) -- each equivalent to its input in
+   every model, so the clause keeps its meaning and an existential they
+   remove gets no witness predicate.  Why here: an existential with an
+   unknown under it is skolemised by [make], before any preprocessing, and a
+   sequence-valued witness predicate is one no template family covers; an
+   iterator's preservation obligation reads its produced prefix [s] only
+   through [s ++ [e1] ++ [e2]] beside the loop's unknowns, and reached the
+   solver as such a witness. *)
+let pointwise_before_skolem = ref false (* global-ok: a per-process reader switch *)
+
+(* [pointwise_pre_skolem phi]: [phi] (negation normal form) with the rewrites
+   [pointwise_before_skolem] names applied, in negation normal form again;
+   physically [phi] when none acts.  Side conditions are validity questions
+   under a resource limit and no wall clock, read only when proved, with the
+   unknowns' applications abstracted. *)
+let pointwise_pre_skolem phi =
+  (* An unknown's application in a side condition is replaced by a fresh
+     Boolean variable per occurrence before the question is asked: valid so
+     abstracted, the condition holds under every interpretation of the
+     unknowns, which is what the rewrites' proofs (per model, with the
+     unknowns' interpretations fixed) ask of it.  Why: an adapter's
+     per-position condition applies the closure's unknown to the element read,
+     and outside the range its guard alone makes it hold. *)
+  let abstract_unknowns psi =
+    LogicOld.Formula.map_atom psi ~f:(function
+      | LogicOld.Atom.App
+          ((LogicOld.Predicate.Var _ | LogicOld.Predicate.Fixpoint _), _, _) ->
+          LogicOld.Formula.of_bool_var
+            (Ident.mk_fresh_tvar ~prefix:(Some "#pvabs") ())
+      | atom -> LogicOld.Formula.mk_atom atom)
+  in
+  let valid psi =
+    let psi = abstract_unknowns psi in
+    match
+      Z3Smt.Z3interface.with_rlimit (Some 2_000_000) (fun () ->
+          Z3Smt.Z3interface.check_valid ~timeout:None ~id:None
+            (LogicOld.get_fenv ()) psi)
+    with
+    | `Valid -> true
+    | _ -> false
+    | exception exn_ when not (Common.Timer.is_async exn_) -> false
+  in
+  let phi1, singles = Evaluator.read_singleton_elements phi in
+  let splits = ref 0 in
+  let phi2, eliminated =
+    Evaluator.eliminate_pointwise_defined_sequences ~merge_universals:true
+      ~on_concat_split:(fun () -> incr splits)
+      ~valid phi1
+  in
+  let phi3 =
+    if singles = 0 && eliminated = 0 then phi
+    else (
+      if singles > 0 then
+        Common.PhaseTime.event "pre-skolem/singleton-element-reads";
+      for _ = 1 to eliminated do
+        Common.PhaseTime.event "pre-skolem/pointwise-seq-eliminated"
+      done;
+      for _ = 1 to !splits do
+        Common.PhaseTime.event "pre-skolem/pointwise-concat-read-split"
+      done;
+      LogicOld.Formula.nnf_of (Evaluator.elim_seq_existentials phi2))
+  in
+  (* the one-point rule over every binder, without the single-constructor
+     binder split ([Evaluator.elim_onepoint_and_split_binders] with
+     [keep_single_cons_binders] set; equivalent to its input in every model),
+     kept only when it leaves fewer existentially quantified variables than
+     it found: an existential [x] with a conjunct [x = t], [t] free of [x], is
+     replaced by [t] before it can become a witness predicate.  Either form is
+     the same formula in every model, so choosing by the count is exact.
+     Why: an iterator's preservation obligation binds the next items, the
+     next state and the closure's states, most of them fixed by such an
+     equation once the produced prefix is gone, and each left standing is
+     one more witness atom in every resolvent of the clause.  The split is
+     not applied unconditionally: it turns one tuple witness into one per
+     field, and taken everywhere it raised the witness count (111 to 126 over
+     a map client's 168 clauses); it is taken below only where it ends with
+     fewer existentials. *)
+  let rec existentials pol phi =
+    let open LogicOld.Formula in
+    match phi with
+    | Atom _ | LetRec _ -> 0
+    | UnaryOp (Not, p, _) -> existentials (not pol) p
+    | BinaryOp (Imply, p, q, _) -> existentials (not pol) p + existentials pol q
+    | BinaryOp (_, p, q, _) -> existentials pol p + existentials pol q
+    | Bind (Exists, senv, p, _) ->
+        (if pol then List.length senv else 0) + existentials pol p
+    | Bind (Forall, senv, p, _) ->
+        (if pol then 0 else List.length senv) + existentials pol p
+    | Bind (_, _, p, _) -> existentials pol p
+    | LetFormula (_, _, _, p, _) -> existentials pol p
+  in
+  if Option.is_some (Sys.getenv "COAR_PRESKOLEM_NO_ONEPOINT") then
+    (* a diagnostic, for comparing the witnesses made without this step *)
+    phi3
+  else
+    let onepoint ~split =
+      let saved = !Evaluator.keep_single_cons_binders in
+      Common.Timer.protect
+        ~finally:(fun () -> Evaluator.keep_single_cons_binders := saved)
+        (fun () ->
+          Evaluator.keep_single_cons_binders := not split;
+          LogicOld.Formula.nnf_of
+            (Evaluator.elim_onepoint_and_split_binders phi3))
+    in
+    let n3 = existentials true phi3 in
+    let phi4 = onepoint ~split:false in
+    let n4 = existentials true phi4 in
+    (* with the single-constructor binder split as well, kept only when it
+       leaves fewer existentials than without it: a tuple witness whose
+       fields are each fixed by an equation (an iterator's next state) goes
+       entirely, while a split whose fields stay is not taken *)
+    let phi5, n5 =
+      if Option.is_some (Sys.getenv "COAR_PRESKOLEM_NO_SPLIT") then
+        (* a diagnostic, for comparing the witnesses made without it *)
+        (phi4, n4)
+      else
+        let phi5 = onepoint ~split:true in
+        (phi5, existentials true phi5)
+    in
+    if n5 < n4 && n5 < n3 then (
+      Common.PhaseTime.event "pre-skolem/onepoint-split";
+      phi5)
+    else if n4 < n3 then (
+      Common.PhaseTime.event "pre-skolem/onepoint";
+      phi4)
+    else phi3
+
 (* [solve_constructor_point x lhs rhs]: when [rhs] contains [x] only along one
    path of constructor applications of inductive datatypes, ending at [x]
    itself, and [lhs] does not contain [x]: [Some (s, guards)] such that
@@ -3232,35 +4442,12 @@ let onepoint_constructor_binders = ref true
    [x = s /\ guards], where [s] reads [x]'s position off [lhs] by selectors and
    [guards] are the testers of the constructors on the path (left out for a
    datatype with one constructor) and the equations of the other fields.
-   Neither [s] nor a guard contains [x].  The equivalence is the injectivity
-   and disjointness of constructors: [lhs = C(t1 .. tn)] holds exactly when
-   [lhs] is built by [C] and its fields are [t1 .. tn]; a selector applied
-   off its constructor is never read, because the tester guards it.  A
-   codatatype is not decomposed (its equality is bisimilarity, not field-wise
-   on finite terms). *)
-let rec solve_constructor_point x lhs rhs =
-  let open LogicOld in
-  if Set.mem (Evaluator.scalar_occurrences_of_term lhs) x then None
-  else match rhs with
-  | Term.Var (y, _, _) when Ident.tvar_equal x y -> Some (lhs, [])
-  | Term.FunApp (T_dt.DTCons (name, _, dt), ts, _) when Datatype.is_dt dt -> (
-      let occurs t = Set.mem (Evaluator.scalar_occurrences_of_term t) x in
-      match List.filter_mapi ts ~f:(fun i t -> if occurs t then Some i else None) with
-      | [ i ] ->
-          let field j = T_dt.mk_sel_by_cons dt name j lhs in
-          let tester =
-            match Datatype.conses_of dt with
-            | [ _ ] -> []
-            | _ -> [ Formula.mk_atom (T_dt.mk_is_cons dt name lhs) ]
-          in
-          let others =
-            List.filter_mapi ts ~f:(fun j t ->
-                if j = i then None else Some (Formula.eq (field j) t))
-          in
-          Option.map (solve_constructor_point x (field i) (List.nth_exn ts i))
-            ~f:(fun (s, guards) -> (s, tester @ others @ guards))
-      | _ -> None)
-  | _ -> None
+   Neither [s] nor a guard contains [x] (each application on the path has
+   exactly one field containing [x]).  The shared recogniser
+   [OnePointRule.solve_constructor_point] with [~one_field:true]; its
+   comment states why the equivalence holds. *)
+let solve_constructor_point x lhs rhs =
+  OnePointRule.solve_constructor_point ~one_field:true x lhs rhs
 
 (* The one-point rule through constructors, applied to every existential of a
    formula in negation normal form that has an unknown under it.
@@ -3373,9 +4560,14 @@ let make ?(skolem_pred = false) ?(prefix = None) phis (envs : SMT.Problem.envs)
      a *dependency set* may see only the universal functions in it, and the
      witness is an element of that unknown's extension, which depends on nothing
      else; so a witness chosen as a function of the dependency set always
-     exists, and letting it see more solves the problem with the dependency
-     enlarged.  That is a different and weaker problem: its [unsat] still
-     transfers back, its [sat] does not.  The filter decides only for the
+     exists.  Letting it see more is exact too: skolemising at the full arity
+     of the clause is equisatisfiable, and the unknown's own arguments do not
+     change, since an elimination step closes over a universal as a variable
+     bound in the clause -- so the filter narrows the space the witness is
+     searched in, not the answer.  (An earlier reading, that seeing more
+     solved the problem with the dependency enlarged and lost [sat]'s
+     transfer, was wrong: no verdict moved when the filter was added.)  The
+     filter decides only for the
      universals the existential's body does not mention ([Formula.skolemize]
      keeps every one it does): a body that reads a universal outside the
      dependency set -- [exists y. P(y) /\ X(y)], or a written body
@@ -3426,7 +4618,19 @@ let make ?(skolem_pred = false) ?(prefix = None) phis (envs : SMT.Problem.envs)
         in
         let phi =
           Common.PhaseTime.with_phase "onepoint" @@ fun () ->
-          if !onepoint_constructor_binders then elim_constructor_points phi
+          if
+            Common.ReaderPolicy.value ~legacy:!onepoint_constructor_binders
+              (fun p -> p.onepoint_constructor_binders)
+          then elim_constructor_points phi
+          else phi
+        in
+        let phi =
+          if
+            Common.ReaderPolicy.value ~legacy:!pointwise_before_skolem
+              (fun p -> p.pointwise_before_skolem)
+          then
+            Common.PhaseTime.with_phase "pointwise" @@ fun () ->
+            pointwise_pre_skolem phi
           else phi
         in
         let _, fsenv, phi =
@@ -3462,10 +4666,24 @@ let make ?(skolem_pred = false) ?(prefix = None) phis (envs : SMT.Problem.envs)
              in the syntax and differ only in what [pvs_of] finds. *)
           Common.PhaseTime.with_phase "skolem" @@ fun () ->
           LogicOld.Formula.skolemize ~dep_filter
-            ~body_variables_only:!skolem_body_variables_only ~always_visible
+            ~body_variables_only:
+              (Common.ReaderPolicy.value ~legacy:!skolem_body_variables_only
+                 (fun p -> p.skolem_body_variables_only))
+            ~always_visible
             ~uni_senv
             ~use_fn_pred:skolem_pred ~only_impure:true phi
         in
+        (* counted under the phase account: the witness predicates made
+           for this clause *)
+        if !Common.PhaseTime.on then (
+          let n = Map.Poly.length fsenv in
+          Common.PhaseTime.add "skolem-witnesses-per-clause" (Float.of_int n);
+          if n > 0 then
+            Common.PhaseTime.event
+              (if n < 5 then "skolem-witnesses/01-04"
+               else if n < 10 then "skolem-witnesses/05-09"
+               else if n < 20 then "skolem-witnesses/10-19"
+               else "skolem-witnesses/20+"));
         let fsenv = of_old_sort_env_map fsenv in
         let uni_senv =
           Common.PhaseTime.with_phase "senv2" @@ fun () ->

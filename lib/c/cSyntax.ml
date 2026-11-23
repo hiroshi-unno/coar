@@ -45,6 +45,19 @@ let term_of_string str =
    [unsigned short] is reduced: see [convert_to_narrow]) *)
 let unsigned_seen = ref false
 
+(* set by the parsers' entry points before a parse, from the configuration's
+   [temporal_semantics.abort_exit]: [false] makes [abort()],
+   [__VERIFIER_error()] and [__assert_fail(...)] end the run as a return from
+   [main] does (an [exit] statement), [true] cuts the path there (an
+   [assume] of false), so that no run passes them *)
+let abort_cuts_path = ref false (* global-ok: set by each parser entry point before its parse and read only by that parse's grammar actions, before any solver domain exists *)
+
+(* the reserved name an LTL property uses for "the run has terminated": an atom
+   over it is true exactly at the statement every terminating execution reaches
+   ([exit]) and false elsewhere -- a property of the control point, not of the
+   valuation, so it is never a program variable *)
+let terminated_var = "__terminated"
+
 (* The constraint a [__VERIFIER_nondet_*] result satisfies.  Types of at most 16
    bits (bool, char, short and their unsigned versions) get their full
    [min <= x /\ x <= max] range: those bounds are what programs rely on and the
@@ -53,8 +66,9 @@ let unsigned_seen = ref false
    like 2^31 rarely matter for the property and make the constraint solvers
    much slower (three cav2015ltl files stopped being disproved within 150 s
    when they were added). *)
-(* [--c-bound-wide-nondets]: bound the 32- and 64-bit nondets by their width
-   as well, as the LTS frontend does for [nondet_int()]/[nondet_uint()] read
+(* Set from the configuration's frontend member ([c_wide_nondets]
+   [Width_bounded]) before any C program is read: bound the 32- and 64-bit
+   nondets by their width as well, as the LTS frontend does for [nondet_int()]/[nondet_uint()] read
    from a T2 file.  Off by default for the
    performance reason above; a property that depends on the upper bound of an
    [int]/[uint] result needs it. *)
@@ -73,6 +87,19 @@ let nondet_range varname bits signed =
       [ Formula.geq x (T_int.mk_int lo); Formula.leq x (T_int.mk_int hi) ]
   else if not signed then Formula.geq x (T_int.zero ())
   else Formula.mk_true ()
+
+(* The assumption to emit after a nondet draw of [varname]: [Some phi] with
+   [phi = nondet_range varname bits signed] when [phi] constrains the value,
+   and [None] when [phi] is the literal [true] (a signed 32- or 64-bit draw
+   unless wide nondets are bounded by their width).  Every reader turns an emitted assumption
+   into a statement of its own, and so into a program location of its own in
+   the generated transition system; an [assume true] there is a location that
+   only steps to its successor and adds a predicate to the fixpoint problem
+   without changing any execution.  Callers emit no statement on [None]:
+   omitting [assume true] preserves the set of executions exactly. *)
+let nondet_range_assume varname bits signed =
+  let phi = nondet_range varname bits signed in
+  if Formula.is_true phi then None else Some phi
 
 let type_of_nondet term =
   if Term.is_funcall term then
@@ -222,6 +249,21 @@ module rec Ctl : sig
   val simplify : t -> t
   val simplify_neg : t -> t
   val make_all_e : t -> t
+
+  val is_path_linear : t -> bool
+  (** [is_path_linear phi]: [phi] is a boolean combination of formulas each
+      equivalent, in every Kripke structure, to one path quantifier applied to
+      a property of the maximal paths' words.  Then whether [phi] holds of a
+      state depends only on the words of the maximal paths from it (and the
+      state's own atoms), not on where along those paths the branching
+      happens.  Sufficient, not necessary: [simplify] removes [IMP], and then
+      a formula is universal-linear when it is an atom formula, a conjunction
+      of universal-linear ones, a disjunction of an atom formula and a
+      universal-linear one, [AG] of a universal-linear one, or [AF] of an atom
+      formula; existential-linear is the dual ([EF] of an existential-linear
+      one, [EG] of an atom formula).  [AG(p -> AF q)] is linear; [AF(p &&
+      EF q)], [EF(p && EF q && EF r)] and [AG(AF q || AF r)] are not, and
+      each changes its value when a branching point moves later. *)
 end = struct
   type t =
     | AF of t
@@ -338,6 +380,52 @@ end = struct
     | PHI phi -> [ phi ]
     | PHI2 (phi1, phi2) -> [ phi1; phi2 ]
     | FORMULA _ -> []
+
+  (* on [simplify]'s output, which has no [IMP] *)
+  let rec is_state_only = function
+    | AP _ -> true
+    | OR (phi1, phi2) | AND (phi1, phi2) | IMP (phi1, phi2) ->
+        is_state_only phi1 && is_state_only phi2
+    | AF _ | EF _ | AG _ | EG _ -> false
+
+  (* A(psi1) && A(psi2) = A(psi1 && psi2); p || A(psi) = A(p || psi) for an
+     atom formula p; AG A(psi) = A(G psi), since every maximal path from a
+     reachable state extends a path from the root.  AF A(psi) is not A(F psi)
+     (AF AG p against A FG p), so AF takes an atom formula only. *)
+  let rec is_universal_linear phi =
+    is_state_only phi
+    ||
+    match phi with
+    | AND (phi1, phi2) -> is_universal_linear phi1 && is_universal_linear phi2
+    | OR (phi1, phi2) ->
+        (is_state_only phi1 && is_universal_linear phi2)
+        || (is_state_only phi2 && is_universal_linear phi1)
+    | AG phi -> is_universal_linear phi
+    | AF phi -> is_state_only phi
+    | _ -> false
+
+  let rec is_existential_linear phi =
+    is_state_only phi
+    ||
+    match phi with
+    | OR (phi1, phi2) ->
+        is_existential_linear phi1 && is_existential_linear phi2
+    | AND (phi1, phi2) ->
+        (is_state_only phi1 && is_existential_linear phi2)
+        || (is_state_only phi2 && is_existential_linear phi1)
+    | EF phi -> is_existential_linear phi
+    | EG phi -> is_state_only phi
+    | _ -> false
+
+  let is_path_linear phi =
+    let rec go phi =
+      is_universal_linear phi || is_existential_linear phi
+      ||
+      match phi with
+      | AND (phi1, phi2) | OR (phi1, phi2) -> go phi1 && go phi2
+      | _ -> false
+    in
+    go (simplify phi)
 end
 
 module rec Ltl : sig
@@ -1423,6 +1511,15 @@ module rec Init : sig
       nothing in [inits] has read it, since no state shows the draw. *)
 
   val of_stmt_exn : t list -> Statement.t -> t list
+
+  val peel_first : t list -> Statement.t -> t list * Statement.t option
+  (** [peel_first inits stmt] moves [stmt]'s first statement into [inits]
+      when it is an assignment, a draw or an assumption, and returns [inits]
+      and [stmt] unchanged otherwise.  An assignment to a variable [inits]
+      already assigns is kept in order (the caller's substitution of earlier
+      entries makes the later one win); a draw replaces the entries that
+      define the variable, and is refused with [SemanticError] when an entry
+      reads it, since [inits] would then name its two values alike. *)
 end = struct
   type t =
     | ASSIGN of string * Term.t
@@ -1571,6 +1668,62 @@ end = struct
     let inits, stmt = of_stmt inits stmt in
     assert (Option.is_none stmt);
     inits
+
+  let peel_first inits stmt =
+    (* A draw is folded under the variable's own name.  Reading after each
+       step never shows the state before the first step, so a value the
+       earlier entries gave the variable (a static initialiser, a file-scope
+       draw) is overwritten unobserved: those entries are dropped.  This is
+       exact only when no earlier entry reads the variable, which would
+       then name two values alike; that case is refused. *)
+    let draw varname =
+      let tvar = Ident.Tvar varname in
+      let reads = function
+        | ASSIGN (_, t) -> Set.mem (Term.tvs_of t) tvar
+        | ASSUME fml -> Set.mem (Formula.tvs_of fml) tvar
+        | NONDET_INT_ASSIGN _ | NONDET_REAL_ASSIGN _ -> false
+      in
+      if List.exists inits ~f:reads then
+        raise
+          (SemanticError
+             (sprintf
+                "the first step draws %s, which an initial entry reads: \
+                 reading atoms after each step is not supported here"
+                varname))
+    in
+    let defines varname = function
+      | ASSIGN (v, _) | NONDET_INT_ASSIGN v | NONDET_REAL_ASSIGN v ->
+          String.equal v varname
+      | ASSUME _ -> false
+    in
+    let rec first stmt =
+      if Statement.is_compound stmt then
+        let stmt1, stmt2 = Statement.let_compound stmt in
+        match first stmt1 with
+        | None -> None
+        | Some (init, None) -> Some (init, Some stmt2)
+        | Some (init, Some stmt1') ->
+            Some (init, Some (Statement.mk_compound stmt1' stmt2))
+      else if Statement.is_assign stmt then
+        let varname, term = Statement.let_assign stmt in
+        Some (ASSIGN (varname, term), None)
+      else if Statement.is_nondet_int_assign stmt then (
+        let varname = Statement.let_nondet_int_assign stmt in
+        draw varname;
+        Some (NONDET_INT_ASSIGN varname, None))
+      else if Statement.is_nondet_real_assign stmt then (
+        let varname = Statement.let_nondet_real_assign stmt in
+        draw varname;
+        Some (NONDET_REAL_ASSIGN varname, None))
+      else if Statement.is_assume stmt then
+        Some (ASSUME (Statement.let_assume stmt), None)
+      else None
+    in
+    match first stmt with
+    | None -> (inits, Some stmt)
+    | Some (((NONDET_INT_ASSIGN v | NONDET_REAL_ASSIGN v) as init), rest) ->
+        (List.filter inits ~f:(Fn.non (defines v)) @ [ init ], rest)
+    | Some (init, rest) -> (inits @ [ init ], rest)
 end
 
 and State : sig
@@ -1627,7 +1780,32 @@ end = struct
           ~f:(fun (varname', _) -> String.equal varname' varname)
           state
 
+  (* The state the initial entries leave: a variable's value is its LAST
+     entry's.  A global declared with a static initialiser and then assigned
+     at file scope (`int s; s = __VERIFIER_nondet_int();`) has two entries,
+     and [get] reads the first entry of a name, so keeping every entry made
+     the optimiser substitute the static 0 for [s] in the program, and a
+     branch on the drawn value was decided as if it were 0. *)
   let of_inits inits =
+    let inits =
+      List.rev
+        (List.fold inits ~init:[] ~f:(fun acc init ->
+             let name_of = function
+               | Init.ASSIGN (v, _)
+               | Init.NONDET_INT_ASSIGN v
+               | Init.NONDET_REAL_ASSIGN v ->
+                   Some v
+               | Init.ASSUME _ -> None
+             in
+             match name_of init with
+             | None -> init :: acc
+             | Some v ->
+                 init
+                 :: List.filter acc ~f:(fun i ->
+                     match name_of i with
+                     | Some v' -> not (String.equal v v')
+                     | None -> true)))
+    in
     STATE
       (List.filter_map
          ~f:(function
@@ -1852,3 +2030,8 @@ end
 type cctl = Ctl.t * Declare.t list * Init.t list * Statement.t
 type cltl = Ltl.t * Declare.t list * Init.t list * Statement.t
 type chmes = HMES.t * Declare.t list * Init.t list * Statement.t
+
+(* the statement [abort()] and its kin stand for, as [abort_cuts_path] says *)
+let mk_abort_stmt () =
+  if !abort_cuts_path then Statement.mk_assume (Formula.mk_false () ~info:Dummy)
+  else Statement.mk_exit ()

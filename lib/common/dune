@@ -6,16 +6,19 @@
  (libraries unix threads.posix core core_unix core_unix.sys_unix zarith domainslib yojson)
  (foreign_stubs
   (language c)
-  (names forkGuard_stubs clock_stubs processExit_stubs))
+  (names forkGuard_stubs clock_stubs processExit_stubs mallocTrim_stubs
+   fixedLayout_stubs phaseTimeWatch_stubs))
  (modules
   combinator
   ext
   util
   timer
   clock
+  mallocTrim
   phaseTime
   forkGuard
   processExit
+  fixedLayout
   sequentialPortfolio
   debug
   messenger
@@ -30,4 +33,9 @@
   zipper
   dagCensus
   dagShare
-  actCensus))
+  sampleProf
+  memProfile
+  gcPace
+  actCensus
+  frontendConfig
+  readerPolicy))

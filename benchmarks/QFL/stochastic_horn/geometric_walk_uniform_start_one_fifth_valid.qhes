@@ -1,0 +1,18 @@
+/* Takisaka, Oyabu, Urabe and Hasuo, Ranking and Repulsing Supermartingales for Reachability in Randomized
+   Programs, TOPLAS 43(2), 2021, Experiment 3, model (c-4) ("random walk over [0, 1] that exhibits geometric
+   behaviors"; Appendix D.0.4; its ATVA 2018 version numbers it (c-3)): x is drawn uniformly from [0, 1], then
+   doubled with probability 1/4 and halved with probability 3/4 until x >= 1, which is the event measured.
+   Exact value: for x in [2^-k, 2^-k+1) (k >= 1) reaching x >= 1 needs k more doublings than halvings, and a walk
+   that steps up with probability 1/4 and down with 3/4 ever rises one level with probability rho, the least
+   root of rho = 1/4 + 3/4 rho^2, i.e. rho = 1/3; so Q(x) = 3^-k there (Q(0) = 0), and the value of the start is
+   the integral of Q over [0, 1], sum_k 2^-k 3^-k = sum_k 6^-k = 1/5 (the paper: "approximately 0.2").
+   Any inductive upper bound U satisfies U >= Q pointwise, so a bound of integral 1/5 equals Q almost
+   everywhere on [0, 1]; Q has infinitely many pieces, so no semialgebraic inductive bound proves 1/5. */
+/* The bound 1/5 holds with equality; the sibling geometric_walk_uniform_start_below_one_fifth_invalid.qhes asks
+   19/100. */
+C <= 1.0 / 5.0
+s.t.
+C : real =mu rnd x in [0.0, 1.0]. Q x;
+Q (x : real) : real =mu
+  if x >= 1.0 then 1.0
+  else (rnd u in [0.0, 1.0]. if u <= 0.25 then Q (2.0 * x) else Q (0.5 * x));

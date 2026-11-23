@@ -1,0 +1,5 @@
+// g of benchmarks/pfwnCSP/cav2021rel/CotermIntro*_sat.clp:
+//   g(int x, int y) { while (x > 0) { x = x - 2 * y; } }
+START: 0;
+FROM: 0; assume(x > 0); x := x - 2 * y; TO: 0;
+FROM: 0; assume(x <= 0); TO: 1;

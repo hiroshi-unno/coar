@@ -1,0 +1,5 @@
+; SAS 2019, koskinen3: some run violates "FG Foo", i.e. EFG not Foo.
+(lts "sas2019_koskinen3.t2")
+(mucal
+  (mu Y (or (dia Y) Z))
+  (nu Z (and (not (at Foo)) (dia Z))))

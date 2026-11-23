@@ -1,0 +1,33 @@
+# Source: A. Abate, M. Giacobbe, D. Roy, "Quantitative Supermartingale Certificates", CAV 2025
+# (arXiv:2504.05065v1); artifact doi:10.5281/zenodo.15315525, MIT licence, (c) 2024 Diptarko Sur Roy
+# (see README.md in this directory).
+# Chain: Gambler's Ruin (App. I.1, eqs. (157)-(158); Table 1, rows d = 2..5).
+#   x := 10; x := 0 if x = 0, else x := x + 1 w.p. 51/100 and x := x - 1 w.p. 49/100 (0 is absorbing)
+# Specification: GF(x = 0).
+# Reduction: 0 is absorbing and no other state satisfies x = 0, so GF(x = 0) holds exactly on the runs that reach
+# 0: the value is the probability of reaching 0, the termination probability of
+# while (x > 0) { x := x + 1 [51/100] x := x - 1 }.
+# Exact value (49/51)^10 = 79792266297612001/119042423827613001 ~ 0.6702843.  From x the walk falls
+# one level with probability rho, the least non-negative root of rho = 49/100 + 51/100 rho^2, i.e.
+# 51 rho^2 - 100 rho + 49 = 0, whose roots are 49/51 and 1; so the value is rho^x = (49/51)^x.
+# The loop is not almost-surely terminating (it terminates with probability (49/51)^10 < 1), so the
+# least fixed point is not the only one (the constant 1 is another) and a post-fixed point is not
+# by itself a lower bound.
+# Certificates (derived by hand): c * t^x is a pre-fixed point iff 51 t^2 - 100 t + 49 <= 0
+# (t in [49/51, 1]) and c >= 1, so t = 49/51, c = 1 proves the exact upper bound.  A lower bound needs a
+# rule for loops that are not almost-surely terminating; the paper's polynomial stochastic invariants of
+# degree 2..5 reach 0.380 .. 0.621.
+#
+# This file: start 10, value ~ 0.6702843; asked: the exact value as a lower bound, >= ~ 0.6702843.
+# Expected: valid.
+int x;
+
+x := 10;
+while (x > 0) {
+	{
+		x := x + 1;
+	}[(51.0 / 100.0)]{
+		x := x - 1;
+	}
+}
+?Ex [1] >= (79792266297612001.0 / 119042423827613001.0)

@@ -122,8 +122,8 @@ EOF
   # The inputs of the SCC & AD runs (script/bench_runs.txt).
   count_corpus popl2023mod muclp benchmarks/muCLP/popl2023mod/*.hes benchmarks/muCLP/popl2023mod/*/*/*.hes
   count_corpus term25its pltsterm \
-    benchmarks/term-comp/Integer_Transition_Systems/From_AProVE_2014/*.smt2 \
-    benchmarks/term-comp/Integer_Transition_Systems/From_T2/*.smt2
+    benchmarks/upstream/term-comp/Integer_Transition_Systems/From_AProVE_2014/*.smt2 \
+    benchmarks/upstream/term-comp/Integer_Transition_Systems/From_T2/*.smt2
 fi
 
 # One `<corpus> <seconds>` line per corpus: the time limit its results record.

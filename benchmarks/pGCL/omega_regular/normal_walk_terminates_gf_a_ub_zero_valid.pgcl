@@ -1,0 +1,11 @@
+# A walk with normal(-1, 1) steps drifts below 0 and stops with probability 1, so it emits a only
+# finitely often: the probability of G F a is 0.
+real x
+real z
+x := 10
+while (x >= 0) {
+  z := normal(0 - 1, 1)
+  x := x + z
+  event(a)
+}
+?Omega["G F a"] <= 0

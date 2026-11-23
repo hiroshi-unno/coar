@@ -1,0 +1,14 @@
+# Source: Kura, Unno and Tsukada, PLDI 2026, https://doi.org/10.1145/3808348, Example 2.15, program (5). Written from
+# the paper: its variables, loop and branches, probabilities and start. Renders
+# QFL/bounds/pldi2026/ert_random_walk_lb.qhes (equation (6)); value 3. Its upper-bound twin tests x >= 1
+# (ert_random_walk_ub.pgcl).
+real x;
+
+x := 1.0;
+
+while (x > 0.0) {
+	tick(1.0);
+	{ x := x - 1.0; }[2/3]{ x := x + 1.0; }
+}
+
+?Ert [0] >= 3

@@ -1,0 +1,6 @@
+# Programs script/gen_rcaml_dq_corpus.py dumps with `polymorphic_recursion_check_once` set, one path per line.  Each
+# one's handler re-installs itself around a new body (a recursive call that changes its functional argument), which
+# the universal interface refuses under monomorphic recursion, so without the field it yields no instance.
+# The ghost-free shift/reset programs: the counterparts of the hand-made ARM shift pair in benchmarks/DQpCSP/arm.
+benchmarks/OCaml/safety/pred_poly/ghost_free_shift_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_shift_invalid.ml

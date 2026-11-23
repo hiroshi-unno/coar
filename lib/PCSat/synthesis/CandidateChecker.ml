@@ -91,7 +91,8 @@ struct
         else
           let ctx = Z3.mk_context [ ("MODEL", "true") ] in
           let dtenv =
-            Z3Smt.Z3interface.z3_dtenv_of_dtenv ctx
+            Z3Smt.Z3interface.z3_dtenv_of_problem_dtenv ctx
+              ~used:(PCSP.Problem.datatypes_used APCSP.problem)
               (PCSP.Problem.dtenv_of APCSP.problem)
           in
           failwith

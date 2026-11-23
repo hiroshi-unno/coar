@@ -45,7 +45,11 @@ module type Type = sig
     ucore:
       (int list (* shape *)
       * bool (* use equality *)
-      * bool (* only booleans *))
+      * bool (* only booleans *)
+      * bool
+        (* no unsat core is asked of the question the template is used in,
+           and its coefficient bounds are asserted with it: the atoms may be
+           encoded for the bound ([Templ.gen_dnf ~single_term_atoms]) *))
       option ->
     HypSpace.hspace ->
     (parameter_update_type * Logic.term)
@@ -55,6 +59,19 @@ module type Type = sig
     * (Ident.tvar
       * (Ident.tvar * (LogicOld.sort_env_list * LogicOld.Formula.t)) list)
       list
+
+  (* [false] only when the template [gen_template] would build now, at the
+     current shape, reads nothing that the qualifier generator produces for
+     this unknown: no qualifier of the hypothesis space (no qualifier hole,
+     no qualifier used as a candidate term), no constant of it, and no term
+     that [adjust_quals_terms] derives from a qualifier (it derives none for
+     this unknown).  The template is then the same function of the
+     hypothesis space's parameters and remaining terms whatever qualifiers
+     the space holds, so the synthesizer may leave the generated qualifiers
+     unbuilt until this answers [true].  [true] is always safe; a template
+     whose shape can grow must answer again after every update, since growth
+     can add a qualifier hole. *)
+  val reads_generated_qualifiers : unit -> bool
 
   (* the ranking-function certificate templates behind the last generated
      template, for kinds that have one; [None] otherwise.  A list of one for

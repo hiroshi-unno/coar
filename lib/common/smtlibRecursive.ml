@@ -159,12 +159,52 @@ let unindex_recursive_text text =
           Buffer.add_substring buffer text ~pos ~len:(String.length text - pos);
           Some (Buffer.contents buffer)
 
+(* [hoist_sort_declarations text]: [text] with every line that starts a
+   [(declare-sort ...)] command moved, in its order, to just before the first
+   command that is not [set-logic], [set-option] or [set-info] (comment and
+   blank lines are skipped over); [text] itself when no such line comes after
+   another command.
+
+   Why.  Z3's printing of a solver's assertions can emit a declaration that
+   uses an uninterpreted sort (a datatype or a function over [|#svar_a|]) on
+   the line before that sort's [declare-sort], and Z3 then rejects the text it
+   printed ("unknown sort").  A [declare-sort] depends on nothing but its name
+   and arity, so declaring it earlier changes no meaning.
+
+   Assumes: Z3 prints each [declare-sort] on one line of its own, as it does
+   (the command has no subterm that could span lines).  Guarantees: the lines
+   of the result are those of [text], each exactly once. *)
+let hoist_sort_declarations text =
+  let lines = String.split text ~on:'\n' in
+  let is_sort l = String.is_prefix (String.lstrip l) ~prefix:"(declare-sort " in
+  let is_header l =
+    let l = String.lstrip l in
+    String.is_empty l
+    || String.is_prefix l ~prefix:";"
+    || String.is_prefix l ~prefix:"(set-logic"
+    || String.is_prefix l ~prefix:"(set-option"
+    || String.is_prefix l ~prefix:"(set-info"
+  in
+  let header, body =
+    List.split_while lines ~f:(fun l -> is_header l && not (is_sort l))
+  in
+  let leading_sorts, rest =
+    List.split_while body ~f:(fun l -> is_sort l || is_header l)
+  in
+  if not (List.exists rest ~f:is_sort) then text
+  else
+    let sorts, others = List.partition_tf rest ~f:is_sort in
+    String.concat ~sep:"\n" (header @ leading_sorts @ sorts @ others)
+
 (* [standard_text text]: [text] in the standard spelling when
    [unindex_recursive_text] gives one, and otherwise [text] itself headed by a
-   comment line saying that its recursive applications keep Z3's spelling.
-   For a text written out to be read again (a dump, a replay); every byte
-   beyond the rewritten spans is [text]'s. *)
+   comment line saying that its recursive applications keep Z3's spelling;
+   either way with its sort declarations ahead of their uses
+   ([hoist_sort_declarations]).  For a text written out to be read again (a
+   dump, a replay); every byte beyond the rewritten spans and the moved
+   [declare-sort] lines is [text]'s. *)
 let standard_text text =
+  let text = hoist_sort_declarations text in
   match unindex_recursive_text text with
   | Some t -> t
   | None ->

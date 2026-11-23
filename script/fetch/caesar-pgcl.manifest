@@ -1,0 +1,47 @@
+# benchmarks/pGCL/bounds/caesar-src: the pGCL examples of Caesar (Schroer, Batz, Kaminski, Katoen, Matheja, PACMPL 7 (OOPSLA2) 2023,
+# doi:10.1145/3622870), github.com/moves-rwth/caesar at f76110a3b130a70c4c12e55f27e439b422653408, pgcl/examples (MIT),
+# upstream's bytes.  script/gen_mrwth_pgcl.py makes the bound queries.  source <TAB> destination <TAB> sha256
+pgcl/examples/2drwalk.pgcl	benchmarks/pGCL/bounds/caesar-src/2drwalk.pgcl	212c5eeb4527eee6faa8f020d762e6332c75e2e853302381500482f091962604
+pgcl/examples/C4B_t303.pgcl	benchmarks/pGCL/bounds/caesar-src/C4B_t303.pgcl	0cec45c58596f72f5189665633a28e4ff1b997652f85f87e2b014da71f3ffa3a
+pgcl/examples/ast-rule.pgcl	benchmarks/pGCL/bounds/caesar-src/ast-rule.pgcl	895092dfc6efd08afe44739c5af13eec960a4cb569c008ade88af2913b3b3448
+pgcl/examples/ast-rule2.pgcl	benchmarks/pGCL/bounds/caesar-src/ast-rule2.pgcl	475aa3e2516898e1976a028a07311d6887b8a27ca32ba157a7d9e2bc915640e0
+pgcl/examples/bayesian_network.pgcl	benchmarks/pGCL/bounds/caesar-src/bayesian_network.pgcl	0a62a63cd2fe9334a4648f60b740f7598230a78a8af4d60657a5dafd16be8ade
+pgcl/examples/brp1.pgcl	benchmarks/pGCL/bounds/caesar-src/brp1.pgcl	1dfc4cd045afcb5e3be59aac28bea5885adc6af5e18dcb2026b33c24c21e3f78
+pgcl/examples/brp2.pgcl	benchmarks/pGCL/bounds/caesar-src/brp2.pgcl	c7a20cf12ad165467a0e6679f002b6d21d1ecbfa9b31c0050faa88453cf169cd
+pgcl/examples/brp3.pgcl	benchmarks/pGCL/bounds/caesar-src/brp3.pgcl	43d452c85237807a3f14c3b009dd4dee6df54cb5f7f66c59275ffc5c534e8693
+pgcl/examples/condand.pgcl	benchmarks/pGCL/bounds/caesar-src/condand.pgcl	03c8ee06cadd2a60b82a1281874001736394d1e4eb6e3b789c30cbc817e4b3ff
+pgcl/examples/esc_spline_ast.pgcl	benchmarks/pGCL/bounds/caesar-src/esc_spline_ast.pgcl	a5a0f423448226bc51ad1348e2acfa0078643e97f24e16383191891d7ed912c4
+pgcl/examples/fcall.pgcl	benchmarks/pGCL/bounds/caesar-src/fcall.pgcl	a5e6c1d8df100bcd19ecc44e92296803774f5d4f8a84085c2066662d6d6d6b02
+pgcl/examples/geo1.pgcl	benchmarks/pGCL/bounds/caesar-src/geo1.pgcl	7b1735e007998a9d18bf8773bc68c27cc942e1657ee8c1b7b0fba677c51d0c1e
+pgcl/examples/hyper.pgcl	benchmarks/pGCL/bounds/caesar-src/hyper.pgcl	8f90232a11a9d6d4d0be5a135c2fa5f8784242ef063a93c2ace9e82f7c0831fb
+pgcl/examples/linear01.pgcl	benchmarks/pGCL/bounds/caesar-src/linear01.pgcl	62a56f48b5b4d67436befc08d5c72fe0feb666b16769932f7c198e377927e48c
+pgcl/examples/nested-rabin.pgcl	benchmarks/pGCL/bounds/caesar-src/nested-rabin.pgcl	c1fc696d8588431b7816fd7fa71e92d2876a04869afd9cce38f31890622acd7f
+pgcl/examples/prdwalk.pgcl	benchmarks/pGCL/bounds/caesar-src/prdwalk.pgcl	5be41a492b2e41245d1a1de14c750434b66089e959999dea01a35c1ea82c5a36
+pgcl/examples/prspeed.pgcl	benchmarks/pGCL/bounds/caesar-src/prspeed.pgcl	aeb20c2136a89ea7856fd1baaa0f6f5c0842a5a274342aa379eb02a8a4c94fa1
+pgcl/examples/rabin1.pgcl	benchmarks/pGCL/bounds/caesar-src/rabin1.pgcl	6de581a7aa17f49fbf98497e63b69fa5f5b910e818b7cd1ef838ff8ce21ce6d6
+pgcl/examples/rabin1_wlp.pgcl	benchmarks/pGCL/bounds/caesar-src/rabin1_wlp.pgcl	67450fae14be11942c6192b0d4acfc820ba98fa28b7e3e0a5b794a4e0bc0e970
+pgcl/examples/rabin2.pgcl	benchmarks/pGCL/bounds/caesar-src/rabin2.pgcl	09b388e34a2d018cce99cb24832fe40402811760c709c56cac87384ebf831867
+pgcl/examples/rabin2_wlp.pgcl	benchmarks/pGCL/bounds/caesar-src/rabin2_wlp.pgcl	da404c1a75bec30861ec9d4e5580c4c2d0d007a9fea4d49db8e5962b2ebb609a
+pgcl/examples/rabin3_wlp.pgcl	benchmarks/pGCL/bounds/caesar-src/rabin3_wlp.pgcl	848d47a110d2f9a1c8ea151a0ad28165e20ed0eadbbab1017ed6250ba538ed42
+pgcl/examples/rdspeed.pgcl	benchmarks/pGCL/bounds/caesar-src/rdspeed.pgcl	046216287b560f6f8f8f535202f7db0a216a627db8c1fe8afb10d1ffee718d69
+pgcl/examples/rdwalk.pgcl	benchmarks/pGCL/bounds/caesar-src/rdwalk.pgcl	9591f9842866df282aaf4c912f51d8662e2764909c73a33f7255610d39d39bef
+pgcl/examples/refute-brp5_bmc.pgcl	benchmarks/pGCL/bounds/caesar-src/refute-brp5_bmc.pgcl	1235d2813f6e1d44d4a00f9db18f94a0dfb35cb9868935da0c2d582e5632b98d
+pgcl/examples/refute-geo2_bmc.pgcl	benchmarks/pGCL/bounds/caesar-src/refute-geo2_bmc.pgcl	3a1503f359e863b05f3be690baafc1fee04d735b92b9a8ffaeeec139e19b6392
+pgcl/examples/refute-geo3.pgcl	benchmarks/pGCL/bounds/caesar-src/refute-geo3.pgcl	9e21ac70831ccccae782281a7d6f432244872b04de02cddc0f0c6ba0e3df73ed
+pgcl/examples/refute-geo3_bmc.pgcl	benchmarks/pGCL/bounds/caesar-src/refute-geo3_bmc.pgcl	9f97f628590fa7d1b1265015ffeee403802a36ae8362935286060fa40b046d98
+pgcl/examples/refute-rabin3_bmc.pgcl	benchmarks/pGCL/bounds/caesar-src/refute-rabin3_bmc.pgcl	380a3dfd3baa0c2ba2454b9742bbc4ce9c2e232b994b3f59c77a2cdca6407acd
+pgcl/examples/refute-rabin4_bmc.pgcl	benchmarks/pGCL/bounds/caesar-src/refute-rabin4_bmc.pgcl	0d2632cb6adce9e0f98eaa97f103703ca354c46ee7cb76802f3d570ec801f6d6
+pgcl/examples/refute-rabin5_bmc.pgcl	benchmarks/pGCL/bounds/caesar-src/refute-rabin5_bmc.pgcl	9ea2f48dae0743a6f55b4e7af10cd9aaa542002c1d9be24816dae6cffe447ec9
+pgcl/examples/refute-unif_gen1_bmc.pgcl	benchmarks/pGCL/bounds/caesar-src/refute-unif_gen1_bmc.pgcl	17b16cbe0035ecc59aff281ba71692a3d584cf7ab3d95abb4a4a2be0b5360bce
+pgcl/examples/sprdwalk.pgcl	benchmarks/pGCL/bounds/caesar-src/sprdwalk.pgcl	42fbadbeffb91f14d99af7cecbecd4c3bb16e1b82714abe4367c1a766ffd9b2f
+pgcl/examples/test_omega.pgcl	benchmarks/pGCL/bounds/caesar-src/test_omega.pgcl	a0f86564b9f02c7a39eb8c8607022c577f5441fd62f993104f7fe91e69e69fee
+pgcl/examples/test_ost.pgcl	benchmarks/pGCL/bounds/caesar-src/test_ost.pgcl	667c6d0ed18cc8b1c0a14676a74019052be41a2dc8f2df335ba7cd61d0343d56
+pgcl/examples/test_past.pgcl	benchmarks/pGCL/bounds/caesar-src/test_past.pgcl	ac0eaa0a2f5ee3f2dae6d93d00be16cc3900cb2527fdffad86dc16753f8d1d5b
+pgcl/examples/unif_gen1.pgcl	benchmarks/pGCL/bounds/caesar-src/unif_gen1.pgcl	c3ceef22a62def52e21a3739b68b7d24ea28c229604f1a287ae60cdf05ee2629
+pgcl/examples/unif_gen1_wlp.pgcl	benchmarks/pGCL/bounds/caesar-src/unif_gen1_wlp.pgcl	357b64d6cfc6cf1058ef59996f56da1d60067052f3e9ebcb53f8e79ab24504e2
+pgcl/examples/unif_gen2.pgcl	benchmarks/pGCL/bounds/caesar-src/unif_gen2.pgcl	c7ebf2cec58e17a371d559c3613ae72771ee6f46c8e5cee7774b4c02526ff0ab
+pgcl/examples/unif_gen2_wlp.pgcl	benchmarks/pGCL/bounds/caesar-src/unif_gen2_wlp.pgcl	7ae91aa0576861b79d7a3edb14aa9fd96578cf02754291f689fe3db47f4ac770
+pgcl/examples/unif_gen3.pgcl	benchmarks/pGCL/bounds/caesar-src/unif_gen3.pgcl	eff0369224893b458b8c94bd8adb9ec20f54a3e51305a18cdf84dce8fb0b6916
+pgcl/examples/unif_gen3_wlp.pgcl	benchmarks/pGCL/bounds/caesar-src/unif_gen3_wlp.pgcl	e79beb9c6e28775455a18437b513435bf77b9e34ff392ed4373ae84c96a531df
+pgcl/examples/unif_gen4.pgcl	benchmarks/pGCL/bounds/caesar-src/unif_gen4.pgcl	4bffc6e6bcfb3c339d1db4a5539ad9f37f8679a49d2bb5e35b0cef4e242a45e5
+pgcl/examples/unif_gen4_wlp.pgcl	benchmarks/pGCL/bounds/caesar-src/unif_gen4_wlp.pgcl	a3bd58293eb1b349a8c1f0d16cb9bd9565c638260b68780a3017ca3f063f06fd

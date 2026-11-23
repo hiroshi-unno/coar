@@ -1,0 +1,8 @@
+/* asat_call_leaves_requires_domain_unknown.qhes asked from the initial call X 5.0: the run is
+   5, 4, ..., 0, -1, -1, ..., and leaves X's domain (`requires x >= 0.0`) at -1, after which it loops in
+   the least fixpoint X for ever.  No invariant containing 5.0 is closed under the transitions inside the
+   domain, so no certificate may be accepted.  Expected: unknown (a negation
+   proved on the domain alone would be no proof either). */
+X 5.0 >= 1.0 s.t.
+X (x : real) : real requires x >= 0.0 =mu
+  if x >= 0.0 then X (x - 1.0) else X x;

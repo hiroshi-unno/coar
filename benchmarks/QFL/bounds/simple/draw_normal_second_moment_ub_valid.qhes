@@ -1,0 +1,4 @@
+/* E[z^2] = s^2 = 4 for z ~ normal(0, 2) */
+P <= 4.0
+where
+P : real =mu draw z ~ normal(0.0, 2.0). z * z;

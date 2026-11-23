@@ -6,7 +6,7 @@
 #   ll_cache.sh id   --clang VERSION --framac VERSION --commit COMMIT --stage p|w [--data-model LP64|ILP32]
 #                    [--repo DIR] [--create]
 #        prints the toolchain id: the first 16 hex digits of the sha256 of a descriptor naming everything that
-#        decides the .ll -- clang's and Frama-C's version lines, the git tree ids of athena/Ptr2ArrFC and lib/Athena
+#        decides the .ll -- clang's and Frama-C's version lines, the git tree ids of lib/Ptr2ArrFC and lib/Athena
 #        at COMMIT (the rewriting and the step that chooses its options and clang's flags), the rewriting's stage
 #        (p: plain, as for the Mathematical and Unbounded readings; w: --wrap-integers, as for Modulo), the data
 #        model and the preprocessor.  With --create the descriptor is written to ROOT/ll/ID/TOOLCHAIN.
@@ -44,7 +44,7 @@ case "$act" in
       --create) create=1; shift;; *) die "id: unknown option $1";; esac; done
     [ -n "$clang" ] && [ -n "$framac" ] && [ -n "$commit" ] || die "id needs --clang, --framac and --commit"
     case $stage in p) st="ptr2arr plain";; w) st="ptr2arr --wrap-integers";; *) die "id: --stage p|w";; esac
-    t1=$(git -C "$repo" rev-parse "$commit:athena/Ptr2ArrFC" 2>/dev/null) || die "no athena/Ptr2ArrFC at $commit"
+    t1=$(git -C "$repo" rev-parse "$commit:lib/Ptr2ArrFC" 2>/dev/null) || die "no lib/Ptr2ArrFC at $commit"
     t2=$(git -C "$repo" rev-parse "$commit:lib/Athena" 2>/dev/null) || die "no lib/Athena at $commit"
     desc=$(printf 'clang=%s\nframac=%s\nptr2arrfc_tree=%s\nathena_tree=%s\nstage=%s\ndata_model=%s\npreprocessor=clang\nroute=direct\n' \
       "$clang" "$framac" "$t1" "$t2" "$st" "$dm")

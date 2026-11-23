@@ -1,0 +1,28 @@
+# Correctness witness: p is non-null at the dereference (the null case returned before it), and
+# the block is freed exactly once before main returns.
+- entry_type: "invariant_set"
+  metadata:
+    format_version: "2.1"
+    uuid: "14251ec4-b7c4-41dc-9e0a-a87090c1a05b"
+    creation_time: "2026-09-29T12:00:00Z"
+    producer:
+      name: "Handcrafted"
+      version: "1.0"
+    task:
+      input_files:
+      - "valid-memsafety-true.c"
+      input_file_hashes:
+        "valid-memsafety-true.c": "42c4224bdacc0be4ea1df5ac4ecf219281132c5a3367718e5d5ba40a925f67dd"
+      specification: "G valid-free && G valid-deref && G valid-memtrack"
+      data_model: "ILP32"
+      language: "C"
+  content:
+  - invariant:
+      type: "location_invariant"
+      location:
+        file_name: "valid-memsafety-true.c"
+        line: 9
+        column: 3
+        function: "main"
+      value: "p != 0"
+      format: "c_expression"

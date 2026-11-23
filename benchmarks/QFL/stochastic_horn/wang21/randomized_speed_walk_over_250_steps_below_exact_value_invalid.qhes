@@ -1,0 +1,24 @@
+/* After Wang, Sun, Fu, Chatterjee and Goharshady, Quantitative Analysis of Assertion Violations in Probabilistic
+   Programs, PLDI 2021, https://doi.org/10.1145/3453483.3454102.
+   Prspeed: a walk with randomized speed from (x, y) = (10, 5); the assertion t <= 250 follows each step (the paper's Pr[T > 250]).
+   Translated by script/gen_wang21_qhes.py from PLDI21/Benchmarks/prspeed_2.txt of the paper's replication package
+   (https://doi.org/10.1145/3410310; MIT licence, Copyright (c) 2021 Jinyi Wang).
+   Asked: an upper bound on the probability that the assertion fails (reaching f).
+   The paper's figure: Table 1, Prspeed, Pr[T > 250].
+   Exact value at the start: 1.83852e-51, by forward propagation of the exact distribution over the transition system.
+   This file asks 99/100 of the exact value, which the value exceeds; the sibling
+   randomized_speed_walk_over_250_steps_exact_value_valid.qhes asks the value. */
+L_init 10.0 5.0 0.0 <= 909122564353047819786689328827211568093083210134949902223604393445724398633911095672804237849483.0 / 499479768050558757021055556766906608919775702826395384137465113540059478211162499219248976490158715385572308979425059663271676108686125649006428160.0
+s.t.
+L_init (x : real) (y : real) (t : real) : real =mu
+    if x <= 17.0 then L_b1 x y t
+    else if x >= 18.0 then 0.0
+    else 0.0;
+L_b1 (x : real) (y : real) (t : real) : real =mu
+    if y <= 19.0 then (1.0 / 2.0) * L_la x (y + 1.0) (t + 1.0) + (1.0 / 2.0) * L_la x y (t + 1.0)
+    else if y >= 20.0 then (1.0 / 4.0) * L_la x y (t + 1.0) + (1.0 / 4.0) * L_la (x + 1.0) y (t + 1.0) + (1.0 / 4.0) * L_la (x + 2.0) y (t + 1.0) + (1.0 / 4.0) * L_la (x + 3.0) y (t + 1.0)
+    else 0.0;
+L_la (x : real) (y : real) (t : real) : real =mu
+    if t >= 251.0 then 1.0
+    else if t <= 250.0 then L_init x y t
+    else 0.0;

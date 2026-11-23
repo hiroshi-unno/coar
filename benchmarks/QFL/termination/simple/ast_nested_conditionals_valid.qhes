@@ -1,0 +1,9 @@
+/* Almost-sure termination of a deterministic loop with a nested conditional (the catmouse loop of
+   the LexRSM benchmarks): F0 steps x towards m until it passes n.  The almost-sure checker's
+   constraints for it put an implication inside a disjunction, which PolyQEnt's reader does not
+   take; the PolyQEnt printer rewrites it to an implication between and/or trees.  Expected: valid. */
+forall (v_x : real) (v_n : real) (v_m : real). P v_x v_n v_m >= 1.0 s.t.
+P (v_x : real) (v_n : real) (v_m : real) : real =mu (if (v_m > v_n) and (v_x <= (v_n + 1.0)) then F0 (v_x) (v_n) (v_m) else Y);
+F0 (v_x : real) (v_n : real) (v_m : real) : real =mu
+  if v_x <= v_n then (if v_x <= v_m then F0 ((v_x + 1.0)) (v_n) (v_m) else F0 ((v_x - 1.0)) (v_n) (v_m)) else Y;
+Y : real =nu Y;

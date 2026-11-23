@@ -1,0 +1,7 @@
+/* an uninterpreted function f over int, declared universally quantified over the whole problem;
+   for every f that increases each argument by at least 1, iterating f from x exceeds n: valid
+   (the least fixpoint holds only under the quantified assumption on f) */
+declare-forall-fun (f: int ->> int);
+forall (x: int) (n: int). (forall (y: int). f[y] >= y + 1) => Exceed x n
+s.t.
+Exceed (x: int) (n: int): bool =mu x >= n \/ Exceed (f[x]) n;

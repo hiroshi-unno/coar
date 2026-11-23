@@ -1,0 +1,7 @@
+; SAS 2019, ex3-forall: for every x chosen at the start, the run (deterministic from
+; there) visits A infinitely often.
+(lts "sas2019_ex3.t2")
+(mucal
+  (nu Q (box X))
+  (nu X (dia Y))
+  (mu Y (or (and (at A) X) (dia Y))))

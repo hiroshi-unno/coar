@@ -1,0 +1,8 @@
+/* Not almost-surely terminating: the scheduler (min, demonic) can choose x + 1 at every step, and
+   from x = 1 the run then never reaches Y.  A certificate must decrease for every selection of
+   the choice; one that decreases for some selection only would wrongly prove termination.  The
+   query asks every state and its negation holds at none (from x <= 0 the run is at Y), so it is
+   refuted only at an instance of a precondition, and it has none: unknown. */
+forall (x : real). X x >= 1.0 s.t.
+X (x : real) : real =mu if x > 0.0 then min (X (x - 1.0)) (X (x + 1.0)) else Y;
+Y : real =nu Y;

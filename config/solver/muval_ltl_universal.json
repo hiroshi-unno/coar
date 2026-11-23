@@ -1,0 +1,6 @@
+[
+    "MuVal",
+    {
+        "automaton": { "route": ["Universal_deterministic"] }
+    }
+]

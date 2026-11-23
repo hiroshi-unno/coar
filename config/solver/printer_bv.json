@@ -1,0 +1,18 @@
+[
+    "Printer",
+    {
+        "homc_sat": {
+            "solver": [
+                "Filename",
+                "./config/solver/horsat2.json"
+            ]
+        },
+        "smt_format": [
+            "String"
+        ],
+        "t2_integers": [
+            "Bit_vector",
+            {}
+        ]
+    }
+]

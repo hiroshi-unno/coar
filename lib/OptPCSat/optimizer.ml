@@ -291,6 +291,16 @@ module Make
     in
     go Set.Poly.empty [ (pvar, NonOptChecker.is_dup pvar) ]
 
+  (* [check_optimality]: whether [theta]'s solution of [pvar] is optimal, with
+     the other predicates fixed to [theta]; returns the answer and whether its
+     certificate is exact.  Its callers accept an exact certificate at once and
+     have an inexact one confirmed by the improver.  [exact_opt_check = false]
+     would declare every certificate exact, which can certify a non-optimal
+     solution, and is refused when the configuration is loaded
+     ([Config.instantiate_ext_files]); an inexact certificate the improver neither refutes nor
+     confirms within [inexact_certificate_wait_ms] (or its own limits, on the
+     sequential path) is accepted, so a non-optimal answer remains possible
+     there. *)
   let check_optimality ?(only_simple = false) ~targets (messenger, id) improved
       pcsp delta theta priority pvar =
     Debug.print_log

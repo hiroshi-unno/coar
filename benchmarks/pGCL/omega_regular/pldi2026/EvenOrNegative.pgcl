@@ -1,0 +1,14 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, evenOrNegative (Fig. 1;
+# arXiv 2405.17304v1, App. B.1). Written from the paper: x_{t+1} = 2w - 1 at 0, x + 1 above 0, x - 2 below, w ~
+# Bernoulli(0.5), x0 = 0, property GF(x even) or FG(x < 0). Each step emits the letter of the state it leaves: e/o
+# (even/odd) with p/n (x >= 0 / x < 0). Renders QFL/omega_regular/pldi2026/EvenOrNegative.qhes up to the omega
+# translation (not exact: see the provenance record).
+int x
+int w
+x := 0
+while (true) {
+  if (x % 2 = 0) { if (x >= 0) { event(ep) } else { event(en) } } else { if (x >= 0) { event(op) } else { event(on) } }
+  { w := 1 } [1/2] { w := 0 }
+  if (x = 0) { x := 2 * w - 1 } else { if (x > 0) { x := x + 1 } else { x := x - 2 } }
+}
+?Omega["G F (ep | en) | F G (en | on)"] >= 1

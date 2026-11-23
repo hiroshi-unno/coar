@@ -1,0 +1,7 @@
+# Programs script/gen_rcaml_dq.sh also generates under per-operation polymorphism with the resumed value's type in the
+# operation universal's scope (gen_rcaml_dq_corpus.py --encoding oppolyrv, `_oppolyrv` instances), one path per line:
+# the ghost-free ARM programs whose handler resumes with a state refined by the client's instance (fragment R').
+benchmarks/OCaml/safety/pred_poly/ghost_free_state_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_state_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_queue_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_queue_1_invalid.ml

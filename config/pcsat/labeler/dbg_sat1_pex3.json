@@ -1,0 +1,9 @@
+{
+    "verbose": true,
+    "num_labelings": 1,
+    "sat_solver": [
+        "Filename",
+        "./config/solver/dbg_minisat.json"
+    ],
+    "pex_instances": 3
+}

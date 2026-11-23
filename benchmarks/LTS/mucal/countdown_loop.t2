@@ -1,0 +1,5 @@
+// A countdown: while (i >= 1) i := i - 1; then the terminal location 2, which loops.
+START: 1;
+FROM: 1; assume(i >= 1); i := i - 1; TO: 1;
+FROM: 1; assume(i <= 0); TO: 2;
+FROM: 2; TO: 2;

@@ -1,0 +1,6 @@
+// x is 0 or 1 once, then 1 for ever: every run satisfies F G (x = 1), but an automaton for it
+// must guess when the suffix begins, which a choice made from the past alone cannot.
+START: 1;
+FROM: 1; x := 0; TO: 2;
+FROM: 1; x := 1; TO: 2;
+FROM: 2; x := 1; TO: 2;

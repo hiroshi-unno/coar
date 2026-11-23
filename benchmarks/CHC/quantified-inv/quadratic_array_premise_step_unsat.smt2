@@ -1,0 +1,10 @@
+; As infinite_array_premise_step_unsat.smt2 with the premise a[j] >= j * j, which no affine array satisfies (a[j] = j * j does): the system has no solution, and an affine retry must leave the question undecided, never answer sat.
+(set-logic HORN)
+(declare-fun P (Int (Array Int Int)) Bool)
+(assert (forall ((x Int) (a (Array Int Int)))
+  (=> (and (forall ((j Int)) (or (< j 0) (>= (select a j) (* j j)))) (>= x 10000)) (P x a))))
+(assert (forall ((x Int) (a (Array Int Int)))
+  (=> (P x a) (P (+ x 1) a))))
+(assert (forall ((x Int) (a (Array Int Int)))
+  (=> (and (P x a) (>= x 0)) false)))
+(check-sat)

@@ -1,0 +1,28 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, Temperature4, Eq. (50),
+# with the invariant per automaton state that the authors' artifact supplies. Written from the .qhes, not the paper's
+# text: the file's question carries the automaton state q explicitly (for its invariant), which the paper's program
+# does not have. A rendering of QFL/omega_regular/Temperature4_given_inv.qhes (Abate, Giacobbe and Roy, CAV 2024,
+# Temperature4, with the invariant the authors' artifact gives per automaton state): the dynamics of Temperature4.pgcl
+# and the property G(Safe) and (GF Cold -> GF Hot), asked from every state (x and the automaton state q not assigned).
+# q records the label of the previous temperature (0 after Hot, 1 after Cold, 2 after neither; the source's q3 is the
+# unsafe sink, whose invariant is false); a state outside its q's invariant (q0: 280 <= x <= 281, q1: x <= 281, q2:
+# 280.1 <= x <= 299; any other q) is accepted (the source's Y), written as a run that emits mid for ever. The source's
+# consecution condition on (a, b) (its s.t. clause) and the existential controller are not encoded: a, b are declared
+# and not assigned, so this asks the property for EVERY (a, b).
+real x
+int q
+rparam a
+rparam b
+while (true) {
+  if ((q = 0 & 280.0 <= x & x <= 281.0) || (q = 1 & x <= 281.0) || (q = 2 & 280.1 <= x & x <= 299.0)) {
+    if (x > 310.0) { while (true) { event(bad) } } else { if (x >= 300.0) { event(hot); q := 0 } else { if (x <= 280.0) { event(cold); q := 1 } else { event(mid); q := 2 } } }
+  } else {
+    while (true) { event(mid) }
+  }
+  if (x < 305.0) {
+    { x := x - 0.01 * (x - 280.0) + a * x + b + 0.1 } [1/2] { x := x - 0.01 * (x - 280.0) + a * x + b - 0.1 }
+  } else {
+    { x := x - 0.01 * (x - 280.0) - 3.0 + 0.1 } [1/2] { x := x - 0.01 * (x - 280.0) - 3.0 - 0.1 }
+  }
+}
+?Omega["G !bad & (G F cold -> G F hot)"] >= 1

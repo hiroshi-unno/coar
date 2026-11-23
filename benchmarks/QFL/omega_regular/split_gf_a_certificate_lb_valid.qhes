@@ -1,0 +1,20 @@
+/* One fair coin chooses, once, between a loop that emits only a and one that emits only b; the
+   property G F a (a recurs) holds with probability 1/2.  The system is the pGCL program
+   benchmarks/pGCL/omega_regular/split_gf_a_lb_valid.pgcl through translation A (a deterministic
+   parity automaton of G F a), its state relaxed to the reals.  X_l1_q1_m2 is the a-loop (greatest
+   fixpoint, value 1), X_l0_q0_m3 the b-loop (least fixpoint, value 0).
+   Each equation carries a lower-bound certificate l: 1 on the a side, -1 (outside the stochastic
+   invariant {l >= 0}) on the b side, 1/2 at the start.  It is a post-fixed point on its region, and
+   the region holds no loop of value 0, so progress measures exist there: the bound 1/2 is valid. */
+forall (n : real). n >= 0.0 => Main n >= 0.5
+where
+Main (n : real) : real certificate 0.5 requires n >= 0.0 =mu
+  (((1.0 / 2.0) * (X_l1_q1_m5 0.0)) + ((1.0 - (1.0 / 2.0)) * (X_l0_q1_m5 0.0)));
+X_l1_q1_m2 (n : real) : real certificate 1.0 requires n >= 0.0 =nu
+  (if true then (X_l1_q1_m2 n) else 0.0);
+X_l0_q0_m3 (n : real) : real certificate (-1.0) requires n >= 0.0 =mu
+  (if true then (X_l0_q0_m3 n) else 0.0);
+X_l0_q1_m5 (n : real) : real certificate (-1.0) requires n >= 0.0 =mu
+  (if true then (X_l0_q0_m3 n) else 0.0);
+X_l1_q1_m5 (n : real) : real certificate 1.0 requires n >= 0.0 =mu
+  (if true then (X_l1_q1_m2 n) else 0.0);

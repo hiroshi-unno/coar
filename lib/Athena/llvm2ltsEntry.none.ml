@@ -7,9 +7,18 @@ let available = false
 type mode = Bv | Int | Int_bitwise | Int_wrap_unsigned | Int_wrap_all
 type property = Unreach_call | Termination
 type data_model = LP64 | ILP32
-type answer = T2 of string | Failed of string
+type answer =
+  | T2 of {
+      text : string;
+      floats_held : bool;
+      externals_widened : bool;
+      assumptions : string list;
+    }
+  | Failed of string
 
-let translate ?unbounded_nondet:_ ?hoist:_ ?accumulator_recursion:_ ?simplifycfg:_ ~data_model:_ ~mode:_ ~property:_ _ =
+let translate ?unbounded_nondet:_ ?nondet_any:_ ?assume_exits:_ ?external_may_not_return:_
+    ?signed_overflow_stops:_ ?hoist:_ ?accumulator_recursion:_ ?simplifycfg:_
+    ?external_no_effect:_ ?floats_havoc:_ ?wrap_cases:_ ~data_model:_ ~mode:_ ~property:_ _ =
   Core.Or_error.error_string
     "Athena's LTS translation (llvm2lts, route Llvm2lts) was not built into \
      this CoAR: LLVM 19's OCaml bindings were absent when it was built. \

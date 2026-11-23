@@ -3,11 +3,11 @@
 #
 #   script/gen_sprout_hes.sh --build DIR     build the patched generator in DIR (outside this tree)
 #   script/gen_sprout_hes.sh [OUT]           generate every Table 2 protocol's instances into OUT
-#                                            (default benchmarks/sprout-generated, which is ignored)
+#                                            (default benchmarks/upstream/sprout-generated, which is ignored)
 #
 # SOURCE.  SPROUT (Li, Stutz, Wies, Zufferey, CAV 2025) reduces the implementability of a symbolic
 # multiparty protocol to muCLP validity.  Its protocols and its query generator are the submodule
-# benchmarks/sprout (github.com/nyu-acsys/sprout, Apache-2.0); this tree stores none of their files.
+# benchmarks/upstream/sprout (github.com/nyu-acsys/sprout, Apache-2.0); this tree stores none of their files.
 # The generator writes the instances and then runs MuVal on each, interleaved in one program, so
 # script/fetch/sprout-generate-only.patch adds a mode `--generate-only FILE VERSION` that writes the
 # instances and calls no solver.  The patch is applied to a copy of the submodule's files, never to
@@ -32,7 +32,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 2
 ROOT=$(pwd)
-SUB=$ROOT/benchmarks/sprout
+SUB=$ROOT/benchmarks/upstream/sprout
 PATCH=$ROOT/script/fetch/sprout-generate-only.patch
 EXPECTED=$ROOT/script/fetch/sprout.expected
 GEN=${SPROUT_GEN:-$ROOT/sprout-gen}
@@ -41,7 +41,7 @@ VERSION=${SPROUT_VERSION:-opt}
 if [ "${1:-}" = --build ]; then
   DIR=${2:?usage: $0 --build DIR}
   [ -e "$DIR" ] && { echo "refusing: $DIR exists" >&2; exit 2; }
-  [ -f "$SUB/query-generator/main.ml" ] || { echo "benchmarks/sprout is not checked out" >&2; exit 2; }
+  [ -f "$SUB/query-generator/main.ml" ] || { echo "benchmarks/upstream/sprout is not checked out" >&2; exit 2; }
   mkdir -p "$DIR" || exit 2
   git -C "$SUB" archive HEAD | tar -x -C "$DIR" || exit 2
   echo "nyu-acsys/sprout $(git -C "$SUB" rev-parse HEAD)" > "$DIR/SOURCE_COMMIT"
@@ -51,7 +51,7 @@ if [ "${1:-}" = --build ]; then
   exit 0
 fi
 
-OUT=${1:-benchmarks/sprout-generated}
+OUT=${1:-benchmarks/upstream/sprout-generated}
 [ -x "$GEN" ] || { echo "no generator at $GEN (run $0 --build DIR and link it as sprout-gen, or set SPROUT_GEN)" >&2; exit 2; }
 [ -e "$OUT" ] && { echo "refusing: $OUT exists" >&2; exit 2; }
 mkdir -p "$OUT" || exit 2

@@ -1,0 +1,16 @@
+# The second moment of a runtime whose ticks cost 4, against a value from Kura, Urabe and Hasuo (TACAS 2019,
+# Table 1, program (2-1), second moment 2320): the integer random walk from x = 1 that steps down with probability
+# 0.6, each iteration paying 4 (the paper's runtime counts the four transitions of an iteration, which its first
+# moment, 20 = 4 * 5, also shows).  The number N of iterations has E[N] = 1 / 0.2 = 5 and
+# Var[N] = (1 - 0.2^2) / 0.2^3 = 120, so E[(4N)^2] = 16 * (120 + 25) = 2320, exactly.  A tick of cost 4 enters the
+# second moment as 16 + 8 * X1 + X2, so this tests the powers of the cost that a unit tick hides.
+nat x;
+
+x := 1;
+
+while (1 <= x) {
+	tick(4);
+	{ x := x - 1; }[0.6]{ x := x + 1; }
+}
+
+?Moment [2][0] <= 2320

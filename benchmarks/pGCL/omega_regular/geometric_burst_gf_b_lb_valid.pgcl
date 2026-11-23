@@ -1,0 +1,11 @@
+# Each round draws g ~ geometric(1/2) (failures before the first success, Pr(g = k) = 2^-(k+1), finite with
+# probability 1), emits a g times, then b.
+# By hand: every round ends with probability 1, so b recurs: Pr(G F b) = 1 and Pr(F G a) = 0.
+# Query Pr(G F b) >= 1: the exact value. Expected: valid.
+int g
+while (true) {
+  g := geometric(0.5)
+  while (g > 0) { event(a); g := g - 1 }
+  event(b)
+}
+?Omega["G F b"] >= 1

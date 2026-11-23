@@ -1,0 +1,14 @@
+// SAS 2019 problem koskinen2 (sas2019_koskinen2.hes; Koskinen and Terauchi, CSL-LICS 2014):
+//   let rec print x = Print; print x
+//   let rec rumble x y = Rumble; if x < y then (if * then rumble (x + 1) y else rumble x (y - 1)) else x
+//   let main () = let a = * in let b = * in print (rumble a (rumble b a))
+// R1 is the inner call rumble b a, R2 the outer one; both are Rumble events.
+START: M;
+FROM: M; a := nondet(); b := nondet(); x := b; y := a; TO: R1;
+FROM: R1; assume(x < y); x := x + 1; TO: R1;
+FROM: R1; assume(x < y); y := y - 1; TO: R1;
+FROM: R1; assume(x >= y); r := x; x := a; y := r; TO: R2;
+FROM: R2; assume(x < y); x := x + 1; TO: R2;
+FROM: R2; assume(x < y); y := y - 1; TO: R2;
+FROM: R2; assume(x >= y); TO: Print;
+FROM: Print; TO: Print;

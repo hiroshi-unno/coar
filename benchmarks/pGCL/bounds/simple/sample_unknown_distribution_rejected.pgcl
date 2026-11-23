@@ -1,0 +1,4 @@
+# gamma is no distribution of the sampler: refused by name.
+real x;
+x := gamma(1, 2);
+?Ex [x] <= 1

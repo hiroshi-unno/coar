@@ -1,0 +1,6 @@
+// SAS 2019 problem infinite1 (sas2019_infinite1.hes):
+//   let f n m = if n < m then A; f (n + 1) m else f n (m + 1)
+START: F;
+FROM: F; assume(n < m); TO: A;
+FROM: A; n := n + 1; TO: F;
+FROM: F; assume(n >= m); m := m + 1; TO: F;

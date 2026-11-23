@@ -1,0 +1,11 @@
+(lang dune 3.15)
+
+; A project of its own only for the dune language its gate needs
+; (%{env:...} in enabled_if, 3.15); the library it links is CoAR.llvm2lts.
+
+(name llvm2lts)
+
+(package
+ (name llvm2lts)
+ (synopsis "LLVM IR to labelled transition systems: the standalone tool")
+ (allow_empty))

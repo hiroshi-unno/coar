@@ -1,0 +1,8 @@
+[
+    "MuVal",
+    {
+        "temporal_semantics": {
+            "rejected_input": ["Error_no_run"]
+        }
+    }
+]

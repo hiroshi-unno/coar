@@ -137,9 +137,24 @@ let check_valid ~margin_ms ~timeout ?fresh_solver ~id fenv phi =
    [c.phase].  Only a proof is read: [false] is "not proved", never
    "refuted". *)
 let proved_by_cvc5 ?trace c ~id fenv phi =
-  Common.PhaseTime.with_phase c.phase (fun () ->
-      Cvc5Proof.valid_within ?trace ?rlimit:c.rlimit ~site:c.site ~ms:c.ms ~id
-        fenv phi)
+  let t0 = Common.PhaseTime.now () in
+  let proved =
+    Common.PhaseTime.with_phase c.phase (fun () ->
+        Cvc5Proof.valid_within ?trace ?rlimit:c.rlimit ~site:c.site ~ms:c.ms
+          ~id fenv phi)
+  in
+  (* the outcome in the phase report, per site, as the row
+     [cvc5-proof/<site>/proved] or [.../not-proved] with the call's seconds
+     (an event line in a forked copy), so that a retry that never proves
+     anything can be told from one that does by the report alone *)
+  (let name =
+     sprintf "cvc5-proof/%s/%s" c.site
+       (if proved then "proved" else "not-proved")
+   in
+   if !Common.PhaseTime.on then
+     Common.PhaseTime.add name (Common.PhaseTime.now () -. t0)
+   else Common.PhaseTime.event name);
+  proved
 
 (* the reason given for a piece the shape test kept from the native solver *)
 let not_asked = "not asked: the solver may not return on this shape"

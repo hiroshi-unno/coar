@@ -1,0 +1,6 @@
+/* Almost-sure termination with a sampled step: x decreases by 1/2 + r, r uniform on [0, 1].  The
+   expected decrease is 1, so x is a ranking supermartingale; checking it needs the integral of
+   the template over r.  Expected: valid. */
+forall (x : real). X x >= 1.0 s.t.
+X (x : real) : real =mu if x > 0.0 then unif r. X (x - r - 0.5) else Y;
+Y : real =nu Y;

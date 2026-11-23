@@ -1,0 +1,65 @@
+# Programs whose ghost-parameter instances (benchmarks/{pfwnCSP,CHC}/rcaml_ghost/) are generated, one path per line:
+# gen_rcaml_dq_corpus.py --encoding ghost reads them, and script/check_rcaml_dq_derived.sh re-dumps them.  The
+# programs that need ghosts: those of the 2026-11-08 ghost-route corpus run that RCaml without ghosts left undecided
+# (safety/tacas2015, safety/simple, safety/ADTs, HFL/ocaml), the four POPL 2013 pins safety/simple/ghost_*, and the
+# ghost-free copies of the POPL 2024 ARM programs (safety/pred_poly/ghost_free_*, without ghost_free_amb_3_simpl_invalid,
+# whose constraint generation was unsound when the cache was made).  Some print no instance (the dump fails or no
+# ghost is inserted); they stay listed so that a change that makes them print one is found as NEW.
+benchmarks/OCaml/safety/ADTs/stdlib-list-src.ml
+benchmarks/OCaml/safety/ADTs/stdlib-list.ml
+benchmarks/OCaml/safety/simple/binary_generator_mapped_sum_negative_invalid.ml
+benchmarks/OCaml/safety/simple/list_exists.ml
+benchmarks/OCaml/safety/tacas2015/apply.ml
+benchmarks/OCaml/safety/tacas2015/arith_exp-e.ml
+benchmarks/OCaml/safety/tacas2015/bcopy-without-size.ml
+benchmarks/OCaml/safety/tacas2015/copy5.ml
+benchmarks/OCaml/safety/tacas2015/copy6.ml
+benchmarks/OCaml/safety/tacas2015/copy7.ml
+benchmarks/OCaml/safety/tacas2015/copy8.ml
+benchmarks/OCaml/safety/tacas2015/faddnaddn.ml
+benchmarks/OCaml/safety/tacas2015/fold_div-e.ml
+benchmarks/OCaml/safety/tacas2015/fold_div.ml
+benchmarks/OCaml/safety/tacas2015/map_filter-e.ml
+benchmarks/OCaml/safety/tacas2015/neg.ml
+benchmarks/OCaml/safety/tacas2015/various.ml
+benchmarks/OCaml/safety/simple/ghost_app_swapped_args_valid.ml
+benchmarks/OCaml/safety/simple/ghost_app_swapped_args_invalid.ml
+benchmarks/OCaml/safety/simple/ghost_succ_closures_valid.ml
+benchmarks/OCaml/safety/simple/ghost_succ_closures_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_amb_2_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_amb_2_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_amb_3_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_amb_3_simpl_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_bfs_simpl_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_bfs_simpl_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_all_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_all_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_max_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_max_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_sum_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_sum_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_deferred_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_deferred_1_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_deferred_2_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_deferred_2_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_expectation_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_expectation_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_io_read_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_io_read_1_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_io_read_2_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_io_read_3_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_queue_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_queue_1_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_queue_2_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_1_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_2_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_safe_div_2_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_select_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_select_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_shift_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_shift_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_state_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_state_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_yield_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_yield_invalid.ml

@@ -133,6 +133,21 @@ let rec cgen_term ~print senv term =
               constrs2;
               Set.Poly.of_list [ CEq (ty1, T_real.SReal); CEq (ty1, ty2) ];
             ] )
+    (* a floating-point symbol fixes the sorts of its arguments and of its
+       result (its format and widths are part of the symbol) *)
+    | FunApp ((T_fp.(FPNum _ | FPOp _ | FPConv _) as fsym), ts, _) -> (
+        match T_fp.sorts_of_fsym fsym with
+        | Some (sargs, sret) when List.length sargs = List.length ts ->
+            let senv, constrs =
+              List.fold2_exn ts sargs ~init:(senv, Set.Poly.empty)
+                ~f:(fun (senv, constrs) t s ->
+                  let senv, ty, constrs' = cgen_term ~print senv t in
+                  (senv, Set.Poly.union_list [ constrs; constrs'; Set.Poly.singleton (CEq (ty, s)) ]))
+            in
+            (senv, sret, constrs)
+        | _ ->
+            failwith
+              ("[cgen_term] arity mismatch: " ^ Term.str_of_funsym fsym))
     | FunApp (T_bv.BVNum (size, _), [], _) ->
         let ty = Sort.mk_fresh_svar () in
         (senv, ty, Set.Poly.singleton (CEq (ty, T_bv.SBV size)))
@@ -554,6 +569,14 @@ and cgen_atom ~print senv atom =
               constrs2;
               Set.Poly.of_list [ CEq (ty1, ty2); CEq (ty1, T_real.SReal) ];
             ] )
+    | App (Predicate.Psym (T_fp.(FPCmp _ | FPClass _) as psym), ts, _) -> (
+        match T_fp.sorts_of_psym psym with
+        | Some sargs when List.length sargs = List.length ts ->
+            List.fold2_exn ts sargs ~init:(senv, Set.Poly.empty)
+              ~f:(fun (senv, constrs) t s ->
+                let senv, ty, constrs' = cgen_term ~print senv t in
+                (senv, Set.Poly.union_list [ constrs; constrs'; Set.Poly.singleton (CEq (ty, s)) ]))
+        | _ -> failwith ("[cgen_atom] arity mismatch: " ^ Predicate.str_of_psym psym))
     | App
         ( Predicate.Psym
             T_bv.(
@@ -719,16 +742,21 @@ and cgen_formula ~print senv phi =
 
 (* The sort that the type name [prop] (lambda-HFL's truth values) denotes in a
    refinement type: the reals in RCaml's expectation modes and wherever no
-   mode says otherwise, [bool] in its Boolean HFL mode.  Set by RCaml before a
-   file's annotations are read; never changed while a solver runs. *)
-let prop_sort = ref T_real.SReal
+   mode says otherwise, [bool] in its Boolean HFL mode.  RCaml installs it
+   before one file's annotations are read; child domains inherit that file's
+   choice while unrelated readers keep their own. *)
+let prop_sort_key : Sort.t Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> T_real.SReal)
+
+let set_prop_sort sort = Domain.DLS.set prop_sort_key sort
+let get_prop_sort () = Domain.DLS.get prop_sort_key
 
 (* val sort_of_name : ?args:Sort.t list -> DTEnv.t -> string -> Sort.t *)
 let sort_of_name ?(rectyps = None) dtenv ?(args = []) = function
   | "bool" (* | "Bool"*) -> T_bool.SBool
   | "int" (* | "Int"*) -> T_int.SInt
   | "float" | "real" (* | "Real"*) -> T_real.SReal
-  | "prop" -> !prop_sort
+  | "prop" -> get_prop_sort ()
   | "string" -> T_string.SString
   (* the finite and infinite trace sorts.  [finseq]/[infseq] are what input
      written before the theory was renamed says, and they keep working: these

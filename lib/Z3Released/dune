@@ -1,11 +1,14 @@
-; Z3 calls that run long, with the OCaml runtime lock released (the bindings
-; release it around Solver.check and simplify only).  Depends on the bindings
-; alone, so that every backend can use it.
+; Below the Z3 OCaml bindings: the Z3 calls that run long, with the OCaml
+; runtime lock released (the bindings release it around Solver.check and
+; simplify only), and the lifetime of Z3 objects (held until their context is
+; deleted rather than released by the collector).  Depends on the bindings
+; alone, so that every backend can use it.  The bindings' memory layout these
+; stubs rely on is stated once, in z3_bindings_layout.h.
 (library
  (name Z3Released)
  (public_name CoAR.Z3Released)
  (libraries z3)
  (foreign_stubs
   (language c)
-  (names z3Released_stubs))
- (modules z3Released))
+  (names z3Released_stubs z3Lifetime_stubs))
+ (modules z3Released z3Lifetime))

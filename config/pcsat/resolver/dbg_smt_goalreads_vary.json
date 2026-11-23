@@ -1,0 +1,8 @@
+[
+    "Graph",
+    {
+        "verbose": true,
+        "only_diff": true,
+        "vary_derived_array_defaults": true
+    }
+]

@@ -129,6 +129,19 @@ val alpha_canonical_key : LogicOld.Formula.t -> string
     recursive-definition argument binders *)
 
 val dedup_alpha_equivalent_disjuncts : ?print:(string lazy_t -> unit) -> t -> t
+
+val dedup_alpha_equivalent_disjuncts_of_formula :
+  ?print:(string lazy_t -> unit) ->
+  sort_env_map ->
+  sort_env_map * term ->
+  sort_env_map * term
+(** [dedup_alpha_equivalent_disjuncts_of_formula exi_senv (uni_senv, phi)] is
+    what [dedup_alpha_equivalent_disjuncts] makes of one clause's
+    [(uni_senv, phi)] in a problem whose unknowns are [exi_senv]: [phi] without
+    the disjuncts that are alpha-variants of an earlier one.  A function of its
+    arguments, so applying it to each clause as it is built gives the problem
+    the whole-problem deduplication gives (that one also returns a problem with
+    no quantifier as it came, which this does clause by clause). *)
 (** Drop disjuncts of a clause that are the same formula once their bound
     variable names are ignored. Merging clauses copies a shared premise once per
     clause and each copy carries its own binder names, so a clause can hold many
@@ -161,6 +174,12 @@ val senv_of : t -> sort_env_map
 val kind_map_of : t -> Kind.map
 val kind_of : t -> Ident.tvar -> Kind.t
 val dtenv_of : t -> LogicOld.DTEnv.t
+
+(** The datatypes the constraints (stable clauses included) and the unknowns'
+    sorts mention, with their definitions; computed from the problem, unlike
+    [dtenv_of]. *)
+val datatypes_used : t -> LogicOld.DTEnv.t
+
 val fenv_of : t -> LogicOld.FunEnv.t
 val sol_space_of : t -> SolSpace.t
 val messenger_of : t -> Common.Messenger.t option
@@ -353,6 +372,10 @@ val str_of : t -> string
 val str_of_info : t -> string
 val str_of_solution : solution -> string
 val str_of_sol_with_witness : solution -> string
+
+val str_of_refutation_kind : refutation option -> string
+(** one word for an [Unsat] payload: its case, and for a recorded refutation
+    its conclusion and number of nodes *)
 val str_of_sygus_solution :
   ?signature:SyGuS.Printer.signature -> solution -> string
 (** the answer in the SyGuS output format; with the [signature] of a SyGuS
@@ -376,22 +399,45 @@ val nwf_tag_of :
   t -> Ident.tvar -> (Kind.nwf * (Ident.tvar * Ident.tvar)) option
 
 val instantiate_svars_to_int : t -> t
+
+(** [fix_svars_by_applications pcsp] substitutes, for each sort variable at
+    which an unknown is declared and which every application of such an
+    unknown supplies with one and the same concrete sort, that sort,
+    everywhere in the problem.  Returns [pcsp] itself when there is none. *)
+val fix_svars_by_applications : t -> t
 val elim_ite : t -> t
 val elim_ite_quant : t -> t
 val normalize : t -> t
 val of_sygus : SyGuS.Problem.Make(SyGuS.Problem.ExtTerm).t -> t
 val of_lts : LTS.Problem.t -> t
 val share_unused_params_fvs : bool Atomic.t
+val with_preprocessing_policy : share_unused_fvs:bool -> linear_triv_fn:bool -> (unit -> 'a) -> 'a
+(** when set, the definition [remove_unused_params] is checked against under
+    COAR_SHARE_CHECK reads a raw problem's free variables with
+    [Logic.Term.fvs_within], kept to the parameters' names, deciding the same
+    membership (the function itself reads the unknowns' occurrences in one
+    walk whatever this says) *)
+
 val triv_fn_linear : bool Atomic.t
-(** when set, [remove_unused_params] reads a raw problem's free variables
-    with [Logic.Term.fvs_within], kept to the parameters' names, deciding the
-    same membership *)
 
 val remove_unused_params : t -> t
+(** [remove_unused_params pcsp] is [pcsp] with its unknowns ([senv]) cut down
+    to those of the stable clauses and those with a free occurrence (not a
+    dummy term, not a name of the function environment) in some formula or
+    clause, and its partial-solution targets cut down to those related to a
+    remaining ordinary Boolean-valued unknown.  The formulas are returned as
+    they are; no solution is recorded for a dropped unknown. *)
+
 val decompose_uniq : t -> t
 (** Each [Uniq (j, _)] predicate replaced by an ordinary domain predicate and
     an [FN] predicate at position [j]; equisatisfiable, the definition recorded
     for the final answer. *)
+
+val decode_finite_fn_choices : ?max_cells:int -> t -> t
+(** Each functional unknown whose result the clauses read only through
+    comparisons with integer literals replaced by one ordinary choice unknown
+    per cell of the result, with a totality constraint; equisatisfiable, the
+    functional unknown's definition recorded for the final answer. *)
 
 val relativise_prop_positions : t -> t
 (** Every clause with an admissible or integrable unknown given the premise
@@ -422,6 +468,11 @@ val encode_head_disjunctions : t -> t
 val update_params : t -> Params.t -> t
 val map_params : f:(Params.t -> Params.t) -> t -> t
 val update_params_dtenv : t -> t
+
+(** [t] whose datatype environment also holds [datatypes_used] and the
+    datatypes of the global function environment's definitions, and nothing
+    else of the global datatype environment. *)
+val with_used_datatypes : t -> t
 
 (** [Params.fenv] restricted to the definitions the constraints reach
     (transitively through bodies and recorded properties) and the size
@@ -469,19 +520,33 @@ val cochc_subst_of : t -> term_subst_map
     complement. *)
 
 val cochc_to_chc : t -> t
-val elim_unsat_wf_predicates : print:(string lazy_t -> unit) -> t -> t
-val elim_unsat_nwf_predicates : print:(string lazy_t -> unit) -> t -> t
-val elim_unsat_parity_predicates : print:(string lazy_t -> unit) -> t -> t
+(** each replaces, by [false], an application of an unknown of its kind
+    whose two argument halves are equal (false under every admissible
+    interpretation); [~in_place:true] rewrites each formula in place, keeping
+    its shape and physical sharing, and the default puts every formula in
+    clausal form to reach the atoms and leaves it so *)
+val elim_unsat_wf_predicates :
+  ?in_place:bool -> print:(string lazy_t -> unit) -> t -> t
+
+val elim_unsat_nwf_predicates :
+  ?in_place:bool -> print:(string lazy_t -> unit) -> t -> t
+
+val elim_unsat_parity_predicates :
+  ?in_place:bool -> print:(string lazy_t -> unit) -> t -> t
 val elim_triv_nwf_predicate : t -> t
 val elim_triv_parity_predicate : t -> t
 val elim_triv_fn_predicate : t -> t
 
 val elim_fn_feeding_fn_predicate : t -> t
 
-val restore_witness_universals : t -> t
+val restore_witness_universals : t -> t * (Ident.tvar * bool) list
 (** replaces the clauses of a functional witness whose result only reaches
     the clauses' pure parts by one clause with the quantifier restored;
-    equivalent (the argument is at the definition) *)
+    equivalent (the argument is at the definition).  Each removed witness
+    gets a functional definition among the eliminated ones when its result
+    sort is [Int] or [Bool]; the returned list names every removed witness,
+    in order, with whether it got one (one without can only be answered by
+    saying a witness exists) *)
 (** drops a functional body atom whose result only feeds the inputs of
     other functional atoms applied once each, which also take its inputs;
     equisatisfiable in both directions (the argument is at the definition) *)
@@ -521,6 +586,10 @@ val str_of_graph : G.t -> string
     constructor applications, applied to an existential with an unknown under
     it before [make] skolemises it *)
 val onepoint_constructor_binders : bool ref
+
+(** off unless a caller switches it on: the exact pointwise sequence
+    rewrites applied to each clause before [make] skolemises it *)
+val pointwise_before_skolem : bool ref
 
 (** exact in every model; exposed for its test *)
 val elim_constructor_points : Ast.LogicOld.Formula.t -> Ast.LogicOld.Formula.t

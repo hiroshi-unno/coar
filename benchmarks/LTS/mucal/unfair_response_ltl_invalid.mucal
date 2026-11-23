@@ -1,0 +1,3 @@
+; G F (x > 0) -> G F (y > 0) fails on unfair_response.t2: x > 0 drawn for ever, y := 0 for ever.
+(lts "unfair_response.t2")
+(ltl "G F (x > 0) -> G F (y > 0)")

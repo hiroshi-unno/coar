@@ -1,0 +1,5 @@
+/* A draw z from the density 2z on [0, 1]; for z >= 1/2 an adversary looks for w in [0, 1] with w >= z, which
+   always exists, so the value is Pr(z >= 1/2) = 1 - (1/2)^2 = 3/4, and the bound 4/5 holds. */
+P <= 0.8
+s.t.
+P : real =mu rnd z in [0.0, 1.0] ~ (2.0 * z). if z >= 0.5 then (sup w. if 0.0 <= w and w <= 1.0 and w >= z then 1.0 else 0.0) else 0.0;

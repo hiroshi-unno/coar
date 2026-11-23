@@ -1,0 +1,34 @@
+ml2hfl 541cc1ee63 (github.com/Hogeyama/ml2hfl): keep a Boolean's (positive, negative) pair through a type attribute
+in Trans.Remove_pair.
+
+When the translation to nu-HFL(Z) cannot negate a formula it reruns with -remove-not (the default failover):
+Trans.remove_not duplicates every Boolean into a (positive, negative) pair, and Trans.Remove_pair, a
+specialisation of Curry.remove_pair to those pairs, then splits each such variable into x_pos and x_neg.  Its
+TAttr case takes the root of the attribute's carrier, which fails ("Failure root") when the carrier is a
+duplicated Boolean, i.e. when a Boolean variable carries a type attribute.  The Boolean bound out of the tuple of
+unfoldr_nonterm.ml (hopv/rethfl; `let (isEnd, elem, next_seed) = f seed` with f : int -> bool * int * int) does:
+a refinement predicate whose formula is the constant true, printed after duplication as
+{b:(bool * bool) | (true, false)}.  The patch returns the pair and drops the attribute; a predicate that is true
+carries no information.  On the other nine programs of that directory the changed branch is never reached, and
+their outputs are unchanged byte for byte.  Applied by `script/gen_rethfl_pcsp.sh --build DIR` to the pinned commit.
+
+diff --git a/trans.ml b/trans.ml
+index da4eee11..917a272d 100644
+--- a/trans.ml
++++ b/trans.ml
+@@ -3931,11 +3931,10 @@ module Remove_pair = struct (* specialization of curry.ml *)
+       (*     in *)
+       (*     leaf (add_tapred x ps' typ') *)
+       | TAttr(attr, typ) ->
+-          typ
+-          |> remove_pair_typ
+-          |> root
+-          |> _TAttr attr
+-          |> leaf
++          begin match remove_pair_typ typ with
++          | Leaf typ' -> leaf (_TAttr attr typ')
++          | Pair _ as p -> p (* a Boolean split into (positive, negative) by remove_not: the pair has no attributes *)
++          end
+       | typ ->
+           Format.eprintf "remove_pair_typ: %a@." Print.typ typ;
+           assert false

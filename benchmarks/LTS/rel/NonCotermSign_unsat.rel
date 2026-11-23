@@ -1,0 +1,6 @@
+; g terminates from x < 0, y <= 0, where h does not: one direction of
+; benchmarks/pfwnCSP/cav2021rel/coterm/NonCotermSign_unsat.clp (which asks both
+; directions at once; each fails)
+(property coterm)
+(copies (g "NonCotermSign_g.t2") (h "NonCotermSign_h.t2"))
+(pre (and (= x_1 x_2) (= y_1 y_2)))

@@ -1,5 +1,5 @@
-# Expected result per source of benchmarks/infinite-state-reactive-synthesis-benchmarks (b6f045ae), read by script/gen_issy_hes.py.
-# Columns: source <TAB> thesis artifact (Zenodo 21706885, scripts/benchmarks.py) <TAB> TACAS 2026 artifact (Zenodo 18163658, artifact/scripts/benchmarks.py).
+# Expected result per source of benchmarks/upstream/infinite-state-reactive-synthesis-benchmarks (b6f045ae) and of the thesis-only sources below, read by script/gen_issy_hes.py.
+# Columns: source <TAB> thesis artifact (Zenodo 21706885, scripts/benchmarks.py) <TAB> TACAS 2026 artifact (Zenodo 18163658, artifact/scripts/benchmarks.py). <TAB> (optional) the verdict the source's own paper reports, where no artifact annotates it (each section below names the paper).
 # REAL = realizable (MuVal answers valid), UNREAL = unrealizable (invalid), - = not annotated or not listed.
 cav24-schmuck-chain-4.rpg	REAL	REAL
 cav24-schmuck-chain-5.rpg	REAL	REAL
@@ -170,37 +170,44 @@ popl25-heim-thermostat-gf.tslmt	REAL	REAL
 popl25-heim-unordered-visits.tslmt	REAL	REAL
 popl25-heim-unsat.tslmt	UNREAL	UNREAL
 popl25-heim-vacuous.tslmt	REAL	REAL
-popl26-bloem-distinct-strategies.issy	-	-
-popl26-bloem-distribution-2c-1m-1e.issy	-	-
-popl26-bloem-distribution-2c-1m-2e.issy	-	-
-popl26-bloem-distribution-3c-1m-1e.issy	-	-
-popl26-bloem-distribution-3c-1m-3e.issy	-	-
-popl26-bloem-distribution-3c-2m-1e.issy	-	-
-popl26-bloem-distribution-3c-2m-3e.issy	-	-
-popl26-bloem-distribution-4c-1m-1e.issy	-	-
-popl26-bloem-distribution-4c-1m-4e.issy	-	-
-popl26-bloem-distribution-4c-2m-1e.issy	-	-
-popl26-bloem-distribution-4c-2m-4e.issy	-	-
-popl26-bloem-double-gates.issy	-	-
-popl26-bloem-fetch1d-gate.issy	-	-
-popl26-bloem-fetch1d.issy	-	-
-popl26-bloem-fetch2d-corner-2p-v2.issy	-	-
-popl26-bloem-fetch2d-corner-2p.issy	-	-
-popl26-bloem-fetch2d-corner-3p.issy	-	-
-popl26-bloem-fetch2d-corner.issy	-	-
-popl26-bloem-fetch2d-stop-signal.issy	-	-
-popl26-bloem-fetch2d.issy	-	-
+# popl26-bloem-*: third label column (fourth field) from Maderbacher and Bloem, "Parameterized Infinite-State Reactive Synthesis", POPL 2026 (arXiv:2508.00613v1,
+# Section 8.1, Table 1): REAL where Prasanva synthesised a system within 5 min (its Theorem 4.2: a returned system is correct).  Names map
+# by the artifact (Zenodo 17580862, prasanva-artifact.zip): run_issy.sh lists issy-benchmarks/<name>.issy in Table 1's order (v2 =
+# *-single-assume), and those 31 files are byte-identical to the popl26-bloem-* sources here.  Left `-`: gate-wind and fetch4d-stop-signal
+# (every tool timed out), and fetch3d-stop-signal, solved by Prasanva, because its .issy differs from the Python specification
+# Prasanva solved: `def move` lists [z' = z + 1] twice and no z - 1 (also in fetch4d), so the issy game is unrealizable by hand
+# (initial z = 1, tz = 0, no obstacle ever) and the paper's verdict does not transfer to this file.
+popl26-bloem-distinct-strategies.issy	-	-	REAL
+popl26-bloem-distribution-2c-1m-1e.issy	-	-	REAL
+popl26-bloem-distribution-2c-1m-2e.issy	-	-	REAL
+popl26-bloem-distribution-3c-1m-1e.issy	-	-	REAL
+popl26-bloem-distribution-3c-1m-3e.issy	-	-	REAL
+popl26-bloem-distribution-3c-2m-1e.issy	-	-	REAL
+popl26-bloem-distribution-3c-2m-3e.issy	-	-	REAL
+popl26-bloem-distribution-4c-1m-1e.issy	-	-	REAL
+popl26-bloem-distribution-4c-1m-4e.issy	-	-	REAL
+popl26-bloem-distribution-4c-2m-1e.issy	-	-	REAL
+popl26-bloem-distribution-4c-2m-4e.issy	-	-	REAL
+popl26-bloem-double-gates.issy	-	-	REAL
+popl26-bloem-fetch1d-gate.issy	-	-	REAL
+popl26-bloem-fetch1d.issy	-	-	REAL
+popl26-bloem-fetch2d-corner-2p-v2.issy	-	-	REAL
+popl26-bloem-fetch2d-corner-2p.issy	-	-	REAL
+popl26-bloem-fetch2d-corner-3p.issy	-	-	REAL
+popl26-bloem-fetch2d-corner.issy	-	-	REAL
+popl26-bloem-fetch2d-stop-signal.issy	-	-	REAL
+popl26-bloem-fetch2d.issy	-	-	REAL
 popl26-bloem-fetch3d-stop-signal.issy	-	-
 popl26-bloem-fetch4d-stop-signal.issy	-	-
 popl26-bloem-gate-wind.issy	-	-
-popl26-bloem-intro-example-int-single-assume.issy	-	-
-popl26-bloem-intro-example-int.issy	-	-
-popl26-bloem-intro-example-real-single-assume.issy	-	-
-popl26-bloem-intro-example-real.issy	-	-
-popl26-bloem-minimal-example.issy	-	-
-popl26-bloem-single-gate.issy	-	-
-popl26-bloem-two-lanes-gate.issy	-	-
-popl26-bloem-win-by-assume-violation-no-env.issy	-	-
+popl26-bloem-intro-example-int-single-assume.issy	-	-	REAL
+popl26-bloem-intro-example-int.issy	-	-	REAL
+popl26-bloem-intro-example-real-single-assume.issy	-	-	REAL
+popl26-bloem-intro-example-real.issy	-	-	REAL
+popl26-bloem-minimal-example.issy	-	-	REAL
+popl26-bloem-single-gate.issy	-	-	REAL
+popl26-bloem-two-lanes-gate.issy	-	-	REAL
+popl26-bloem-win-by-assume-violation-no-env.issy	-	-	REAL
 tacas16-neider-formula-box-limited.tslmt	REAL	REAL
 tacas16-neider-formula-box.tslmt	REAL	REAL
 tacas16-neider-formula-diagonal.tslmt	REAL	REAL
@@ -273,3 +280,19 @@ tacas26-heim-verification-ex-4-15.issy	REAL	REAL
 tacas26-heim-verification-ex-4-18.issy	REAL	REAL
 tacas26-heim-verification-ex-4-21.issy	REAL	REAL
 tacas26-heim-verification-ex-5-01.issy	REAL	REAL
+# The twelve thesis-only sources (script/fetch_benchmarks.sh heim-thesis, generated with --src benchmarks/upstream/heim-thesis): thesis column from the same scripts/benchmarks.py; the TACAS 2026 artifact does not list them.
+thesis-heim-parity-zeno-trap.issy	UNREAL	-
+thesis-heim-parity-zeno-trap-real.issy	REAL	-
+thesis-heim-scheduler-asymmetric.issy	REAL	-
+thesis-heim-scheduler-asymmetric-unreal.issy	UNREAL	-
+thesis-heim-scheduler-symmetric.issy	REAL	-
+thesis-heim-scheduler-symmetric-unreal.issy	UNREAL	-
+thesis-heim-simple-symbolic-reasoning-1.issy	UNREAL	-
+thesis-heim-simple-symbolic-reasoning-2.issy	REAL	-
+thesis-heim-simple-symbolic-reasoning-3.issy	UNREAL	-
+thesis-heim-simple-symbolic-reasoning-4.issy	UNREAL	-
+thesis-heim-simple-symbolic-reasoning-5.issy	REAL	-
+thesis-heim-simple-symbolic-reasoning-6.issy	REAL	-
+# In-house hand encodings (benchmarks/issy_inhouse, generated with --src benchmarks/issy_inhouse): third label column from the paper the
+# file encodes, as its header says.  isola24-*: Maderbacher, Windisch and Bloem, ISoLA 2024, Table 1 (column R.).
+isola24-maderbacher-intro-example.issy	-	-	REAL

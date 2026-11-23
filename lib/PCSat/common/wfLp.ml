@@ -160,11 +160,11 @@ type outcome =
    blind to an example it must satisfy; [No_ranking] when the construction
    answers nothing within [depth] levels, an undecided question being read as
    "no".  Never raises except asynchronously. *)
-let candidate ?(id = None) ?(timeout_ms = 1000) ?(rational = true)
+let candidate wf_region ?(id = None) ?(timeout_ms = 1000) ?(rational = true)
     ?(mixed = true) ?const_ladder ~depth ~unit_first ~direct_points ~sorts pvar
     examples =
   (* a point a region was built for is read through its region *)
-  let examples = WfRegion.without_generalised_points examples in
+  let examples = WfRegion.without_generalised_points wf_region examples in
   try
     match state_params sorts with
     | None -> Not_applicable "a parameter that is not a numeric state"

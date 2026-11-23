@@ -1,0 +1,13 @@
+# The third moment of a geometric runtime: the loop pays one tick per iteration and stops with probability 1/2
+# at each, so from x = 0 its runtime T is geometric on 1, 2, ... with E[T] = 2, E[T^2] = 6 and
+# E[T^3] = (p^2 - 6p + 6) / p^3 = 26 at p = 1/2; from any other x the loop does not run.  The reduction writes three
+# equations, the third X3 = 1 + 3 X1 + 3 X2 + X3 after the tick, so this tests the binomial coefficients of an
+# order above two.  The exact moment 26 is an upper bound at every initial state.
+nat x;
+
+while (x = 0) {
+	tick(1);
+	{x := 1}[1/2]{skip}
+}
+
+?Moment [3][0] <= 26

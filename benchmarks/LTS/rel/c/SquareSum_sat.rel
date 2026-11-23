@@ -1,0 +1,8 @@
+; the C form of ../SquareSum_sat.rel (copies written in C, translated by clang and llvm2lts)
+; monotonicity of squaresSum as 2-safety: the reference is
+; benchmarks/pfwnCSP/cav2021rel/SquareSum_sat.clp (and SquareSum_hint_sat.clp, the same
+; problem with a hand-given invariant hint, which a specification cannot state)
+(property ksafety)
+(copies (P1 "SquareSum.c") (P2 "SquareSum.c"))
+(pre (and (< a_1 a_2) (< b_2 b_1)))
+(post (< c_2 c_1))

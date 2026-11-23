@@ -152,11 +152,14 @@ module Config = struct
         (** read by nothing here: the ranking-function template builds no
             boolean branch (the field keeps the term templates' spelling) *)
     fix_shape : bool; [@default false]
-    shape_growth : shape_growth; [@default Diagonal]
+    shape_growth : shape_growth; [@default Orthant_pieces]
         (** the order in which a shape failure (an unsat core naming the
             template's shape) grows the number of lexicographic components
             [nl] and of pieces [np]; read by the well-founded, the
-            nested-well-founded and the parity-predicate templates alike *)
+            nested-well-founded and the parity-predicate templates alike.
+            [Orthant_pieces] grows exactly as [Diagonal] on a template with no
+            real-sorted coordinate, so the default changes only real-valued
+            rankings *)
   }
   [@@deriving yojson]
 
@@ -207,6 +210,14 @@ module ShapeGrowth = struct
     done;
     !best
 
+  (* [diagonal_next (nl, np)]: the components and pieces [Diagonal] growth
+     moves [(nl, np)] to in one step (the discriminator conjuncts and the
+     depth follow as [disc_conj_for] and [depth_for] give them).  The result
+     is at least as large in both coordinates and larger in [nl]. *)
+  let diagonal_next (nl, np) =
+    if nl <= 1 && np <= 1 then (2, 2)
+    else (nl + 1, if nl >= 2 * np then np + 1 else np)
+
   (* the depth the cost-ordered policies give [nl] components: as
      [Diagonal], which adds a level each time [nl] passes [3 * (depth + 1)],
      and never below the current depth *)
@@ -233,6 +244,32 @@ module ShapeGrowth = struct
     if target >= cur then Fn.apply_n_times ~n:(target - cur) inc pa
     else Fn.apply_n_times ~n:(cur - target) dec pa
 end
+
+(* [with_shape_floor config (nl, np)]: [config] whose starting shape is
+   raised to at least [nl] lexicographic components and [np] pieces, with the
+   discriminator conjuncts and the term depth [Diagonal] growth gives such a
+   shape ([ShapeGrowth.disc_conj_for], [ShapeGrowth.depth_for]); every other
+   field, and a starting shape already as large, are kept.  Used for a hint
+   ([PCSP.Params.template_shape_at]): it only reorders the search, since every
+   shape can express what a shape smaller in both [nl] and [np] can (a further
+   component can be constant, a further piece can repeat another), and every
+   candidate is still checked against the problem.  The bounds are not
+   touched, and [restart] still returns to the smallest shape. *)
+let with_shape_floor (config : Config.t) (nl, np) : Config.t =
+  let nl' = max config.number_of_rfun_lexicos nl in
+  let np' = max config.number_of_rfun_pieces np in
+  {
+    config with
+    number_of_rfun_lexicos = nl';
+    number_of_rfun_pieces = np';
+    number_of_disc_conj =
+      max config.number_of_disc_conj
+        (ShapeGrowth.disc_conj_for ~ndc0:config.number_of_disc_conj
+           ~np0:config.number_of_rfun_pieces np');
+    term_depth =
+      ShapeGrowth.depth_for ~depth0:config.term_depth
+        ~cur_depth:config.term_depth nl';
+  }
 
 module type ArgType = sig
   val name : Ident.tvar
@@ -319,7 +356,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         ubdd = Option.map config.bounds.disc.const.initial ~f:Z.of_int;
         ds =
           (match config.bounds.disc.const.seeds with
-          | None -> Set.Poly.singleton Z.zero
+          | None -> Vocabulary.default_seeds
           | Some ds -> Set.Poly.of_list @@ List.map ds ~f:Z.of_int);
       }
 
@@ -333,7 +370,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
       ubrd = Some Z.zero;
       ubdc = Some Z.one;
       ubdd = Some Z.zero;
-      ds = Set.Poly.singleton Z.zero;
+      ds = Vocabulary.default_seeds;
     }
 
   let name_of () = Arg.name
@@ -381,19 +418,17 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
     && SolSpace.in_space Arg.name SolSpace.NL !param.nl Arg.sol_space
     && SolSpace.in_space Arg.name SolSpace.Depth !param.depth Arg.sol_space
 
-  let adjust_quals_terms (quals, terms) =
-    let params_x, params_y =
-      let params = params_of () in
-      List.split_n params (List.length params / 2)
-    in
-    Qual.extract_wf_terms_from_quals_terms
+  let adjust_quals_terms qt =
+    Vocabulary.Adjust.wf_extraction
       ~qelim:(Z3Smt.Z3interface.qelim ~timeout:(Some 1000) ~id ~fenv:Arg.fenv)
-      params_x params_y (quals, terms)
+      ~params:(params_of ()) qt
 
   let update_hspace hspace =
-    HypSpace.qualifiers_of ~fenv:Arg.fenv !param.depth hspace
+    Vocabulary.complete ~fenv:Arg.fenv !param.depth hspace
 
   let last_cert : Templ.kind_cert_templ option ref = ref None
+  let reads_generated_qualifiers () = true
+
   let kind_cert_template () = Option.map !last_cert ~f:List.return
 
   let gen_template ~ucore:_ (hspace : HypSpace.hspace) =
@@ -833,14 +868,35 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
     @@ fst
     @@ List.split_n Arg.sorts (List.length Arg.sorts / 2)
 
+  (* act census: a template over real-sorted coordinates exists, so the
+     orthant growth can act on it at its first shape failure *)
+  let () =
+    if Common.ActCensus.on () && Option.is_some orthant_pieces then
+      Common.ActCensus.note "shape_growth(real_template)"
+
   let increase_lexico_piece_conj ((param, _) as pa) =
+    (* act census: the first growth of a real-sorted template is decided *)
+    (if Common.ActCensus.on () then
+       match orthant_pieces with
+       | Some n when param.nl <= 1 && param.np <= 1 && n > param.np ->
+           Common.ActCensus.note "shape_growth(reached)"
+       | _ -> ());
     match config.shape_growth with
-    | Diagonal -> diagonal_step pa
+    | Diagonal ->
+        (* act census: report a growth [Orthant_pieces] would have taken
+           differently; nothing computed here is used *)
+        (if Common.ActCensus.on () then
+           match orthant_pieces with
+           | Some n when param.nl <= 1 && param.np <= 1 && n > param.np ->
+               Common.ActCensus.note "shape_growth(orthant_pieces)"
+           | _ -> ());
+        diagonal_step pa
     | Cost_ordered_lexicos_first -> cost_step ~lexicos_first:true pa
     | Cost_ordered_pieces_first -> cost_step ~lexicos_first:false pa
     | Orthant_pieces -> (
         match orthant_pieces with
         | Some n when param.nl <= 1 && param.np <= 1 && n > param.np ->
+            Common.ActCensus.note "shape_growth(orthant_pieces)";
             Debug.print
             @@ lazy
                  (sprintf "************* orthant pieces for %s: %d pieces"

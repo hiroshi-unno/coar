@@ -1,0 +1,16 @@
+F 1.0 14.0 <= [0.68; 0.51; 0.7]
+s.t.
+F (x : real) (y : real) : real =mu
+    if x >= 1.0 then
+        if y <= 10.0 then
+            max ( 0.5 * F 0.0 y + 0.25 * F x y ) ( 0.25 * F 0.0 15.0 )
+        else
+            max ( F x (y - 1.0) ) ( (1.0/3.0) * F 0.0 y + (1.0/3.0) * F x y )
+    else
+        Post y;
+Post (y : real) : real =mu
+    [
+        if (y <= 10.0) then 1.0 else 0.0;
+        if (y <= 10.0) then 0.0 else 1.0;
+        if (y <= 10.0) then 1.0 else 1.0
+    ];

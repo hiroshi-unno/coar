@@ -1,0 +1,43 @@
+/* A patched copy of MuFU's input/linearcyclic/eg21.in (github.com/phaysaal/MuFU-Transformer at
+   e0922629d67efc3fff2c93a28dd32aae8039afdc; Copyright (c) 2021 Mahmudul Faisal Al Ameen, MIT licence, whose
+   notice is LICENSE beside this file).  The only edit: in the body of Even, `x = 0` is `c = 0`.
+   Why: Even's parameter is c, so x is unbound there and the file has no meaning; the file is MuFU's basic/ex3.in with every predicate's parameter renamed (a, b, c, d), basic/ex3.in has `Even x =μ x = 0 \/ Odd (x-1)`, and the SMT-LIB2 text in this file's own trailing comment has (= x 0) for Even's own argument. So the parameter was renamed and this occurrence was missed.
+   Expected: valid. Even c holds for c >= 0 even and NotOdd b for every b that is not a non-negative odd number, so Even x \/ NotOdd (x-1) holds for every integer x: if x - 1 is a non-negative odd number, x is a positive even number.
+   Everything below this comment is upstream's text with that edit applied. */
+%HES
+
+G x =v Even x \/ NotOdd (x-1).
+NotEven a =v a <> 0 /\ NotOdd (a-1).
+NotOdd b =v NotEven (b-1).
+Even c =μ c = 0 \/ Odd (c-1).
+Odd d =μ Even (d-1).
+
+/*
+(declare-fun G (Int) Bool)
+(declare-fun NotEven (Int) Bool)
+(declare-fun NotOdd (Int) Bool)
+(declare-fun Odd (Int) Bool)
+(declare-fun Even (Int) Bool)
+(declare-fun mu () Bool)
+(declare-fun nu () Bool)
+
+(assert (forall ((x Int)) (G x)))
+
+(assert (forall ((x Int))
+  (= (G x) (or (Even x) (NotOdd (- x 1))))))
+
+(assert (and nu (forall ((x Int))
+  (= (NotEven x) (and (not (= x 0)) (NotOdd (- x 1)))))))
+
+(assert (and nu (forall ((x Int))
+  (= (NotOdd x) (NotEven (- x 1))))))
+
+(assert (and mu (forall ((x Int))
+  (= (Even x) (or (= x 0) (Odd (- x 1)))))))
+
+(assert (and mu (forall ((x Int))
+  (= (Odd x) (Even (- x 1))))))
+
+(check-sat)
+
+*/

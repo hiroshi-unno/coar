@@ -15,10 +15,16 @@ type t = {
   body : Term.t;
   annots : Formula.t list;
   arg_constrs : Formula.t list;
+  cert : Term.t option;
+      (** a lower-bound certificate the input supplies: a term over [args],
+          checked, never trusted. The almost-sure procedure fixes the post-fixed
+          point [l] of this equation to it instead of synthesising one, so a
+          wrong certificate fails the check and costs the answer, never the
+          soundness of a [valid] *)
 }
 
-let make ?(annots = []) ?(arg_constrs = []) kind name args body =
-  { kind; name; args; body; annots; arg_constrs }
+let make ?(annots = []) ?(arg_constrs = []) ?cert kind name args body =
+  { kind; name; args; body; annots; arg_constrs; cert }
 
 let map f pred = { pred with body = f pred.body }
 let map_list f = List.map ~f:(map f)
@@ -67,6 +73,7 @@ let subst tsub pred =
     let terms =
       pred.body
       :: List.map (pred.annots @ pred.arg_constrs) ~f:T_bool.of_formula
+      @ Option.to_list pred.cert
     in
     let carrier =
       Formula.mk_atom
@@ -89,6 +96,7 @@ let subst tsub pred =
           body;
           annots = List.map pred.annots ~f:(Formula.subst ren);
           arg_constrs = List.map pred.arg_constrs ~f:(Formula.subst ren);
+          cert = Option.map pred.cert ~f:(Term.subst ren);
         }
     | _ -> assert false
 
@@ -103,6 +111,7 @@ let subst_funcs fsub pred =
     let terms =
       pred.body
       :: List.map (pred.annots @ pred.arg_constrs) ~f:T_bool.of_formula
+      @ Option.to_list pred.cert
     in
     let carrier =
       Formula.mk_atom
@@ -115,6 +124,14 @@ let subst_funcs fsub pred =
     in
     match Formula.of_bool_term carrier with
     | Formula.Atom (Atom.App (_, body :: metadata, _), _) ->
+        (* the certificate, a real term, is the last element when present *)
+        let metadata, cert =
+          match pred.cert with
+          | None -> (metadata, None)
+          | Some _ ->
+              let n = List.length metadata - 1 in
+              (List.take metadata n, List.nth metadata n)
+        in
         let metadata = List.map metadata ~f:Formula.of_bool_term in
         let annots, arg_constrs =
           List.split_n metadata (List.length pred.annots)
@@ -125,6 +142,7 @@ let subst_funcs fsub pred =
           body = Term.subst_funcs fsub body;
           annots;
           arg_constrs;
+          cert;
         }
     | _ -> assert false
 

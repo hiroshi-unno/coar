@@ -1,0 +1,9 @@
+; Built in this directory's own project (dune build --root lib/athenaWitness);
+; the repository's build leaves the directory out (lib/dune).  The SV-COMP
+; image builds bin/main.exe by path and installs it as athena-witness.
+
+(executable
+ (name main)
+ (optional)
+ (libraries athena_witness cmdliner))
+

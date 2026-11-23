@@ -1,0 +1,13 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, GuaranteeRW (arXiv
+# 2405.17304v1, App. B.6). Written from the paper: x_{t+1} = (2x + 1) 2(2w - 1) for x >= 0, (2x - 1) 2(2w - 1) for x <
+# 0, w ~ Bernoulli(0.5), property G(x >= -10) -> F(x >= 1000); x0 = 3. Each step emits lo (x < -10), hi (x >= 1000) or
+# mid.
+real x
+real w
+x := 3.0
+while (true) {
+  if (x < 0.0 - 10.0) { event(lo) } else { if (x >= 1000.0) { event(hi) } else { event(mid) } }
+  { w := 1.0 } [1/2] { w := 0.0 }
+  if (x >= 0.0) { x := (2.0 * x + 1.0) * 2.0 * (2.0 * w - 1.0) } else { x := (2.0 * x - 1.0) * 2.0 * (2.0 * w - 1.0) }
+}
+?Omega["G !lo -> F hi"] >= 1

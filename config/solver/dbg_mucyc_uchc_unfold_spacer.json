@@ -1,0 +1,13 @@
+[
+    "MuCyc",
+    {
+        "pcsp_solver": [
+            "Filename",
+            "./config/solver/spacer_horn_verdict_noinline.json"
+        ],
+        "proof_search": [
+            "Uchc_bounded_unfolding"
+        ],
+        "verbose": true
+    }
+]

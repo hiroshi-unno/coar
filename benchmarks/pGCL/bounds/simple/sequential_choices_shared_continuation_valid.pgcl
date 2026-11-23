@@ -1,0 +1,131 @@
+# Twenty-four probabilistic choices in sequence, each adding 1 or 2 to x with probability 1/2.
+# The expected increment is 3/2 per choice, so E[x] at the end is x + 36 exactly, and the upper
+# bound x + 36 holds at every initial state.
+# What it tests: the reduction to QFL is linear in the number of choices.  The weakest
+# preexpectation of a choice applies the continuation to both branches, so built inline the
+# term has 2^24 copies of the post-expectation; the reduction names a large continuation by an
+# equation of its own instead.
+nat x;
+
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+{
+	x := x + 1;
+}[1/2]{
+	x := x + 2;
+}
+
+?Ex[x] <= x + 36

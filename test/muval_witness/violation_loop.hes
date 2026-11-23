@@ -1,0 +1,5 @@
+true => S_main_0
+s.t.
+S_main_1 (x0:int): bool =nu (x0 < 10 => S_main_1 (x0 + 1)) /\ (not (x0 < 10) => (x0 = 10 => false) /\ (not (x0 = 10) => S_main_5));
+S_main_0: bool =nu S_main_1 0;
+S_main_5: bool =nu true;

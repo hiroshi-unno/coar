@@ -189,7 +189,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         ubdd = Option.map config.bounds.disc.const.initial ~f:Z.of_int;
         ds =
           (match config.bounds.disc.const.seeds with
-          | None -> Set.Poly.singleton Z.zero
+          | None -> Vocabulary.default_seeds
           | Some ds -> Set.Poly.of_list @@ List.map ds ~f:Z.of_int);
       }
 
@@ -202,7 +202,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
       ubrd = Some Z.zero;
       ubdc = Some Z.one;
       ubdd = Some Z.zero;
-      ds = Set.Poly.singleton Z.zero;
+      ds = Vocabulary.default_seeds;
     }
 
   let name_of () = Arg.name
@@ -238,19 +238,17 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
 
   let in_space () = true (* TODO *)
 
-  let adjust_quals_terms (quals, terms) =
-    let params_x, params_y =
-      let params = params_of () in
-      List.split_n params (List.length params / 2)
-    in
-    Qual.extract_wf_terms_from_quals_terms
+  let adjust_quals_terms qt =
+    Vocabulary.Adjust.wf_extraction
       ~qelim:(Z3Smt.Z3interface.qelim ~timeout:(Some 1000) ~id ~fenv:Arg.fenv)
-      params_x params_y (quals, terms)
+      ~params:(params_of ()) qt
 
   let update_hspace hspace =
-    HypSpace.qualifiers_of ~fenv:Arg.fenv !param.depth hspace
+    Vocabulary.complete ~fenv:Arg.fenv !param.depth hspace
 
   let last_cert : Templ.kind_cert_templ option ref = ref None
+  let reads_generated_qualifiers () = true
+
   let kind_cert_template () = Option.map !last_cert ~f:List.return
 
   let gen_template ~ucore:_ (hspace : HypSpace.hspace) =

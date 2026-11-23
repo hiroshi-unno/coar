@@ -384,21 +384,41 @@ let same_args a b =
    of a branching player it both explores the same atoms along many paths
    and returns a tree over every move: twenty million nodes on one check,
    where a move its constraint settles needs none. *)
-(* What the last [derive_smallest] call explored, for a census line: the atoms
-   reached, the tries [instance_exact] answered [`Unknown], and whether the
-   budget cut the exploration.  Read nowhere but in reports. *)
+(* Direct-call fallbacks for tests and instruments.  Solver control reads the
+   domain-local observation state below, so overlapping solvers cannot make
+   one another appear cut or outside the literal box. *)
 let last_smallest_stats = ref (0, 0, false)
 
-(* The number of [derive_smallest] explorations whose attempt budget ran out
-   before their queue was empty (their [cut]), since the program started.  A
-   caller that wants to know whether some exploration of a given stretch was
-   cut compares two readings. *)
+(* The process-wide totals remain available to direct callers. *)
 let smallest_cuts = ref 0
 
-(* The number of [derive_smallest] explorations, since the program started,
-   that reached an atom outside their literal box ([escapes] below), whether
-   or not they were stopped there.  Read as [smallest_cuts] is. *)
 let smallest_escapes = ref 0
+
+type observation_state = {
+  mutable last_smallest_stats : int * int * bool;
+  mutable smallest_cuts : int;
+  mutable smallest_escapes : int;
+}
+
+let observation_state_key : observation_state Domain.DLS.key =
+  Domain.DLS.new_key
+    ~split_from_parent:(fun s ->
+      { last_smallest_stats = s.last_smallest_stats;
+        smallest_cuts = s.smallest_cuts;
+        smallest_escapes = s.smallest_escapes })
+    (fun () ->
+      { last_smallest_stats = (0, 0, false);
+        smallest_cuts = 0;
+        smallest_escapes = 0 })
+
+let last_smallest_stats_value () =
+  (Domain.DLS.get observation_state_key).last_smallest_stats
+
+let smallest_cuts_count () =
+  (Domain.DLS.get observation_state_key).smallest_cuts
+
+let smallest_escapes_count () =
+  (Domain.DLS.get observation_state_key).smallest_escapes
 
 (* [literal_bound clauses]: the largest absolute value of an integer literal
    anywhere in [clauses] -- constraints, head and body arguments, so the
@@ -734,9 +754,16 @@ let derive_smallest ?(stop_at_root = false) ?tries ?box ~ask ~budget ~memo
         explore ()
   in
   explore ();
-  last_smallest_stats := (!n_ids, !unknown_tries, !cut);
-  if !cut then incr smallest_cuts;
-  if !escaped then incr smallest_escapes;
+  let observations = Domain.DLS.get observation_state_key in
+  let stats = (!n_ids, !unknown_tries, !cut) in
+  observations.last_smallest_stats <- stats;
+  last_smallest_stats := stats;
+  if !cut then (
+    observations.smallest_cuts <- observations.smallest_cuts + 1;
+    incr smallest_cuts);
+  if !escaped then (
+    observations.smallest_escapes <- observations.smallest_escapes + 1;
+    incr smallest_escapes);
   let insts = Array.of_list (List.rev !insts) in
   (* per instance, the number of distinct body atoms not yet settled; per
      atom, the instances it is a body atom of (once each) *)
@@ -990,13 +1017,14 @@ let split ?(stop_when_doomed = false) ?(smallest = false)
                incr tried;
                match
                  if smallest then (
-                   let cuts0 = !smallest_cuts in
+                   let cuts0 = smallest_cuts_count () in
                    let r =
                      derive_smallest ~stop_at_root ?tries ?box ~ask
                        ~budget:(ref !leaf_budget) ~memo by_head atom
                    in
                    (match budget_after_cut with
-                   | Some b when !smallest_cuts > cuts0 -> leaf_budget := b
+                   | Some b when smallest_cuts_count () > cuts0 ->
+                       leaf_budget := b
                    | _ -> ());
                    r)
                  else

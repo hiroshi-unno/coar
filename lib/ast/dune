@@ -12,10 +12,12 @@
  (libraries core yojson zarith str ocamlgraph CoAR.common CoAR.grammar)
  (modules
   ident
+  integerReading
   integralPairing
   physMemo
   intDigraph
   value
+  ieeeFloat
   pattern
   propLogic
   logic
@@ -32,14 +34,19 @@
   seqAsArray
   arrayAsFun
   arrayPointwise
+  onePointRule
   seqExistInst
   seqAxiomEncoding
   arrayLiteralEq
   normalizer
+  boolCanon
   exclusiveGuards
   intBinderSplit
   rangePin
+  finiteSortExpansion
   questionRewrites
+  fpRelaxation
+  arithShape
   mbp
   qelim
   stratSynth

@@ -1,0 +1,7 @@
+# C/termination/rers2018-icse23: copied from the sv-comp submodule (SV-COMP's sv-benchmarks at 06ef45a2a186536d2e35f3d0f550eeeb70c1af5f; the same bytes at
+# f3feef51a07ffe7c6ef58f3da3b7fe041af4fd25, the submodule's pin since then, verified 2026-11-21), the three RERS 2018
+# Sequential Reachability programs of Han and He's ICSE 2023 Table III (Problem10, Problem13, Problem16), each non-terminating per the paper.
+# source	destination	sha256
+c/eca-rers2018/Problem10.c	benchmarks/C/termination/rers2018-icse23/Problem10.c	aec1fafbe63132c51323898caadb7f7b777fc751b19e58e74eab1930ebd68833
+c/eca-rers2018/Problem13.c	benchmarks/C/termination/rers2018-icse23/Problem13.c	39257b2f2790dc593eb015569e826a332fcc3e3cd918d00daa305f748c1b3d75
+c/eca-rers2018/Problem16.c	benchmarks/C/termination/rers2018-icse23/Problem16.c	109d79acc9f0ebf30672589a81cb76b857da77dbea7f7c16d3f17b5b5da23748

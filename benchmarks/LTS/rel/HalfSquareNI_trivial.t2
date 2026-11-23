@@ -1,0 +1,17 @@
+// halfSquare of Shemer et al. (CAV 2019) as listed there and in
+// benchmarks/pfwnCSP/cav2021rel/HalfSquareNI_trivial_sat.clp (y starts at 0 and is
+// doubled, so it stays 0); the result is y at location 3.
+//   halfSquare(int h, int low) {
+//     assume(low > h > 0);
+//     int i = 0, y = 0, v = 0;
+//     while (h > i) { i++; y += y; }
+//     v = 1;
+//     while (low > i) { i++; y += y; }
+//     return y;
+//   }
+START: 0;
+FROM: 0; assume(low > h); assume(h > 0); i := 0; y := 0; v := 0; TO: 1;
+FROM: 1; assume(h > i); i := i + 1; y := y + y; TO: 1;
+FROM: 1; assume(h <= i); v := 1; TO: 2;
+FROM: 2; assume(low > i); i := i + 1; y := y + y; TO: 2;
+FROM: 2; assume(low <= i); TO: 3;

@@ -1,0 +1,8 @@
+/* A negated constant without parentheses (`not true`), the form the printer
+   writes for a return-value predicate whose body simplified to a constant.
+   T x r says that the call from x cannot return r; with `not true` the call
+   can return every value: Q x needs Q (x + 1), which never reaches x <= 0, so Q fails for x > 0.  The muCLP reader takes `not` before any atom. */
+forall (x:int). Q x
+s.t.
+Q (x:int): bool =mu x <= 0 \/ (forall (r:int). T x r \/ Q (x + 1));
+T (x:int) (r:int): bool =nu not true;

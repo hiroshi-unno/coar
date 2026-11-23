@@ -8,7 +8,7 @@
 #
 #   LIST       C files, one per line, relative to DIR (the source path recorded in the cache index)
 #   --id-p/-w  toolchain ids (ll_cache.sh id) of the plain rewriting (math, unb) and of --wrap-integers (mod)
-#   --readings math: the default LLVM frontend configuration; unb: config/llvmfront/unbounded.json;
+#   --readings math: the default LLVM frontend configuration; unb: config/llvmfront/termcomp.json;
 #              mod: config/llvmfront/modulo.json
 #   --mode     print: -p llvmterm under config/solver/printer.json (the muCLP each binary writes; compared as text);
 #              solve: -p llvmterm under the MuVal configuration the Athena direct route uses (verdicts compared)
@@ -23,6 +23,9 @@
 #              after removing the lines that carry the file's name and directory; a difference means the toolchain
 #              id misses something that decides the .ll (a stale key): stop and widen the descriptor.
 #
+# The unb and mod readings are the frontend.llvmfront of a copy of the solver configuration written under --out
+# (script/solver_config_with.sh), so both binaries must read that member: commits from the one that moved
+# --llvm-config into the configuration on.
 # Run from the repository root (configurations are named by relative path).  ROOT is $COAR_CACHE (~/coar_cache).
 # Output under --out (default ./ll_sweep_out): files.tsv (file, stage, cache state), act.txt, per-run .out/.err/.rc
 # under run/<reading>/<old|new>/, diff.txt (file reading) and summary.txt, which ends with DONE.
@@ -91,13 +94,17 @@ while read rel; do keep=1
 done < "$files"
 t2=$(date +%s)
 
-# 3. Both binaries under each reading.
+# 3. Both binaries under each reading: the readings unb and mod name their LLVM frontend configuration in a copy of the
+# solver configuration.
+case $mode in print) base=./config/solver/printer.json;; solve) base=./config/solver/muval_yesno.json;; esac
+script/solver_config_with.sh "$base" '"frontend": {"llvmfront": "./config/llvmfront/termcomp.json"}' > "$out/solver_unb.json" || exit 2
+script/solver_config_with.sh "$base" '"frontend": {"llvmfront": "./config/llvmfront/modulo.json"}' > "$out/solver_mod.json" || exit 2
 run() { rel=$1; r=$2; bin=$3; exe=$old; [ "$bin" = new ] && exe=$new
   st=$(stage_of $r); ll=$("$C" get "$(id_of $st)" "$corpus/$rel") || return 0
-  case $r in math) x=();; unb) x=(--llvm-config config/llvmfront/unbounded.json);; mod) x=(--llvm-config config/llvmfront/modulo.json);; esac
-  case $mode in print) cfg=./config/solver/printer.json;; solve) cfg=./config/solver/muval_yesno.json;; esac
+  case $mode in print) base=./config/solver/printer.json;; solve) base=./config/solver/muval_yesno.json;; esac
+  case $r in math) cfg=$base;; unb|mod) cfg="$out/solver_$r.json";; esac
   d="$out/run/$r/$bin/$(dirname "$rel")"; mkdir -p "$d"; b="$d/$(basename "${rel%.c}")"
-  timeout -s TERM -k 5 "$T" "$exe" -c $cfg -p llvmterm "${x[@]}" "$ll" > "$b.out" 2> "$b.err" < /dev/null; echo $? > "$b.rc"; }
+  timeout -s TERM -k 5 "$T" "$exe" -c "$cfg" -p llvmterm "$ll" > "$b.out" 2> "$b.err" < /dev/null; echo $? > "$b.rc"; }
 export -f run
 for r in ${readings//,/ }; do for bin in old new; do sed "s/\$/ $r $bin/" "$out/act.txt"; done; done |
   xargs -P "$J" -L 1 bash -c 'run "$0" "$1" "$2"'

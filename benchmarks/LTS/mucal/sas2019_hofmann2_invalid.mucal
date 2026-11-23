@@ -1,0 +1,7 @@
+; SAS 2019, hofmann2: some run violates "if C occurs infinitely often, so does B", i.e.
+; E(GF C /\ FG not B) = mu Y. dia Y \/ (nu X. mu Z. not B /\ ((C /\ dia X) \/ dia Z)).
+(lts "sas2019_hofmann2.t2")
+(mucal
+  (mu Y (or (dia Y) X))
+  (nu X Z)
+  (mu Z (and (not (at B)) (or (and (at C) (dia X)) (dia Z)))))

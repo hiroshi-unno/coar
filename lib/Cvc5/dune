@@ -1,0 +1,7 @@
+(library
+ (name Cvc5)
+ (public_name CoAR.Cvc5)
+ (libraries core core_unix core_unix.filename_unix core_unix.sys_unix core_unix.signal_unix CoAR.common CoAR.ast CoAR.SMT CoAR.Z3Smt CoAR.ExternalSmt z3)
+ (modules cvc5Validity cvc5Smt)
+ (synopsis
+  "cvc5 (BSD-3) run as a separate process: validity with a budget, satisfiability with exact (algebraic) model values, Craig interpolation"))

@@ -1,0 +1,3 @@
+# Programs script/gen_rcaml_dq_corpus.py dumps with `op_poly_bound_by_entry` (acts only under oppoly and oppolyrv).
+# Empty on purpose (2026-11-23): on the total-match bfs variant the bounded entry made the oppolyrv instance's SPEC
+# satisfiable, but with two universals SPEC left free, so the model labels nothing.

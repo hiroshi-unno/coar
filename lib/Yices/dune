@@ -1,0 +1,7 @@
+(library
+ (name Yices)
+ (public_name CoAR.Yices)
+ (libraries core core_unix core_unix.filename_unix core_unix.sys_unix core_unix.signal_unix CoAR.common CoAR.ast CoAR.SMT CoAR.Z3Smt CoAR.ExternalSmt z3)
+ (modules yicesSmt)
+ (synopsis
+  "Yices 2 (GPL-3) run as a separate process through its SMT-LIB front end: satisfiability with model values and model interpolants"))

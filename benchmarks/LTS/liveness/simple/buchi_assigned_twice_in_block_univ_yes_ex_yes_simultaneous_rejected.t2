@@ -1,0 +1,21 @@
+// The block from 0 to 1 assigns x twice.  Read in sequence (the default) the second assignment wins, x = 1, and
+// the run stays at the BUCHI location 1: YES (-p ltsbuchi), YES (-p ltsexbuchi).  Read simultaneously
+// (frontend.t2_block_reading = Simultaneous) the value x takes is undefined, so the file is refused.
+START: 0;
+BUCHI: {1};
+
+FROM: 0;
+x := 0;
+x := 1;
+TO: 1;
+
+FROM: 1;
+assume(x>=1);
+TO: 1;
+
+FROM: 1;
+assume(x<=0);
+TO: 2;
+
+FROM: 2;
+TO: 2;

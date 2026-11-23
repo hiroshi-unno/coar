@@ -1,0 +1,8 @@
+/* After Abate, Giacobbe and Roy, Quantitative Supermartingale Certificates, CAV 2025,
+   https://doi.org/10.1007/978-3-031-98679-6_1 (read as arXiv 2504.05065), Appendix I and Table 1.
+   Gambler's Ruin (I.1): from 10, +1 with probability 51/100 and -1 with 49/100, absorbed at 0; the specification
+   GF(x = 0) holds exactly when 0 is reached. Exact value (49/51)^10 = 0.670284 (the paper's Eq. (9)).
+   Asked: the exact value: valid with equality. */
+X 10.0 <= 79792266297612001.0 / 119042423827613001.0
+s.t.
+X (x : real) : real =mu if x <= 0.0 then 1.0 else 0.51 * X (x + 1.0) + 0.49 * X (x - 1.0);

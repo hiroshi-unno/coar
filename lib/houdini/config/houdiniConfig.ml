@@ -109,6 +109,15 @@ type question_mode =
   | Race
 [@@deriving yojson]
 
+(** whether an atom's own question of the fixed point is asked in its pinned
+    form ([questions.index_pin]) *)
+type index_pin =
+  | No_index_pin  (** as written *)
+  | Pin_after_undecided
+      (** as written; when that is undecided, its pinned form *)
+  | Pin_first  (** its pinned form wherever one exists, else as written *)
+[@@deriving yojson]
+
 (** the inclusion family's second round *)
 type second_round =
   | No_second_round  (** one round *)
@@ -220,6 +229,17 @@ type candidates = {
           undecided at the question's whole budget, and the instance at the kept
           values could fall outside the instance limit. Changes only which
           candidates are offered: can lose an answer, never make one wrong. *)
+  quantified_facts_alpha_dedup : bool; [@default false]
+      (** with [candidates.quantified_facts] positive, the family's atoms are
+          deduplicated up to the names of bound variables
+          ([HoudiniCandidates.alpha_canonical]) before its window of
+          [candidates.quantified_facts] is taken, in place of by printed form.
+          Why: [normal] names binders freshly, so one range fact the clauses
+          state under several bound names ([forall q145. ...],
+          [forall q194. ...]) took several places; on a Rust-derived loop the
+          whole window of 24 was such copies. Only which atoms fill the window
+          changes: an atom kept is one kept before or one the copies displaced.
+          [false]: by printed form *)
   quantified_facts_closed_beside : bool; [@default true]
       (** with [candidates.quantified_facts] positive, an atom of the family
           with no free term variable (a sentence the input states, such as one
@@ -275,6 +295,17 @@ type candidates = {
           they keep with this family off. Their questions bind a sequence
           existentially, which [questions.seq_instantiation] is for. [0]: none
       *)
+  exists_membership_pointwise : int; [@default 0]
+      (** offer at most this many existential memberships whose history is a
+          sequence [t] conjoined with a pointwise fact about its elements,
+          [exists t. r[..t..] /\ forall i. 0 <= i < len t => r'[..t[i]..]],
+          for each Boolean relation [r'] the unknown carries that has an index
+          of the sequence's element sort
+          ([HoudiniCandidates.exists_memberships ~pointwise_only:true]): a
+          loop's history together with what each step of it established, such
+          as a filter's rejection of every item it skipped ([post(f, t[i],
+          false)] beside [produces(e, t, s)]). A family of its own,
+          ["exists-membership-pointwise"], on its own quota. [0]: none *)
   array_pair_memberships : bool; [@default true]
       (** with [candidates.exists_memberships], the family also takes as the
           history's sort a single-constructor datatype of exactly an
@@ -341,6 +372,18 @@ type candidates = {
           their own of the same size, after the empty-guarded frame equations',
           so the atoms the other classes keep are those they keep with this
           family off. [0]: none *)
+  prefix_difference_elements : int; [@default 0]
+      (** offer at most this many prefix universals
+          [forall i. 0 <= i < len a - len b => s[i] = c] for a reached sequence
+          [s] of integers, two further distinct reached sequences [a] and [b]
+          and [c] one of the four integer literals of the input smallest in
+          absolute value ([HoudiniCandidates.prefix_difference_elements]): the
+          part of a sequence a loop has overwritten while consuming another
+          from its front ([fin v[i] = 0] below [len v0 - len rest], the number
+          of items an iterator over [v] has handed out), whose bound
+          [prefix_elements] cannot state. On its own quota, after every other
+          switched family's but the clause conjuncts', so the atoms the other
+          classes keep are those they keep with this family off. [0]: none *)
   guarded_orders : int; [@default 24]
       (** offer at most this many orders guarded by a sequence's emptiness,
           [len s = 0 \/ t1 <= t2], for a reached sequence [s] and two distinct
@@ -392,6 +435,19 @@ type candidates = {
           the shifted and affix families state it pointwise. On its own quota,
           after the affix elements'. With [n] reached sequences of one sort the
           family builds [n (n-1) (n-2)] atoms before the cut. [0]: none *)
+  goal_witnesses : int; [@default 0]
+      (** offer at most this many goal-witness instances
+          ([HoudiniCandidates.goal_witnesses]): each conjunct of an existential
+          a clause or the input states over no unknown (a postcondition
+          [exists s bs idx. produces(e, s, d) /\ chain(s, bs) /\ kept(s, bs,
+          idx, out)]), with its bound and free variables replaced by terms
+          the unknown reaches -- the loop invariant whose witness is the
+          loop's own ghost state. On its own quota, after the concatenation
+          equations', in the generator's order (not ranked by size). Read
+          from the input's assertions (their digest keeps the existentials)
+          and the preprocessed clauses. Like every family, a set of formulas
+          over the unknown's parameters offered to the pre-pass only, so it
+          can cost questions and never an answer. [0]: none *)
   constructor_cases : int; [@default 24]
       (** offer atoms inside the cases of a datatype with several constructors
           ([HoudiniCandidates.constructor_cases]), which the other families do
@@ -416,6 +472,38 @@ type candidates = {
           input without such a datatype, or one whose unknowns carry only
           integers, sequences, arrays and records), so there it costs nothing
           and changes nothing. [0]: none *)
+  clause_conjuncts : int; [@default 0]
+      (** offer at most this many of the quantified facts a clause states
+          whole -- a top-level quantified conjunct of what it concludes (a
+          goal's postcondition conjunct, a later loop's invariant conjunct),
+          forall-exists included, or a quantified premise -- each moved onto
+          the unknown at the clause's own application of it where every free
+          variable is an argument there (up to the clause's premise
+          equations between variables), and otherwise at the terms of its
+          sort the unknown reaches ([HoudiniCandidates.clause_conjuncts]).
+          The quantified-facts family looks through a universal whose body
+          has a disequation over a bound variable and ranks the rest by size,
+          so a loop invariant that must carry such a postcondition conjunct
+          was never offered it. On its own quota, after every other family,
+          so the atoms the other families keep are those they keep with it
+          off; at most this many questions more per (clause, head atom) pair
+          and pass. Candidates only: kept when the fixed point proves them,
+          reported after the ordinary check against every clause. [0]:
+          none *)
+  head_premises : int; [@default 0]
+      (** with [clause_conjuncts] positive: also offer, with the clause
+          conjuncts (so in the same runs and under the same restriction),
+          at most this many quantifier-free premises of the clauses that
+          derive the unknown, moved onto its parameters through the head's
+          arguments, single-constructor records and the clause's premise
+          equations ([HoudiniCandidates.head_premises]). Candidates only: kept
+          when the fixed point proves them and reported after the ordinary
+          check against every clause, so the family can cost questions and
+          never make an answer wrong. Why: on a Thrust goal part the goal
+          needed [index(pair.0.0) < len(offsets)] about values the deriving
+          clause hands on, which that clause states as a premise; with the
+          two atoms placed by hand the file answered (sat in 160 s) and
+          without them it did not (300 s, 1 run each). [0]: none *)
   drop_premise_atoms : bool; [@default true]
       (** leave out of the pre-pass's candidates a generated atom that every
           clause applying the unknown already has as a premise at each
@@ -619,6 +707,34 @@ type memo = {
 (** the in-memory record of answers inside one pre-pass *)
 
 type questions = {
+  fork_on_ignore_timeout : bool; [@default false] (* wallclock-ok: a switch adding no budget; the killed copy keeps the question's own *)
+      (** inside the pre-pass's window, a question Z3 may ignore its timeout
+          on ([Z3interface.may_ignore_timeout]: a quantifier and a sequence
+          read anywhere) is asked in a killed copy, as one [may_not_return]
+          refuses already is, rather than in this process under Z3's own
+          timer. With [fork_forall_exists_min > 0], only such a question whose
+          negation has at least that many existential binders inside the
+          body of a universal. Answers mean what they meant; a killed
+          question is undecided. Why: on a generic [filter]'s diagnostic file
+          an in-process question given 5 s (a clause over sequences whose
+          negation has 41 integer existentials under 31 universals) stayed in
+          Z3 for over 65 s. [false]: as before *)
+  fork_forall_exists_min : int; [@default 0]
+      (** with [fork_on_ignore_timeout]: [0], every [may_ignore_timeout]
+          shape is forked; [n > 0], only one whose negation has at least [n]
+          existential binders under a universal (the hang's shape) *)
+  weakened_shared_budget : bool; [@default false]
+      (** inside the pre-pass's window, the weakened route's successive
+          checks ([WeakenedQuery.decide]: the rest, then one killed copy per
+          dropped conjunct) share the question's budget instead of taking it
+          each, which made [k] dropped conjuncts cost [(k + 1)] budgets
+          (30-34 s for a 5 s question). [false]: as before *)
+  fallback_remainder : bool; [@default false]
+      (** inside the pre-pass's window, the killed copy asked after a
+          weakened route that decided nothing, and the sequence-axiom fallback
+          after an undecided answer, are given only what is left of the
+          question's budget (nothing left: not asked). [false]: each its full
+          budget, as before *)
   seq_instantiation : bool; [@default true]
       (** inside the pre-pass (its fixed point and the final check of the fixed
           point), ask a question that binds a sequence existentially -- a
@@ -742,20 +858,75 @@ type questions = {
           by default, being exact up to bound names *)
   shared_body_session : bool; [@default true]
       (** in the pre-pass's fixed point, before a clause's question about a
-          candidate head is asked, try to prove it against the clause's body
+          candidate head is asked, try to decide it against the clause's body
           held in one solver: per clause and pass the body's negation is
           simplified, the conjuncts [Z3interface.may_not_return] refuses are set
           aside, and the rest is converted and asserted once
           ([Z3interface.base_session_set]); each head's negation is then checked
-          against it in a scope ([base_session_unsat]). An [unsat] proves the
-          question valid -- the rest is implied by the body's negation, so
-          [rest /\ ~head] unsatisfiable makes [body \/ head] valid -- and the
-          question is not asked. Any other answer leaves the question to be
-          asked as before, so the fixed point is the same whenever every
-          question decides; what changes is that a valid atom's question, which
-          converted and asserted the whole body (tens of conjuncts) every time,
-          now converts one head. A head whose negation the solver may not return
-          from is never tried here. *)
+          against it in a scope ([Z3interface.base_session_check]). An [unsat]
+          proves the question valid -- the rest is implied by the body's
+          negation, so [rest /\ ~head] unsatisfiable makes [body \/ head] valid
+          -- and the question is not asked; it is trusted as a proof by the
+          goals-only final check, so it stands only past the guards
+          [check_sat] applies to its own [unsat] (a question over sequences of
+          sequences needs a second procedure's confirmation). A [sat] refutes
+          the head only when its model satisfies every conjunct set aside
+          ([WeakenedQuery.model_extends]); the atom is then dropped, which can
+          cost an answer and never make one wrong. Any other answer leaves the
+          question to be asked as before, so the fixed point is the same
+          whenever every question decides; what changes is that a valid atom's
+          question, which converted and asserted the whole body (tens of
+          conjuncts) every time, now converts one head. A head whose negation
+          the solver may not return from is never tried here. *)
+  shared_body_definitions : bool; [@default true]
+      (** [shared_body_session] also under a nonempty defining environment
+          ([Z3interface.base_session_create ~definitions:true]): the session
+          declares the definitions the body and the head reach, and every
+          answer passes the certificate [check_sat]'s native route applies to
+          its own. A refutation ([sat]) is accepted only with its background
+          model (no value for a defined symbol) and only when, on the WHOLE
+          environment and question, either no formula mentions a defined
+          symbol and every definition has a solution in every structure (so
+          the model extends to all of them), or the known-function certificate
+          evaluates the model; that model alone is then handed to the
+          set-aside check and to [atom_countermodel_drops]'s judge, and the
+          judge drops no atom whose instance mentions a defined symbol. Exact
+          relative to the forked question: a refutation accepted here is a
+          countermodel of the full question, so it drops only an atom the full
+          question refutes. Why: [false] refused every nonempty environment,
+          so on a problem with any definition the session
+          decided nothing and each atom's question re-asked the shared body in
+          a forked copy. Only quantifier-free questions that apply no
+          recursive function are asked in such a session; a quantified one
+          goes to the ordinary route, where it was decided about 2.6 times
+          faster on inputs whose clause bodies are all quantified. *)
+  existentials_first : bool; [@default false]
+      (** a debug switch: at each clause, ask the questions of the atoms that
+          bind a variable existentially (a loop's history, [exists t. r[..t..]
+          /\ ..]) before the others' questions, in their order otherwise.
+          While an existential's question is asked, every atom after it is
+          still in the conjunction, so a frame equation the existential
+          needs is in its hypothesis rather than already dropped by an
+          earlier question's countermodel or refutation.  The order changes
+          which questions are asked, not the fixed point when every question
+          is decided.  [false]: the generated order *)
+  retry_existential_alone : bool; [@default false]
+      (** in the pre-pass's fixed point, an atom that binds a variable
+          existentially (a loop's history, [exists t. r[..t..] /\ ..]) whose
+          own question at a clause with a single head comes back undecided is
+          asked once more with every other such atom left out of the body's
+          conjunctions (the atom itself and every atom without an existential
+          stay).  Exact: the body occurs only negatively in a single-head
+          clause, so a weaker body makes a stronger question, and its proof
+          proves the original one; a countermodel of the weaker question
+          proves nothing about the original, so a retry that does not prove
+          the atom leaves it undecided, as before, with no countermodel kept.
+          Why: two existential loop-history atoms in one hypothesis give the
+          solver two existential premises and two witness searches, and the
+          step question of each was undecided within its budget while the
+          same question with the other one absent decided in time; which of
+          them was dropped first decided whether the loop invariant was found.
+          [false]: no retry *)
   atom_countermodel_drops : bool; [@default true]
       (** in the pre-pass's fixed point, the countermodel that refutes one
           atom's own question is also judged against the atoms of the same
@@ -789,6 +960,25 @@ type questions = {
           can lose an answer the pre-pass would have found and never produce a
           wrong one; it stops one clause whose questions do not return from
           spending the whole budget *)
+  index_pin : index_pin;
+      [@default
+        Common.Util.config_default index_pin_of_yojson {|["No_index_pin"]|}]
+      (** an atom's own question of the pre-pass's fixed point whose
+          counterexample question has, as a top-level conjunct, the law
+          [forall x. r(x, f(x)) /\ forall i. r(x, i) => i = f(x)] pinning an
+          index relation [r] to a function [f], with [r] only ever fully
+          applied and neither name bound in it, is equivalent to its pinned
+          form, where every [r(a, b)] is [b = f(a)]
+          ([Houdini.IndexPin.pinned]); both verdicts of the pinned form are
+          read, and its countermodel, which says nothing of [r], judges an
+          atom mentioning [r] undecided.  [Pin_after_undecided] asks the
+          pinned form only when the question as written is undecided;
+          [Pin_first] asks it in place of the question wherever it exists.
+          Why: over a free index relation each such question is a model
+          search over nested arrays the solver often did not finish in its
+          budget: of 393 such questions replayed at 60 s, 43 decided as
+          written and 341 in pinned form, each pinned answer within 0.5 s.
+          [No_index_pin]: as written *)
   fixed_point_verdict_only : bool; [@default true]
       (** in the pre-pass's fixed point, a question answered satisfiable by a
           forked copy (the questions a solver may not return from are asked in
@@ -870,6 +1060,10 @@ type final_check = {
           [body => atom \/ rest] is valid for each atom of the candidate, hence
           for their conjunction, which is the clause. A clause with no head
           application is never asked in the fixed point, so it is still checked.
+          A run that keeps an undecided atom ([restricted_keep_undecided],
+          [restricted_keep_undecided_forall_exists], [_exists]) breaks the
+          premise -- its undecided atom is not dropped -- so after a last pass
+          that kept one, every clause is checked, whatever this field says.
           Why: on a generic fold the final check spent 5-16 s re-proving,
           through the instantiation route, a clause the last pass had proved,
           and the pre-pass ran past its budget in one run of three *)
@@ -887,6 +1081,48 @@ type final_check = {
           verdict already asks such a clause by its pieces, and the pre-pass's
           fixed point is checked against the clauses before any resolution has
           split them. Asked within what is left of [budget_ms]. *)
+  cvc5_arrays_exp_ms : int option; [@default None] (* wallclock-ok: cvc5's budget, as questions.clause_check.cvc5_retry_ms *)
+      (** with [by_pieces]: in the final check of the pre-pass's fixed point,
+          a piece the native question leaves undecided is asked of cvc5 as a
+          validity question within this many milliseconds, with its array
+          theory's extended procedure ([--arrays-exp]) whatever the text
+          holds, and counts as proved when cvc5 answers [unsat] for its
+          negation. Only that [unsat] is read, so the field can only turn an
+          undecided piece into a proved one, and the fixed point is still
+          reported only when every piece of every checked clause is proved.
+          Why: on a Thrust goal part the first piece of the goal clause, a
+          sequence index bound, was undecided by Z3 (300 s) and by the
+          ordinary cvc5 retry (default options, [unknown] in 1 s), and cvc5
+          proved it in 1.6-2.9 s with [--arrays-exp], on both the text that
+          retry builds and Z3's own printing. [None]: never asked *)
+  cvc5_arrays_exp_first : bool; [@default false]
+      (** with [cvc5_arrays_exp_ms]: each piece of the final check is asked of
+          cvc5 with [--arrays-exp] first, and of the native question only when
+          cvc5 does not prove it. Only cvc5's [unsat] is read, so a piece is
+          proved, or not, exactly as before; what changes is the order and
+          so the time. Why: on a Thrust goal part whose final check has 40
+          pieces, the native question of each piece ran 11-13 s to an
+          undecided answer before cvc5 proved it in about 2 s, and the check
+          was still open at the 300 s cap after 6 pieces. [false]: native
+          first *)
+  seq_head_witnesses : bool; [@default false]
+      (** in the final check, a clause left undecided because the solver
+          answered [unknown] (not one whose question timed out) is asked
+          again as up to 16 instances, one question each (and each by its
+          pieces under [by_pieces]), until one is proved: in each, one existential over a
+          sequence is given one witness -- [t ++ [e]], then [[e]], then [t],
+          for the clause's free sequences [t] (a negated premise's universals
+          made free) and free terms [e] of the element sort, an [Int]-to-[Int]
+          index map bound beside it set to the constant map at the new
+          element's position ([seq_head_instances]).  Only a proof is read.
+          Why: an iterator's goal [produces(self, [v], ^self)] unfolds to an
+          existential over the inner iterator's history whose witness is the
+          loop invariant's history extended by [v]; the solver's
+          instantiation does not build that term, and a disjunction of all
+          the instances in one question stayed undecided.  Sound: each
+          instance implies the clause ([phi(w)] implies [exists s. phi(s)], and
+          a universal lifted out of a disjunction it does not reach is still
+          universal in a validity question).  [false]: no such question *)
   retry_ms : int option; [@default None]
       (** in the final check of the pre-pass's fixed point (the ordinary check
           of the fixed point against every clause), a clause whose question ran
@@ -917,6 +1153,24 @@ type final_check = {
           whole budget (5-8 s each, killed copies), and the axiom form then
           proved each in about 0.2 s. Sound as the fallback is: an axiom proof
           is a proof. *)
+  redo_dropping_kept : bool; [@default true]
+      (** when a fixed point whose last pass kept an undecided atom
+          ([restricted_keep_undecided], [restricted_keep_undecided_forall_exists],
+          [_exists]) fails its final check and its definition check, the same
+          round computes the fixed point again, within what is left of its
+          budget, with every undecided atom dropped as plain Houdini drops it
+          (the clause-conjunct run's questions then asked under their ordinary
+          budget, not [clause_conjuncts_question_ms]), and that fixed point's
+          final check decides the round.  Sound: the second fixed point is
+          Houdini's own -- every atom it keeps was proved inductive relative to
+          the others -- so [goals_only] holds of it again.  Why: once the final
+          check asks every clause after a pass that kept an atom, the clause
+          holding that atom is the very question the pass left undecided, so the
+          kept fixed point answered nothing; on a family of Rust iterator inputs
+          whose answer had come only from such a run, the run with the undecided
+          atoms dropped answered [sat] in 42-269 s.  Acts only where a run keeps
+          undecided atoms.  [false]: the round ends with the kept fixed point's
+          counterexamples *)
 }
 [@@deriving yojson]
 (** the final check of the fixed point *)
@@ -936,6 +1190,25 @@ type t = {
           as it would have. A spent budget therefore never changes an answer; it
           only bounds what the pre-pass costs. [None]: no budget beyond each
           question's own. *)
+  in_process_budget_ms : int option; [@default None] (* wallclock-ok: the pre-pass has no work budget; it reuses [budget_ms]'s wall-clock reading *)
+      (** under [schedule = Parallel _], when the pre-pass's copy is not
+          started (the fork does not fit the memory budget, or the process
+          cannot fork) and the coordinator runs the copy's pre-pass in the
+          process instead: [Some ms] is that run's wall-clock budget, with
+          [budget_ms]'s reading (each question gets at most what is left, a
+          spent budget drops every atom not yet confirmed).  [None]: the
+          copy's own budget ([schedule]'s [budget], so none at all under
+          [Unbounded]), as before.
+          Contract: the in-process run returns what the copy's pre-pass
+          would return under a budget of [ms], so [Some (Sat sol)] only for a
+          fixed point that passed the ordinary final check; a spent budget
+          gives [None] (the loop goes on as if the pre-pass had found
+          nothing) and never changes an answer, only when the loop starts.
+          Why: an unbounded copy is bounded by the run's own kill and costs a
+          core beside the loop, but the same unbounded pre-pass run in the
+          process stops the loop itself; on three Thrust inputs whose copy was
+          refused for memory, the in-process fixed point was still open at
+          95-185 s of a 300 s run.  Off by default *)
   feedback_counterexamples : bool; [@default false]
       (** when the pre-pass's fixed point is not a solution, add the
           counterexamples of its failed final check to the examples, as the
@@ -959,6 +1232,267 @@ type t = {
           pre-pass's is; when it does not answer, the second run is the pre-pass
           of this configuration as it would have been, with its own budget.
           [false]: one run, generated and declared atoms together *)
+  clause_conjuncts_first : bool; [@default false]
+      (** with [candidates.clause_conjuncts] positive: the clause-conjunct
+          family also offers the quantifier-free top-level conjuncts of a
+          clause's conclusion, and every atom of the family only at the
+          clause's own application of the unknown, and before the pre-pass proper (and before [declared_first]'s
+          run) the pre-pass is run once over the declared atoms and that
+          family's atoms alone, answering with that fixed point when it passes
+          its final check; otherwise the pre-pass runs as without the switch,
+          with its own budget. Why: a loop invariant that is the conjunction of
+          the next program point's stated facts, diluted among some 400
+          generated atoms, waits behind questions about them that each run to
+          their budget. Contract: as [declared_first]. [false]: no such run *)
+  goal_witnesses_first : bool; [@default false]
+      (** before the pre-pass proper (after [declared_first]'s run, when that
+          is on too), run it once over the goal-witness instances alone
+          ([candidates.goal_witnesses], at that limit) with the declared atoms,
+          no other family, and answer with that fixed point when it passes its
+          final check; otherwise the pre-pass runs as without the switch. The
+          point is the loop invariant that is the postcondition's existential
+          body at the loop's ghost state: offered among several hundred atoms
+          of the other families, it waits behind their questions, many of them
+          quantified and timing out, and the pre-pass does not reach a fixed
+          point. Contract: as [declared_first]'s, the first run returns only a
+          fixed point that passed the ordinary final check, so a [sat] from it
+          is sound exactly as the pre-pass's is; when it does not answer, the
+          second run is the pre-pass of this configuration as it would have
+          been, with its own budget. Inert when [candidates.goal_witnesses] is
+          [0] or no goal-witness atom is generated. [false]: no such run *)
+  goal_witness_run_frame_families : bool; [@default false]
+      (** with [goal_witnesses_first]: the restricted run also takes the atoms
+          of the [frame], [membership], [exists-membership] and
+          [exists-membership-pointwise] families, beside the goal witnesses and
+          the declared atoms.  Its contract is unchanged: it answers only with
+          a fixed point that passed the final check.  [false]: goal witnesses
+          and declared atoms only *)
+  clause_conjuncts_run_frame_families : bool; [@default false]
+      (** with [clause_conjuncts_first]: the restricted run over the clause
+          conjuncts also takes the generated atoms of the [frame] family and
+          pointwise existential memberships (those of
+          [clause_conjuncts_run_pointwise] when it is positive, otherwise the
+          [exists-membership-pointwise] family's), beside the clause
+          conjuncts and the declared atoms.  Why: a declared atom always
+          enters that run while a generated atom of the same text entered it
+          only when it came from the clause-conjunct family, so a loop
+          invariant whose missing conjuncts are a final-value equation, a
+          closure equation and a pointwise existential was found when those
+          three were declared and not when they were generated: generated,
+          they were offered only to the goal-witness run, whose questions did
+          not decide.  Contract: as [clause_conjuncts_first], the run answers
+          only with a fixed point that passed the final check (or the
+          definition check), so offering more atoms changes what it can prove,
+          never what it accepts; the atoms may also leave more of its
+          questions undecided.  Every other run offers what it offers with the
+          switch off.  [false]: clause conjuncts and declared atoms only *)
+  clause_conjuncts_run_pointwise : int; [@default 0]
+      (** with [clause_conjuncts_run_frame_families]: generate at most this
+          many pointwise existential memberships per reached sequence and
+          element (the limit of [candidates.exists_membership_pointwise]) for
+          the clause-conjunct restricted run alone; no other run is offered
+          them, so the pre-pass proper and the goal-witness run see what they
+          see with this at [0].  [0]: none of its own (the run then takes the
+          [exists-membership-pointwise] family, empty at its default limit) *)
+  clause_conjuncts_run_reached_history : bool; [@default false]
+      (** with [clause_conjuncts_run_pointwise] positive, for an unknown that
+          family gives no atom: that run's pointwise existential memberships
+          are generated again taking as the history an index of a relation
+          every index sort of which the unknown already reaches
+          ([HoudiniCandidates.exists_memberships ~reached_history]).  An
+          unknown the family already serves is offered what it was: adding
+          the reached-history atoms beside its own crowded them out of the
+          limit and slowed six fold files from about 10 s to 50-97 s.  Why: an
+          unknown that carries a ghost sequence of the items seen so far has a
+          term of the history's sort, so the family, which takes as the
+          history only the one index sort no reached term has, offered it no
+          existential at all, while the same unknown without the ghost
+          sequence was offered the existential its loop invariant needs.
+          Contract: as [clause_conjuncts_run_frame_families], more atoms
+          offered to one run, each kept only when proved; [false]: the family
+          as before *)
+  clause_conjuncts_run_second_pass : bool; [@default false]
+      (** with [clause_conjuncts_run_reached_history], in the raced
+          clause-conjunct copy ([clause_conjuncts_raced]): the first run is
+          offered exactly what it is with that switch off, and only when it
+          ends without a solution and some unknown has reached-history atoms
+          is the run made a second time, with them.  Why: offered in the first
+          run, those atoms slowed files the run answered without them (a fold
+          from about 10 s to 55-84 s), while the file they are for needs
+          them.  Contract: as the run's, a solution only from a fixed point
+          that passed the final check; the second run has the first one's
+          budget again.  [false]: the atoms are offered in the one run *)
+  loop_history_one_at_a_time : bool; [@default false]
+      (** a debug switch, with [loop_history_first]: make that run once per
+          atom of the [exists-membership-pointwise] family, each run holding
+          the goal witnesses, the [frame] and [membership] atoms, the declared
+          atoms and that one pointwise atom, in the family's order, and answer
+          with the first fixed point that passes the final check.  So no
+          question's hypothesis holds another pointwise existential.  Each run
+          has the pre-pass's budget; [false]: one run over the whole family *)
+  loop_history_first : bool; [@default false]
+      (** before every other restricted run and the pre-pass proper, run the
+          pre-pass once over the declared atoms and the [frame], [membership]
+          and [exists-membership-pointwise] families alone, and answer with
+          that fixed point when it passes the ordinary final check; otherwise
+          go on as without the switch.  A loop invariant that is a frame, an
+          invariant of the state the loop holds and its history with what each
+          step established is found by such a small set where, offered among
+          every family's atoms, the questions about the history come back
+          undecided.  Contract as [declared_first]'s: a [sat] from it is sound
+          exactly as the pre-pass's is.  [false]: no such run *)
+  goal_witnesses_race : bool; [@default false]
+      (** with [goal_witnesses_first]: the restricted run is raced in a forked
+          copy against the full pre-pass, which starts at once, instead of
+          running before it; the first solution answers (the full pre-pass's
+          kills the copy; when the full pre-pass ends without one, the copy is
+          waited for). Each side answers only with a fixed point that passed
+          its checks, so a [sat] is as sound as the pre-pass's. Why: run first,
+          the restricted run delayed the full pre-pass by up to several minutes,
+          and four files the full pre-pass answers in 67-109 s gave no answer
+          at 120 s (one run each). [false]: the restricted run first *)
+  definition_check_ms : int option; [@default None] (* wallclock-ok: a whole nested solve, which has no single work budget *)
+      (** with [goal_witnesses_first] or [clause_conjuncts_first]: when the restricted run reaches a fixed
+          point whose final check comes back undecided (every counterexample
+          vacuous: no clause refuted, at least one not decided), check that
+          fixed point the way the solver checks a definition -- substitute it
+          for every unknown and solve the problem that leaves, which has no
+          unknown, through the whole pipeline (preprocessing with its
+          resolution and simplification, the zero-unknown verdict and its
+          forked validity questions), within this many milliseconds -- and
+          answer with the fixed point when that solve answers [sat]. Contract:
+          a [sat] of the substituted problem means every constraint holds with
+          the fixed point in place of the unknowns, so the fixed point is a
+          solution and the answer is as sound as the pipeline's [sat]; any
+          other outcome (an [unsat], [unknown], a timeout, an exception) is not
+          read, and the run goes on as without the field. Not tried when the
+          fixed point leaves an unknown unassigned or when no checker is
+          installed (outside the PCSat solver). Why: on a generic [filter]'s
+          diagnostic files the restricted fixed point was a solution that the
+          pipeline proved in about 10 s, while the pre-pass's final check,
+          asking the goal clause unresolved with every atom substituted, left
+          it undecided even with a 60 s retry. [None]: never *)
+  restricted_question_ms : int option; [@default None] (* wallclock-ok: one question across its routes and solvers, which share no work budget *)
+      (** with [goal_witnesses_first]: inside its restricted run, each question
+          of the fixed point is given at most this many milliseconds of wall
+          clock in all, its routes included (the pre-pass's deadline narrowed
+          for the question and restored after it); a question cut short is
+          undecided and its atom dropped. Sound as any budget of the pre-pass
+          is: the fixed point is checked before it is reported. Why: on a
+          generic [filter]'s diagnostic file, questions whose own budget is 5 s
+          took 30-34 s each through their successive routes, and one did not
+          return in 400 s, so the restricted run reached its fixed point at
+          343 s in one run and not at all in another. [None]: each question's
+          own budgets only *)
+  clause_conjuncts_question_ms : int option; [@default None] (* wallclock-ok: one question across its routes and solvers, which share no work budget *)
+      (** with [restricted_keep_undecided]: inside the clause-conjunct
+          restricted run, each question of the fixed point is given at most
+          this many milliseconds of wall clock in all, its routes included,
+          through the pre-pass's deadline narrowed for the question (set for it
+          when the run has none) and restored after it; the killed copy asked
+          after a weakened route gets only what that route left, and the routes
+          that can only prove the question (the sequence-axiom fallback, the
+          witness-instantiation route of an atom question) are not taken. In
+          that run a proved atom and an undecided one are both kept, so only a
+          refutation changes the fixed point, and a question cut short is
+          undecided. Contract: the fixed point is reported only through its
+          final check (or [definition_check_ms]'s check), which asks every
+          clause after a pass that kept an undecided atom rather than only the
+          goal clauses of [final_check.goals_only], so the field can cost
+          an answer -- a refutation slower than the cap is lost, the atom is
+          kept and the final check fails -- and never make one wrong. Why: in
+          that run, on Thrust's univariant_biased goal parts, undecided
+          quantified questions took 6-15 s each and most of the run's time,
+          while its refutations took a median of 0.1-1.1 s; with the cap alone
+          the routes run one after another each on its own budget, so a 3 s
+          cap still cost about 5 s a question. [None]: each question's own
+          budgets only *)
+  clause_conjuncts_last : bool; [@default false]
+      (** with [clause_conjuncts_first]: the restricted run over the clause
+          conjuncts is made after the other runs (the declared-first, the
+          goal-witnesses-first and the pre-pass proper) instead of before
+          them, and only when they did not answer; its outcome replaces theirs
+          only when it is a solution. Why: before them, its budget delayed
+          the pre-pass proper on inputs that pre-pass answers near the time
+          limit. Contract: as [clause_conjuncts_first]. [false]: before *)
+  clause_conjuncts_raced : bool; [@default false]
+      (** with [clause_conjuncts_first] under the [Parallel] schedule: the
+          restricted run over the clause conjuncts is made in a forked copy of
+          its own, raced beside the pre-pass copy (and the loop), instead of
+          before the pre-pass proper inside the pre-pass copy; the pre-pass
+          copy then runs as without [clause_conjuncts_first]. The restricted
+          copy answers only with a fixed point that passed the final check (or
+          [definition_check_ms]'s check) and otherwise ends without effect.
+          Why: run before the pre-pass proper, it delayed answers that pre-pass
+          gives near the time limit (about nine Thrust inputs at 120 s), and
+          run after it, it was never reached where that pre-pass does not end.
+          Costs one more core while it runs. [false]: in the pre-pass copy *)
+  clause_conjuncts_restricted_only : bool; [@default false]
+      (** with [candidates.clause_conjuncts] positive: the family's atoms are
+          offered only in the restricted run of [clause_conjuncts_first], not
+          in the pre-pass proper, which then offers exactly the atoms it offers
+          with the family off. [false]: in both *)
+  restricted_cvc5_retry_ms : int option; [@default None] (* wallclock-ok: cvc5's budget, as questions.clause_check.cvc5_retry_ms *)
+      (** in a restricted run ([clause_conjuncts_first], [goal_witnesses_first])
+          only: a per-atom question the native solver leaves undecided is asked
+          of cvc5 as a validity question within this many milliseconds, and the
+          atom is kept when cvc5 proves it. Only a proof is read, so a decided
+          answer never changes and an unproved atom is dropped as before. Why:
+          the restricted run's atom questions over nested sequences and
+          uninterpreted index relations came back undecided at the quantified
+          budget and each drop lost a conjunct of the solution. [None]: never *)
+  restricted_keep_undecided : bool; [@default false]
+      (** in the restricted run of [clause_conjuncts_first] only (not in
+          [goal_witnesses_first]'s, where kept atoms cost an answer): an atom whose question is left undecided
+          stays in the conjunction (provisionally) instead of being dropped; a
+          refuted atom is dropped as always. The fixed point is then reported
+          only through the ordinary final check or, when that is undecided,
+          [definition_check_ms]'s check of the substituted problem, so an atom
+          kept unproved can cost the run its answer but never make one wrong.
+          Checks resting on the premise this field breaks ("the last pass
+          proved every head question for every atom held"): the final check's
+          shortcut [final_check.goals_only], which asks only the goal clauses
+          on that premise; the pass records that it kept an undecided atom and
+          the final check then asks every clause. Without that record the
+          shortcut accepted a non-inductive fixed point and a run answered
+          [sat] on unsatisfiable inputs. A new reader that skips work because
+          the fixed point "was proved" must check the same record.
+          [false]: an undecided atom is dropped *)
+  restricted_keep_undecided_exists : bool; [@default false]
+      (** as [restricted_keep_undecided_forall_exists], for an atom with an
+          existential binder anywhere, at its top included (a loop's history
+          [exists t. produces(e, t, s) /\ forall i. q(t[i])]).  As there, a
+          kept atom can cost the run its answer and never make one wrong,
+          through the same record that turns off [final_check.goals_only]'s
+          shortcut after a pass that kept one, as for
+          [restricted_keep_undecided].  [false]: only the
+          universal-existential shape is kept *)
+  restricted_keep_undecided_forall_exists : bool; [@default false]
+      (** in the restricted run of [goal_witnesses_first] only: an atom whose
+          own question is left undecided stays in the conjunction
+          (provisionally) when the atom has an existential under a universal
+          (a completeness conjunct such as [forall k. bs[k] -> exists j.
+          idx[j] = k]); any other undecided atom is dropped as without the
+          field, and a refuted atom always is. The fixed point is reported
+          only through the ordinary final check or [definition_check_ms]'s
+          check of the substituted problem, so a kept atom can cost the run
+          its answer but never make one wrong; that holds only because a pass
+          that kept one turns off [final_check.goals_only]'s shortcut, whose
+          premise (every head question proved) the kept atom breaks, as for
+          [restricted_keep_undecided]. When the ordinary final check
+          does not pass and some atom was kept undecided, the definition check
+          is asked first of the fixed point without those atoms and then, if
+          that is not proved, of the whole fixed point: a definition that
+          holds a completeness conjunct the solver could not decide can be
+          beyond that check where the same definition without it is proved in
+          seconds (on the filter given_but_produces diagnostic file, the known
+          solution was proved in 10-11 s and the solution plus the two
+          completeness conjuncts not in 120 s, two runs each). Why: the inductive step of such
+          a conjunct needs the hypothesis instantiated at the existential's
+          witness, which the solver does not find within the quantified
+          budget, so the atom is dropped and the fixed point misses a conjunct
+          of the solution; keeping every undecided atom there instead kept
+          wrong ones too and cost another input its answer. [false]: dropped *)
   candidates : candidates;
       [@default Common.Util.config_default candidates_of_yojson "{}"]
   quotas : quotas; [@default Common.Util.config_default quotas_of_yojson "{}"]

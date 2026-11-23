@@ -341,6 +341,12 @@ let seeds ?(filter_disjuncts = false) ?(via_clausal_form = false) pcsp =
           if via_clausal_form then None
           else
             Common.PhaseTime.with_phase "contexts" (fun () ->
+                (* in one exact conversion scope: the disjuncts read share
+                   subterms (the clauses of a reduced fixpoint problem), and
+                   converting each to the old representation as a tree held
+                   gigabytes on an SV-COMP termination input; the scope gives
+                   equal formulas and the same fresh-name draws *)
+                Logic.ExtTerm.with_exact_term_conversion @@ fun () ->
                 seeds_without_cnf exi_senv uni_senv fns found nnf)
         with
         | Some defs ->

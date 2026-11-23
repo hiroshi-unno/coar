@@ -1,0 +1,11 @@
+# Each round adds a Poisson(2) draw to a counter c that no guard reads, and a fair coin emits a or b:
+# a recurs with probability 1, whatever the draws.
+nat k
+nat c
+c := 0
+while (true) {
+  k := poisson(2)
+  c := c + k
+  {event(a)} [1/2] {event(b)}
+}
+?Omega["G F a"] >= 0.9

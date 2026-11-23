@@ -1,0 +1,4 @@
+/* a quantifier over arrays in a body: not every array holds 7 at x: invalid */
+forall (x: int). P x
+s.t.
+P (x: int): bool =mu forall (b: int ->> int). b[x] = 7;

@@ -362,6 +362,18 @@ module Config = struct
             decided and the slowest in 73 ms.  Independently of it, the contradiction
             test does not ask a question quantified over a sequence at all,
             since a budget is not known to bound one. *)
+    diversify_stored_values : bool; [@default false]
+        (** when a resolution question's model gives 0 to a free integer
+            variable the question writes into an array ([store a i x]), ask it
+            again with every such variable required to differ from 0, keeping
+            the first model unless the second question answers [Sat].  The
+            resolvents built from the model are instances of the clauses
+            either way; this only chooses which instance is held.  A
+            nondeterministic value kept on one side of a test was otherwise
+            always 0, so no derived array held a cell of the other sign, and a
+            non-termination through such a cell (an index sent forward by a 0
+            cell and back by a negative one) was never refuted from the
+            examples.  Off by default. *)
     store_chain_eqs : store_chain_eqs; [@default Top_level]
         (** which write-chain equations of a resolution question are solved for
             their array variable before the question is asked (see
@@ -393,6 +405,46 @@ module Config = struct
             clauses join the decided positives.  Refutes a state forced into an
             existential's predicate whose every successor is forced out of it
             ([FactGoal], foreign members). *)
+    witness_groups_forward : bool; [@default false]
+        (** with [decide_by_witness_groups]: beside the head atoms the loop
+            holds, also ask rule W at a head atom no example holds, one per
+            group and round, proposed by a model of the group's formula with
+            the decided positives of the head's predicate excluded
+            ([FactGoal.witness_find_query]).  The atom is derived only when
+            rule W's validity question at it is valid, so the proposal decides
+            nothing by itself.  Why: a clause whose premise has a universal
+            (skolemised into functional witnesses) derives its head only
+            through rule W, and rule W was asked only at atoms the loop
+            already held, which on an execution that must be followed forward
+            (a loop's next state) are the labeling's guesses, not the next
+            state.  [false]: only held atoms are asked *)
+    witness_groups_widened : bool; [@default false]
+        (** with [decide_by_witness_groups]: the widened rule W.  (a) A clause
+            with a group's head whose functional atoms are a strict subset of
+            the group's (written alike) is a member: it implies the clause
+            with the others added to its body.  (b) A member's variables that
+            occur neither in its head nor in its functional atoms are
+            quantified inside its disjunct, under the results' universal,
+            rather than outside it with the group's variables
+            ([FactGoal.local_exists]).  Both keep rule W's proof.  Why: the
+            clausal form of a clause body with several universals (each a
+            functional witness) spreads the members a proof needs over groups
+            whose functional atoms differ by the witnesses one member's pure
+            part does not mention, and a member that reads an element of a
+            witness's result names it by a variable the group fixed before the
+            result.  [false]: rule W as before *)
+    positive_saturation_rounds : int; [@default 0]
+        (** how many times, within one resolution phase, the positive
+            derivation rules that need no held atom (the forward chaining of
+            [eager_positive_examples] and rule W, with
+            [witness_groups_forward] its forward use) are applied again to
+            what the phase has derived so far, stopping early when a pass
+            derives nothing new.  Every pass adds only examples each rule
+            derives soundly, so the bound only limits work.  Why: a
+            refutation that follows an execution step by step needs one
+            derivation per step, and one pass per CEGIS round made such a
+            refutation cost one round (synthesis included) per step.  [0]:
+            one pass, as before *)
     unify_parameters : bool; [@default false]
         (** realise as BINDINGS the matching equations that have a parameter on
             one side, instead of handing all of them to a solver for one
@@ -472,6 +524,55 @@ module Config = struct
             undecided for the rest of the run. The test asked is validity, not
             satisfiability: the literal is removed unconditionally, so the
             example has to settle it at every value of the clause's parameters *)
+    remember_undecided_queries : bool; [@default false]
+        (** a satisfiability question of the two resolution rules (the
+            contradiction test and the derivation of an example) that came back
+            undecided (an exhausted [resolution_query_timeout], [unknown], or
+            a refusal by shape) is not asked again in the same solve: a later
+            question equal to it up to the names of its bound variables (and
+            asked at the same rule) is answered undecided unasked.  Contract:
+            each rule reads anything but a decided answer as "no step", so a
+            remembered question takes exactly the step its first ask took --
+            none; what can change is only a step a re-ask would have decided
+            within its budget, so, like the budget itself, it can lose an
+            answer and can never make one wrong.  Why: on the three
+            Rust-derived iterator clients whose closure contract is written
+            ([map_client_written_*]), the derivation of a positive example
+            asked one question with nested alternating quantifiers over
+            sequences in every CEGIS round, the same question up to bound
+            names, and it exhausted its 10 s budget every time (31 of 31
+            asks, a fresh solver context too): 100-180 s of a 300 s run.
+            false: every question is asked. *)
+    acquire_weakened_model : bool; [@default false]
+        (** the derivation of an example ([acquire_papp]) first asks a
+            quantified question in an exactly rewritten form and with its
+            quantified conjuncts set aside: the constructor one-point rule
+            through testers, the expansion of a sequence binder whose length
+            the binder's block fixes to a numeral (at most 4) into the units
+            of that many element binders, and the one-point and
+            singleton-range rules ([Evaluator.with_shape_rewrites],
+            [RelationPin.expand_fixed_length_binders],
+            [Evaluator.elim_onepoint_singleton_and_split_binders]), each an
+            equivalence in every model; then the conjuncts still quantified
+            are set aside, the rest is asked within
+            [resolution_query_timeout], and its model is used only when every
+            set-aside conjunct, with the model's values substituted, is shown
+            valid by a forked copy ([WeakenedQuery.decide]).  Contract: an
+            answer [`Sat m] is a model of the question (the set-aside
+            conjuncts hold under [m] for every value of what [m] leaves
+            open), an answer [`Unsat] means the question is unsatisfiable
+            (the rest is implied by it), and anything else falls back to the
+            question asked as without the field; so no example is derived
+            that the plain question's model would not justify.  Why: on the
+            Rust-derived iterator clients whose closure contract is written
+            ([map_client_written_*]) the step from the loop's initial state
+            to the next one asked a question whose state equations sit under
+            a universal over an [Option] constructor and existentials over
+            sequences of length 1 and 2, next to closed universals over
+            sequences (the adapter's invariant); it never came back within
+            10 s, so the only positive example was the initial state and
+            every candidate of the loop invariant was fitted to it alone.
+            false: the question is asked as it is. *)
     refutation_resolvent_order : resolvent_order; [@default Set_order]
         (** the order the refutation's resolvents are tried in (see
             [resolvent_order]) *)
@@ -479,6 +580,15 @@ module Config = struct
         (** whether the refutation and proof steps skip the clauses whose
             resolvents cannot contradict the decided examples, read off the
             predicates that have decided units (see [refutation_precheck]) *)
+    contradicts_by_predicate : bool; [@default true]
+        (** in the refutation's contradiction test, skip a decided unit whose
+            predicate or arity differs from the clause atom's before renaming
+            it, and convert the clause atom once rather than once per unit.
+            The same answers (such a unit has no matching condition); only
+            the work changes.  Why: with thousands of decided units the
+            renaming of every unit for every clause atom was most of a
+            refutation's time on an SV-COMP termination problem.  On by default
+            (an exact speedup; no verdict changed where it acts) *)
     keep_model_over_matcher : bool; [@default false]
         (** when the model a resolution step found disagrees with the step's own
             matcher, keep the model's value and let the later compatibility

@@ -1,0 +1,4 @@
+/* E[z^2] = m^2 + 2 b^2 = 9 for z ~ laplace(1, 2) */
+P >= 9.0
+where
+P : real =mu draw z ~ laplace(1.0, 2.0). z * z;

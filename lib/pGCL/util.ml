@@ -74,6 +74,7 @@ let inline_consts (pgcl : Program.t) : Program.t =
               post = Term.subst defs bound.post;
               value = Term.subst defs bound.value;
             }
+      | Omega o -> Omega { o with ovalue = Term.subst defs o.ovalue }
     in
     {
       pgcl with
@@ -82,10 +83,11 @@ let inline_consts (pgcl : Program.t) : Program.t =
       query;
     }
 
-(* [asks_runtime query]: [query] is a bound on an expected runtime, the only
-   query that gives the ticks a meaning *)
+(* [asks_runtime query]: [query] is a bound on an expected runtime or on a
+   higher moment of the runtime, the only queries that give the ticks a
+   meaning *)
 let asks_runtime : Query.t -> bool = function
-  | Bound { transformer = Ert; _ } -> true
+  | Bound { transformer = Ert | Moment _; _ } -> true
   | _ -> false
 
 (* [elaborate ~print pgcl] gives every expression of the program its sort.
@@ -437,7 +439,7 @@ let elaborate ~print (pgcl : Program.t) : Program.t =
   in
   (* --- statements, with the atoms known to hold at each point --- *)
   let rec assigned_vars : Statement.t -> Ident.tvar Set.Poly.t = function
-    | ASSIGN (x, _) -> Set.Poly.singleton x
+    | ASSIGN (x, _) | UNIFORM (x, _, _) | SAMPLE (x, _, _) -> Set.Poly.singleton x
     | s ->
         Set.Poly.union_list
           (List.map (Statement.get_inner_statements s) ~f:assigned_vars)
@@ -471,13 +473,42 @@ let elaborate ~print (pgcl : Program.t) : Program.t =
         let s1, _ = stmt facts s1 in
         let s2, _ = stmt facts s2 in
         (CHOICE (p, s1, s2), kill (assigned_vars s) facts)
+    | NDCHOICE (s1, s2) as s ->
+        let s1, _ = stmt facts s1 in
+        let s2, _ = stmt facts s2 in
+        (NDCHOICE (s1, s2), kill (assigned_vars s) facts)
     | TICK t when asks_runtime pgcl.query ->
         (TICK (exact_term ~what:"the cost of a tick" ~facts t), facts)
     | TICK t -> (TICK t, facts)
+    | SAMPLE (x, dist, params) ->
+        (* a sample of a continuous distribution ranges over the reals, one
+           of the geometric or the Poisson over the naturals: the variable it
+           is assigned to is a real one, or for a discrete distribution also
+           an integer one (a [nat] or [int]); its parameters are read as
+           expectation terms, exactly *)
+        let discrete = QFL.Moments.is_discrete dist in
+        (match Map.Poly.find senv x with
+        | Some T_real.SReal -> ()
+        | Some T_int.SInt when discrete -> ()
+        | _ ->
+            Common.Refusal.refuse
+              "the variable %s sampled from %s is not declared %s"
+              (Ident.name_of_tvar x) dist
+              (if discrete then "real, int or nat" else "real"));
+        ( SAMPLE
+            ( x,
+              dist,
+              List.map params ~f:(exact_term ~what:"a distribution parameter" ~facts) ),
+          kill (Set.Poly.singleton x) facts )
     | OBSERVE c ->
         let c = program_formula ~what:"the observed condition" ~facts c in
         (OBSERVE c, facts @ atoms_of c)
     | SKIP -> (SKIP, facts)
+    | EVENT a -> (EVENT a, facts)
+    | UNIFORM (x, lo, hi) ->
+        let lo = exact_term ~what:"the lower end of a uniform draw" ~facts lo in
+        let hi = exact_term ~what:"the upper end of a uniform draw" ~facts hi in
+        (UNIFORM (x, lo, hi), kill (Set.Poly.singleton x) facts)
   in
   let query : Query.t =
     let exact_term = exact_term ~facts:[] in
@@ -491,6 +522,7 @@ let elaborate ~print (pgcl : Program.t) : Program.t =
             post = exact_term ~what:"the expectation of" b.post;
             value = exact_term ~what:"the bound" b.value;
           }
+    | Omega o -> Omega { o with ovalue = exact_term ~what:"the bound" o.ovalue }
   in
   { pgcl with stmts = fst (stmt [] pgcl.stmts); query }
 
@@ -583,8 +615,25 @@ let validate ~print (pgcl : Program.t) =
   in
   walk pgcl.stmts
 
-(* parse toplevel *)
-let parse_from_lexbuf ~print lexbuf =
+(* [parse_from_lexbuf ~print lexbuf] reads a pGCL file and returns one
+   program per query, in the order written, each with its constants inlined,
+   [elaborate]d, [validate]d and with [others] empty.
+
+   Each query is elaborated on its own program, never through the first
+   one's: [inline_consts], [elaborate] and [validate] read [query] only, so a
+   query left in [others] reached the reduction with the sorts the grammar
+   gives (a fresh sort variable for every variable and numeral), and its bound
+   was typed there against the program's declarations by unification alone,
+   which cannot convert an integer variable to a real -- [int n; ... ?Ert [0]
+   >= 7.5 * n] as a second query died in a unification failure.  Elaborating
+   per query also gives each program the statements its own query asks for: a
+   tick's cost is elaborated only under a runtime bound, so a file asking a
+   [cwp] bound and then an [ert] one would otherwise hand the second its
+   ticks unread.
+
+   Returns [Error] on a syntax error; a refusal or an ill-typed query raises,
+   as for a single query.  Guarantees a non-empty list. *)
+let parse_from_lexbuf ~print lexbuf : Program.t list Or_error.t =
   try
     print @@ lazy "Parsing pGCL...";
     let pgcl =
@@ -595,9 +644,11 @@ let parse_from_lexbuf ~print lexbuf =
     @@ lazy
          (sprintf "*********** pGCL Parsing Result ************\n%s"
             (Program.str_of pgcl));
-    let pgcl = elaborate ~print @@ inline_consts pgcl in
-    validate ~print pgcl;
-    Ok pgcl
+    Ok
+      (List.map (Program.split pgcl) ~f:(fun pgcl ->
+           let pgcl = elaborate ~print @@ inline_consts pgcl in
+           validate ~print pgcl;
+           pgcl))
   with
   | Parser.Error ->
       print_endline
@@ -663,14 +714,27 @@ let rec first_decl_var (pgcl : Program.t) =
   | (var, T_real.SReal) :: _ -> Term.mk_var var T_real.SReal
   | _ :: rest -> first_decl_var { pgcl with vars = rest }
 
-let wpt_of ~print ?ert ?f ?fail ?err (pgcl : Program.t) =
+let wpt_of ~print ?share ?ert ?f ?fail ?err ?nd (pgcl : Program.t) =
   let result =
-    Program.wpt ~print:(fun _ -> ()) ?ert ?f ?fail ?err pgcl
+    Program.wpt ~print:(fun _ -> ()) ?share ?ert ?f ?fail ?err ?nd pgcl
     |> typeinf_eqs ~print pgcl
   in
   print
   @@ lazy
        (sprintf "*********** Weakest Precondition Transformer ************\n%s"
+          (EquationSystem.str_of result));
+  result
+
+(* [wpt_moment_of ~print ~posts pgcl]: [Program.wpt_moment], typed and
+   printed as [wpt_of] is *)
+let wpt_moment_of ~print ?share ~posts (pgcl : Program.t) =
+  let result =
+    Program.wpt_moment ~print:(fun _ -> ()) ?share ~posts pgcl
+    |> typeinf_eqs ~print pgcl
+  in
+  print
+  @@ lazy
+       (sprintf "*********** Moment Transformer ************\n%s"
           (EquationSystem.str_of result));
   result
 
@@ -861,11 +925,11 @@ let reduce_conditional ~print (pgcl : Program.t) (bound : Query.bound) =
   in
   let antecedent () = feasibility ~print ~strict:bound.strict pgcl in
   match transformer with
-  | Ert when observes ->
+  | (Ert | Moment _) when observes ->
       Common.Refusal.refuse
-        "an expected-runtime bound on a program with observe is not reduced: \
-         the expected-runtime calculus has no rule for conditioning"
-  | Ert -> (bound.post, None, bound.kind, bound.value, None)
+        "an expected-runtime or moment bound on a program with observe is not \
+         reduced: the expected-runtime calculus has no rule for conditioning"
+  | Ert | Moment _ -> (bound.post, None, bound.kind, bound.value, None)
   | Cwp when not observes -> (bound.post, None, bound.kind, bound.value, None)
   | Cwp ->
       let q = constant_bound ~lo:Q.zero ~hi:None ~what:"cwp" in
@@ -907,8 +971,8 @@ let error_value ~(transformer : Query.transformer) (kind : Query.bound_kind) =
   | Cwlp, Lower -> `Finite (T_real.rone ())
   | Cwlp, Upper -> `Minus_infinity
   | (Cwp | R2), Lower -> `Finite (T_real.rzero ())
-  | Ert, Lower -> `Minus_infinity
-  | (Cwp | R2 | Ert), Upper -> `Plus_infinity
+  | (Ert | Moment _), Lower -> `Minus_infinity
+  | (Cwp | R2 | Ert | Moment _), Upper -> `Plus_infinity
 
 (* [against_infinite_error ~print pgcl ~above ~value qf]: the pair
    [(qf', value')] of a preexpectation and a bound (typed) such that
@@ -967,6 +1031,22 @@ let against_infinite_error ~print (pgcl : Program.t) ~above ~value qf =
 
 let problem_of_bound ~print (pgcl : Program.t) (bound : Query.bound) =
   let open QFL in
+  (* a finiteness query is the upper bound [Problem.Finite] states, on
+     [wp] or [ert] alone: with [observe] the expectation is a quotient whose
+     finiteness is not that of one least fixpoint, and with a choice weight
+     over program variables a run reaching a weight outside [0, 1] is worth
+     +oo, which [against_infinite_error] encodes as a finite value above the
+     bound and would here read as finite *)
+  if bound.finite then (
+    if has_observe pgcl.stmts then
+      Common.Refusal.refuse
+        "a finiteness query (< \\infty) on a program with observe is not \
+         reduced: the conditional expectation is a quotient";
+    if has_state_weight pgcl.stmts then
+      Common.Refusal.refuse
+        "a finiteness query (< \\infty) on a program with a choice weight \
+         over program variables is not reduced: a run reaching a weight \
+         outside [0, 1] is worth +oo");
   let post, fail, kind, value, antecedent = reduce_conditional ~print pgcl bound in
   (* With a loop the post-expectation is a function of its own, applied in
      each loop's exit branch.  The checker requires every function to be
@@ -981,11 +1061,42 @@ let problem_of_bound ~print (pgcl : Program.t) (bound : Query.bound) =
   (* only the bound's own preexpectation counts the ticks: the error and
      blocking probabilities computed beside it are [wp]'s *)
   let ert = Stdlib.(bound.transformer = Ert) in
-  let post_pred, wpt =
-    if has_loop pgcl.stmts then
+  (* A moment query of order [k] asks for the [k]-th of the moment vector
+     [Program.wpt_moment] computes, whose post-expectations are [post^j] for
+     [j = 1..k] (the moments of [post] at termination).  A choice weight over
+     program variables is refused: the error value it would need, worth an
+     infinity against the bound, is computed for one expectation only. *)
+  let moment_posts =
+    match bound.transformer with
+    | Moment k ->
+        if has_state_weight pgcl.stmts then
+          Common.Refusal.refuse
+            "a moment bound on a program with a choice weight over program \
+             variables is not reduced: a run reaching a weight outside [0, 1] \
+             would need an error value in every moment";
+        Some
+          (List.init k ~f:(fun i ->
+               List.reduce_exn (List.init (i + 1) ~f:(fun _ -> post))
+                 ~f:T_num.mk_nmul))
+    | _ -> None
+  in
+  (* a nondeterministic choice is demonic against a lower bound and angelic
+     against an upper one, read on the reduced bound (a cwlp bound's
+     direction is flipped with its post) *)
+  let nd = match (kind : Query.bound_kind) with Lower -> `Min | Upper -> `Max in
+  let post_preds, wpt =
+    match moment_posts with
+    | Some posts when has_loop pgcl.stmts ->
+        let post_preds, post_apps =
+          List.unzip (List.map posts ~f:(post_predicate_of_query pgcl))
+        in
+        (post_preds, wpt_moment_of ~print ~share:true ~posts:post_apps pgcl)
+    | Some posts -> ([], wpt_moment_of ~print ~share:true ~posts pgcl)
+    | None when has_loop pgcl.stmts ->
       let post_pred, post_app = post_predicate_of_query pgcl post in
-      (Some post_pred, wpt_of ~print ~ert ~f:post_app ?fail ?err pgcl)
-    else (None, wpt_of ~print ~ert ~f:post ?fail ?err pgcl)
+      ( [ post_pred ],
+        wpt_of ~print ~share:true ~ert ~f:post_app ?fail ?err ~nd pgcl )
+    | None -> ([], wpt_of ~print ~share:true ~ert ~f:post ?fail ?err ~nd pgcl)
   in
   let wpt, value =
     let shifted ~above =
@@ -1003,10 +1114,22 @@ let problem_of_bound ~print (pgcl : Program.t) (bound : Query.bound) =
      Such an expression is given a function of its own, defined to be it; the
      definition is not recursive, so its least fixpoint is the expression, and
      its parameters are the program variables it mentions.  This used to
-     raise "missing predicate for query". *)
+     raise "missing predicate for query".  A sample before the first loop
+     gives a sampling binder ([draw_normal (lam x. F x) ...], [unif ...]),
+     which is also an application of a function variable but not of a
+     function of the system: taken as the head, its lambda became a query
+     argument applying [F], and the query was refused as a comparison
+     between fixpoints.  So only an equation's function is a head. *)
+  let is_function fvar =
+    PredSet.exists (fun (p : QFL.Pred.t) -> Ident.tvar_equal p.name fvar)
+      wpt.equations
+    || List.exists post_preds ~f:(fun (p : QFL.Pred.t) ->
+           Ident.tvar_equal p.name fvar)
+  in
   let entry_pred, name', args' =
     match wpt.qf with
-    | FunApp (FVar (fvar, _, _), args, _) -> (None, fvar, args)
+    | FunApp (FVar (fvar, _, _), args, _) when is_function fvar ->
+        (None, fvar, args)
     | qf ->
         let name = Ident.mk_fresh_tvar () in
         let params =
@@ -1027,37 +1150,188 @@ let problem_of_bound ~print (pgcl : Program.t) (bound : Query.bound) =
              T_bool.of_formula fml :: args'))
         value
     in
-    Problem.Check
-      {
-        params = query_params;
-        left =
-          (match (nonnegative_query_domain pgcl query_params, antecedent) with
-          | None, None -> None
-          | Some fml, None | None, Some fml -> Some fml
-          | Some domain, Some feasible -> Some (Formula.and_of [ domain; feasible ]));
-        kind = qfl_kind_of_pgcl_bound_kind kind;
-        name = name';
-        args = args';
-        bound = typeinf_term ~print pgcl value;
-        strict = bound.strict;
-      }
+    let left =
+      match (nonnegative_query_domain pgcl query_params, antecedent) with
+      | None, None -> None
+      | Some fml, None | None, Some fml -> Some fml
+      | Some domain, Some feasible -> Some (Formula.and_of [ domain; feasible ])
+    in
+    if bound.finite then
+      Problem.Finite { params = query_params; left; name = name'; args = args' }
+    else
+      Problem.Check
+        {
+          eparams = [];
+          econstr = Formula.mk_true ();
+          params = query_params;
+          left;
+          kind = qfl_kind_of_pgcl_bound_kind kind;
+          name = name';
+          args = args';
+          bound = typeinf_term ~print pgcl value;
+          strict = bound.strict;
+        }
   in
-  Problem.
+  (* [Reduce.reduce] removes what the reduction adds over a hand-written
+     problem for the same program (a flag or a constant carried as an
+     argument, the query's range written as a branch, arguments no equation
+     reads); each of its rewrites keeps the query's value *)
+  Reduce.reduce
+    Problem.
+      {
+        preds =
+          List.map
+            (Option.to_list entry_pred @ post_preds
+            @ PredSet.to_list wpt.equations)
+            ~f:(add_nat_arg_constrs pgcl);
+        query;
+      }
+
+(* [omega_problem_of pgcl o]: the QFL problem of an [?Omega] query, by the
+   syntactic translation against Spot's deterministic parity automaton of the
+   formula ([QFL.OmegaTrans]).  The main function's value at a valuation is the
+   probability that the run from it emits infinitely many events and satisfies
+   the formula; terminating runs count 0.  The query quantifies the program's
+   variables, as a bound query does (a program usually assigns them first).
+   [observe] has no meaning for this quantity and is refused; [tick] costs
+   nothing here; [loop(n)] is unrolled.  A geometric, Poisson or normal
+   sample becomes the [draw] binder over the rest of the program, as in the
+   expectation transformer.  [omega_translation] picks the translation:
+   [Syntactic] (translation A, [QFL.OmegaTrans]; the default) or [Product]
+   (translation B, the program's control graph times the automaton,
+   [QFL.ProductTrans]).  [omega_mode] picks translation A's mode
+   ([QFL.OmegaTrans.Dep], the default, or [Plain]: the same value at the main
+   function, more equations); translation B has no modes.  The size and the
+   time of the translation are printed through [print]: for A as the line
+   [omega translation: mode=M equations=N time=T states=Q d=D], and for both as
+   [omega translation T: N equations (by priority ...), automaton ...]. *)
+type omega_translation = Syntactic | Product
+
+let str_of_omega_translation = function
+  | Syntactic -> "syntactic"
+  | Product -> "product"
+
+let omega_problem_of ?(omega_translation = Syntactic)
+    ?(omega_mode = QFL.OmegaTrans.Dep) ~print (pgcl : Program.t)
+    (o : Query.omega) =
+  let sorts = Program.sort_env_list_of_decls pgcl in
+  let rec conv : Statement.t -> QFL.OmegaTrans.stmt = function
+    | SKIP | TICK _ -> Skip
+    | ASSIGN (x, t) -> Assign (x, t)
+    | UNIFORM (x, lo, hi) -> Uniform (x, lo, hi)
+    | EVENT a -> Event a
+    | COMPOUND (a, b) -> Seq (conv a, conv b)
+    | CHOICE (p, a, b) -> Choice (p, conv a, conv b)
+    | IF (g, a, b) -> If (g, conv a, conv b)
+    | WHILE (g, b) -> While (g, conv b)
+    | LOOP (n, b) -> (
+        match n with
+        | Term.FunApp (T_int.Int n, [], _) when Z.(geq n zero) && Z.fits_int n ->
+            let b = conv b in
+            List.fold (List.init (Z.to_int n) ~f:(fun _ -> b)) ~init:QFL.OmegaTrans.Skip
+              ~f:(fun acc b -> Seq (acc, b))
+        | _ ->
+            Common.Refusal.refuse "the repetition count %s is not a natural number"
+              (Term.str_of n))
+    | OBSERVE _ ->
+        Common.Refusal.refuse
+          "observe has no meaning for the probability of an omega-regular property"
+    | NDCHOICE _ ->
+        (* the translation is of a Markov chain: a nondeterministic choice
+           needs a scheduler, which the omega-regular procedure has not *)
+        Common.Refusal.refuse
+          "a nondeterministic choice has no omega-regular translation here (the \
+           procedure is for Markov chains)"
+    | SAMPLE (x, dist, params) ->
+        (* the variable's declared sort: a discrete draw may be of an integer
+           variable; [QFL.Moments.mk] refuses an unknown distribution, a wrong
+           arity and a normal draw into an integer *)
+        let sort =
+          Option.value ~default:T_real.SReal
+            (List.Assoc.find sorts x ~equal:Ident.tvar_equal)
+        in
+        Sample (x, dist, params, sort)
+  in
+  let t0 = Common.Clock.now_s () in
+  let dpa =
+    try OmegaAutomata.Dpa.of_ltl o.ltl
+    with OmegaAutomata.Dpa.Refused r -> Common.Refusal.refuse "%s" r
+  in
+  let t1 = Common.Clock.now_s () in
+  let vars = sorts in
+  let stmt = conv pgcl.stmts in
+  let tr =
+    try
+      match omega_translation with
+      | Syntactic ->
+          let tr = QFL.OmegaTrans.translate ~mode:omega_mode ~vars dpa stmt in
+          print
+          @@ lazy
+               (sprintf
+                  "omega translation: mode=%s equations=%d time=%.6f states=%d \
+                   d=%d"
+                  (QFL.OmegaTrans.string_of_mode omega_mode)
+                  (List.sum (module Int) tr.equations_by_priority ~f:snd)
+                  (Common.Clock.now_s () -. t1)
+                  dpa.states
+                  (let p = OmegaAutomata.Dpa.max_priority dpa + 1 in
+                   if p % 2 = 1 then p else p + 1));
+          tr
+      | Product ->
+          (* translation B: the program's control graph, built by
+             [QFL.ProductTrans.of_stmt] (whose contract is that its labelled
+             Markov chain is the program's), times the same automaton *)
+          let cfg = QFL.ProductTrans.of_stmt stmt in
+          print
+          @@ lazy
+               (sprintf "omega translation product: control graph\n%s"
+                  (QFL.ProductTrans.str_of_cfg cfg));
+          QFL.ProductTrans.translate ~vars dpa cfg
+    with OmegaAutomata.Dpa.Refused r -> Common.Refusal.refuse "%s" r
+  in
+  let t2 = Common.Clock.now_s () in
+  (* one line a measurement script reads: the system's size and the time of
+     the automaton (Spot) and of the translation proper, in seconds *)
+  print
+  @@ lazy
+       (sprintf
+          "omega translation %s: %d equations (by priority %s), automaton \
+           %d states, automaton %.3f s, translation %.3f s"
+          (str_of_omega_translation omega_translation)
+          (List.sum (module Int) tr.equations_by_priority ~f:snd)
+          (String.concat ~sep:","
+             (List.map tr.equations_by_priority ~f:(fun (p, n) ->
+                  sprintf "%d:%d" p n)))
+          (Array.length dpa.priority) (t1 -. t0) (t2 -. t1));
+  let args = List.map vars ~f:(fun (x, s) -> Term.mk_var x s) in
+  QFL.Problem.
     {
-      preds =
-        List.map
-          (Option.to_list entry_pred @ Option.to_list post_pred
-          @ PredSet.to_list wpt.equations)
-          ~f:(add_nat_arg_constrs pgcl);
-      query;
+      preds = List.map tr.preds ~f:(add_nat_arg_constrs pgcl);
+      query =
+        Check
+          {
+            eparams = [];
+            econstr = Formula.mk_true ();
+            params = vars;
+            left = nonnegative_query_domain pgcl vars;
+            kind = qfl_kind_of_pgcl_bound_kind o.okind;
+            name = tr.main;
+            args;
+            bound = typeinf_term ~print pgcl o.ovalue;
+            strict = o.ostrict;
+          };
     }
 
-let problem_of ~print (pgcl : Program.t) =
+let problem_of ?omega_translation ?omega_mode ~print (pgcl : Program.t) =
+  match pgcl.query with
+  | Omega o ->
+      Some (omega_problem_of ?omega_translation ?omega_mode ~print pgcl o)
+  | _ -> (
   match Query.bound_of pgcl.query with
   | Some bound -> Some (problem_of_bound ~print pgcl bound)
   | None ->
       let (_ : EquationSystem.t) = wpt_of ~print pgcl in
-      None
+      None)
 
 (* [printable_problem_of ~print pgcl] is the QFL problem of [problem_of] when
    the program asks for a bound, and [None] beside it.  A program that asks for
@@ -1066,7 +1340,12 @@ let problem_of ~print (pgcl : Program.t) =
    one [problem_of] would build for a bound on it, and the query holds of
    every QFL problem, whose values are non-negative, so it carries no claim.
    The string says so, for the printed file's header. *)
-let printable_problem_of ~print (pgcl : Program.t) =
+let printable_problem_of ?omega_translation ?omega_mode ~print
+    (pgcl : Program.t) =
+  match pgcl.query with
+  | Omega o ->
+      (omega_problem_of ?omega_translation ?omega_mode ~print pgcl o, None)
+  | _ ->
   match Query.bound_of pgcl.query with
   | Some bound -> (problem_of_bound ~print pgcl bound, None)
   | None ->
@@ -1077,6 +1356,7 @@ let printable_problem_of ~print (pgcl : Program.t) =
           value = T_real.rzero ();
           strict = false;
           transformer = Cwp;
+          finite = false;
         }
       in
       ( problem_of_bound ~print pgcl bound,

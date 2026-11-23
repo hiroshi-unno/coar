@@ -1,0 +1,6 @@
+true => S_main_0
+s.t.
+S_main_0: bool =nu forall (n1:int). n1 >= -2147483648 /\ n1 <= 2147483647 => S_f_0 n1 /\ (forall (n2:int). T_f_0 n1 n2 \/ (n2 < 0 => (n2 + 4294967296 = 5 => false) /\ (not (n2 + 4294967296 = 5) => S_main_2)) /\ (not (n2 < 0) => (n2 = 5 => false) /\ (not (n2 = 5) => S_main_2)));
+S_main_2: bool =nu true;
+S_f_0 (x3:int): bool =nu (x3 >= 2147483648 => true) /\ (not (x3 >= 2147483648) => true);
+T_f_0 (x3:int) (r_e0:int): bool =nu (x3 >= 2147483648 => not (r_e0 = x3 - 4294967296 + 1)) /\ (not (x3 >= 2147483648) => not (r_e0 = x3 + 1));

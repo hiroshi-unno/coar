@@ -1,0 +1,4 @@
+// assume(x > 0): from a start with x <= 0 the program has no move and is not
+// final (a blocked state); otherwise it stops.
+START: 0;
+FROM: 0; assume(x > 0); TO: 1;

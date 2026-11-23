@@ -366,9 +366,12 @@ module Task = struct
 
   type task_msg = Task : 'a task * 'a promise -> task_msg | Quit : task_msg
 
+  (* [stop]: set once by [stop], never reset; the pool's workers park at
+     their next safe point from then on ([ForkGuard.park_if_stopped]) *)
   type pool = {
     domains : unit Domain.t array;
     task_chan : task_msg Domainslib__Multi_channel.t;
+    stop : bool Atomic.t;
   }
 
   let do_task f p =
@@ -403,6 +406,10 @@ module Task = struct
        starts without it, so a worker records exactly when the domain that
        made the pool does *)
     let record = Stdlib.Printexc.backtrace_status () in
+    (* a worker works for this pool's race and for every race the domain
+       making the pool works for, so stopping an enclosing race parks it too *)
+    let stop = Atomic.make false in
+    let stops = stop :: Stdlib.Domain.DLS.get ForkGuard.race_stops in
     let rec worker () =
       match Domainslib__Multi_channel.recv task_chan with
       | Quit -> Domainslib__Multi_channel.clear_local_state task_chan
@@ -415,12 +422,21 @@ module Task = struct
           let d =
             Domain.spawn (fun () ->
                 Stdlib.Printexc.record_backtrace record;
+                Stdlib.Domain.DLS.set ForkGuard.race_stops stops;
                 worker ())
           in
           Atomic.incr live_domains;
           d)
     in
-    { domains; task_chan }
+    { domains; task_chan; stop }
+
+  (* [stop pool]: the race run in [pool] is over.  Called by the domain that
+     read the answer it uses, once it reads none of the pool's promises again:
+     every worker parks at its next safe point ([ForkGuard.park_if_stopped]),
+     which ends the processor time of the tasks still running, whose answers
+     nobody reads.  The pool takes no task afterwards; its domains are never
+     joined ([teardown_pool] would wait for ever). *)
+  let stop pool = Atomic.set pool.stop true
 
   let async pool task =
     let p = Atomic.make None in

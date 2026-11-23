@@ -1,0 +1,11 @@
+[
+    "MuVal",
+    {
+        "optimizer": [
+            "Filename",
+            "./config/muclp/optimizer/enable_passthrough_cap.json"
+        ],
+        "output_iteration": false,
+        "output_yes_no": true
+    }
+]

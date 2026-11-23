@@ -1,0 +1,22 @@
+# Source: Chatterjee, Goharshady, Meggendorfer and Žikelić, CAV 2022, https://doi.org/10.1007/978-3-031-13185-1_4 (the
+# figures are in its full version, HAL hal-03675086, Appendix J), Fig. 23 (a two-dimensional variant of Fig. 22).
+# Written from the .qhes, not from the paper's text: the paper ends each iteration with `while x <= 0 do x := 0`, a
+# second loop whose equation the render check cannot match; the loop below stops when x <= 0 and then diverges (value
+# 0), the .qhes's test of x <= 0 on entry, equal at every state reachable from (1000, 10). Renders
+# QFL/bounds/pldi2026/chatterjee22_fig23_lb.qhes; the bound 0.92 is the paper's Table 2 lower bound.
+real x;
+real y;
+
+x := 1000.0;
+y := 10.0;
+
+while (0.0 < x & 1.0 <= y){
+	{
+		{ x := x + 1.0; }[0.75]{ x := x - 1.0; }
+	}[0.5]{
+		{ y := y - 1.0; }[0.75]{ y := y + 1.0; }
+	}
+}
+if (x <= 0.0) { while (true) { skip } }{}
+
+?Ex [1] >= 0.92

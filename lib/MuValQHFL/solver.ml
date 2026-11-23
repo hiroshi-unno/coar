@@ -14,10 +14,13 @@
 
    Each assertion is answered [valid] when RCaml's typing proves it (the
    refinement of a recursive result is admissible, so a typing is a proof of
-   the bound) and [unknown] otherwise: an untypable bound is not refuted (the
-   type system is incomplete, lower bounds of a least fixed point are out of
-   its reach, and RCaml's [unsat] of an expectation problem is not a
-   counterexample).  One line per assertion, in RCaml's format with this
+   the bound), [invalid] when, in the mode [hfl_prop_as_expectation], RCaml's
+   approximant evaluator has found a finite unfolding whose value, computed
+   in exact rationals, already exceeds an upper bound (each unfolding lies
+   below the least fixed point, so the true value exceeds it too), and
+   [unknown] otherwise: an untypable bound is not refuted (the type system is
+   incomplete, lower bounds of a least fixed point are out of its reach, and
+   any other [unsat] of an expectation problem is not a counterexample).  One line per assertion, in RCaml's format with this
    vocabulary: [valid,<iterations>   @assert <assertion> [#i]]. *)
 
 open Core
@@ -59,6 +62,9 @@ module Make (Cfg : Config.ConfigType) = struct
             let verdict =
               match sol with
               | PCSP.Problem.Sat _ -> Verdict.Valid
+              | PCSP.Problem.Unsat _ when RCamlSolver.refuted_by_unfolding str
+                ->
+                  Verdict.Invalid
               | _ -> Verdict.Unknown
             in
             print_endline

@@ -1,0 +1,14 @@
+# A walk x := x + z with z ~ Normal(-1, 1), emitting a each step, until x < 0.
+# By hand: the steps have mean -1 and finite variance, so the walk leaves [0, oo) with probability 1 (strong law of
+# large numbers; the expected exit time is at most (10 + 1) / 1 by Wald's identity with an overshoot term), the run
+# emits finitely many events, and an omega-regular property of its word has probability 0: Pr(G F a) = 0.
+# Query Pr(G F a) <= 0.01. Expected: valid.
+real x
+real z
+x := 10
+while (x >= 0) {
+  z := normal(0 - 1, 1)
+  x := x + z
+  event(a)
+}
+?Omega["G F a"] <= 0.01

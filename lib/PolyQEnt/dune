@@ -3,5 +3,5 @@
  (public_name CoAR.PolyQEnt)
  (preprocess
   (pps ppx_deriving_yojson CoAR.ppx_config_full_json))
- (libraries core yojson CoAR.pCSP CoAR.Printer CoAR.SMT)
- (modules config solver))
+ (libraries core threads.posix yojson z3 CoAR.pCSP CoAR.Printer CoAR.SMT CoAR.Z3Smt CoAR.ExternalSmt CoAR.Yices CoAR.MathSAT)
+ (modules config candidate input native report rootIsolation solver))

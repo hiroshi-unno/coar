@@ -1,0 +1,7 @@
+/* No randomness: from x < 1 an adversary shifts x by some w in [0, 1/4] and the run repeats; x >= 1 is
+   failure.  From x = 0 four shifts reach failure, so the maximal failure probability is 1 and the bound 1/2
+   fails. */
+P 0.0 <= 0.5
+s.t.
+P (x : real) : real =mu
+  if x >= 1.0 then 1.0 else (sup w. if 0.0 <= w and w <= 0.25 then P (x + w) else 0.0);

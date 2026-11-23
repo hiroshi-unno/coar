@@ -24,7 +24,7 @@ module type TermType = sig
   val term_of_op : string -> Sexp.t list -> term option
 end
 
-let count = ref 0
+let count = Atomic.make 0 (* global-ok: process-wide semantic fresh-name namespace *)
 
 (* A fresh variable for the expansion of an [inv-constraint], named [INV_n] and
    guaranteed not to satisfy [taken].  The caller passes every name the file
@@ -35,8 +35,8 @@ let count = ref 0
    application of the invariant into an Int argument of function sort. *)
 let get_var ~taken =
   let rec go () =
-    incr count;
-    let v = Ident.Tvar (sprintf "INV_%d" !count) in
+    let n = Atomic.fetch_and_add count 1 + 1 in
+    let v = Ident.Tvar (sprintf "INV_%d" n) in
     if taken v then go () else v
   in
   go ()

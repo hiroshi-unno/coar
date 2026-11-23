@@ -1,0 +1,7 @@
+; SAS 2019, ex3: some run (x chosen at the start) visits A infinitely often, the
+; Buchi automaton of the .hes accepting exactly the event sequences with infinitely
+; many A: exists-GF A = nu X. dia (mu Y. (A /\ X) \/ dia Y).
+(lts "sas2019_ex3.t2")
+(mucal
+  (nu X (dia Y))
+  (mu Y (or (and (at A) X) (dia Y))))

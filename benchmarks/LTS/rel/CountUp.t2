@@ -1,0 +1,5 @@
+// x := 0; while (*) { x++; }: the result x is any natural number.
+START: 0;
+FROM: 0; x := 0; TO: 1;
+FROM: 1; x := x + 1; TO: 1;
+FROM: 1; skip; TO: 2;

@@ -1,0 +1,7 @@
+[
+    "Graph",
+    {
+        "only_diff": true,
+        "problem_clause_sources_parametric_only": true
+    }
+]

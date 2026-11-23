@@ -1,0 +1,10 @@
+/* A domain that a call leaves.  X declares `requires x >= 0.0`, but from 0 <= x < 1 its call X (x - 1.0)
+   goes below 0, where the body's else branch loops in X (a least fixpoint, an odd priority) for ever:
+   from x = 0 the run is 0, -1, -1, ..., which violates the parity condition, so the property does not
+   hold almost surely from every state of the domain.  Read only inside the domain, the conditions have
+   the certificate R(x) = x + 1 (non-negative at x >= 0, and R(x) >= 1 + R(x - 1)); so a checker that
+   assumed the domain without showing it closed would answer valid.  The query is false, but its
+   negation holds at no state of the domain beyond x < 1, so it is not refuted either.  Expected: unknown. */
+forall (x : real). x >= 0.0 => X x >= 1.0 s.t.
+X (x : real) : real requires x >= 0.0 =mu
+  if x >= 0.0 then X (x - 1.0) else X x;

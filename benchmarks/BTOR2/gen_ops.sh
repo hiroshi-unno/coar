@@ -1,10 +1,10 @@
 #!/bin/bash
-# Generates simple/all_ops_unsat.btor2: a model with no state whose bad
+# Generates safety/simple/all_ops_unsat.btor2: a model with no state whose bad
 # property says "some operator did not produce its expected value".  If `-p
 # btor2` translates (and constant-folds) every operator faithfully, no bad
 # state is reachable and the answer is `unsat` (the verdict in the file name is
 # the Hardware Model Checking Competition's; see README.md).
-# simple/all_ops_negative_sat.btor2 plants one wrong expectation, so that the
+# safety/simple/all_ops_negative_sat.btor2 plants one wrong expectation, so that the
 # check is shown to have teeth (expected `sat`).
 #
 # Expected values follow SMT-LIB FixedSizeBitVectors, which BTOR2 agrees with.
@@ -19,7 +19,7 @@
 #                                                  ./config/solver/mucyc.json; run from the
 #                                                  repository root)
 set -eu
-outdir=$(cd "$(dirname "$0")/simple" && pwd)
+outdir=$(cd "$(dirname "$0")/safety/simple" && pwd)
 
 gen() {
   local plant_bug=$1

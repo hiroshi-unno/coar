@@ -1,0 +1,16 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, Temperature1, Eq. (49)
+# (App. B.7; thresholds and range from the authors' artifact). Written from the paper: x_{t+1} = x - 0.01 (x - 280) +
+# (a x + b) + 0.1 (2w - 1), w ~ Bernoulli(0.5), asked from every x (the file's question; it has no invariant),
+# property FG(not Hot and not Cold), Hot x >= 298, Cold x <= 292; each step emits hot, cold or mid. The controller is
+# declared (rparam) and not assigned, so it is universally quantified, where the file (and the paper) asks whether
+# some controller works: pGCL has no existential parameter, nor its range -10 < a, b < 10.
+real x
+real w
+rparam a
+rparam b
+while (true) {
+  if (x >= 298.0) { event(hot) } else { if (x <= 292.0) { event(cold) } else { event(mid) } }
+  { w := 1.0 } [1/2] { w := 0.0 }
+  x := x - 0.01 * (x - 280.0) + (a * x + b) + 0.1 * (2.0 * w - 1.0)
+}
+?Omega["F G (!hot & !cold)"] >= 1

@@ -130,7 +130,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         ubd = Option.map config.bounds.atom.const.initial ~f:Z.of_int;
         s =
           (match config.bounds.atom.const.seeds with
-          | None -> Set.Poly.singleton Z.zero
+          | None -> Vocabulary.default_seeds
           | Some s -> Set.Poly.of_list @@ List.map s ~f:Z.of_int);
       }
 
@@ -140,7 +140,7 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
       depth = 0;
       ubc = Some Z.one;
       ubd = Some Z.zero;
-      s = Set.Poly.singleton Z.zero;
+      s = Vocabulary.default_seeds;
     }
 
   let name_of () = Arg.name
@@ -170,11 +170,13 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
       (String.concat_map_set ~sep:"," !param.s ~f:Z.to_string)
 
   let in_space () = true (* TODO *)
-  let adjust_quals_terms (quals, terms) = (quals, terms)
+  let adjust_quals_terms = Vocabulary.Adjust.identity
 
   let update_hspace hspace =
-    HypSpace.qualifiers_of ~fenv:Arg.fenv ~add_mod2_quals:true !param.depth
+    Vocabulary.complete ~fenv:Arg.fenv ~add_mod2_quals:Vocabulary.flex_mod2_quals !param.depth
       hspace
+
+  let reads_generated_qualifiers () = true
 
   let kind_cert_template () = None
 

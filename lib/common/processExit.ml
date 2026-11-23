@@ -39,7 +39,16 @@ external flush_c_stdio : unit -> unit = "coar_flush_c_stdio"
    the C [exit] would also run the handlers the parent registered, which are
    the parent's to run.  OCaml channels are not flushed: a caller with output
    pending flushes it first, as before. *)
+(* [on_immediately]: run first by [immediately], once; a diagnostic hook
+   (a forked copy's growth report), [ignore] by default.  Whatever it raises
+   is dropped, so the exit still happens. *)
+let on_immediately = ref (fun () -> ()) (* global-ok: per-process hook *)
+
 let immediately code =
+  (let f = !on_immediately in
+   on_immediately := ignore;
+   try f ()
+   with _ (* catch-all-ok: a diagnostic must not stop the exit *) -> ());
   flush_c_stdio ();
   Unix._exit code
 

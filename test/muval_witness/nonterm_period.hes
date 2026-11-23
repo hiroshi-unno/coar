@@ -1,0 +1,4 @@
+true => W_main_0
+s.t.
+W_main_1 (x1:int): bool =mu (x1 = 11 => W_main_1 0) /\ (not (x1 = 11) => W_main_1 (x1 + 1));
+W_main_0: bool =mu W_main_1 0;

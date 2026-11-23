@@ -1,0 +1,11 @@
+-- A numeric if-then-else: v = |x| is never negative: REALIZABLE.  Swapped branches (v = -|x|) answer
+-- unrealizable.
+node top(x : int) returns (ok : bool);
+var
+  v : int;
+let
+  v = if x > 0 then x else 0 - x;
+  ok = v >= 0;
+  --%PROPERTY ok;
+  --%REALIZABLE x;
+tel;

@@ -7,5 +7,5 @@
 (library
  (name LLVMWitness)
  (public_name CoAR.LLVMWitness)
- (libraries core zarith CoAR.common CoAR.ast)
+ (libraries core zarith CoAR.common CoAR.ast CoAR.pCSP)
  (synopsis "Loop invariants of the C program from a solution of the direct LLVM translation"))

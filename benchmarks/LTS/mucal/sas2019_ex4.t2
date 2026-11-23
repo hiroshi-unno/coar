@@ -1,0 +1,6 @@
+// SAS 2019, Example 4: the program P0
+//   0 -> x := x - 1; goto 1
+//   1 -> y := y + 1; goto 0
+START: 0;
+FROM: 0; x := x - 1; TO: 1;
+FROM: 1; y := y + 1; TO: 0;

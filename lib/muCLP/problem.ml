@@ -142,9 +142,19 @@ let has_only_mu muclp =
 let has_only_nu muclp =
   List.for_all ~f:(fun pred -> Stdlib.( = ) pred.kind Predicate.Nu) muclp.preds
 
+(* A negated atom is a literal: an IEEE comparison or classification has no
+   negated symbol (its negation is not another comparison at NaN), so
+   negation normal form leaves [not a] for it. *)
+let is_literal fml =
+  Formula.is_atom fml
+  || Formula.is_neg fml
+     &&
+     let _, inner, _ = Formula.let_unop fml in
+     Formula.is_atom inner
+
 let has_only_exists muclp =
   let rec check fml =
-    if Formula.is_atom fml then true
+    if is_literal fml then true
     else if Formula.is_and fml || Formula.is_or fml then
       let _, fml_left, fml_right, _ = Formula.let_binop fml in
       check fml_left && check fml_right
@@ -159,7 +169,7 @@ let has_only_exists muclp =
 
 let has_only_forall muclp =
   let rec check fml =
-    if Formula.is_atom fml then true
+    if is_literal fml then true
     else if Formula.is_and fml || Formula.is_or fml then
       let _, fml_left, fml_right, _ = Formula.let_binop fml in
       check fml_left && check fml_right
@@ -335,7 +345,13 @@ let avoid_dup pvar pvars =
     done;
     Ident.Pvar (Ident.name_of_pvar pvar ^ string_of_int !suffix)
 
-let aconv_tvar muclp =
+(* Every parameter and binder renamed to a fresh name.  Built with
+   [Formula.aconv_tvar_shared] and inside a [with_shared_subst] scope, which
+   return what [Formula.aconv_tvar] and [Formula.subst] return, value for
+   value and draw for draw, keeping the parts no renaming reaches shared with
+   the input: a body the optimizer's inlining shares on many paths was
+   otherwise copied as a tree (gigabytes on SV-COMP memory-safety inputs). *)
+let aconv_tvar_plain muclp =
   make
     (List.map muclp.preds ~f:(fun pred ->
          let map, args =
@@ -351,6 +367,30 @@ let aconv_tvar muclp =
              Formula.(subst (Map.Poly.of_alist_exn map) @@ aconv_tvar pred.body);
          }))
     (Formula.aconv_tvar muclp.query)
+
+let aconv_tvar_shared_ muclp =
+  make
+    (List.map muclp.preds ~f:(fun pred ->
+         let map, args =
+           List.unzip
+           @@ List.map pred.args ~f:(fun (x, sort) ->
+               let x' = Ident.mk_fresh_tvar () in
+               ((x, Term.mk_var x' sort), (x', sort)))
+         in
+         {
+           pred with
+           args;
+           body =
+             LogicOld.with_shared_subst (fun () ->
+                 Formula.(subst (Map.Poly.of_alist_exn map)
+                          @@ aconv_tvar_shared pred.body));
+         }))
+    (Formula.aconv_tvar_shared muclp.query)
+
+let aconv_tvar muclp =
+  LogicOld.share_checked "muclp-aconv" ~show:str_of
+    ~plain:(fun () -> aconv_tvar_plain muclp)
+    ~shared:(fun () -> aconv_tvar_shared_ muclp)
 
 (* [rename_binders_apart muclp] gives every binder of the query and of every
    body a name of its own: a quantified variable [x] becomes [x_k], [k] drawn
@@ -438,12 +478,42 @@ let rename_binders_apart muclp =
 let move_quantifiers_to_front = map_formula Formula.move_quantifiers_to_front
 let rm_forall = map_formula (Formula.rm_quant ~forall:true >> snd)
 let simplify = map_formula Evaluator.simplify
-let complete_tsort = map_formula (Formula.complete_tsort Map.Poly.empty)
+(* Every bound variable's occurrences given the sort of its binder.  Run
+   inside one [with_shared_subst] scope, which returns what the plain
+   substitutions return, value for value and draw for draw: each atom is
+   substituted with the map of the binders above it (a variable sent to
+   itself with its binder's sort), and without the scope a term the
+   optimizer's inlining shares on many paths was walked as a tree, once per
+   path and once per atom, though only the bound variables' occurrences can
+   change (a run of SV-COMP uthash_SAX_test3-2 unreach-call spent its whole
+   budget in that walk).  In the scope a node met again under the same map is
+   not rebuilt, and a term that spells no bound variable of the map is not
+   walked. *)
+let complete_tsort_plain = map_formula (Formula.complete_tsort Map.Poly.empty)
+
+let complete_tsort muclp =
+  LogicOld.share_checked "complete-tsort" ~show:str_of
+    ~plain:(fun () -> complete_tsort_plain muclp)
+    ~shared:(fun () ->
+      LogicOld.with_shared_subst (fun () -> complete_tsort_plain muclp))
 
 (* TODO : this should be applied to hes Parser *)
+(* Every predicate variable given its sorts from [uninterp_pvs] and the
+   problem's predicates.  The shared arm maps the atoms with one table for
+   the query and every body ([Formula.map_atom_shared]): the same values,
+   since [Atom.complete_psort] is pure, and a part the optimizer's inlining
+   shares on many paths stays one block instead of becoming a copy per path
+   (gigabytes on the problem an SV-COMP memory-model task reduces). *)
 let complete_psort uninterp_pvs muclp =
   let map = penv_of ~init:uninterp_pvs muclp in
-  map_formula (Formula.complete_psort map) muclp
+  LogicOld.share_checked "complete-psort" ~show:str_of
+    ~plain:(fun () -> map_formula (Formula.complete_psort map) muclp)
+    ~shared:(fun () ->
+      let tbl = PhysMemo.create () in
+      map_formula
+        (Formula.map_atom_shared ~tbl
+           ~f:(Atom.complete_psort map >> Formula.mk_atom))
+        muclp)
 
 let bind_fvs_with_forall muclp =
   make muclp.preds @@ Formula.bind_fvs_with_forall muclp.query

@@ -1,0 +1,12 @@
+[
+    "PolyQEnt",
+    {
+        "backend": [
+            "Native"
+        ],
+        "native_smt": [
+            "Race_mathsat"
+        ],
+        "verbose": true
+    }
+]

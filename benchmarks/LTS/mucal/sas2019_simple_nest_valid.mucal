@@ -1,0 +1,7 @@
+; SAS 2019, simple-nest (sas2019_simple-nest.hes): forall n. X n \/ n >= 0, where
+; X x =mu X (x + 1) \/ Y x and Y y =nu y != 0 /\ Y (y - 1).
+(lts "sas2019_simple_nest.t2")
+(mucal
+  (nu Q (or X (>= x 0)))
+  (mu X (or (dia (and (at U) X)) (dia (and (at D) Y))))
+  (nu Y (and (not (= x 0)) (box Y))))

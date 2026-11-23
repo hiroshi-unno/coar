@@ -1,0 +1,42 @@
+# Violation (non-termination) witness: stem - enter the loop head with i == 1; cycle - the
+# condition i > 0 is true, and the body sets i = 1 again, forever.
+- entry_type: "violation_sequence"
+  metadata:
+    format_version: "2.1"
+    uuid: "de51dfb1-083b-4fd9-90f8-9279afefadc0"
+    creation_time: "2026-09-29T12:00:00Z"
+    producer:
+      name: "Handcrafted"
+      version: "1.0"
+    task:
+      input_files:
+      - "termination-false.c"
+      input_file_hashes:
+        "termination-false.c": "7d4c8eef865cde35900c497f6b2363f476ec10054cf44121034d91c698187684"
+      specification: "F end"
+      data_model: "ILP32"
+      language: "C"
+  content:
+  - segment:
+    - waypoint:
+        type: "assumption"
+        action: "follow"
+        constraint:
+          value: "i == 1"
+          format: "c_expression"
+        location:
+          file_name: "termination-false.c"
+          line: 5
+          column: 3
+          function: "main"
+  - segment:
+    - waypoint:
+        type: "branching"
+        action: "cycle"
+        constraint:
+          value: "true"
+        location:
+          file_name: "termination-false.c"
+          line: 5
+          column: 3
+          function: "main"

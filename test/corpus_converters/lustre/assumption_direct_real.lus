@@ -1,0 +1,9 @@
+-- A direct assumption (an assertion over the environment's input only): with x > 0 the system picks y = x - 1:
+-- REALIZABLE.  Without the assumption the environment's x <= 0 wins.
+node top(x : int; y : int) returns (ok : bool);
+let
+  assert x > 0;
+  ok = x > y and y > x - 5 and y >= 0;
+  --%PROPERTY ok;
+  --%REALIZABLE x;
+tel;

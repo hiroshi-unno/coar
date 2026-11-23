@@ -1,0 +1,204 @@
+{
+ "input": {
+  "path": "threads1.c",
+  "sha256": "706fb30735667e89a0e46028720586d9cf52915d72cbcb94e9ee9eda63b8b70a",
+  "frama_c": "33.0 (Arsenic)",
+  "args": [],
+  "machdep": "gcc_x86_32"
+ },
+ "source_map": {
+  "input_file": "threads1.c",
+  "statements": [
+   {
+    "output_line": 22,
+    "output_column": 3,
+    "function": "check",
+    "role": "branch",
+    "input": {
+     "line": 5,
+     "column": 3,
+     "function": "check"
+    },
+    "property": null,
+    "cond_negated": false
+   },
+   {
+    "output_line": 22,
+    "output_column": 15,
+    "function": "check",
+    "role": "target",
+    "input": {
+     "line": 5,
+     "column": 15,
+     "function": "check"
+    },
+    "property": "unreach-call",
+    "cond_negated": null
+   },
+   {
+    "output_line": 23,
+    "output_column": 3,
+    "function": "check",
+    "role": "other",
+    "input": {
+     "line": 6,
+     "column": 3,
+     "function": "check"
+    },
+    "property": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 24,
+    "output_column": 3,
+    "function": "check",
+    "role": "other",
+    "input": {
+     "line": 6,
+     "column": 3,
+     "function": "check"
+    },
+    "property": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 31,
+    "output_column": 3,
+    "function": "main",
+    "role": "call",
+    "input": {
+     "line": 10,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 32,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 11,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 33,
+    "output_column": 3,
+    "function": "main",
+    "role": "call",
+    "input": {
+     "line": 12,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 34,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 13,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "cond_negated": null
+   },
+   {
+    "output_line": 35,
+    "output_column": 3,
+    "function": "main",
+    "role": "other",
+    "input": {
+     "line": 13,
+     "column": 3,
+     "function": "main"
+    },
+    "property": null,
+    "cond_negated": null
+   }
+  ]
+ },
+ "names": [
+  {
+   "name": "x",
+   "original": "x",
+   "kind": "global",
+   "role": "program",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": true
+   }
+  },
+  {
+   "name": "check",
+   "original": "check",
+   "kind": "function",
+   "role": "program"
+  },
+  {
+   "name": "a",
+   "original": "a",
+   "kind": "formal",
+   "role": "index",
+   "function": "check",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": true
+   }
+  },
+  {
+   "name": "__retres",
+   "original": "__retres",
+   "kind": "local",
+   "role": "index",
+   "function": "check",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": true
+   }
+  },
+  {
+   "name": "main",
+   "original": "main",
+   "kind": "function",
+   "role": "program"
+  },
+  {
+   "name": "t",
+   "original": "t",
+   "kind": "local",
+   "role": "program",
+   "function": "main",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": false
+   }
+  },
+  {
+   "name": "__retres",
+   "original": "__retres",
+   "kind": "local",
+   "role": "program",
+   "function": "main",
+   "type": {
+    "kind": "int",
+    "width": 32,
+    "signed": true
+   }
+  }
+ ]
+}

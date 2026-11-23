@@ -35,7 +35,7 @@ RUN mkdir -p /root/llvm-3.6.2 && \
 ENV PATH="/root/llvm-3.6.2/bin:$PATH"
 
 # Copy and Build llvm2kittel
-COPY athena/llvm2kittel /root/llvm2kittel
+COPY script/llvm2kittel_route/llvm2kittel /root/llvm2kittel
 WORKDIR /root/llvm2kittel/build
 RUN CC=gcc-4.8 CXX=g++-4.8 cmake -DCMAKE_PREFIX_PATH=/root/llvm-3.6.2.src/build .. && \
     make -j $(nproc)
@@ -66,7 +66,7 @@ RUN cmake .. && make -j $(nproc)
 
 # Copy and build Ptr2Arr
 WORKDIR /root
-COPY athena/Ptr2Arr /root/Ptr2Arr
+COPY script/llvm2kittel_route/Ptr2Arr /root/Ptr2Arr
 RUN cd /root/Ptr2Arr \
  && mkdir build && cd build \
     && CLANG_RESOURCE_DIR=$(clang-14 -print-resource-dir) && \
@@ -77,7 +77,7 @@ RUN cd /root/Ptr2Arr \
 
 # Copy and build SemanticAugmentor
 WORKDIR /root
-COPY athena/SemanticAugmentor /root/SemanticAugmentor
+COPY script/llvm2kittel_route/SemanticAugmentor /root/SemanticAugmentor
 RUN cd /root/SemanticAugmentor \
  && mkdir build && cd build \
     && CLANG_RESOURCE_DIR=$(clang-14 -print-resource-dir) && \
@@ -88,7 +88,7 @@ RUN cd /root/SemanticAugmentor \
 
 # Copy and build TypeAnnotator
 WORKDIR /root
-COPY athena/TypeAnnotator /root/TypeAnnotator
+COPY script/llvm2kittel_route/TypeAnnotator /root/TypeAnnotator
 RUN cd /root/TypeAnnotator \
  && mkdir build && cd build \
     && CLANG_RESOURCE_DIR=$(clang-14 -print-resource-dir) && \
@@ -99,8 +99,8 @@ RUN cd /root/TypeAnnotator \
 
 # ---- LLVM 19.1.7 release ----
 # The official prebuilt release: its clang-19 compiles the output of the new Ptr2Arr to LLVM IR for
-# CoAR's direct LLVM frontend, and its static libraries are what that frontend links (as in
-# script/svcomp/Dockerfile).
+# CoAR's direct LLVM frontend, and its static libraries are what that frontend links (the LLVM 19
+# OCaml bindings llvm.19-static are built against them).
 FROM ubuntu:25.10 AS llvm19-release
 RUN apt-get update && apt-get install -y curl xz-utils ca-certificates
 ARG LLVM19_SHA256=4a5ec53951a584ed36f80240f6fbf8fdd46b4cf6c7ee87cc2d5018dc37caf679
@@ -122,7 +122,7 @@ RUN sudo apt-get update && sudo apt-get install -y \
 RUN sudo ln -f /usr/bin/opam-2.3 /usr/bin/opam
 ENV OPAMJOBS=2
 RUN opam update && opam install -y frama-c.33.0
-COPY --chown=opam:opam athena/Ptr2ArrFC /home/opam/Ptr2ArrFC
+COPY --chown=opam:opam lib/Ptr2ArrFC /home/opam/Ptr2ArrFC
 WORKDIR /home/opam/Ptr2ArrFC
 RUN eval $(opam env) \
  && dune build --root . bin/ptr2arr.exe \

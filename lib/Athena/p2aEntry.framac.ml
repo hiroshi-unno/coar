@@ -80,6 +80,7 @@ let () =
     }
 
 let run_child_if_asked () =
+  Ptr2arr_cli.filter_if_asked ();
   if Ptr2arr_cli.is_child () then (
     Ptr2arr_cli.boot_child ();
     (* what the standalone ptr2arr does when Frama-C returns: end there *)

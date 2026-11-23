@@ -1,0 +1,31 @@
+/* Two-room heating system of the PLDI 2027 stochastic Horn paper's introduction (after Abate et al. 2008).
+   State x = (x1, x2), room temperatures.  Each step a command h is applied and x' = f^h(x) + nu, nu1 and nu2
+   independent and uniform on [-1/5, 1/5]:
+     f^h_1 = x1 + e (x2 - x1) + l (6 - x1) + [h = 1] a1,   f^h_2 = x2 + e (x1 - x2) + l (6 - x2) + [h = 2] a2
+   (f^h_2 reads the pre-update x1), with the paper's parameters: e = 0.022, l = 0.0167, a1 = 0.8, a2 = 0.9333.  The paper writes a2 as the
+   decimal 0.9333, encoded here as exactly 9333/10000; whether 14/15 is meant is an open question.
+   Failure is leaving B = [17.5, 22]^2: P = 1 outside B, and P is the least solution, the probability of
+   eventually failing.  Here the controller is fixed: heat the colder room if it is at most 18.5, else heat nothing (a tie x1 = x2 heats room 1).
+   Init is the supremum of P over the initial set I = [17.6, 22] x [17.8, 22]; the question is Init <= 5073/20000,
+   which holds with equality (valid).  Siblings: two_rooms_heat_colder_room_below_five_thousand_seventy_three_twenty_thousandths_invalid.qhes asks 2536/10000.
+   Exact value: sup over I of P = 5073/20000, attained at x0 = (17.6, 17.8) in one step.  Upper bound by an
+   inductive bound checked with Z3 5.1.0: P <= 0 on S = B minus [17.5, 17.91)^2 (S is closed under the controller
+   with probability 1: from S some command keeps x' in S for every noise), P <= 5073/20000 on the corner
+   [17.6, 17.91) x [17.8, 17.91) under h = 1 (one step lands in S or fails with at most that probability; 5072/20000
+   is refuted), P <= 1 elsewhere.  Lower bound: from (17.6, 17.8) every command fails within one step with
+   probability at least 5073/20000.  Monte Carlo from (17.6, 17.8) (300 000 runs): 0.25357, 99 % interval
+   [0.25152, 0.25562]. */
+Init <= 0.25365
+s.t.
+Init : real =mu sup y1. sup y2.
+  if 17.6 <= y1 and y1 <= 22.0 and 17.8 <= y2 and y2 <= 22.0 then P y1 y2 else 0.0;
+P (x1 : real) (x2 : real) : real =mu
+  if x1 < 17.5 or x1 > 22.0 or x2 < 17.5 or x2 > 22.0 then 1.0
+  else if x1 <= x2 then (if x1 <= 18.5 then
+    (rnd n1 in [-0.2, 0.2]. rnd n2 in [-0.2, 0.2]. P (x1 + (22.0 / 1000.0) * (x2 - x1) + (167.0 / 10000.0) * (6.0 - x1) + 0.8 + n1) (x2 + (22.0 / 1000.0) * (x1 - x2) + (167.0 / 10000.0) * (6.0 - x2) + n2))
+  else
+    (rnd n1 in [-0.2, 0.2]. rnd n2 in [-0.2, 0.2]. P (x1 + (22.0 / 1000.0) * (x2 - x1) + (167.0 / 10000.0) * (6.0 - x1) + n1) (x2 + (22.0 / 1000.0) * (x1 - x2) + (167.0 / 10000.0) * (6.0 - x2) + n2)))
+  else (if x2 <= 18.5 then
+    (rnd n1 in [-0.2, 0.2]. rnd n2 in [-0.2, 0.2]. P (x1 + (22.0 / 1000.0) * (x2 - x1) + (167.0 / 10000.0) * (6.0 - x1) + n1) (x2 + (22.0 / 1000.0) * (x1 - x2) + (167.0 / 10000.0) * (6.0 - x2) + (9333.0 / 10000.0) + n2))
+  else
+    (rnd n1 in [-0.2, 0.2]. rnd n2 in [-0.2, 0.2]. P (x1 + (22.0 / 1000.0) * (x2 - x1) + (167.0 / 10000.0) * (6.0 - x1) + n1) (x2 + (22.0 / 1000.0) * (x1 - x2) + (167.0 / 10000.0) * (6.0 - x2) + n2)));

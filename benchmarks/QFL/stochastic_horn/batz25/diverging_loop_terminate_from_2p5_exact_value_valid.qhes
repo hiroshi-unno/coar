@@ -1,0 +1,26 @@
+/* Batz, Katoen, Randone and Winkler, Foundations for Deductive Verification of Continuous Probabilistic Programs:
+   From Lebesgue to Riemann and Back, PACMPL 9(OOPSLA1), 2025, Article 95, https://doi.org/10.1145/3720429 (the
+   DOI as the citing paper's bibliography gives it, not checked here; read from arXiv 2502.19388v1), Section 9.2.2
+   "Reasoning about Diverging Programs", Fig. 3 (left), written here by hand:
+     while (x > 0) { y :~ unif[0,1]; y := (b -. a) * y + a; if (y <= (a + b)/2) {diverge} else {skip}; x := x -. 1 }
+   where -. is truncated subtraction, variables range over the non-negative reals, and a, b are uninitialised,
+   i.e. parameters.  Here the draw is u uniform on [0, 1] and y = a + (b - a) u.
+   The paper verifies wlp of the loop w.r.t. 0 (the divergence probability) is at least [a <= b] (1 -. 0.5^x).
+   Question: T, the termination probability from x = 5/2, taken as the supremum over the parameters with
+   0 <= a <= b (the paper's [a <= b] case), is at most 1/8.
+   Exact value, derived here: for a < b, y is uniform on [a, b] and y <= (a + b)/2 has probability exactly 1/2,
+   independently in each round; x > 0 needs ceil(x) rounds to reach 0 (x -. 1 each round), so the run terminates
+   with probability 0.5^ceil(x), and diverges otherwise.  For a = b, y = a <= (a + b)/2 always, so T = 0.  Hence
+   sup T = 0.5^ceil(5/2) = 1/8, consistent with the paper's bound (1 - 0.5^x <= 1 - 0.5^ceil(x)).  For a > b
+   (excluded, as by the paper's [a <= b]) y = a > (a + b)/2 and the loop terminates surely.
+   Label valid: the bound is the exact value; the sibling diverging_loop_terminate_from_2p5_below_exact_value_invalid.qhes
+   asks 0.12. */
+Init <= 1.0 / 8.0
+s.t.
+Init : real =mu sup a. sup b. if 0.0 <= a and a <= b then T a b 2.5 else 0.0;
+T (a : real) (b : real) (x : real) : real =mu
+  if x > 0.0 then
+    (rnd u in [0.0, 1.0].
+       if a + (b - a) * u <= (a + b) / 2.0 then 0.0
+       else if x >= 1.0 then T a b (x - 1.0) else T a b 0.0)
+  else 1.0;

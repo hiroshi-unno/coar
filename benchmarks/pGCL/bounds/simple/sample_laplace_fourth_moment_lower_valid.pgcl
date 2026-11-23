@@ -1,0 +1,4 @@
+# x is drawn from laplace(0, 1): E[x^4] = 4! = 24.  Expected: valid (the exact value).
+real x;
+x := laplace(0, 1);
+?Ex [x * x * x * x] >= 24

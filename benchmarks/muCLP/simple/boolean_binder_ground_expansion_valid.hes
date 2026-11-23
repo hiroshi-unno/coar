@@ -1,0 +1,9 @@
+/* As boolean_binder_ground_expansion_invalid.hes, with x advanced only while
+   x < 3, so x stays within 0..3 whatever the choices: valid.  Ground solving
+   declines it while Boolean binders are not expanded, and decides it with
+   the expansion on. */
+S 0
+s.t.
+S (x: int): bool =nu x <= 3 /\ (forall (b: bool). T x b);
+T (x: int) (b: bool): bool =nu ((b = tt /\ x < 3) => S (x + 1)) /\ ((b = ff \/ x >= 3) => S x) /\ (b = tt => U x b);
+U (x: int) (c: bool): bool =nu x >= 0 /\ (c = tt => x <= 10);

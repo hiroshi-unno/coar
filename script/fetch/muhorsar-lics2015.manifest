@@ -1,0 +1,16 @@
+# Java/safety/lics2015: thirteen Java programs of Kobayashi and Li, LICS 2015, from muhorsar.bench/B/source/ of
+# https://www-kb.is.s.u-tokyo.ac.jp/~li-xin/muhorsar/muhorsar.zip (sha256 887b6e026e06887b65f92ad29632863bad3447bc3809776a06ebfdae99ccd24f).
+# Upstream's bytes; no licence stated.  source <TAB> destination <TAB> sha256.
+muhorsar.bench/B/source/nat.java	benchmarks/Java/safety/lics2015/nat.java	81e61bc314ecabe292a68f6bc7870f4c20008f05437d3beacba404b94803a68f
+muhorsar.bench/B/source/queue-fifo-br.java	benchmarks/Java/safety/lics2015/queue-fifo-br.java	0816a091c31f32ae1a9fbdb2c3847f3ee8a3024bd7b309e17c016520102a549f
+muhorsar.bench/B/source/queue-fifo.java	benchmarks/Java/safety/lics2015/queue-fifo.java	d7f2ebe66f4df9f4b24bad3ff49ff114e75bc3666344bf28de2ec7b3eddcb70b
+muhorsar.bench/B/source/queue-pc-e.java	benchmarks/Java/safety/lics2015/queue-pc-e.java	70b8a040fe93a2445e1bb1ec9673bb55f1583942c76b4094f61d6a58fb806a5b
+muhorsar.bench/B/source/queue-pc.java	benchmarks/Java/safety/lics2015/queue-pc.java	a146586dba792491e4fa703763aa1c045b24f9997d934a690d2bb0899d6f5b88
+muhorsar.bench/B/source/stack-lifo-br.java	benchmarks/Java/safety/lics2015/stack-lifo-br.java	6ecfe6b572df19d725779cb1f3b8bebcf15f296c7dab9ba758edb0f1f53ee345
+muhorsar.bench/B/source/stack-lifo.java	benchmarks/Java/safety/lics2015/stack-lifo.java	44ed2c29fad4cfdb34673e9aa2f3142b1789cbac3313560fc24924e0118c28e3
+muhorsar.bench/B/source/twostack-br.java	benchmarks/Java/safety/lics2015/twostack-br.java	6cdc02560a5005bb6fb7a173453ea10f33836b8eed3dfa1b28158088ffcd2fd5
+muhorsar.bench/B/source/twostack-e.java	benchmarks/Java/safety/lics2015/twostack-e.java	dd119ed469eaff938e5980ee269504384b0d3c8992120ea71ebb6f2e3bb89ce1
+muhorsar.bench/B/source/twostack-pc-7.java	benchmarks/Java/safety/lics2015/twostack-pc-7.java	19bf0488965a80bc0bf548a78fc4d78b961012148cfaa29e198d439a383c17b4
+muhorsar.bench/B/source/twostack-pc-e.java	benchmarks/Java/safety/lics2015/twostack-pc-e.java	eee21fae3ce0287fed25d1590f34796f69d3081f3500b5f43a57c26999f2a229
+muhorsar.bench/B/source/twostack-pc.java	benchmarks/Java/safety/lics2015/twostack-pc.java	3aa66da66b2f59494c682686d013f3540549152b8f5b607a5ab57ba635adcca8
+muhorsar.bench/B/source/twostack.java	benchmarks/Java/safety/lics2015/twostack.java	19f6c04a83fe0af06c5c9e9b84952987f3e5cf7278536e16b92396c949f93c9f

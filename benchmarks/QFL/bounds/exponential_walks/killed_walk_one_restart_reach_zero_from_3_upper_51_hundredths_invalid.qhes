@@ -1,0 +1,33 @@
+/* The killed walk with one restart:  x := s; k := 0; while (x > 0 && k = 0) { x := x + 1 w.p. 3/8;
+   x := x - 1 w.p. 1/2; k := 1 w.p. 1/8 }; k := 0; and the same loop once more (the walk restarts once, from where
+   it was killed), with the success indicator [x = 0] at the end, from an integer start s >= 1.  Equivalently: the
+   walk must reach 0 before a killing clock with two exponential phases (an Erlang(2) clock) runs out.
+   Exact value (1 + s/4) (2/3)^s.  The second loop alone succeeds with probability (2/3)^x, 2/3 being the least
+   root of 3 rho^2 - 8 rho + 4 = 0.  The first loop's value satisfies P(x) = 3/8 P(x + 1) + 1/2 P(x - 1) + 1/8
+   (2/3)^x with P(0) = 1: the forcing term has the base of the homogeneous solution (a repeated characteristic
+   root), so P(x) = (1 + beta x) (2/3)^x with beta = (1/8) / (3/4 - 1/4) = 1/4.  The loops terminate almost surely
+   (each iteration exits with probability >= 1/8).
+   Templates, with obligations over every integer x >= 1 (the value at x = 0 is exact): one exponential per loop,
+   c s^x and d r^x, needs s >= r and 3/8 s^2 - s + 1/2 < 0 (otherwise the first loop's obligation fails for large x)
+   and then reduces to its cases x = 2 and x = 1; it proves no upper bound at or below 0.558 from s = 3 (0.559 is
+   reached) and none at or below 0.371 from s = 5.  The best lower bound of that shape is (7/6) (2/3)^s (28/81 from
+   3, 112/729 from 5).  The template (alpha + beta x) t^x, sharing its base with the second loop's d t^x, proves the
+   value exactly: after division by t^x every obligation is polynomial in x, t and the coefficients, and the only
+   exact term (the value 1 at x = 0) enters at the single point x = 1.  A sum of two exponentials with distinct
+   bases and one negative coefficient proves every upper bound above the value; no finite sum of exponentials proves
+   the value itself, since a pre-fixed point equal to the value at s equals it at every state reachable from s.
+
+   This file: start s = 3, value 14/27.
+   Asked: <= 51/100, below the value.
+   Proved by: none (false).
+   Expected: invalid. */
+P 3.0 <= 51.0 / 100.0
+s.t.
+P (x : real) : real =mu
+  if x > 0.0 then (3.0 / 8.0) * P (x + 1.0) + (1.0 / 2.0) * P (x - 1.0) + (1.0 / 8.0) * Q x
+  else if x = 0.0 then 1.0
+  else 0.0;
+Q (x : real) : real =mu
+  if x > 0.0 then (3.0 / 8.0) * Q (x + 1.0) + (1.0 / 2.0) * Q (x - 1.0) + (1.0 / 8.0) * 0.0
+  else if x = 0.0 then 1.0
+  else 0.0;

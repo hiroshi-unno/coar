@@ -1,0 +1,5 @@
+# As split_gf_a_lb_valid, with a bound above the probability 1/2.
+nat n
+n := 0
+{ while (true) { event(a) } } [1/2] { while (true) { event(b) } }
+?Omega["G F a"] >= 0.6

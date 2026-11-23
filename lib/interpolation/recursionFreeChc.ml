@@ -83,7 +83,10 @@ type system = {
 
 (* A solution: one formula per predicate, over that predicate's parameters. *)
 type solution = (Ident.pvar * Formula.t) list
-type search = Single_refutation | Atomic_template [@@deriving yojson]
+
+(* One method of solving a recursion-free system ([solve_first] asks a list
+   of them in order); see the header. *)
+type system_method = Single_refutation | Atomic_template [@@deriving yojson]
 
 (* A derivation: a clause of the system, the renaming of its variables to
    the instance's own (the identity on a goal, which keeps its variables),
@@ -841,32 +844,54 @@ let atomic_template ~timeout ~id ~coeff_mode sys =
 
 (** {2 The entry point} *)
 
-(* [solve ~search ~leaves ~solve_chc ~qelim ?coeff_mode ?timeout ~id sys].
+(* [solve_first ~methods ~leaves ~solve_chc ~qelim ?coeff_mode ?timeout ~id
+   sys]: the methods of [methods] asked in order on the sliced system.
    [leaves], [solve_chc] and [qelim] are [Interpolant.binary]'s, used by
    [Single_refutation]; [coeff_mode] is [CoeffSolver]'s, used by
    [Atomic_template]; [timeout] (milliseconds) bounds each Z3 question.
+   Recursion-freedom is checked and the system sliced once, before any
+   method.  A method's [No_solution] stops the list; its candidate is
+   checked against the whole system and, when it passes, stops the list as
+   [Solved]; a failed check or the method's decline hands on to the next.
    Pre: [sys] recursion-free (else [Declined]), every application's
    predicate declared with its arity, formula parts quantifier-free.
    Post: [Solved theta] only after [is_solution sys theta]; [No_solution w]
    only from [Single_refutation]'s check of a goal under the least solution,
    which is exact for a recursion-free system, with [derivation_holds w]
    (the witness's clauses are those of the sliced system, a subset of
-   [sys]'s); [Declined] otherwise. *)
-let solve ~search ~leaves ~solve_chc ~qelim ?(coeff_mode = CoeffSolver.Z3)
-    ?timeout ~id sys =
+   [sys]'s); [Declined] otherwise, with the methods' reasons joined in order
+   (so a one-method list gives that method's reason as it is). *)
+let solve_first ~methods ~leaves ~solve_chc ~qelim
+    ?(coeff_mode = CoeffSolver.Z3) ?timeout ~id sys =
   try
     if not (is_recursion_free sys) then decline "recursive";
     let sliced, partial = slice sys in
-    let result =
-      match search with
-      | Single_refutation ->
-          single_refutation ~timeout ~id ~leaves ~solve_chc ~qelim sliced
-      | Atomic_template -> atomic_template ~timeout ~id ~coeff_mode sliced
+    let run m =
+      try
+        match
+          match m with
+          | Single_refutation ->
+              single_refutation ~timeout ~id ~leaves ~solve_chc ~qelim sliced
+          | Atomic_template -> atomic_template ~timeout ~id ~coeff_mode sliced
+        with
+        | `No_solution w -> No_solution w
+        | `Candidate theta ->
+            let theta = partial @ theta in
+            if is_solution ?timeout ~id sys theta then Solved theta
+            else Declined "the candidate failed the whole-system check"
+      with Decline reason -> Declined reason
     in
-    match result with
-    | `No_solution w -> No_solution w
-    | `Candidate theta ->
-        let theta = partial @ theta in
-        if is_solution ?timeout ~id sys theta then Solved theta
-        else Declined "the candidate failed the whole-system check"
+    List.fold_until methods ~init:[]
+      ~f:(fun reasons m ->
+        match run m with
+        | Declined reason -> Continue (reason :: reasons)
+        | (Solved _ | No_solution _) as outcome -> Stop outcome)
+      ~finish:(function
+        | [] -> Declined "no method"
+        | reasons -> Declined (String.concat ~sep:"; " (List.rev reasons)))
   with Decline reason -> Declined reason
+
+(* [solve ~search ...]: [solve_first] with the one method [search]. *)
+let solve ~search ~leaves ~solve_chc ~qelim ?coeff_mode ?timeout ~id sys =
+  solve_first ~methods:[ search ] ~leaves ~solve_chc ~qelim ?coeff_mode ?timeout
+    ~id sys

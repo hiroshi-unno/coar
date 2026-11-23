@@ -1,0 +1,5 @@
+; T2 cav13-ctl-examples/P2.t2 (fetched: script/fetch_benchmarks.sh t2-cav13ctl) with its registered CTL property,
+; T2 SAT.  T2 checks the property at every target of START, so it is stated under [AX] here:
+; -p ltsmucal reads a property at the START location itself.
+(lts "../../ctl/cav13ctl/P2.t2")
+(ctl "[AX]([EF](varA == 1 && [EG](varR != 5)))")

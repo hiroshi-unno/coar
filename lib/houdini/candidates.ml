@@ -426,8 +426,23 @@ let int_terms (params : sort_env_list) =
    existential then binds two fresh variables, the value is the
    constructor over them and its length the [Int] one; without it the
    result is the one before the option existed.  A function of [params]'
-   names and sorts only. *)
-let exists_memberships ?(stop = fun () -> false) ?(array_pairs = false) ~limit
+   names and sorts only.  With [pointwise_only], the result is instead,
+   at most [limit] of them, each membership whose history is a sequence
+   conjoined with a pointwise fact [forall i. 0 <= i < len t => r'[..t[i]..]
+   = true] for a Boolean relation [r'] among the reached terms with an index
+   of the element sort, its other indices filled by reached terms of their
+   sort, [true] and [false], or a single-constructor datatype over one
+   reached term at every field; without it the result is the one before the
+   option existed.  With [reached_history], a relation every index sort of
+   which some reached term has is not skipped: each of its indices whose
+   sort is a sequence (or, with [array_pairs], an array pair) is taken in
+   turn as the history, the other indices filled as above, so an unknown
+   that also carries a sequence of the history's sort -- a ghost record of
+   the items seen so far -- is offered the same existentials as one that
+   does not; a relation with an unreached index is treated as without it.
+   Without it the result is the one before the option existed. *)
+let exists_memberships ?(stop = fun () -> false) ?(array_pairs = false)
+    ?(pointwise_only = false) ?(reached_history = false) ~limit
     (params : sort_env_list) =
   if limit <= 0 then []
   else
@@ -438,6 +453,7 @@ let exists_memberships ?(stop = fun () -> false) ?(array_pairs = false) ~limit
     in
     let tvar = pick "hext" in
     let avar = pick "hexa" and lvar = pick "hexl" in
+    let ivar = pick "hexi" in
     (* the history as a fresh value of the unreached index sort: its
        binders, the value itself and its length.  A sequence is one bound
        variable.  With [array_pairs], a single-constructor datatype of
@@ -483,6 +499,67 @@ let exists_memberships ?(stop = fun () -> false) ?(array_pairs = false) ~limit
       List.filter rooted ~f:(fun (_, t) ->
           String.equal (Term.str_of_sort (Term.sort_of t)) (Term.str_of_sort s))
     in
+    (* [pointwise_of tv se]: the facts [forall i. 0 <= i < len tv =>
+       r'[..tv[i]..] = true] for the Boolean relations [r'] among the reached
+       terms with an index of sort [se], the first such index taking the
+       element, the others filled as [exists_membership_pointwise] says *)
+    let pointwise_of tv se =
+      if not pointwise_only then []
+      else
+        let iv = Term.mk_var ivar T_int.SInt in
+        let elem = T_seq.mk_nth se tv iv in
+        let same s s' = String.equal (Term.str_of_sort s) (Term.str_of_sort s') in
+        let fillers s =
+          let reached = List.map (rooted_of_sort s) ~f:snd in
+          if Term.is_bool_sort s then [ T_bool.mk_true (); T_bool.mk_false () ]
+          else if not (List.is_empty reached) then reached
+          else
+            match s with
+            | T_dt.SDT dt -> (
+                match Datatype.conses_of dt with
+                | [ cons ] -> (
+                    let fs =
+                      List.map (Datatype.sels_of_cons cons) ~f:(fun sel ->
+                          Datatype.sort_of_sel dt sel)
+                    in
+                    match fs with
+                    | f :: rest when List.for_all rest ~f:(same f) ->
+                        List.map (List.map (rooted_of_sort f) ~f:snd) ~f:(fun t ->
+                            T_dt.mk_cons dt (Datatype.name_of_cons cons)
+                              (List.map fs ~f:(fun _ -> t)))
+                    | _ -> [])
+                | _ -> [])
+            | _ -> []
+        in
+        List.concat_map rooted ~f:(fun (_, r') ->
+            match CellQual.uncurry_array_sort (Term.sort_of r') with
+            | (_ :: _ as idx), e when Term.is_bool_sort e -> (
+                match List.findi idx ~f:(fun _ s -> same s se) with
+                | None -> []
+                | Some (k, _) ->
+                    let rec fill = function
+                      | [] -> [ [] ]
+                      | c :: cs ->
+                          let rest = fill cs in
+                          List.concat_map c ~f:(fun t ->
+                              List.map rest ~f:(fun r -> t :: r))
+                    in
+                    let others =
+                      List.filteri idx ~f:(fun j _ -> j <> k) |> List.map ~f:fillers
+                    in
+                    List.map (List.take (fill others) limit) ~f:(fun ts ->
+                        poll stop;
+                        let args = List.take ts k @ (elem :: List.drop ts k) in
+                        Formula.forall [ (ivar, T_int.SInt) ]
+                          (Formula.or_of
+                             [
+                               Formula.mk_atom (T_int.mk_lt iv (T_int.zero ()));
+                               Formula.geq iv (T_seq.mk_len se tv);
+                               Formula.eq (T_array.mk_select_app r' args)
+                                 (T_bool.mk_true ());
+                             ])))
+            | _ -> [])
+    in
     let ints =
       List.concat_mapi params ~f:(fun i (x, s) ->
           List.map (int_terms [ (x, s) ]) ~f:(fun t -> (i, t)))
@@ -498,11 +575,7 @@ let exists_memberships ?(stop = fun () -> false) ?(array_pairs = false) ~limit
           match CellQual.uncurry_array_sort (Term.sort_of r) with
           | (_ :: _ as idx), e when Term.is_bool_sort e -> (
               let cands = List.map idx ~f:rooted_of_sort in
-              match
-                List.filter_mapi cands ~f:(fun k c ->
-                    if List.is_empty c then Some k else None)
-              with
-              | [ k ] -> (
+              let at k =
                   match history_of (List.nth_exn idx k) with
                   | Some (binders, tv, tlen) ->
                       let others = List.filteri cands ~f:(fun j _ -> j <> k) in
@@ -527,18 +600,37 @@ let exists_memberships ?(stop = fun () -> false) ?(array_pairs = false) ~limit
                               (T_array.mk_select_app r args)
                               (T_bool.mk_true ())
                           in
-                          ( Formula.exists binders mem,
+                          ( (if not pointwise_only then [ Formula.exists binders mem ]
+                             else
+                               List.map
+                                 (match List.nth_exn idx k with
+                                 | T_seq.SSeq se -> pointwise_of tv se
+                                 | _ -> [])
+                                 ~f:(fun pw ->
+                                   Formula.exists binders (Formula.mk_and mem pw))),
+                            if pointwise_only then []
+                            else
                             List.map pairs ~f:(fun (x, y) ->
                                 Formula.exists binders
                                   (Formula.mk_and mem
                                      (Formula.eq (T_int.mk_add tlen x) y))) ))
-                  | None -> [])
+                  | None -> []
+              in
+              match
+                List.filter_mapi cands ~f:(fun k c ->
+                    if List.is_empty c then Some k else None)
+              with
+              | [ k ] -> at k
+              | [] when reached_history ->
+                  (* every index sort reached: each history-sorted index in
+                     turn, in index order *)
+                  List.concat_mapi idx ~f:(fun k _ -> at k)
               | _ -> [])
           | _ -> [])
     in
     let seen = Hash_set.create (module String) in
     List.filter
-      (plain @ List.concat lengths)
+      (List.concat plain @ List.concat lengths)
       ~f:(fun phi ->
         let key = Formula.str_of phi in
         if Hash_set.mem seen key then false
@@ -734,13 +826,30 @@ let rec quantified_subformulas acc phi =
    open facts and took the slot of the last one, which an answer needed.
    Adding candidates cannot make an answer wrong: the pre-pass reports a
    fixed point only after the ordinary check against every clause. *)
+(* [alpha_canonical phi] is [phi] with its bound term variables renamed
+   [#hb1], [#hb2], ... in order of occurrence (skipping a name [phi] already
+   spells), so two formulas that differ only in the names of their bound
+   variables become equal, and print alike.  [normal] renames binders
+   freshly on every call, so a key taken by printed form after [normal]
+   alone tells alpha-variants of one formula apart; take the key after this
+   instead.  Free variables are left as they are; meaning is preserved. *)
+let alpha_canonical phi =
+  let taken = Formula.names_spelled_in phi in
+  let c = ref 0 in (* global-ok: local to one call *)
+  let rec next () =
+    incr c;
+    let x = Ident.Tvar (sprintf "#hb%d" !c) in
+    if Set.mem taken x then next () else x
+  in
+  Formula.aconv_tvar_norm next phi
+
 let rec quantified_facts ?stop ?frame ~limit ~sources params =
   fst
     (quantified_facts_split ?stop ?frame ~closed_beside:false ~limit ~sources
        params)
 
 and quantified_facts_split ?(stop = fun () -> false) ?(frame = [])
-    ?(closed_beside = false) ~limit ~(sources : Formula.t list list)
+    ?(closed_beside = false) ?(alpha_dedup = false) ~limit ~(sources : Formula.t list list)
     (params : sort_env_list) =
   if limit <= 0 then ([], [])
   else
@@ -786,7 +895,15 @@ and quantified_facts_split ?(stop = fun () -> false) ?(frame = [])
       List.filter_map phis ~f:(fun phi ->
           poll stop;
           let phi = normal phi in
-          if literal phi then None else Some (Formula.str_of phi, phi))
+          if literal phi then None
+          else
+            (* with [alpha_dedup], keyed up to the names of bound variables:
+               one range fact stated under several bound names otherwise
+               fills the window with copies of itself *)
+            let key =
+              Formula.str_of (if alpha_dedup then alpha_canonical phi else phi)
+            in
+            Some (key, phi))
     in
     (* each atom with the subformula it instantiates *)
     let rank group =
@@ -862,6 +979,540 @@ and quantified_facts_split ?(stop = fun () -> false) ?(frame = [])
     in
     let beside, inside = List.partition_tf tagged ~f:snd in
     (List.map inside ~f:fst, List.map beside ~f:fst)
+
+(* Clause conjuncts: the quantified facts a clause states as a whole, moved
+   onto the unknown [p].  For each clause [ns => ps \/ phi] of [clauses]
+   (read through [exi_senv]), the facts taken are
+   - each top-level quantified conjunct of a disjunct of the pure part [phi]
+     (looking through conjunctions only): a conjunct of what the clause
+     concludes, such as one conjunct of a function's postcondition stated
+     as a goal, or of a later loop's invariant;
+   - the negation of a disjunct of [phi] that is an existential, or the
+     negated universal: a quantified premise of the clause, such as a
+     precondition the clause assumes;
+   each kept only when it applies no unknown.  A forall-exists conjunct is
+   taken whole, binders and all: the family is meant for exactly the
+   universals [quantified_facts] does not offer whole (that family looks
+   through a universal whose body has a disequation over a bound variable,
+   as a [let] in disguise, and ranks the rest by size, so a large
+   postcondition conjunct is cut by its window).
+
+   Each fact is instantiated in two ways, the first preferred:
+   - at the clause's own application of [p]: when the body [ns] applies
+     [p] with a variable [x] at position [i] (or with a single-constructor
+     record of variables there, each field at the parameter's selector), [x]
+     -- and every variable
+     a premise equation [x = y] of the clause identifies with it (a
+     disjunct [not (x = y)] of [phi]) -- is renamed to the [i]-th parameter;
+     a fact whose free variables are all renamed this way gives that one
+     instance;
+   - otherwise each free variable is filled with a term of its sort the
+     unknown reaches ([reached_of_sort]), at most [limit] instantiations per
+     fact, as in [quantified_facts].
+   Contract: [limit <= 0] gives [[]]; otherwise at most [limit] atoms, the
+   instances at the clause's application first, then the others, each part
+   with the conclusions' conjuncts before the premises' and otherwise in
+   clause order and in normal form ([normal]), without repetition up to
+   the names of bound variables; every atom is quantified, applies no unknown, has at least
+   one free variable and has all its free variables among [params] (so a
+   sentence is never offered: it is no fact about the unknown).  With
+   [quantifier_free], also the quantifier-free conjuncts of a disjunct of
+   [phi] that is a conjunction (only at the clause's own application of
+   [p]), and a fact is filled from the reached terms only when none of its
+   free variables is a number or a Boolean (an integer variable has every
+   counter and bound the unknown reaches, and those instances are mostly not
+   facts of the unknown, each costing the pre-pass a question), so an atom
+   may then be quantifier-free.  A function
+   of [clauses], [exi_senv], [p] and [params]' names and sorts only; [stop]
+   is polled once per instance built.  The atoms are only candidates, which
+   the pre-pass's questions keep or drop and whose fixed point is reported
+   only after the ordinary check against every clause, so this family can
+   cost questions and never make an answer wrong. *)
+let clause_conjuncts ?(stop = fun () -> false) ?(quantifier_free = false)
+    ~limit ~exi_senv
+    ~(clauses : Clause.t list) (p : Ident.tvar) (params : sort_env_list) =
+  if limit <= 0 then []
+  else
+    let pset = Set.Poly.of_list (List.map params ~f:fst) in
+    let pvar = Ident.tvar_to_pvar p in
+    let pure q = Set.is_empty (Formula.pvs_of q) in
+    let rec conjuncts acc phi =
+      match phi with
+      | Formula.BinaryOp (Formula.And, a, b, _) -> conjuncts (conjuncts acc a) b
+      | Formula.Bind ((Formula.Forall | Formula.Exists), _, _, _) when pure phi ->
+          phi :: acc
+      | _ -> acc
+    in
+    (* the quantifier-free conjuncts of a conjunction disjunct, with
+       [quantifier_free] *)
+    let rec qf_conjuncts acc phi =
+      match phi with
+      | Formula.BinaryOp (Formula.And, a, b, _) ->
+          qf_conjuncts (qf_conjuncts acc a) b
+      | _ when quantifier_free && pure phi && Formula.is_quantifier_free phi ->
+          phi :: acc
+      | _ -> acc
+    in
+    let qf_facts_of phi =
+      List.rev
+      @@ List.fold (Formula.disjuncts_list_of phi) ~init:[] ~f:(fun acc d ->
+          match d with
+          | Formula.BinaryOp (Formula.And, _, _, _) -> qf_conjuncts acc d
+          | _ -> acc)
+    in
+    let facts_of phi =
+      List.rev
+      @@ List.fold (Formula.disjuncts_list_of phi) ~init:[] ~f:(fun acc d ->
+          match d with
+          | Formula.Bind (Formula.Exists, _, _, _) when pure d ->
+              (true, Evaluator.simplify_neg d) :: acc
+          | Formula.UnaryOp
+              (Formula.Not, (Formula.Bind (Formula.Forall, _, _, _) as q), _)
+            when pure q ->
+              (true, q) :: acc
+          | _ ->
+              List.map (conjuncts [] d) ~f:(fun q -> (false, q)) @ acc)
+    in
+    (* the premise equations between two variables: the disjuncts
+       [not (x = y)] (or [x != y]) of [phi] *)
+    let var_eqs phi =
+      List.filter_map (Formula.disjuncts_list_of phi) ~f:(function
+        | Formula.UnaryOp
+            ( Formula.Not,
+              Formula.Atom
+                ( Atom.App
+                    ( Predicate.Psym T_bool.Eq,
+                      [ Term.Var (x, _, _); Term.Var (y, _, _) ],
+                      _ ),
+                  _ ),
+              _ )
+        | Formula.Atom
+            ( Atom.App
+                ( Predicate.Psym T_bool.Neq,
+                  [ Term.Var (x, _, _); Term.Var (y, _, _) ],
+                  _ ),
+              _ ) ->
+            Some (x, y)
+        | _ -> None)
+    in
+    (* the renaming of the clause's variables onto [params] through one
+       application [args] of [p], closed under the premise equations *)
+    let renaming eqs args =
+      let rec close m =
+        let m' =
+          List.fold eqs ~init:m ~f:(fun m (x, y) ->
+              match (Map.Poly.find m x, Map.Poly.find m y) with
+              | Some t, None -> Map.Poly.set m ~key:y ~data:t
+              | None, Some t -> Map.Poly.set m ~key:x ~data:t
+              | _ -> m)
+        in
+        if Map.Poly.length m' = Map.Poly.length m then m else close m'
+      in
+      (* an argument that is a variable names the parameter; one that is a
+         constructor application of a single-constructor datatype names,
+         field by field, the parameter's selections (a record built at
+         the call: [p(tuple(n, ws))] puts [n] at [x.0] and [ws] at [x.1]) *)
+      let rec bind m a t =
+        match a with
+        | Term.Var (v, _, _) ->
+            if Map.Poly.mem m v then m else Map.Poly.set m ~key:v ~data:t
+        | Term.FunApp (T_dt.DTCons (cname, _, dt), ts, _) -> (
+            match Datatype.conses_of dt with
+            | [ _ ] -> (
+                try
+                  List.foldi ts ~init:m ~f:(fun i m ti ->
+                      bind m ti (T_dt.mk_sel_by_cons dt cname i t))
+                with exn_ when not (Common.Timer.is_async exn_) -> m)
+            | _ -> m)
+        | _ -> m
+      in
+      List.fold2_exn args params ~init:Map.Poly.empty ~f:(fun m a (x, s) ->
+          bind m a (Term.mk_var x s))
+      |> close
+    in
+    let direct, sorted =
+      List.fold clauses ~init:([], []) ~f:(fun (direct, sorted) c ->
+          let _, _, ns, phi = Clause.to_old_clause exi_senv c in
+          let facts = facts_of phi in
+          let qf_facts = qf_facts_of phi in
+          if List.is_empty facts && List.is_empty qf_facts then (direct, sorted)
+          else
+            let maps =
+              let eqs = var_eqs phi in
+              List.filter_map (Set.to_list ns) ~f:(function
+                | Atom.App (Predicate.Var (q, _), args, _)
+                  when Ident.pvar_equal q pvar
+                       && List.length args = List.length params ->
+                    Some (renaming eqs args)
+                | _ -> None)
+            in
+            List.fold facts ~init:(direct, sorted)
+              ~f:(fun (direct, sorted) (premise, q) ->
+                let fvs = Set.to_list (Formula.term_sort_env_of q) in
+                let hits =
+                  List.filter_map maps ~f:(fun m ->
+                      poll stop;
+                      if
+                        List.for_all fvs ~f:(fun (v, _) -> Map.Poly.mem m v)
+                      then
+                        Some
+                          (Formula.subst
+                             (Map.Poly.of_alist_exn
+                                (List.map fvs ~f:(fun (v, _) ->
+                                     (v, Map.Poly.find_exn m v))))
+                             q)
+                      else None)
+                in
+                if not (List.is_empty hits) then
+                  ( List.rev_append
+                      (List.map hits ~f:(fun h -> (premise, h)))
+                      direct,
+                    sorted )
+                else (direct, (premise, q) :: sorted))
+            |> fun (direct, sorted) ->
+            (* a quantifier-free conjunct only at the clause's own
+               application: filled from the reached terms, an integer fact
+               has as many instances as pairs of integer terms *)
+            ( List.fold qf_facts ~init:direct ~f:(fun direct q ->
+                  let fvs = Set.to_list (Formula.term_sort_env_of q) in
+                  List.fold maps ~init:direct ~f:(fun direct m ->
+                      poll stop;
+                      if List.for_all fvs ~f:(fun (v, _) -> Map.Poly.mem m v)
+                      then
+                        ( false,
+                          Formula.subst
+                            (Map.Poly.of_alist_exn
+                               (List.map fvs ~f:(fun (v, _) ->
+                                    (v, Map.Poly.find_exn m v))))
+                            q )
+                        :: direct
+                      else direct)),
+              sorted ))
+    in
+    let instances q =
+      let fvs = Set.to_list (Formula.term_sort_env_of q) in
+      let cands = List.map fvs ~f:(fun (_, s) -> reached_of_sort params s) in
+      if List.exists cands ~f:List.is_empty then []
+      else
+        List.map (tuples limit cands) ~f:(fun ts ->
+            poll stop;
+            Formula.subst
+              (Map.Poly.of_alist_exn (List.zip_exn (List.map fvs ~f:fst) ts))
+              q)
+    in
+    let seen = Hash_set.create (module String) in
+    (* the conclusions' conjuncts before the premises', each part in the
+       order above: a premise every clause states (a law of a universal the
+       unknown carries, which the reader puts into each clause) would
+       otherwise take the quota ahead of the facts a later point needs *)
+    let heads_first l =
+      let p, h = List.partition_tf l ~f:fst in
+      List.map ~f:snd h @ List.map ~f:snd p
+    in
+    heads_first (List.rev direct)
+    @
+    List.concat_map (heads_first (List.rev sorted)) ~f:(fun q ->
+        (* under [quantifier_free], only a fact none of whose free variables
+           is a number or a Boolean: a sequence, array or datatype variable
+           has few reached terms of its sort, an integer one has every
+           counter and bound the unknown reaches *)
+        if
+          quantifier_free
+          && Set.exists (Formula.term_sort_env_of q) ~f:(fun (_, s) ->
+              Term.is_int_sort s || Term.is_real_sort s || Term.is_bool_sort s)
+        then []
+        else instances q)
+    |> List.filter_map ~f:(fun phi ->
+        poll stop;
+        let phi = normal phi in
+        let tvs = Formula.tvs_of phi in
+        if
+          literal phi
+          || ((not quantifier_free) && Formula.is_quantifier_free phi)
+          || Set.is_empty tvs
+          || (not (Set.is_subset tvs ~of_:pset))
+          || not (pure phi)
+        then None
+        else
+          (* the printed form with every bound variable renamed by a
+             counter in traversal order: two clauses stating one fact
+             under different bound names give one atom *)
+          let key =
+            let n = ref 0 in
+            let taken = Formula.names_spelled_in phi in
+            let rec next () =
+              incr n;
+              let x = Ident.Tvar (sprintf "#cc%d" !n) in
+              if Set.mem taken x then next () else x
+            in
+            Formula.str_of (Formula.aconv_tvar_norm next phi)
+          in
+          if Hash_set.mem seen key then None
+          else (
+            Hash_set.add seen key;
+            Some phi))
+    |> Fn.flip List.take limit
+
+(* Head premises: the quantifier-free premises of a clause that derives the
+   unknown [p], moved onto [p]'s parameters.  For each clause
+   [ns => p(args) \/ ps \/ phi] of [clauses] (read through [exi_senv]) whose
+   head applies [p], the clause's variables are first mapped onto [params]
+   through the head's arguments (a variable at position [i] is the [i]-th
+   parameter; a single-constructor record of terms there puts each field at
+   the parameter's selector) and then through the clause's premise equations
+   [x = t] (a disjunct [not (x = t)] or [x != t] of [phi]) whose right side
+   is already mapped, to a fixed point, so that a variable the clause binds
+   to a projection of an argument ([v = tuple_proj.0 (tuple_proj.0 w)])
+   becomes that projection of the parameter.  Each other disjunct of [phi]
+   that is quantifier-free, applies no unknown and whose free variables are
+   all mapped gives one atom: its negation (the premise it states) with the
+   map applied.  Why: a clause that derives an unknown may state, as a
+   premise, a fact about the values it hands on -- a bound
+   [index(pair.0.0) < len(offsets)] that an earlier assumption made -- that
+   the goal needs about those same values; no other family offers a
+   quantifier-free premise, and [clause_conjuncts] reads the clauses at the
+   unknown's body applications, where these variables are not arguments.
+   Contract: [limit <= 0] gives [[]]; otherwise at most [limit] atoms, in
+   clause order and normal form, without repetition, each quantifier-free,
+   pure, not a Boolean literal, with free variables among [params] only.
+   The atoms are candidates: the pre-pass keeps only those its questions
+   prove and reports a fixed point only after the ordinary check against
+   every clause, so this family can cost questions and never make an answer
+   wrong. *)
+let head_premises ?(stop = fun () -> false) ~limit ~exi_senv
+    ~(clauses : Clause.t list) (p : Ident.tvar) (params : sort_env_list) =
+  if limit <= 0 then []
+  else
+    let pset = Set.Poly.of_list (List.map params ~f:fst) in
+    let pvar = Ident.tvar_to_pvar p in
+    let pure q = Set.is_empty (Formula.pvs_of q) in
+    let rec bind m a t =
+      match a with
+      | Term.Var (v, _, _) ->
+          if Map.Poly.mem m v then m else Map.Poly.set m ~key:v ~data:t
+      | Term.FunApp (T_dt.DTCons (cname, _, dt), ts, _) -> (
+          match Datatype.conses_of dt with
+          | [ _ ] -> (
+              try
+                List.foldi ts ~init:m ~f:(fun i m ti ->
+                    bind m ti (T_dt.mk_sel_by_cons dt cname i t))
+              with exn_ when not (Common.Timer.is_async exn_) -> m)
+          | _ -> m)
+      | _ -> m
+    in
+    (* the premise equations [x = t] of [phi], each way round when both sides
+       are variables, and whether a disjunct is one *)
+    let eq_of = function
+      | Formula.UnaryOp
+          (Formula.Not, Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ a; b ], _), _), _)
+      | Formula.Atom (Atom.App (Predicate.Psym T_bool.Neq, [ a; b ], _), _) ->
+          Some (a, b)
+      | _ -> None
+    in
+    let close eqs m =
+      let step m =
+        List.fold eqs ~init:m ~f:(fun m (a, b) ->
+            let try_side m x t =
+              match x with
+              | Term.Var (v, _, _) when not (Map.Poly.mem m v) ->
+                  let fvs = Term.tvs_of t in
+                  if
+                    (not (Set.is_empty fvs))
+                    && Set.for_all fvs ~f:(Map.Poly.mem m)
+                  then
+                    Map.Poly.set m ~key:v
+                      ~data:(Term.subst (Map.Poly.filter_keys m ~f:(Set.mem fvs)) t)
+                  else m
+              | _ -> m
+            in
+            try_side (try_side m a b) b a)
+      in
+      let rec loop m =
+        let m' = step m in
+        if Map.Poly.length m' = Map.Poly.length m then m else loop m'
+      in
+      loop m
+    in
+    let out =
+      List.concat_map clauses ~f:(fun c ->
+          poll stop;
+          let _, ps, _, phi = Clause.to_old_clause exi_senv c in
+          let heads =
+            List.filter_map (Set.to_list ps) ~f:(function
+              | Atom.App (Predicate.Var (q, _), args, _)
+                when Ident.pvar_equal q pvar && List.length args = List.length params ->
+                  Some args
+              | _ -> None)
+          in
+          if List.is_empty heads then []
+          else
+            let ds = Formula.disjuncts_list_of phi in
+            let eqs = List.filter_map ds ~f:eq_of in
+            let facts =
+              List.filter ds ~f:(fun d ->
+                  pure d && Formula.is_quantifier_free d && Option.is_none (eq_of d))
+            in
+            List.concat_map heads ~f:(fun args ->
+                let m =
+                  List.fold2_exn args params ~init:Map.Poly.empty ~f:(fun m a (x, s) ->
+                      bind m a (Term.mk_var x s))
+                  |> close eqs
+                in
+                List.filter_map facts ~f:(fun d ->
+                    poll stop;
+                    let fvs = Formula.tvs_of d in
+                    if Set.for_all fvs ~f:(Map.Poly.mem m) then
+                      Some
+                        (Formula.subst
+                           (Map.Poly.filter_keys m ~f:(Set.mem fvs))
+                           (Evaluator.simplify_neg d))
+                    else None)))
+    in
+    let seen = Hash_set.create (module String) in
+    List.filter_map out ~f:(fun phi ->
+        poll stop;
+        let phi = normal phi in
+        let tvs = Formula.tvs_of phi in
+        if
+          literal phi || Set.is_empty tvs
+          || (not (Set.is_subset tvs ~of_:pset))
+          || (not (pure phi))
+          || not (Formula.is_quantifier_free phi)
+        then None
+        else
+          let key = Formula.str_of phi in
+          if Hash_set.mem seen key then None
+          else (
+            Hash_set.add seen key;
+            Some phi))
+    |> Fn.flip List.take limit
+
+(* {3 Goal-witness instances}
+
+   The shape they serve: a clause [P(x) /\ ... /\ not (exists w. c1 /\ ... /\ ck)
+   => false], a postcondition stated as an existential over ghost values (a
+   generic [filter] whose result is "the items of some produced sequence [s]
+   at the positions [idx] where the predicate's answers [bs] were true").  At
+   a loop head the witness is usually the loop's own state ([s] the items
+   produced so far, [idx] the positions kept), so the invariant the loop
+   needs is the existential's body with its bound variables replaced by
+   terms the unknown reaches.  No other family states those conjuncts: the
+   quantified facts read the existential whole or, behind an equation over
+   a bound variable, only the universals inside it; the memberships
+   instantiate a definition only when every formal's sort is reached, and a
+   constant of the goal (a unit closure state) is not.
+
+   [existential_subformulas acc phi] collects the maximal subformulas
+   [exists w. body] of [phi] that apply no unknown, at any polarity, in the
+   order met (pushed onto [acc]). *)
+let rec existential_subformulas acc phi =
+  match phi with
+  | Formula.Bind (Formula.Exists, _, _, _)
+    when Set.is_empty (Formula.pvs_of phi) ->
+      phi :: acc
+  | Formula.UnaryOp (_, phi, _) -> existential_subformulas acc phi
+  | Formula.BinaryOp (_, phi1, phi2, _) ->
+      existential_subformulas (existential_subformulas acc phi1) phi2
+  | Formula.Bind (_, _, phi, _) -> existential_subformulas acc phi
+  | Formula.LetFormula (_, _, _, phi, _) -> existential_subformulas acc phi
+  | _ -> acc
+
+(* the first [limit] tuples, lexicographically in [cands]' order, that
+   choose one term per position from that position's terms such that two
+   positions of one sort never hold the same term (by printed form) *)
+let injective_tuples ~limit (cands : (Sort.t * Term.t list) list) =
+  let out = ref [] and n = ref 0 in (* global-ok: local to one call *)
+  let rec go used acc = function
+    | [] ->
+        if !n < limit then (
+          out := List.rev acc :: !out;
+          incr n)
+    | (s, ts) :: rest ->
+        let ks = Term.str_of_sort s in
+        List.iter ts ~f:(fun t ->
+            if !n < limit then
+              let key = (ks, Term.str_of t) in
+              if
+                not
+                  (List.mem used key ~equal:(fun (a, b) (c, d) ->
+                       String.equal a c && String.equal b d))
+              then go (key :: used) (t :: acc) rest)
+  in
+  go [] [] cands;
+  List.rev !out
+
+(* Goal-witness instances: for each maximal existential subformula
+   [exists w1 ... wm. c1 /\ ... /\ ck] of [sources] that applies no unknown
+   (nested leading existentials looked through), and each conjunct [cj] of
+   its body, the instances of [cj] with every free term variable -- a bound
+   [wi] or a variable of the enclosing clause alike -- replaced by a term of
+   the same sort the unknown reaches, two variables of one sort never by the
+   same term ([injective_tuples]; a witness that reuses one term for two
+   ghost values is not the loop-state shape this serves, and the product
+   would otherwise grow by the square).  Constants of the body (a unit
+   closure state, a literal) stay as they are.
+
+   Contract: [limit <= 0] gives [[]]; otherwise at most [limit] atoms in
+   all, in the order of the sources, their existentials and their conjuncts
+   (not re-ranked by size: the conjuncts a loop needs are the large
+   universals, which a size ranking cuts first), without repetition by
+   normal form up to the names of bound variables ([alpha_canonical]), no
+   literal; every atom applies no unknown and has its free
+   variables among [params].  A conjunct with a free variable of a sort no
+   parameter reaches gives nothing.  A function of [params]' names and
+   sorts and of [sources] only.
+
+   Why it cannot cost an answer: the result is a set of formulas over
+   [params], offered to the Houdini pre-pass only; the pre-pass keeps the
+   largest inductive subset of its candidates and reports a fixed point
+   only after the ordinary check of every clause, so an atom that is not
+   inductive is dropped by the pre-pass's own questions (Flanagan and
+   Leino, FME 2001).  Adding candidates can cost questions, never make an
+   answer wrong. *)
+let goal_witnesses ?(stop = fun () -> false) ~limit
+    ~(sources : Formula.t list) (params : sort_env_list) =
+  if limit <= 0 then []
+  else
+    let pset = Set.Poly.of_list (List.map params ~f:fst) in
+    let rec strip = function
+      | Formula.Bind (Formula.Exists, _, body, _) -> strip body
+      | phi -> phi
+    in
+    let conjuncts =
+      List.concat_map sources ~f:(fun phi ->
+          List.rev (existential_subformulas [] phi))
+      |> List.concat_map ~f:(fun q -> Formula.conjuncts_list_of (strip q))
+    in
+    let seen = Hash_set.create (module String) in
+    let out = ref [] and count = ref 0 in
+    let exception Full in
+    (try
+       List.iter conjuncts ~f:(fun c ->
+           let fvs = Set.to_list (Formula.term_sort_env_of c) in
+           let cands =
+             List.map fvs ~f:(fun (_, s) -> (s, reached_of_sort params s))
+           in
+           if not (List.exists cands ~f:(snd >> List.is_empty)) then
+             List.iter (injective_tuples ~limit cands) ~f:(fun ts ->
+                 poll stop;
+                 if !count >= limit then raise_notrace Full;
+                 let sub =
+                   Map.Poly.of_alist_exn
+                     (List.zip_exn (List.map fvs ~f:fst) ts)
+                 in
+                 let q = normal (Formula.subst sub c) in
+                 if
+                   Set.is_subset (Formula.tvs_of q) ~of_:pset
+                   && Set.is_empty (Formula.pvs_of q)
+                   && not (literal q)
+                 then
+                   let k = Formula.str_of (alpha_canonical q) in
+                   if not (Hash_set.mem seen k) then (
+                     Hash_set.add seen k;
+                     out := q :: !out;
+                     incr count)))
+     with Full -> ());
+    List.rev !out
 
 (* The parameter positions (from 0) of the unknown [p] that every clause
    applying [p] both in its head and in its body passes on unchanged: at
@@ -1503,6 +2154,77 @@ let prefix_elements ?(stop = fun () -> false) ~limit ~(consts : Term.t list)
           Some phi))
     |> Fn.flip List.take limit
 
+(* Prefix elements below a difference of lengths:
+   [forall i. 0 <= i /\ i < len a - len b => s[i] = c] for [s] a reached
+   sequence of integers, [a] and [b] two further reached sequences (of any
+   element sort, distinct from each other and from [s]) and [c] one of
+   [consts] -- the part of a sequence a loop has overwritten while it
+   consumed another from its front: a loop over an iterator that hands out
+   the elements of [v] one by one keeps [fin v[i] = 0] below
+   [len v0 - len rest], the number of elements already handed out, where
+   [rest] is what the iterator has left.  [prefix_elements] states the same
+   shape only below a reached integer term or a reached sequence's length,
+   and the count of consumed elements is neither.
+
+   Contract: [limit <= 0] or [consts = []] gives [[]]; otherwise at most
+   [limit] atoms, in the order of [consts], then of the sequences [s], then
+   of the pairs [(a, b)], without repetition by printed normal form; every
+   atom is a universal over one integer whose free variables are among
+   [params], the bound name chosen apart from [params] so no parameter is
+   captured; fewer than three reached sequences, one of them of integers,
+   give nothing.  With [n] reached sequences of which [k] are of integers the
+   family builds at most [|consts| k (n-1) (n-2)] atoms before the cut.  A
+   function of [params]' names and sorts and of [consts] only; [stop] is
+   polled once per atom built.  The atoms are candidates only, which the
+   pre-pass keeps or drops, so they can cost questions and never an answer. *)
+let prefix_difference_elements ?(stop = fun () -> false) ~limit
+    ~(consts : Term.t list) (params : sort_env_list) =
+  if limit <= 0 || List.is_empty consts then []
+  else
+    let pset = Set.Poly.of_list (List.map params ~f:fst) in
+    let rec pick name =
+      if Set.mem pset (Ident.Tvar name) then pick (name ^ "_")
+      else Ident.Tvar name
+    in
+    let i = (pick "hpdf", T_int.SInt) in
+    let iv = Term.mk_var (fst i) T_int.SInt in
+    let _, seqs = ints_and_seqs params in
+    let lens =
+      List.filter_map seqs ~f:(fun s ->
+          match Term.sort_of s with
+          | T_seq.SSeq se -> Some (s, T_seq.mk_len se s)
+          | _ -> None)
+    in
+    let int_seqs =
+      List.filter seqs ~f:(fun s ->
+          match Term.sort_of s with
+          | T_seq.SSeq se -> Term.is_int_sort se
+          | _ -> false)
+    in
+    let seen = Hash_set.create (module String) in
+    List.concat_map consts ~f:(fun c ->
+        List.concat_map int_seqs ~f:(fun s ->
+            List.concat_map lens ~f:(fun (a, la) ->
+                List.filter_map lens ~f:(fun (b, lb) ->
+                    if same_term a s || same_term b s || same_term a b then None
+                    else Some (c, T_int.mk_sub la lb, s)))))
+    |> List.filter_map ~f:(fun (c, x, s) ->
+        poll stop;
+        let phi =
+          normal
+          @@ Formula.forall [ i ]
+               (Formula.mk_imply
+                  (Formula.and_of
+                     [ Formula.leq (T_int.zero ()) iv; Formula.lt iv x ])
+                  (Formula.eq (T_seq.mk_nth T_int.SInt s iv) c))
+        in
+        let key = Formula.str_of phi in
+        if literal phi || Hash_set.mem seen key then None
+        else (
+          Hash_set.add seen key;
+          Some phi))
+    |> Fn.flip List.take limit
+
 (* the integer literals of [phis], each once, the smallest in absolute
    value first, at most [n]: the constants a loop writes are among the
    program's own literals *)
@@ -1516,7 +2238,9 @@ let sorted_int_literals (phis : Formula.t list) =
 let int_literals ~n phis = List.take (sorted_int_literals phis) n
 
 (* The input's assertions are read here in two ways only: as a group of
-   [quantified_facts]' sources and through [int_literals].  A group [g] and
+   [quantified_facts]' sources (which [range_guards] also reads, as the group
+   and not as the assertions; see [input_quantified_group]) and through
+   [int_literals].  A group [g] and
    the reversed list of its maximal quantified subformulas,
    [List.rev (List.fold g ~init:[] ~f:quantified_subformulas)], give
    [quantified_facts] the same list: each element of the second is a
@@ -1528,6 +2252,16 @@ let int_literals ~n phis = List.take (sorted_int_literals phis) n
 let quantified_group phis =
   List.rev (List.fold phis ~init:[] ~f:quantified_subformulas)
 
+(* The digest also keeps the maximal existential subformulas of the
+   assertions ([existential_group]), the sources of [goal_witnesses]: the
+   quantified group cannot stand in for them, since [quantified_subformulas]
+   looks through an existential with an equation over a bound variable and
+   keeps only the universals inside it, dropping its quantifier-free
+   conjuncts.  They are subterms of the assertions, so holding them keeps
+   those subtrees alive and nothing else. *)
+let existential_group phis =
+  List.rev (List.fold phis ~init:[] ~f:existential_subformulas)
+
 let digest_input_assertions () =
   match LogicOld.get_input_record () with
   | LogicOld.InputAsRead phis ->
@@ -1535,14 +2269,28 @@ let digest_input_assertions () =
         (LogicOld.InputDigest
            {
              quantified = quantified_group phis;
+             existentials = existential_group phis;
              int_literals = sorted_int_literals phis;
            })
   | LogicOld.InputDigest _ -> ()
 
+(* The input's quantified group, the same list whether the assertions are
+   held as read or digested.  Returning the assertions themselves as read
+   served [quantified_facts] equally (see above), but [range_guards] reads
+   its sources whole, binders inside clauses that apply an unknown included,
+   so it found more guards before the digest than after: the candidates
+   then depended on whether the solver had digested the input yet, which it
+   always has by the time the pre-pass runs.  So both forms give the group,
+   which is what every solving run has read. *)
 let input_quantified_group () =
   match LogicOld.get_input_record () with
-  | LogicOld.InputAsRead phis -> phis
+  | LogicOld.InputAsRead phis -> quantified_group phis
   | LogicOld.InputDigest { quantified; _ } -> quantified
+
+let input_existential_group () =
+  match LogicOld.get_input_record () with
+  | LogicOld.InputAsRead phis -> existential_group phis
+  | LogicOld.InputDigest { existentials; _ } -> existentials
 
 let input_int_literals ~n =
   match LogicOld.get_input_record () with
@@ -2001,17 +2749,7 @@ let constructor_cases ?(stop = fun () -> false) ~limit
    for a quantified atom, its binder kind with the sorted printed parts of
    its body; for an equation, the one with its sides swapped *)
 let census_keys phi =
-  let canon phi =
-    let phi = normal phi in
-    let taken = Formula.names_spelled_in phi in
-    let c = ref 0 in
-    let rec next () =
-      incr c;
-      let x = Ident.Tvar (sprintf "#hb%d" !c) in
-      if Set.mem taken x then next () else x
-    in
-    Formula.aconv_tvar_norm next phi
-  in
+  let canon phi = alpha_canonical (normal phi) in
   let phi = canon phi in
   let parts =
     match phi with

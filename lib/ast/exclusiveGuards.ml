@@ -54,7 +54,11 @@
    literals are also exclusive when both bound one linear form over integer
    variables to disjoint sets of values ([linear_exclusive]: [x = 0] against
    [x < 0] or [x >= 1]), integer arithmetic over variables and literals only,
-   which reads the same in every model.  The test is sufficient only: an
+   which reads the same in every model.  A literal [true = ite(c, x, y)]
+   (or its negation) is first read by cases, [(c /\ x) \/ (not c /\ y)]
+   ([ite_cases]), which is its definition; so [true = ite(c, x1, y1)]
+   excludes [true = ite(c, x2, y2)] when [x1] excludes [x2] and [y1] excludes
+   [y2].  The test is sufficient only: an
    exclusion it does not see (one that needs two literals of one side, or one
    past its step bound) leaves those disjuncts unfactored, which costs size,
    never meaning.
@@ -247,12 +251,65 @@ let linear_exclusive a b =
       | _ -> false)
   | _ -> false
 
+(* [ite_cases lit]: for a literal comparing a Boolean if-then-else with
+   [true] -- [true = ite(c, x, y)] (either side), its negation, or
+   [true <> ite(c, x, y)] -- [Some] its reading by cases,
+   [(c /\ x) \/ (not c /\ y)] for the equation and
+   [(c /\ not x) \/ (not c /\ not y)] for the disequation, with [c], [x] and
+   [y] read as formulas ([Formula.of_bool_term]) and every negation pushed in
+   ([Formula.nnf_of]); [None] for any other formula.  The reading is the
+   definition of a Boolean if-then-else, so it is equivalent to the literal
+   at every valuation, in every model and under every interpretation: [c],
+   [x] and [y] are the same terms read in the same scope, and no term is
+   added.  Why: a C frontend encodes the test of a branch on a 32-bit value
+   as [true = ite(x < 0, x + 2^32 <> 0, x <> 0)] (the unsigned reading of a
+   signed representative) and the other branch as the same if-then-else with
+   both arms negated; the two literals are complementary, but neither is the
+   other's negation as written, so the key test alone does not see it, and a
+   memory-safety task's dual nested 25 such two-way branches into one formula
+   whose clausal form was predicted at 2 x 10^8 clauses. *)
+let ite_cases lit =
+  let of_eq ~pos t1 t2 =
+    let ite =
+      if T_bool.is_true t1 then Some t2
+      else if T_bool.is_true t2 then Some t1
+      else None
+    in
+    match ite with
+    | Some (Term.FunApp (T_bool.IfThenElse, [ c; x; y ], _)) ->
+        let lit t = Formula.nnf_of (Formula.of_bool_term t) in
+        let neg t = Formula.nnf_of (Formula.mk_neg (Formula.of_bool_term t)) in
+        let x, y = if pos then (lit x, lit y) else (neg x, neg y) in
+        Some
+          (Formula.mk_or
+             (Formula.mk_and (lit c) x)
+             (Formula.mk_and (neg c) y))
+    | _ -> None
+  in
+  match lit with
+  | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _)
+  | Formula.UnaryOp
+      ( Not,
+        Formula.Atom (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _),
+        _ ) ->
+      of_eq ~pos:true t1 t2
+  | Formula.Atom (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _)
+  | Formula.UnaryOp
+      ( Not,
+        Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _),
+        _ ) ->
+      of_eq ~pos:false t1 t2
+  | _ -> None
+
 (* [exclusive ~key ~steps a b]: [true] only when [a /\ b] is false at every
    valuation, in every model and under every interpretation.  A disjunction
    on either side is exclusive with the other side when each of its
-   disjuncts is; then a conjunction is when one of its conjuncts is; two
-   formulas that are neither are when the key of one is the key of the
-   negation of the other ([key] the normalised literal, see [canon]).  Each
+   disjuncts is; then a conjunction is when one of its conjuncts is; a
+   literal comparing an if-then-else with [true] is replaced by its reading
+   by cases ([ite_cases]), an equivalent formula, and the rules apply to
+   that; two formulas that are none of these are when the key of one is the
+   key of the negation of the other ([key] the normalised literal, see
+   [canon]).  Each
    rule is sound by itself (a conjunction with a false conjunct is false, a
    disjunction of false disjuncts is false), so the answer is by induction.
    Disjunctions are split first so that each disjunct may be excluded by a
@@ -270,15 +327,26 @@ let exclusive ~key ~steps a b =
           List.for_all (flat_or a []) ~f:(fun a' -> go a' b)
       | _, Formula.BinaryOp (Or, _, _, _) ->
           List.for_all (flat_or b []) ~f:(fun b' -> go a b')
-      | Formula.BinaryOp (And, _, _, _), _ ->
-          List.exists (flat_and a []) ~f:(fun a' -> go a' b)
-      | _, Formula.BinaryOp (And, _, _, _) ->
-          List.exists (flat_and b []) ~f:(fun b' -> go a b')
-      | _ ->
-          Formula.is_false (key a) || Formula.is_false (key b)
-          || Stdlib.( = ) (key a) (key (Formula.nnf_of (Formula.mk_neg b)))
-          || Stdlib.( = ) (key b) (key (Formula.nnf_of (Formula.mk_neg a)))
-          || linear_exclusive a b
+      | _ -> (
+          (* an if-then-else literal is a disjunction in disguise, so it is
+             read by cases before the conjunction rules, as a disjunction is
+             split before them *)
+          match (ite_cases a, ite_cases b) with
+          | Some a', _ -> go a' b
+          | None, Some b' -> go a b'
+          | None, None -> (
+              match (a, b) with
+              | Formula.BinaryOp (And, _, _, _), _ ->
+                  List.exists (flat_and a []) ~f:(fun a' -> go a' b)
+              | _, Formula.BinaryOp (And, _, _, _) ->
+                  List.exists (flat_and b []) ~f:(fun b' -> go a b')
+              | _ ->
+                  Formula.is_false (key a) || Formula.is_false (key b)
+                  || Stdlib.( = ) (key a)
+                       (key (Formula.nnf_of (Formula.mk_neg b)))
+                  || Stdlib.( = ) (key b)
+                       (key (Formula.nnf_of (Formula.mk_neg a)))
+                  || linear_exclusive a b))
   in
   go a b
 
@@ -306,7 +374,7 @@ let factor_with_stats ~unknowns phi =
         Set.mem unknowns (Ident.pvar_to_tvar pvar))
     || not (Set.are_disjoint (Formula.tvs_of phi) unknowns)
   in
-  let count = DefinitionalCnf.predicted_cnf_clauses unknowns in
+  let count = DefinitionalCnf.predicted_cnf_clauses_memo unknowns in
   let changed = ref false in
   let key_memo = Common.Ext.Hashtbl.PolyDeep.create () in
   let key f =

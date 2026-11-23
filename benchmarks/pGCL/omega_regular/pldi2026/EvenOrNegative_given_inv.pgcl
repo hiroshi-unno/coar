@@ -1,0 +1,30 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, evenOrNegative (Fig. 1,
+# App. B.1). Written from the .qhes, not the paper's text: the file encodes the paper's externally provided invariant
+# as four locations (its functions) and asks from every state of each; the paper's property GF(x even) or FG(x < 0) is
+# read on the locations: e (the start x = 0 and positive even), p (positive odd), n (negative). A rendering of
+# QFL/omega_regular/pldi2026/EvenOrNegative_given_inv.qhes (the PLDI 2026 omega-regular paper's Table 1 input): the
+# source's invariant is its four locations, l = 0 (the start, x = 0), l = 2 (x > 0 even), l = 3 (x > 0 odd), l = 4 (x
+# < 0), carried by the functions X_init, X2, X3, X4 with no guard on x; each step emits the label of its location's
+# priority: e (X_init and X2, priority 2), p (X3, priority 3), n (X4, priority 4). The source asks the property from
+# every state of every function, so neither l nor x is assigned; an l outside {0, 2, 3, 4} names no function of the
+# source and is accepted (it emits e for ever).
+int l
+real x
+while (true) {
+  if (l = 0) {
+    event(e)
+    { l := 4; x := 0.0 - 1.0 } [1/2] { l := 3; x := 1.0 }
+  } else { if (l = 2) {
+    event(e)
+    l := 3; x := x + 1.0
+  } else { if (l = 3) {
+    event(p)
+    l := 2; x := x + 1.0
+  } else { if (l = 4) {
+    event(n)
+    x := x - 2.0
+  } else {
+    event(e)
+  } } } }
+}
+?Omega["G F e | F G n"] >= 1

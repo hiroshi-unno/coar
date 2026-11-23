@@ -11,7 +11,9 @@ open Common.Util
    the generator of [Cgen] (Sekiyama and Unno's OOPSLA 2024 transformation
    with a coercion for recursive calls under a handler); [Selective_atp]
    asks the CPS framework for the selective transformation of Sekiyama, Dal
-   Lago and Unno (OOPSLA 2025), which is not built yet and is refused there *)
+   Lago and Unno (OOPSLA 2025), followed by a call-by-value CPS into the
+   recursion scheme, with each operation's kind read from its performs (ATP
+   iff every perform of it is [perform_atp]) *)
 type cps_scheme = Legacy | Selective_atp [@@deriving yojson]
 
 type t = {
@@ -20,6 +22,11 @@ type t = {
   solver : HOMCSolver.Config.t ext_file;
       [@default Common.Util.ExtFile.Filename "./config/solver/horsat2_ce.json"]
   ehmtt : HOMC.EhmttOptions.t; [@default HOMC.EhmttOptions.default]
+  ltl_solver : string; [@default "./config/solver/muval.json"]
+      (** the solver configuration (MuVal, or the printer) that a file with a
+          [check_ltl] attribute is answered with: such a file goes through the
+          CPS framework's order-1 route to a muCLP problem, never to the
+          higher-order model checker *)
   mbcsol : RCaml.MBcsol.Config.t;
       [@default Common.Util.config_default RCaml.MBcsol.Config.of_yojson "{}"]
       (** the effect-constraint solver's settings (shared with RCaml); its

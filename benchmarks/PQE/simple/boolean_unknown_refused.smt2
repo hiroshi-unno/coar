@@ -1,0 +1,6 @@
+; an unknown of sort Bool is outside the input language (unknowns are Real or Int)
+(declare-const b Bool)
+(declare-const c Real)
+(assert (forall ((x Real)) (=> (and b (>= x 0)) (>= (+ x c) 0))))
+(check-sat)
+(get-model)

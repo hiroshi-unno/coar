@@ -1,0 +1,4 @@
+/* E[z] = 1 for z ~ geometric(1/2): the lower bound 1.1 is false */
+P >= 1.1
+where
+P : real =mu draw z ~ geometric(0.5). z;

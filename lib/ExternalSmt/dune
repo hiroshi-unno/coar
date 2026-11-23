@@ -1,0 +1,7 @@
+(library
+ (name ExternalSmt)
+ (public_name CoAR.ExternalSmt)
+ (libraries core core_unix core_unix.filename_unix core_unix.sys_unix core_unix.signal_unix CoAR.common CoAR.ast CoAR.SMT CoAR.Z3Smt z3)
+ (modules extProcess smtText)
+ (synopsis
+  "External SMT solvers run as separate processes: running a script, and printing CoAR formulas as SMT-LIB and reading answers back"))

@@ -263,7 +263,27 @@ let has_ite_in_atom = function
 
    Soundness needs only that the kept set still implies the dropped ones and that the
    model satisfies it, which both steps here keep: duplicates say the same thing, and an
-   equality to one value implies a disequality to any other. *)
+   equality to one value implies a disequality to any other.
+
+   "Any other" has to hold in every model of the theory, not only in the one the guards
+   were read off: the guards say t = r and t <> w there, so r and w differ there, and the
+   dropped t <> w follows from the kept t = r wherever r and w differ.  Two different
+   ground terms need not differ everywhere -- the model may have 1 div 0 = 0, so the
+   guards x = 3 and x <> 1 div 0 both hold in it, and dropping the second keeps a result
+   true where 1 div 0 = 3 and x = 3, where the dropped guard is false.  So a disequality is
+   dropped only against an equality when both values are literals ([theory_literal]):
+   their values are the same in every model, and if they differ in one they differ in
+   all.  The decoder fan above is all literals. *)
+let rec theory_literal = function
+  | Term.FunApp
+      ( ( T_int.Int _ | T_real.Real _ | T_bv.BVNum _
+        | T_bool.Formula (Formula.Atom ((Atom.True _ | Atom.False _), _)) ),
+        [],
+        _ ) ->
+      true
+  | Term.FunApp ((T_int.Neg | T_real.RNeg), [ t ], _) -> theory_literal t
+  | _ -> false
+
 let minimize_guards guards =
   let lits =
     List.dedup_and_sort ~compare:Stdlib.compare
@@ -293,11 +313,99 @@ let minimize_guards guards =
       | Formula.Atom (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _) -> (
           let other t v =
             match Map.Poly.find fixed t with
-            | Some v' -> Set.is_empty (Term.fvs_of v) && not (Stdlib.(v = v'))
+            | Some v' ->
+                theory_literal v && theory_literal v' && not (Stdlib.(v = v'))
             | None -> false
           in
           not (other t1 t2 || other t2 t1))
       | _ -> true)
+
+(* Whether the theory fixes the value of a ground formula or term: no application of a
+   symbol the theory leaves open where it is open, and no quantifier; the value the
+   evaluator computes, when it returns one, is the one every model of the theory gives it
+   (an equality of array lambdas over a sort the theory leaves open can still depend on
+   the size of that sort, and the evaluator turns it into a quantifier, on which it does
+   not return).  A division or remainder is open only at divisor zero, so it is
+   fixed when its (fixed, ground) divisor simplifies to a non-zero literal; every other
+   open symbol ([ClauseOld.theory_open_symbol]: a defined or uninterpreted function, a
+   selector of a datatype with several constructors, a sequence read, exponentiation, an
+   underspecified floating-point operation) is open by symbol, and so is a predicate
+   variable or a fixpoint.  A quantified formula is open even when its body is fixed: a
+   quantifier over a sort the theory leaves open ([forall x y : U. x = y] with [U]
+   uninterpreted) has a value that depends on the size of the sort.  Below any other
+   binder (a let, an array lambda) the divisor is not ground, so the division is taken
+   as open there too.
+
+   Conservative in the safe direction for its use below: a formula reported open is one
+   whose condition the rewriting leaves undecided.  Deciding it by the evaluator instead
+   picks the branch the evaluator's reading of [1 div 0] or [head nil] takes, which a
+   model can disagree with, so the model need not satisfy the result. *)
+let rec theory_fixed_term = function
+  | Term.Var _ -> true
+  | Term.FunApp ((T_int.Div _ | T_int.Rem _ | T_real.RDiv), [ a; b ], _) ->
+      theory_fixed_term a && theory_fixed_term b
+      && Set.is_empty (Term.fvs_of b)
+      && (try ClauseOld.nonzero_literal @@ Evaluator.simplify_term b
+          with exn_ when not (Common.Timer.is_async exn_) -> false)
+  | Term.FunApp (T_bool.Formula phi, [], _) -> theory_fixed_formula phi
+  | Term.FunApp (sym, ts, _) ->
+      (not (ClauseOld.theory_open_symbol sym)) && List.for_all ts ~f:theory_fixed_term
+  | Term.LetTerm (_, _, def, body, _) -> theory_fixed_term def && theory_fixed_term body
+
+and theory_fixed_formula = function
+  | Formula.Atom ((Atom.True _ | Atom.False _), _) -> true
+  | Formula.Atom (Atom.App (Predicate.Psym _, ts, _), _) ->
+      List.for_all ts ~f:theory_fixed_term
+  | Formula.Atom (Atom.App ((Predicate.Var _ | Predicate.Fixpoint _), _, _), _)
+  | Formula.LetRec _ ->
+      false
+  | Formula.Bind _ -> false
+  | Formula.UnaryOp (_, phi, _) -> theory_fixed_formula phi
+  | Formula.BinaryOp (_, phi1, phi2, _) ->
+      theory_fixed_formula phi1 && theory_fixed_formula phi2
+  | Formula.LetFormula (_, _, def, body, _) ->
+      theory_fixed_term def && theory_fixed_formula body
+
+(* the names a term or formula applies as function variables ([FVar] heads, defined or
+   not, nullary included), wherever they occur: under binders, in formula-terms, in the
+   bodies of letrecs and fixpoint predicates *)
+let rec fun_heads_of_term acc = function
+  | Term.Var _ -> acc
+  | Term.FunApp (sym, ts, _) ->
+      let acc =
+        match sym with
+        | FVar (f, _, _) -> Set.add acc f
+        | T_bool.Formula phi -> fun_heads_of_formula acc phi
+        | _ -> acc
+      in
+      List.fold ts ~init:acc ~f:fun_heads_of_term
+  | Term.LetTerm (_, _, def, body, _) ->
+      fun_heads_of_term (fun_heads_of_term acc def) body
+
+and fun_heads_of_formula acc = function
+  | Formula.Atom (Atom.App (pred, ts, _), _) ->
+      let acc =
+        match pred with
+        | Predicate.Fixpoint def -> fun_heads_of_formula acc def.body
+        | _ -> acc
+      in
+      List.fold ts ~init:acc ~f:fun_heads_of_term
+  | Formula.Atom (_, _) -> acc
+  | Formula.UnaryOp (_, phi, _) -> fun_heads_of_formula acc phi
+  | Formula.BinaryOp (_, phi1, phi2, _) ->
+      fun_heads_of_formula (fun_heads_of_formula acc phi1) phi2
+  | Formula.Bind (binder, _, phi, _) ->
+      fun_heads_of_formula
+        (match binder with
+         | Formula.Random rand -> List.fold (Rand.terms_of rand) ~init:acc ~f:fun_heads_of_term
+         | _ -> acc)
+        phi
+  | Formula.LetRec (defs, body, _) ->
+      fun_heads_of_formula
+        (List.fold defs ~init:acc ~f:(fun acc def -> fun_heads_of_formula acc def.body))
+        body
+  | Formula.LetFormula (_, _, def, body, _) ->
+      fun_heads_of_formula (fun_heads_of_term acc def) body
 
 (* the model leaves a condition open; the caller falls back on the exhaustive rewriting *)
 exception IteModelUndetermined
@@ -342,13 +450,38 @@ exception IteModelUndetermined
    model path through an existential prefix: when the model's values of the bound
    variables make the body true, they are a witness, and the result keeps that witness.
 
+   The model is matched against [phi] by name, so a name of [phi] used at a sort other
+   than that of its model value is not read off the model: such an entry is dropped for
+   the free occurrences, the existential exception is not taken for a binder whose
+   variable the model gives a value of another sort, and a let's value enters the model
+   only when it has the let's sort and so does every free occurrence of the let's
+   variable in its body.  Substituting it would build an ill-sorted condition, and the
+   value the evaluator gives one is not the value of the input at any valuation; the
+   dropped entry leaves a condition over the name undecided, which is the safe side.
+   For the same reason the model never holds a name [phi] applies as a function
+   variable: substituting a value for such a head raised [Failure] (for [f ()] with the
+   model's [f = 3], or under [let f = 3]), and an application of one is open anyway.
+
+   A condition is decided only when, under the model, it is ground and its value is fixed
+   by the theory ([theory_fixed_formula]); the same holds for the existential witness and
+   for a let's value.  The evaluator's reading of an open application ([1 div 0], a
+   selector off its constructor, a defined function) need not be the model's, and a branch
+   picked by it can leave the model outside the result.
+
    Pre: the model maps variables to ground terms.  Post, for a [phi] the model satisfies:
-   the model satisfies the result, the result implies [phi], and every guard mentions
-   only variables free where it is conjoined. *)
+   the model satisfies the result, and every guard mentions only variables free where it
+   is conjoined; the result implies [phi].  A formula-term used other than as a condition
+   has no polarity (it can be compared with [false]), so the guards of the conditionals
+   resolved inside it are conjoined at the enclosing atom, not inside it: conjoined
+   inside, [(ite (y >= 0, 1, 2) = 1) = false], which says [y < 0], became
+   [((2 = 1) /\ y < 0) = false], which is valid.  Below a binder inside such a term the
+   model is consulted without the bound variables, with no witness exception, since the
+   guards leave the binder. *)
 let elim_ite_with_model ?(keep = fun _ -> false) ?(lenient = false) model phi =
+  let fun_heads = fun_heads_of_formula Set.Poly.empty phi in
   let holds model cond =
     let cond = Formula.subst model cond in
-    if not @@ Formula.is_ground cond then
+    if not (Formula.is_ground cond && theory_fixed_formula cond) then
       if lenient then None else raise IteModelUndetermined
     else
       try Some (Evaluator.eval @@ Evaluator.simplify cond)
@@ -359,13 +492,24 @@ let elim_ite_with_model ?(keep = fun _ -> false) ?(lenient = false) model phi =
      guess *)
   let true_at model phi =
     let phi = Formula.subst model phi in
-    Formula.is_ground phi
+    Formula.is_ground phi && theory_fixed_formula phi
     &&
     try Evaluator.eval @@ Evaluator.simplify phi
     with exn_ when not (Common.Timer.is_async exn_) -> false
   in
   let without model vars =
     Map.Poly.filter_keys model ~f:(fun v -> not (List.mem vars v ~equal:Ident.tvar_equal))
+  in
+  let has_sort sort value =
+    try Stdlib.( = ) (Term.sort_of value) sort
+    with exn_ when not (Common.Timer.is_async exn_) -> false
+  in
+  (* whether the model gives each of [senv]'s names it binds a value of that name's sort *)
+  let respects model senv =
+    List.for_all senv ~f:(fun (x, sort) ->
+        match Map.Poly.find model x with
+        | None -> true
+        | Some value -> has_sort sort value)
   in
   (* guards are returned innermost last and conjoined at the enclosing atom, so none of
      them escapes a formula binder; a term binder's guards do leave it, which is sound
@@ -385,18 +529,28 @@ let elim_ite_with_model ?(keep = fun _ -> false) ?(lenient = false) model phi =
           | Some false -> of_term model (of_formula model false cond :: guards) el
           | None ->
               (* the model cannot decide the condition, so leave the conditional where it
-                 is.  Its subterms are still rewritten, and a guard that comes back from a
+                 is.  Its branches are still rewritten, and a guard that comes back from a
                  branch is conjoined outside this conditional: sound, because a guard
                  states what the model makes true and, under it, the branch that replaced
-                 a conditional below denotes the same term on both sides of [c]. *)
-              let guards, c' = of_term model guards c in
+                 a conditional below denotes the same term on both sides of [c].
+                 The condition itself is left as it is.  A comparison used as a condition
+                 is a formula-term, and a formula-term's guards are conjoined at the atoms
+                 inside it, never returned here: rewriting [x >= ite (y >= 0, 1, 2)] at
+                 [y = -1] gave [x >= 2 /\ y < 0], false at [y = 0] where the condition
+                 can hold, so the conditional took the other branch there and the result
+                 no longer implied the input. *)
               let guards, th' = of_term model guards th in
               let guards, el' = of_term model guards el in
               ( guards,
-                if phys_equal c c' && phys_equal th th' && phys_equal el el' then t
-                else Term.mk_fsym_app ~info T_bool.IfThenElse [ c'; th'; el' ] ))
+                if phys_equal th th' && phys_equal el el' then t
+                else Term.mk_fsym_app ~info T_bool.IfThenElse [ c; th'; el' ] ))
     | Term.FunApp (T_bool.Formula phi, [], info) ->
-        (guards, Term.mk_fsym_app ~info (T_bool.Formula (of_formula model true phi)) [])
+        (* a formula-term has no polarity -- it can be compared with [false] -- so its
+           body must denote the same truth value under the guards, not merely imply it:
+           the guards of its atoms are returned to the enclosing atom instead of being
+           conjoined inside it *)
+        let guards, phi = of_formula_lifted model guards phi in
+        (guards, Term.mk_fsym_app ~info (T_bool.Formula phi) [])
     | Term.FunApp (fsym, ts, info) ->
         let guards, ts = List.fold_map ts ~init:guards ~f:(of_term model) in
         (guards, Term.mk_fsym_app ~info fsym ts)
@@ -409,6 +563,38 @@ let elim_ite_with_model ?(keep = fun _ -> false) ?(lenient = false) model phi =
         let guards, ts = List.fold_map ts ~init:[] ~f:(of_term model) in
         (guards, Atom.mk_app ~info pred ts)
     | atm -> ([], atm)
+  (* the body of a formula-term: the result is equivalent to [phi] wherever the returned
+     guards hold, and the guards are returned to the caller rather than conjoined, so no
+     polarity is involved.  Since they leave every binder of [phi], none may mention a
+     variable bound in it: a binder's variables and a let's variable are removed from the
+     model (no witness exception), so a condition over one is undecided *)
+  and of_formula_lifted model guards phi =
+    match phi with
+    | Formula.Atom (Atom.App (pred, ts, ainfo), info) ->
+        let guards, ts = List.fold_map ts ~init:guards ~f:(of_term model) in
+        (guards, Formula.mk_atom ~info (Atom.mk_app ~info:ainfo pred ts))
+    | Formula.Atom (_, _) -> (guards, phi)
+    | Formula.UnaryOp (op, phi1, info) ->
+        let guards, phi1 = of_formula_lifted model guards phi1 in
+        (guards, Formula.mk_unop ~info op phi1)
+    | Formula.BinaryOp (op, phi1, phi2, info) ->
+        let guards, phi1 = of_formula_lifted model guards phi1 in
+        let guards, phi2 = of_formula_lifted model guards phi2 in
+        (guards, Formula.mk_binop ~info op phi1 phi2)
+    | Formula.Bind ((Formula.Forall | Formula.Exists) as binder, senv, body, info) ->
+        let guards, body =
+          of_formula_lifted (without model (List.map senv ~f:fst)) guards body
+        in
+        (guards, Formula.mk_bind ~info binder senv body)
+    | Formula.LetFormula (var, sort, def, body, info) ->
+        let guards, def = of_term model guards def in
+        let guards, body = of_formula_lifted (Map.Poly.remove model var) guards body in
+        (guards, Formula.mk_let_formula ~info var sort def body)
+    | Formula.Bind (Formula.Random _, _, _, _) | Formula.LetRec (_, _, _) ->
+        (* the rule for a random binder would rest on its extensionality, which is not
+           assumed; a letrec is not rewritten in either mode *)
+        if lenient || not (has_ite_in_formula phi) then (guards, phi)
+        else raise IteModelUndetermined
   and of_formula model pos phi =
     match phi with
     | Formula.Atom (atm, info) ->
@@ -437,16 +623,21 @@ let elim_ite_with_model ?(keep = fun _ -> false) ?(lenient = false) model phi =
         then raise IteModelUndetermined
         else if pos then phi
         else Formula.mk_neg phi
-    | Formula.Bind (binder, senv, body, info) ->
+    | Formula.Bind (Formula.Random _, _, _, _) ->
+        (* rewriting the body under a random binder is sound only if the binder is
+           monotone in its body -- a body implying the input's body gives a binder implying
+           the input's binder -- and nothing in the code defines the binder's truth value,
+           so nothing guarantees that: the binder is left as it is, like a letrec *)
+        if lenient || not (has_ite_in_formula phi) then
+          if pos then phi else Formula.mk_neg phi
+        else raise IteModelUndetermined
+    | Formula.Bind (((Formula.Forall | Formula.Exists) as binder), senv, body, info) ->
         let existential =
-          match binder with
-          | Formula.Exists -> pos
-          | Formula.Forall -> not pos
-          | Formula.Random _ -> false
+          match binder with Formula.Exists -> pos | _ -> not pos
         in
         let model =
           if
-            existential
+            existential && respects model senv
             && true_at model (if pos then body else Formula.mk_neg body)
           then model
           else without model (List.map senv ~f:fst)
@@ -456,20 +647,31 @@ let elim_ite_with_model ?(keep = fun _ -> false) ?(lenient = false) model phi =
         else
           Formula.mk_bind ~info
             (match binder with
-            | Formula.Forall -> Formula.Exists
             | Formula.Exists -> Formula.Forall
-            (* a random binder has no dual to push the negation through, and
-               leaving it as it stands would change what the formula says *)
-            | Formula.Random _ -> raise IteModelUndetermined)
+            | _ -> Formula.Exists)
             senv phi
     | Formula.LetFormula (var, sort, def, body, info) ->
         let guards, def = of_term model [] def in
         (* the body's conditions can test [var], so put its value in the model.  Folded,
-           not merely substituted: unfolded definitions copy into each other *)
+           not merely substituted: unfolded definitions copy into each other.  Only a
+           value that is ground and fixed by the theory before simplifying: a
+           simplification that makes a term ground ([x - x] to [0]), or folds [1 div 0],
+           would put a value in the model that rests on the simplifier, not the theory.
+           Only at the sort of every free occurrence of [var] in the body, too: an
+           occurrence of another sort ([y : bool] below [let y : int = 3]) is listed by
+           no sort environment of the whole formula (the let's variable is taken out of
+           its body by name), so the entry filter below cannot drop it, and substituting
+           the value there builds an ill-sorted condition *)
         let model =
-          let value = Evaluator.simplify_term @@ Term.subst model def in
-          if Set.is_empty @@ Term.fvs_of value then
-            Map.Poly.set model ~key:var ~data:value
+          let value = Term.subst model def in
+          if
+            Set.is_empty (Term.fvs_of value)
+            && theory_fixed_term value && has_sort sort value
+            && Set.for_all (Formula.term_sort_env_of body) ~f:(fun (x, s) ->
+                   (not (Ident.tvar_equal x var)) || has_sort s value)
+            && not (Set.mem fun_heads var)
+          then
+            Map.Poly.set model ~key:var ~data:(Evaluator.simplify_term value)
           else Map.Poly.remove model var
         in
         Formula.and_of
@@ -479,6 +681,13 @@ let elim_ite_with_model ?(keep = fun _ -> false) ?(lenient = false) model phi =
         if lenient then if pos then phi else Formula.mk_neg phi
         else raise IteModelUndetermined
   in
+  let model =
+    Set.fold (Formula.term_sort_env_of phi) ~init:model ~f:(fun model (x, sort) ->
+        match Map.Poly.find model x with
+        | Some value when not (has_sort sort value) -> Map.Poly.remove model x
+        | _ -> model)
+  in
+  let model = Map.Poly.filter_keys model ~f:(Fn.non (Set.mem fun_heads)) in
   of_formula model true phi
 
 (* The literals a conditional-bearing atom reduces to, once the conditions the
@@ -492,6 +701,11 @@ let elim_ite_with_model ?(keep = fun _ -> false) ?(lenient = false) model phi =
    side of a disequality to strengthen, the integer rule fixes the case split at the
    model's residue -- and the condition itself rejoins the conjunction as a literal about
    that variable, which the theory rules then read like any other.
+
+   Each resulting literal is kept or negated by the sign the evaluator gives it at the
+   model; for a literal with an open application such as [1 div 0] or [head nil] that is
+   the evaluator's convention, not necessarily the value every model of the theory gives
+   it.
 
    Nothing is enumerated and nothing is copied, so this needs no bound. *)
 let resolve_ite_in_atom model atm =
@@ -912,6 +1126,10 @@ module FinDom = struct
       | T_bool.SBool -> imin 2 k
       | T_bv.SBV (Some w) -> pow_upto 2 w k
       | T_bv.SBV None -> imin 1 k
+      (* a format of width [w] has at least [2^(w-1)] values: the patterns
+         whose exponent is not all ones are distinct values (the two zeros
+         included), and they are more than half of all patterns *)
+      | T_fp.SFP f -> pow_upto 2 (IeeeFloat.width f - 1) k
       | T_tuple.STuple sorts ->
           let his = sort :: his in
           List.fold sorts ~init:1 ~f:(fun p sigma ->

@@ -9,6 +9,6 @@
  (public_name CoAR.pGCL)
  (preprocess
   (pps ppx_deriving_yojson CoAR.ppx_config_full_json))
- (libraries core CoAR.pCSP CoAR.ast CoAR.common CoAR.LTS CoAR.QFL)
- (modules pgclSyntax variables lexer parser util)
+ (libraries core CoAR.pCSP CoAR.ast CoAR.common CoAR.LTS CoAR.QFL CoAR.omegaAutomata)
+ (modules pgclSyntax variables lexer parser reduce util)
  (synopsis "The definition of pGCL"))

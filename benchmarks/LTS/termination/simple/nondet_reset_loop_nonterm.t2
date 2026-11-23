@@ -1,0 +1,19 @@
+// A loop whose only variable is re-read from a nondeterministic input on every
+// iteration: once the loop condition x >= 0 holds, x := nondet() can keep it
+// holding forever, so the program does not terminate.  Every argument of the
+// well-founded predicate for the loop can be eliminated, and the decision-tree
+// classifier must still answer for a predicate with no argument left.
+START: l0;
+
+FROM: l0;
+x := nondet();
+TO: l1;
+
+FROM: l1;
+assume(x >= 0);
+x := nondet();
+TO: l1;
+
+FROM: l1;
+assume(x < 0);
+TO: l2;

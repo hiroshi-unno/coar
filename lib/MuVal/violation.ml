@@ -78,7 +78,28 @@ let rec count_false = function
   | Formula.LetRec (_, phi, _) -> count_false phi
   | Formula.LetFormula (_, _, _, phi, _) -> count_false phi
 
-let veq a b = String.equal (Value.str_of a) (Value.str_of b)
+(* equality of two ground values; an array is compared extensionally: an
+   entry that maps an index to the array's default element is dropped before
+   comparing, so [store a i v] equals [a] when [a] already maps [i] to [v]
+   whichever way the two values were written (a model's array and an
+   evaluated chain of stores spell one array differently) *)
+let rec canon_value = function
+  | Value.Arr (i, d, m) ->
+      let d = canon_value d in
+      let m =
+        Map.Poly.filter_map m ~f:(fun v ->
+            let v = canon_value v in
+            if String.equal (Value.str_of v) (Value.str_of d) then None
+            else Some v)
+      in
+      Value.Arr (i, d, m)
+  | Value.TupleCons vs -> Value.TupleCons (List.map vs ~f:canon_value)
+  | Value.DTCons (c, ps, vs) -> Value.DTCons (c, ps, List.map vs ~f:canon_value)
+  | v -> v
+
+let veq a b =
+  String.equal (Value.str_of a) (Value.str_of b)
+  || String.equal (Value.str_of (canon_value a)) (Value.str_of (canon_value b))
 let has_pvar phi = not (Set.is_empty (Formula.pvs_of phi))
 
 (* [ground_eval env phi]: [Some b] when the predicate-free [phi] evaluates to
@@ -609,13 +630,18 @@ let unfold (received : MuCLP.Problem.t) ~hints depth =
                 Map.Poly.set sub ~key:x ~data:(Term.mk_var x' s))
           in
           go sub body
-      | Formula.LetFormula (x, s, def, body, _) ->
-          let x' = Ident.mk_fresh_tvar () in
-          let def = Term.subst sub def in
-          let body =
-            go (Map.Poly.set sub ~key:x ~data:(Term.mk_var x' s)) body
-          in
-          Formula.mk_and (Formula.eq (Term.mk_var x' s) def) body
+      | Formula.LetFormula (x, _, def, body, _) ->
+          (* the definition is substituted for the bound variable.  Naming it by a
+             free variable [x'] with [x' = def /\ body] in place would be
+             exact only at a position that is negative here: the question asked is the
+             satisfiability of the negated unfolding, whose free variables are
+             existential, and at a positive position (the usual one) the negation reads
+             [x' <> def \/ not body], which any [x'] other than [def] satisfies, so the
+             model would be a candidate the replay rejects; the model readers also value
+             only the binders, so an instance argument mentioning [x'] has no value.
+             The substitution is exact in either polarity, and [def] cannot be
+             captured: every binder above it has been replaced by a free variable. *)
+          go (Map.Poly.set sub ~key:x ~data:(Term.subst sub def)) body
       | phi -> raise (Invalid_argument ("the shape of " ^ Formula.str_of phi))
     in
     let phi = go sub phi in
@@ -627,18 +653,28 @@ let unfold (received : MuCLP.Problem.t) ~hints depth =
 (* [read model (qbinders, roots, _)]: the candidate tree a model of the
    negated unfolding gives *)
 let read model (qbinders, roots, _) =
+  (* a value of sort [s] for a variable the model leaves free, which may take
+     any value: zero, false, and for an array the one that maps every index
+     to its element sort's value.  An array is needed as much as a scalar:
+     the instances' arguments are evaluated with every binder bound, and an
+     array binder left free failed that evaluation, which cost the whole
+     path *)
+  let rec any_value = function
+    | T_int.SInt -> Some (Value.Int Z.zero)
+    | T_bool.SBool -> Some (Value.Bool false)
+    | T_bv.SBV (Some n) -> Some (Value.BV (Some n, Z.zero))
+    | T_array.SArray (si, se) -> (
+        match (any_value si, any_value se) with
+        | Some i, Some e -> Some (Value.Arr (i, e, Map.Poly.empty))
+        | _ -> None)
+    | _ -> None
+  in
   let value_of (x, s) =
     match LogicOld.model_find model (x, s) with
     | Some (Some t) -> (
         try Some (Evaluator.eval_term t)
         with exn_ when not (Common.Timer.is_async exn_) -> None)
-    | _ -> (
-        (* a variable the model leaves free may take any value *)
-        match s with
-        | T_int.SInt -> Some (Value.Int Z.zero)
-        | T_bool.SBool -> Some (Value.Bool false)
-        | T_bv.SBV (Some n) -> Some (Value.BV (Some n, Z.zero))
-        | _ -> None)
+    | _ -> any_value s
   in
   let env = Hashtbl.Poly.create () in
   let rec collect_vars i =
@@ -688,19 +724,40 @@ let read model (qbinders, roots, _) =
   in
   { qbinders = bmap qbinders; roots }
 
+(* The depths asked: 1 to 8, then doubling.  When a doubled depth's
+   unfolding exceeds [max_instances], the depths between the last one asked
+   and it are asked one at a time until one exceeds it too: a path just past
+   a power of two (dll-sorted-1's, at depth 9 of 16) was otherwise never
+   asked for, the search ending at the first unfolding that was too large. *)
+let next_depth ~linear depth =
+  if linear || depth < 8 then depth + 1 else depth * 2
+
 (* [search ~id ~print received hints]: a candidate refutation tree from the
    query unfolded 1, 2, 4, ... applications deep, each depth asked first with
    the hints and then without, until an answer, an unfolding larger than
-   [max_instances], or a depth beyond [max_depth]; [None] otherwise. *)
-let search ~id ~print ~max_depth (received : MuCLP.Problem.t) hints =
+   [max_instances], or a depth beyond [max_depth]; [None] otherwise.
+   With [deadline] (a [gettimeofday] instant), no depth is started after it.
+   With [skipped_depths] (default [false]), a depth whose unfolding is larger
+   than [max_instances] does not end the search when the doubling skipped
+   depths after the last one asked: those are asked one at a time, until one
+   is too large as well (a path just past a power of two -- one at depth 9
+   when depth 16 is too large -- is otherwise never asked for).  Off, the
+   depths asked and the answer are those of the search without it. *)
+let search ?deadline ?(skipped_depths = false) ~id ~print ~max_depth
+    (received : MuCLP.Problem.t) hints =
   let fenv = LogicOld.get_fenv () in
   let ask phi =
     if Z3Smt.Z3interface.may_not_return phi then None
     else
       match
         try
-          Z3Smt.Z3interface.check_sat ~id ~timeout:(Some query_timeout_ms) fenv
-            [ phi ]
+          (* each depth's question is a new conversion of the whole
+             unfolding, and the deepest ones are large: while Z3 objects are
+             held, a pooled context would keep all of them to the end of the
+             run, so each is asked in a context of its own *)
+          Z3Smt.Z3interface.with_own_context_per_question_when_held (fun () ->
+              Z3Smt.Z3interface.check_sat ~id ~timeout:(Some query_timeout_ms)
+                fenv [ phi ])
         with exn_ when not (Common.Timer.is_async exn_) ->
           `Unknown (Exn.to_string exn_)
       with
@@ -713,8 +770,13 @@ let search ~id ~print ~max_depth (received : MuCLP.Problem.t) hints =
   let has_hints =
     Hashtbl.Poly.exists hints ~f:(fun l -> not (List.is_empty l))
   in
-  let rec go depth =
-    if depth > max_depth then None
+  let late () =
+    match deadline with
+    | None -> false
+    | Some d -> Float.( > ) (Core_unix.gettimeofday ()) d
+  in
+  let rec go ?(linear = false) ?(last = 0) depth =
+    if depth > max_depth || late () then None
     else
       let try_with h =
         match unfold received ~hints:h depth with
@@ -738,8 +800,11 @@ let search ~id ~print ~max_depth (received : MuCLP.Problem.t) hints =
               | `Too_large -> "too large"));
       match r with
       | `Found c -> Some c
-      | `Too_large -> None
-      | `No -> go (if depth < 8 then depth + 1 else depth * 2)
+      | `Too_large ->
+          if skipped_depths && (not linear) && depth > last + 1 then
+            go ~linear:true ~last (last + 1)
+          else None
+      | `No -> go ~linear ~last:depth (next_depth ~linear depth)
   in
   go 1
 
@@ -941,13 +1006,18 @@ let unfold_lasso (received : MuCLP.Problem.t) ~hints depth =
                 Map.Poly.set sub ~key:x ~data:(Term.mk_var x' s))
           in
           go sub body
-      | Formula.LetFormula (x, s, def, body, _) ->
-          let x' = Ident.mk_fresh_tvar () in
-          let def = Term.subst sub def in
-          let body =
-            go (Map.Poly.set sub ~key:x ~data:(Term.mk_var x' s)) body
-          in
-          Formula.mk_and (Formula.eq (Term.mk_var x' s) def) body
+      | Formula.LetFormula (x, _, def, body, _) ->
+          (* the definition is substituted for the bound variable.  Naming it by a
+             free variable [x'] with [x' = def /\ body] in place would be
+             exact only at a position that is negative here: the question asked is the
+             satisfiability of the negated unfolding, whose free variables are
+             existential, and at a positive position (the usual one) the negation reads
+             [x' <> def \/ not body], which any [x'] other than [def] satisfies, so the
+             model would be a candidate the replay rejects; the model readers also value
+             only the binders, so an instance argument mentioning [x'] has no value.
+             The substitution is exact in either polarity, and [def] cannot be
+             captured: every binder above it has been replaced by a free variable. *)
+          go (Map.Poly.set sub ~key:x ~data:(Term.subst sub def)) body
       | phi -> raise (Invalid_argument ("the shape of " ^ Formula.str_of phi))
     in
     let phi = go sub phi in
@@ -1030,19 +1100,27 @@ let read_lasso model (qbinders, roots, _, _) =
 let lasso_max_depth = 256
 
 (* [search_lasso ~id ~print received hints]: lasso candidates from the query
-   unfolded 1, 2, ..., 8, 16, ... applications deep, each depth asked first
+   unfolded deeper and deeper ([next_depth]), each depth asked first
    with the hints restricting the back edges' targets and then without; at
    each depth whose candidate does not replay the next depth is asked.
+   With [skipped_depths] (default [false]) a too-large depth reached by a
+   doubling does not end the search, as in [search].
    Returns the first replayed lasso, or the last reason. *)
-let search_lasso ~id ~print ~source (received : MuCLP.Problem.t) hints =
+let search_lasso ?(skipped_depths = false) ~id ~print ~source
+    (received : MuCLP.Problem.t) hints =
   let fenv = LogicOld.get_fenv () in
   let ask phi =
     if Z3Smt.Z3interface.may_not_return phi then None
     else
       match
         try
-          Z3Smt.Z3interface.check_sat ~id ~timeout:(Some query_timeout_ms) fenv
-            [ phi ]
+          (* each depth's question is a new conversion of the whole
+             unfolding, and the deepest ones are large: while Z3 objects are
+             held, a pooled context would keep all of them to the end of the
+             run, so each is asked in a context of its own *)
+          Z3Smt.Z3interface.with_own_context_per_question_when_held (fun () ->
+              Z3Smt.Z3interface.check_sat ~id ~timeout:(Some query_timeout_ms)
+                fenv [ phi ])
         with exn_ when not (Common.Timer.is_async exn_) ->
           `Unknown (Exn.to_string exn_)
       with
@@ -1056,7 +1134,7 @@ let search_lasso ~id ~print ~source (received : MuCLP.Problem.t) hints =
     Hashtbl.Poly.exists hints ~f:(fun l -> not (List.is_empty l))
   in
   let last = ref "no lasso was found within the search budget" in
-  let rec go depth =
+  let rec go ?(linear = false) ?(prev = 0) depth =
     if depth > lasso_max_depth then Error ("no-lasso-found", !last)
     else
       let try_with h =
@@ -1086,8 +1164,12 @@ let search_lasso ~id ~print ~source (received : MuCLP.Problem.t) hints =
               | `Too_large -> "too large"));
       match r with
       | `Found v -> Ok v
-      | `Too_large -> Error ("no-lasso-found", !last ^ " (the unfolding grew too large)")
-      | `No -> go (if depth < 8 then depth + 1 else depth * 2)
+      | `Too_large ->
+          if skipped_depths && (not linear) && depth > prev + 1 then
+            go ~linear:true ~prev (prev + 1)
+          else
+            Error ("no-lasso-found", !last ^ " (the unfolding grew too large)")
+      | `No -> go ~linear ~prev:depth (next_depth ~linear depth)
   in
   go 1
 
@@ -1116,9 +1198,11 @@ let is_safety_shape (p : MuCLP.Problem.t) =
    reduction received), or [Error (reason, detail)] saying why there is
    none.  Never raises except an asynchronous exception (a timeout). *)
 (* [find ~id ~print ~source received hints]: a searched, replayed path *)
-let find ~id ~print ~source received hints =
+let find ?skipped_depths ~id ~print ~source received hints =
   match
-    try search ~id ~print ~max_depth:search_max_depth received hints
+    try
+      search ?skipped_depths ~id ~print ~max_depth:search_max_depth received
+        hints
     with exn_ when not (Common.Timer.is_async exn_) -> None
   with
   | None ->
@@ -1138,14 +1222,82 @@ let not_safety =
        non-termination paths are not built" )
 
 (* [of_ground ~id ~received]: a replayed path of [received] whose query was
-   decided invalid without a refutation (the ground decision), found by the
-   unguided search *)
-let of_ground ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t) () =
+   decided invalid without a refutation (the ground decision, or the dual),
+   found by the unguided search; [source] names the decision in the path's
+   record *)
+(* When the unguided search finds nothing (its unfolding grows with the
+   branching of the problem, which a product of threads makes large), and
+   [atom_budget] is given, the received problem's own finite reachable part
+   (else, given [solved], the problem the ground decision was made on) is
+   decided again and its refutation tree ([GroundSolve.false_tree]) is the
+   candidate: an atom per node, its children the atoms its body's falsity
+   needs.  That problem then has no quantifier (the ground decision declines
+   otherwise), so no node has a binder.  The candidate is replayed on that
+   problem like a searched one, so a path returned either way is checked; a
+   path over [solved] names [solved]'s predicates, which the optimizer may
+   have inlined or narrowed from the received ones. *)
+let of_ground ?skipped_depths ~id ?(print = fun _ -> ())
+    ?(source = "ground-unrolling") ?atom_budget ?solved
+    ~(received : MuCLP.Problem.t) () =
   if not (is_safety_shape received) then not_safety
   else
-    find ~id ~print ~source:"ground-unrolling" received (Hashtbl.Poly.create ())
+    match
+      find ?skipped_depths ~id ~print ~source received
+        (Hashtbl.Poly.create ())
+    with
+    | Ok v -> Ok v
+    | Error _ as searched -> (
+        match atom_budget with
+        | None -> searched
+        | Some atom_budget -> (
+            (* the received problem, else the one the ground decision was
+               made on (after the optimizer), whose quantifiers the
+               optimizer may have removed; the tree is replayed on the
+               problem it comes from *)
+            let tree (p : MuCLP.Problem.t) =
+              Result.map (MuCLP.GroundSolve.false_tree ~atom_budget p)
+                ~f:(fun roots -> (p, roots))
+            in
+            match
+              match (tree received, solved) with
+              | Ok t, _ -> Ok t
+              | Error why, None -> Error why
+              | Error why, Some solved ->
+                  print
+                  @@ lazy
+                       ("violation: no ground refutation tree of the received \
+                         problem: " ^ why);
+                  tree solved
+            with
+            | Error why ->
+                print @@ lazy ("violation: no ground refutation tree: " ^ why);
+                searched
+            | Ok (problem, roots) -> (
+                let rec node (MuCLP.GroundSolve.Refuted ((p, vs), kids)) =
+                  {
+                    cpred = p;
+                    cvals = vs;
+                    binders = Map.Poly.empty;
+                    children = List.map kids ~f:node;
+                  }
+                in
+                match
+                  replay ~source:"ground-solution" problem
+                    {
+                      qbinders = Map.Poly.empty;
+                      roots = List.map roots ~f:node;
+                    }
+                with
+                | Ok v -> Ok v
+                | Error why ->
+                    print
+                    @@ lazy
+                         ("violation: the ground refutation tree did not \
+                           replay: " ^ why);
+                    searched)))
 
-let of_refutation ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t)
+let of_refutation ?skipped_depths ~id ?(print = fun _ -> ())
+    ~(received : MuCLP.Problem.t)
     ~solved (r : PCSP.Problem.refutation option) :
     (Witness.violation, string * string) result =
   if not (is_safety_shape received) then not_safety
@@ -1168,7 +1320,7 @@ let of_refutation ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t)
                 (String.concat_map_list ~sep:"; " (Hashtbl.Poly.to_alist hints)
                    ~f:(fun (p, hs) ->
                      sprintf "%s: %d" (Ident.name_of_pvar p) (List.length hs))));
-        find ~id ~print ~source:"refutation" received hints
+        find ?skipped_depths ~id ~print ~source:"refutation" received hints
     | Some _ ->
         Error
           ( "no-refutation-recorded",
@@ -1187,17 +1339,58 @@ let is_nontermination_shape (p : MuCLP.Problem.t) =
       Stdlib.( = ) q.kind Predicate.Mu)
 
 (* [cycle_head received]: [Ok w] when [received] has exactly one least
-   fixpoint [w].  For the direct LLVM translation of a termination problem
+   fixpoint [w] that the query can reach (live_preds; a least fixpoint
+   reached only through a branch whose condition is constantly false is
+   visited by no execution).  For the direct LLVM translation of a termination problem
    the least fixpoints are exactly the program side's cut points, and the
    cut points cut every cycle of the program (recursion included; assumed of
    the frontend), so every infinite execution passes [w] infinitely often:
    a non-termination witness whose only cycle waypoint is at [w]'s loop
    location with constraint [1] is valid as soon as the query is invalid.
    Syntactic: no solver, no path. *)
+(* The predicates [phi] applies other than behind a disjunct that is ground
+   and true: [g \/ ... W ...] with [g] closed and true is true whatever [W]
+   is, so [W] is not visited from there (the translation writes a branch as
+   [not cond \/ continuation], and a constant-true [not cond] is a branch
+   never taken).  Conservative elsewhere: under a negation, an implication,
+   an equivalence or a let, every application counts. *)
+let rec live_pvs phi =
+  let ground_true f =
+    Set.is_empty (Formula.tvs_of f)
+    && Set.is_empty (Formula.pvs_of f)
+    &&
+    try Evaluator.eval f
+    with exn_ when not (Common.Timer.is_async exn_) -> false
+  in
+  match phi with
+  | Formula.BinaryOp (Or, a, b, _) ->
+      if ground_true a || ground_true b then Set.Poly.empty
+      else Set.union (live_pvs a) (live_pvs b)
+  | Formula.BinaryOp (And, a, b, _) -> Set.union (live_pvs a) (live_pvs b)
+  | Formula.Bind (_, _, f, _) -> live_pvs f
+  | _ -> Formula.pvs_of phi
+
+(* The predicates reachable from the query through [live_pvs]. *)
+let live_preds (received : MuCLP.Problem.t) =
+  let rec go seen = function
+    | [] -> seen
+    | p :: rest ->
+        if Set.mem seen p then go seen rest
+        else
+          let next =
+            match find_pred received p with
+            | Some (q : MuCLP.Pred.t) -> Set.to_list (live_pvs q.body)
+            | None -> []
+          in
+          go (Set.add seen p) (next @ rest)
+  in
+  go Set.Poly.empty (Set.to_list (live_pvs received.query))
+
 let cycle_head (received : MuCLP.Problem.t) =
+  let live = live_preds received in
   match
     List.filter received.preds ~f:(fun (q : MuCLP.Pred.t) ->
-        Stdlib.( = ) q.kind Predicate.Mu)
+        Stdlib.( = ) q.kind Predicate.Mu && Set.mem live q.name)
   with
   | [ w ] -> Ok w
   | [] -> Error ("no-cut-point", "the problem has no least fixpoint")
@@ -1216,7 +1409,8 @@ let cycle_head (received : MuCLP.Problem.t) =
    without), else the cycle head ([`Head (w, why_no_lasso)]), else
    [Error (reason, detail)].  Never raises except an asynchronous
    exception. *)
-let of_nontermination ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t)
+let of_nontermination ?skipped_depths ~id ?(print = fun _ -> ())
+    ~(received : MuCLP.Problem.t)
     ~solved (r : PCSP.Problem.refutation option) =
   if not (is_nontermination_shape received) then
     Error
@@ -1242,7 +1436,7 @@ let of_nontermination ~id ?(print = fun _ -> ()) ~(received : MuCLP.Problem.t)
       match r with Some (Proof _) -> "refutation" | _ -> "lasso-search"
     in
     let lasso =
-      try search_lasso ~id ~print ~source received hints
+      try search_lasso ?skipped_depths ~id ~print ~source received hints
       with exn_ when not (Common.Timer.is_async exn_) ->
         Error ("no-lasso-found", "the search raised " ^ Exn.to_string exn_)
     in

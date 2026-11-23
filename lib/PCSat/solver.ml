@@ -93,61 +93,162 @@ end
    the quantifier elimination does not bound that conversion, which comes
    before it.  Both numbers are choices; past either the definitions are kept
    as they are, which is what the elimination's own failure already gives. *)
-(* The reader's three process-wide switches -- whether a [:law] premise reaches the assertions
-   applying an unknown that depends on the law's function, whether repeated premise conjuncts are
-   dropped, whether constructor-fixed existentials are removed before skolemisation -- as the
-   problem [config] solves wants them, starting from their present values.  A switch is only ever
-   moved away from the reader's default here: a later reading in the same process (another solver
-   whose configuration leaves it alone) must keep what an earlier one asked for. *)
-let law_reader_switches (config : Config.t) =
-  ( (* the dependents' reading is the reader's own, asked for by every
-       configuration; a test may have moved the reader off it *)
-    true,
-    config.reader.laws.dedup_premises && !SMT.Smtlib2.law_dedup_premises,
-    config.reader.onepoint_constructor_binders
-    && !PCSP.Problem.onepoint_constructor_binders )
+(* The complete reading policy of one solver invocation.  It is derived only
+   from [config]: an earlier or concurrent invocation must not change how this
+   input is translated. *)
+let reader_policy (config : Config.t) : Common.ReaderPolicy.t =
+  let pointwise_before_skolem =
+    match ExtFile.unwrap config.preprocessor with
+    | Ok p ->
+        p.Preprocessing.Preprocessor.Config.clauses
+          .Preprocessing.Preprocessor.Config.merge_pointwise_universals
+    | Error _ -> false
+  in
+  {
+    law_reaches_dependents = true;
+    law_dedup_premises = config.reader.laws.dedup_premises;
+    onepoint_constructor_binders = config.reader.onepoint_constructor_binders;
+    fold_inlined_selector_reads = config.reader.fold_inlined_selector_reads;
+    skolem_body_variables_only = config.reader.skolem_body_variables_only;
+    pointwise_before_skolem;
+    name_quantified_premises = config.reader.name_quantified_premises;
+    premise_witness_disjuncts = config.reader.premise_witness_disjuncts;
+    law_pin_indexed_relations = config.reader.pin_indexed_relations;
+  }
 
-(* [law_reader_switches config] applied to the reader, for a caller about to read the input that
-   [config] will solve, so that the reading is the one the solver would otherwise make again *)
-let set_law_reader_switches (config : Config.t) =
-  let reach, dedup, onepoint = law_reader_switches config in
-  SMT.Smtlib2.law_reaches_dependents := reach;
-  SMT.Smtlib2.law_dedup_premises := dedup;
-  PCSP.Problem.onepoint_constructor_binders := onepoint;
-  if config.reader.fold_inlined_selector_reads then
-    SMT.Smtlib2.fold_inlined_selector_reads := true;
-  if config.reader.skolem_body_variables_only then
-    PCSP.Problem.skolem_body_variables_only := true;
-  if config.reader.name_quantified_premises then
-    PCSP.Parser.name_quantified_premises := true;
-  if config.reader.premise_witness_disjuncts then
-    SMT.Smtlib2.premise_witness_disjuncts := true
+let with_reader_policy config f =
+  Common.ReaderPolicy.with_policy (reader_policy config) f
 
-(* The forced-collection rules before a new Z3 context that [config] asks for
-   ([z3.collections]), written to the process-wide settings.
-   Only a value other than the library's default is written, so a nested
-   solver configured with the default does not undo what the top-level one
-   asked for, and writing the same configuration twice changes nothing.
+(* Compatibility for direct reader tests.  Production paths use
+   [with_reader_policy], which also isolates concurrent domains. *)
+let law_reader_switches config =
+  let p = reader_policy config in
+  ( p.law_reaches_dependents,
+    p.law_dedup_premises,
+    p.onepoint_constructor_binders )
 
-   It is called when the solver is built and, before that, by the solving
-   entry for a problem this configuration will solve, so that the questions
-   asked before the solver exists (the known-function context admission's
-   fresh contexts) are collected for under the configured rule rather than
-   the library's one-collection-per-context default.  Only the collector's
-   timing depends on this; the questions asked are the same. *)
-let set_z3_collector_policy (config : Config.t) =
-  match config.z3.collections with
-  | By_count { new_context; seq_axiom } ->
-      if new_context <> 1 then
-        Z3Smt.Z3interface.set_new_context_full_major_every new_context;
-      if seq_axiom <> 1 then
-        Z3Smt.Z3interface.set_seq_axiom_full_major_every seq_axiom
-  | By_bytes { bytes } ->
-      (* the byte rule replaces every count rule, so no count is set *)
-      Z3Smt.Z3interface.set_new_context_full_major_bytes (Some bytes)
-  | By_z3_memory { megabytes } ->
-      (* the Z3 memory rule replaces every count rule and the byte rule *)
-      Z3Smt.Z3interface.set_new_context_full_major_z3_mb (Some megabytes)
+let set_law_reader_switches config =
+  let p = reader_policy config in
+  SMT.Smtlib2.law_reaches_dependents := p.law_reaches_dependents;
+  SMT.Smtlib2.law_dedup_premises := p.law_dedup_premises;
+  PCSP.Problem.onepoint_constructor_binders := p.onepoint_constructor_binders;
+  SMT.Smtlib2.fold_inlined_selector_reads := p.fold_inlined_selector_reads;
+  PCSP.Problem.skolem_body_variables_only := p.skolem_body_variables_only;
+  PCSP.Problem.pointwise_before_skolem := p.pointwise_before_skolem;
+  PCSP.Parser.name_quantified_premises := p.name_quantified_premises;
+  SMT.Smtlib2.premise_witness_disjuncts := p.premise_witness_disjuncts;
+  SMT.Smtlib2.law_pin_indexed_relations := p.law_pin_indexed_relations
+
+(* The Z3 context rules that [config] asks for: the forced collection before a
+   new context ([z3.collections]) and the context pool ([z3.pool]).
+   [with_z3_context_policy config f] installs them for [f] only, in the calling
+   domain (domains spawned and copies forked inside [f] inherit them), and
+   restores the caller's rules on return and on raise, so a nested solver with
+   other rules does not change its caller's.
+
+   PCSat's own entry points ([solve], [preprocess]) install them, and so must
+   any solver that asks questions in fresh Z3 contexts of its own on PCSat's
+   behalf or beside it -- the solving entry for a problem this configuration
+   will solve (the known-function context admission's fresh contexts come
+   before the solver exists) and a mid-level solver configured with PCSat --
+   or those contexts read the library's default, a full collection before
+   every context.  Only the collector's timing depends on this; the questions
+   asked are the same. *)
+let z3_context_policy (config : Config.t) =
+  let collection =
+    match config.z3.collections with
+    | By_count { new_context; seq_axiom } ->
+        Z3Smt.Z3interface.Count
+          { new_context = Int.max 1 new_context; seq_axiom = Int.max 1 seq_axiom }
+    | By_bytes { bytes } -> Z3Smt.Z3interface.Bytes (Int.max 1 bytes)
+    | By_z3_memory { megabytes } ->
+        Z3Smt.Z3interface.Z3_memory (Int.max 1 megabytes)
+  in
+  let pool =
+    match config.z3.pool with
+    | Fresh_contexts -> Z3Smt.Z3interface.Fresh
+    | Clean_pool { max_uses } ->
+        Z3Smt.Z3interface.Clean { max_uses = Int.max 1 max_uses }
+  in
+  Z3Smt.Z3interface.{ collection; pool }
+
+let with_z3_context_policy config f =
+  Z3Smt.Z3interface.with_context_policy (z3_context_policy config) f
+
+let seq_axiom_policy (config : Config.t) : Z3Smt.Z3interface.seq_axiom_policy =
+  {
+    fallback_ms = config.z3.seq_axiom_fallback_ms;
+    defined_functions = config.z3.seq_axiom_defined_functions;
+    extensionality = config.z3.seq_axiom_extensionality;
+  }
+
+let with_seq_axiom_policy config f =
+  Z3Smt.Z3interface.with_seq_axiom_policy (seq_axiom_policy config) f
+
+let flat_connective_policy (config : Config.t) :
+    Z3Smt.Z3interface.flat_connective_policy =
+  {
+    flat_and_or = config.z3.flat_and_or;
+    flat_long_and_or_min = config.z3.flat_long_and_or_min;
+  }
+
+let with_flat_connective_policy config f =
+  Z3Smt.Z3interface.with_flat_connective_policy
+    (flat_connective_policy config) f
+
+let with_left_to_right_creation (config : Config.t) f =
+  Z3Smt.Z3interface.with_left_to_right_creation
+    config.z3.left_to_right_creation f
+
+let fp_policy (config : Config.t) : Z3Smt.Z3interface.fp_policy =
+  {
+    fresh_context = config.z3.fp_fresh_context;
+    tactic_chain =
+      Option.map config.z3.fp_tactic_chain
+        ~f:(fun ({ timed; last } : Config.z3_fp_chain) ->
+          ( List.map timed ~f:(fun (s : Config.z3_fp_stage) ->
+                (s.tactic, s.budget_ms)),
+            last ));
+  }
+
+let with_fp_policy config f =
+  Z3Smt.Z3interface.with_fp_policy (fp_policy config) f
+
+let int_to_bv_policy (config : Config.t) : Z3Smt.Z3interface.int_to_bv_policy =
+  let range, mod_pow2, twins, split_ask_original =
+    match config.z3.int_to_bv with
+    | No_int_to_bv -> (false, false, false, false)
+    | Range { mod_pow2; twins; split_ask_original } ->
+        (true, mod_pow2, twins, split_ask_original)
+  in
+  {
+    range;
+    mod_pow2;
+    twins;
+    split_ask_original;
+    pow2_shifts = config.z3.words.pow2_shifts;
+  }
+
+let with_int_to_bv_policy config f =
+  Z3Smt.Z3interface.with_int_to_bv_policy (int_to_bv_policy config) f
+
+let words_policy (config : Config.t) : Z3Smt.Z3interface.words_policy =
+  {
+    interface = config.z3.words.interface;
+    seq_as_arrays = config.z3.words.seq_as_arrays;
+  }
+
+let with_words_policy config f =
+  Z3Smt.Z3interface.with_words_policy (words_policy config) f
+
+let seq_axiom_fork_runner (config : Config.t) =
+  if config.z3.seq_axiom_fork then
+    Some (fun ~ms ask -> PCSatCommon.ForkedQuery.run_forked ~ms ask)
+  else None
+
+let with_seq_axiom_fork_runner config f =
+  Z3Smt.Z3interface.with_seq_axiom_fork_runner
+    (seq_axiom_fork_runner config) f
 
 let tidy_budget_s = 60.
 let tidy_max_nodes = 2_000_000
@@ -305,140 +406,137 @@ let ub_filter_fingerprint phi =
 module Make (Config : Config.ConfigType) : SolverType = struct
   let config = Config.config
 
-  (* Constructed before any solving domain exists, so setting the process-wide
-     switch here is race-free; it is only ever turned on. *)
-  let () =
-    if config.simplifier.seq_read_range_guard then
-      Ast.ClauseOld.enable_seq_read_range_guard ()
-
-  (* the ground-range expansion of questions, set here for the same reason and
-     only ever turned on *)
-  let () =
-    match config.ground_range_expansion with
-    | Some w -> Ast.RangePin.set_ground_expansion_width (Some w)
-    | None -> ()
-
-  (* The simplifier's process-wide switches, written here for the same
-     reason as the guard above and only ever turned on: a nested solver whose
-     configuration leaves them off must not switch them off under one running
-     with them on. *)
-  let () =
-    if config.simplifier.normal_forms then
-      Atomic.set Ast.Evaluator.simplify_normal_forms true;
-    if config.simplifier.abstract_oor_reads_under_binders then
-      Atomic.set Ast.Evaluator.abstract_out_of_range_reads_under_binders true;
-    if config.simplifier.skip_simplified then
-      Atomic.set Ast.Evaluator.simplify_skip_simplified true;
-    if config.simplifier.let_inline_by_expanded_size then
-      Atomic.set Ast.Evaluator.inline_by_expanded_size true;
-    if config.simplifier.binders_outer_first then
-      Atomic.set Ast.Evaluator.merge_binders_outer_first true
-
-  let () =
-    if config.simplifier.hspace_normalize_memo then
-      Atomic.set Ast.HypSpace.normalize_memo true
+  let simplifier_policy : Ast.Evaluator.simplifier_policy =
+    {
+      normal_forms = config.simplifier.normal_forms;
+      abstract_oor_reads_under_binders =
+        config.simplifier.abstract_oor_reads_under_binders;
+      skip_simplified = config.simplifier.skip_simplified;
+      let_inline_by_expanded_size = config.simplifier.let_inline_by_expanded_size;
+      binders_outer_first = config.simplifier.binders_outer_first;
+      evaluate_sequences = config.simplifier.evaluate_sequences;
+      skip_settled_bv_eval = false;
+    }
 
   let context = Context.create ()
 
-  (* The sequence-axiom fallback is process-global, so it is written here,
-     when the configuration is loaded and before any solving domain exists; a
-     configuration that leaves it off does not switch off what another one
-     asked for. *)
-  let () =
-    Option.iter config.z3.seq_axiom_fallback_ms
-      ~f:Z3Smt.Z3interface.set_seq_axiom_fallback
+  (* Every cvc5 question and sequential-instantiation shortcut in one solver
+     observes that solver's configuration.  The inherited domain-local scope
+     reaches worker domains without leaking an enabled switch into a later or
+     concurrent solver. *)
+  let external_policy =
+    match ExtFile.unwrap config.coordinator with
+    | Error _ ->
+        ( PCSatCommon.Cvc5Proof.
+            {
+              shortcuts = false;
+              rename_reserved = false;
+              unindex_recursive = false;
+            },
+          false )
+    | Ok (c : Coordinator.Config.t) ->
+        let ext = c.zero_unknown.external_ in
+        ( PCSatCommon.Cvc5Proof.
+            {
+              shortcuts = ext.proof_shortcuts;
+              rename_reserved = ext.cvc5_spelling.rename_reserved_symbols;
+              unindex_recursive =
+                ext.cvc5_spelling.unindex_recursive_functions;
+            },
+          ext.proof_shortcuts )
 
-  (* process-wide like the fallback above; see [set_z3_collector_policy] *)
-  let () = set_z3_collector_policy config
+  let with_external_policy f =
+    let cvc5, true_forms = external_policy in
+    Ast.LogicOld.with_bv_unsigned_linear_templates
+      config.z3.unsigned_linear_bv_templates (fun () ->
+        Z3Smt.Z3interface.with_bv_reading_comparisons
+          config.z3.bv_reading_comparisons (fun () ->
+            PCSatCommon.Cvc5Proof.with_policy cvc5 (fun () ->
+                PCSatCommon.SeqInstantiation.with_true_forms_proved true_forms f)))
 
+  (* process-wide and unconditional: a fallback question asked where no
+     runner above is set, over a shape Z3 may run past its own timer on, is
+     asked in a copy killed shortly after its budget
+     ([Z3interface.seq_axiom_shape_fork_runner]); the question and its
+     budget are unchanged *)
   let () =
-    match config.z3.pool with
-    | Fresh_contexts -> ()
-    | Clean_pool { max_uses } ->
-        Z3Smt.Z3interface.set_clean_pool_max_uses max_uses;
-        Z3Smt.Z3interface.set_clean_reset_pool true
+    Z3Smt.Z3interface.set_seq_axiom_shape_fork_runner
+      (Some (fun ~ms ask -> PCSatCommon.ForkedQuery.run_forked ~ms ask))
 
-  (* process-wide; the last configuration loaded decides *)
+  (* process-wide and unconditional: read only while
+     [z3.runaway_fork_margin_ms] is set ([Z3interface.runaway_fork_plan]);
+     the copy is sized by [Z3interface.runaway_copy_need] *)
   let () =
-    Z3Smt.Z3interface.set_seq_axiom_fork_runner
-      (if config.z3.seq_axiom_fork then
-         Some (fun ~ms ask -> PCSatCommon.ForkedQuery.run_forked ~ms ask)
-       else None)
+    Z3Smt.Z3interface.set_runaway_fork_runner
+      (Some
+         (fun ~ms ask ->
+           PCSatCommon.ForkedQuery.run_forked
+             ~need:(Z3Smt.Z3interface.runaway_copy_need ms)
+             ~ms ask))
 
-  (* process-wide like the fallback above; a configuration that leaves it off
-     does not switch off what another one asked for *)
+  let runaway_fork_margin = config.z3.runaway_fork_margin_ms
+
+  (* process-wide, adding to what earlier configurations named
+     ([z3.runaway_fork_scopes]); an unknown stage name is refused here, since
+     no stage would ever read it *)
   let () =
+    List.iter config.z3.runaway_fork_scopes ~f:(fun (name, _) ->
+        if
+          not
+            (List.mem Z3Smt.Z3interface.runaway_scope_names name
+               ~equal:String.equal)
+        then
+          failwith
+            (sprintf "z3.runaway_fork_scopes: unknown stage %S (known: %s)"
+               name
+               (String.concat ~sep:", " Z3Smt.Z3interface.runaway_scope_names)));
+    if not (List.is_empty config.z3.runaway_fork_scopes) then
+      Z3Smt.Z3interface.set_runaway_scopes config.z3.runaway_fork_scopes
+
+  let reconstruction_policy =
+    PCSatCommon.RecFunReconstruct.
+      {
+        qual_limit =
+          (match config.recursive_functions.reconstruction with
+          | Reconstruct r -> r.quals
+          | No_reconstruction -> 0);
+        refuse_seq_quantified =
+          config.recursive_functions.refuse_seq_quantified_questions;
+      }
+
+  let known_function_residual_policy =
     let definitions = config.recursive_functions.definitions in
-    if Option.is_some definitions.open_residual_rlimit then
-      Z3Smt.Z3interface.set_known_function_open_residual_rlimit
-        definitions.open_residual_rlimit
+    Z3Smt.Z3interface.
+      {
+        contexts =
+          (match definitions.residual_contexts with
+          | Residual_fresh -> Residual_fresh
+          | Residual_clean_pool -> Residual_clean_pool
+          | Residual_full_major_every n ->
+              Residual_full_major_every (Int.max 1 n));
+        open_residual_rlimit = definitions.open_residual_rlimit;
+        domain_closure_rlimit = definitions.domain_closure_rlimit;
+        domain_closure_split_datatypes =
+          definitions.domain_closure_split_datatypes;
+        unfold_over_elements = definitions.unfold_over_elements;
+      }
 
-  (* process-wide like the residual budget above; the default does not undo
-     what another configuration asked for *)
-  let () =
-    match config.recursive_functions.definitions.residual_contexts with
-    | Residual_fresh -> ()
-    | Residual_clean_pool ->
-        Z3Smt.Z3interface.set_known_function_residual_contexts
-          Residual_clean_pool
-    | Residual_full_major_every n ->
-        Z3Smt.Z3interface.set_known_function_residual_contexts
-          (Residual_full_major_every (Int.max 1 n))
+  (* Immutable policy captured by this solver instance and installed around
+     each public entry point. *)
+  let arith_shape_policy =
+    Ast.ArithShape.
+      {
+        ask_bound_questions = config.z3.ask_nonlinear_int_bound_questions;
+        ask_result_qelim = config.z3.ask_nonlinear_int_result_qelim;
+      }
 
-  let () = if config.z3.flat_and_or then Z3Smt.Z3interface.set_flat_and_or true
-
-  (* process-wide as well; a configuration that leaves it unset does not undo
-     what another one set *)
-  let () =
-    Option.iter config.z3.flat_long_and_or_min ~f:(fun n ->
-        Z3Smt.Z3interface.set_flat_long_and_or_min (Some n))
-
-  let () =
-    if config.z3.left_to_right_creation then
-      Z3Smt.Z3interface.set_left_to_right_creation true
-
-  (* the rewrite's switches are set only with the rewrite on, where they are
-     read *)
-  let () =
-    match config.z3.int_to_bv with
-    | No_int_to_bv -> ()
-    | Range { mod_pow2; twins; split_ask_original } ->
-        Z3Smt.Z3interface.set_int_to_bv_range true;
-        if split_ask_original then
-          Z3Smt.Z3interface.set_int_to_bv_split_ask_original true;
-        if mod_pow2 then Z3Smt.Z3interface.set_int_to_bv_mod_pow2 true;
-        if twins then Z3Smt.Z3interface.set_int_to_bv_twins true
-
-  let () =
-    if config.z3.unsigned_linear_bv_templates then
-      Ast.LogicOld.set_bv_unsigned_linear_templates true
-
-  let () =
-    if config.z3.words.pow2_shifts then
-      Z3Smt.Z3interface.set_int_to_bv_pow2_shifts true
-
-  let () =
-    if config.z3.words.interface then
-      Z3Smt.Z3interface.set_words_interface true
-
-  let () =
-    if config.z3.words.seq_as_arrays then
-      Z3Smt.Z3interface.set_words_seq_as_arrays true
-
-  let () =
+  let definition_query_policy =
     let definitions = config.recursive_functions.definitions in
-    if definitions.eval_ground_qualifiers then
-      Atomic.set PCSatCommon.TruthTable.eval_recursive_qualifiers_ground true;
-    if definitions.skip_induction_cells then
-      Atomic.set PCSatCommon.TruthTable.skip_induction_cells true;
-    if config.simplifier.truth_table_seq_length_form then
-      Atomic.set PCSatCommon.SeqLengthForm.enabled true;
-    (match config.simplifier.truth_table_long_sequence_bound with
-    | Some k when k > 0 ->
-        Atomic.set PCSatCommon.TruthTable.long_sequence_bound k
-    | _ -> ());
-    if definitions.declare_reached_only then
-      Atomic.set Z3Smt.Z3interface.declare_reached_functions_only true
+    Z3Smt.Z3interface.
+      {
+        declare_reached_only = definitions.declare_reached_only;
+        reached_first_validity = definitions.reached_first_validity;
+      }
 
   (* the phase-time account, process-wide once on like the two above; also
      with [COAR_PHASE_TIME_REPORT] set (instrument only), so that a run can be
@@ -460,14 +558,18 @@ module Make (Config : Config.ConfigType) : SolverType = struct
 
   (* one line on stderr saying the input was re-read for its [:law] premises,
      whenever a switch asked for that re-read, so that a run shows it happened *)
+  let nondefault_reader_policy =
+    let p = reader_policy config in
+    (not p.law_dedup_premises)
+    || not p.onepoint_constructor_binders
+    || p.fold_inlined_selector_reads || p.skolem_body_variables_only
+    || p.pointwise_before_skolem || p.name_quantified_premises
+    || p.premise_witness_disjuncts || p.law_pin_indexed_relations
+
   module LawDebug =
     Common.Debug.Make
       ((val Common.Debug.Config.(
-              if (not !SMT.Smtlib2.law_reaches_dependents)
-                 || not config.reader.laws.dedup_premises
-              then
-                enable
-              else disable)))
+              if nondefault_reader_policy then enable else disable)))
 
   (* its counters, on stderr at the end of a top-level run that set it *)
   module SeqAxDebug =
@@ -497,7 +599,18 @@ module Make (Config : Config.ConfigType) : SolverType = struct
   let coordinator =
     let open Or_error in
     ExtFile.unwrap config.coordinator >>= fun cfg ->
-    Ok (Coordinator.make cfg context)
+    let definitions = config.recursive_functions.definitions in
+    let truth_table_policy =
+      PCSatCommon.TruthTable.make_policy
+        ~row_shared_simplify:config.simplifier.truth_table_row_shared_simplify
+        ~eval_ground_qualifiers:definitions.eval_ground_qualifiers
+        ~skip_induction:definitions.skip_induction_cells
+        ~seq_length_form:config.simplifier.truth_table_seq_length_form
+        ~instantiate_ints:config.simplifier.truth_table_int_instances
+        ~long_sequence:config.simplifier.truth_table_long_sequence_bound
+        ~deep_unfolding:config.simplifier.truth_table_deep_unfolding_bound ()
+    in
+    Ok (Coordinator.make ~truth_table_policy cfg context)
 
   (* the checker's matched-instance forms ([Config.matched_forms_check_solution]):
      following the coordinator's switches unless overridden *)
@@ -592,19 +705,25 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      records belong to the problem it holds, which this does not change, so
      completing a solution with the eliminated predicates is as without the
      switches; a solution's entries for graph unknowns are extra. *)
-  (* [refute_first]: [true] only when [decide], the coordinator's solve,
+  (* [refute_first]: [`Refuted] only when [decide], the coordinator's solve,
      answers [unsat] in a forked copy within the budget for the problem made
      of [p]'s constraints that mention no unknown of [p] and no unknown at all
      in its signature.  Such a constraint has the same truth value under
      every interpretation of the unknowns, so a refutation of those
-     constraints alone is one of [p].  [false] under [No_refute_first], with
-     no such constraint, or for any other outcome (the copy killed, lost, or
-     answering anything else). *)
-  let refutes_unknown_free_first ~(refute_first : PCSatConfig.refute_first) ~decide
+     constraints alone is one of [p].  [`Proved rest] only with [read_proof]
+     and when the copy answers [sat] for them: each is then valid in every
+     model, and [rest] is [p] without them (the same solutions).  [`Neither]
+     under [No_refute_first], with no such constraint, or for any other
+     outcome (the copy killed, lost, or answering anything else). *)
+  let unknown_free_first ~(refute_first : PCSatConfig.refute_first) ~decide
       p =
     match refute_first with
-    | No_refute_first -> false
-    | Refute_first { kill_ms = ms; rlimit } -> (
+    | No_refute_first -> `Neither
+    | Refute_first { kill_ms; rlimit; read_proof } -> (
+        let ms =
+          Option.value_map read_proof ~default:kill_ms ~f:(Int.max kill_ms)
+        in
+        let read_proof = Option.is_some read_proof in
         let senv = PCSP.Problem.senv_of p in
         let params =
           {
@@ -613,40 +732,56 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             stable_clauses = Set.Poly.empty;
           }
         in
+        (* the problem of the unknown-free constraints, and [p] without them *)
         let sub =
           match PCSP.Problem.clauses_of_opt ~full_clauses:false p with
           | Some _ ->
-              let free =
-                Set.filter (PCSP.Problem.clauses_of p)
-                  ~f:(UnknownFreeSweep.unknown_free senv)
-              in
+              let all = PCSP.Problem.clauses_of p in
+              let free = Set.filter all ~f:(UnknownFreeSweep.unknown_free senv) in
               if Set.is_empty free then None
-              else Some (PCSP.Problem.of_clauses ~params free)
+              else
+                Some
+                  ( PCSP.Problem.of_clauses ~params free,
+                    lazy
+                      (PCSP.Problem.of_clauses
+                         ~params:(PCSP.Problem.params_of p)
+                         (Set.diff all free)) )
           | None ->
+              let all = PCSP.Problem.formulas_of p in
               let free =
-                Set.filter (PCSP.Problem.formulas_of p) ~f:(fun (_, term) ->
+                Set.filter all ~f:(fun (_, term) ->
                     Set.for_all (Ast.Logic.Term.fvs_of term) ~f:(fun x ->
                         not (Map.Poly.mem senv x)))
               in
               if Set.is_empty free then None
               else
-                Some (PCSP.Problem.to_cnf (PCSP.Problem.of_formulas ~params free))
+                Some
+                  ( PCSP.Problem.to_cnf (PCSP.Problem.of_formulas ~params free),
+                    lazy
+                      (PCSP.Problem.of_formulas
+                         ~params:(PCSP.Problem.params_of p)
+                         (Set.diff all free)) )
         in
         match sub with
-        | None -> false
-        | Some sub ->
-            let refuted =
+        | None -> `Neither
+        | Some (sub, rest) ->
+            let outcome =
               Common.PhaseTime.with_phase "rec-fun-graph-refute-first"
               @@ fun () ->
-              Option.value ~default:false
+              Option.value ~default:`Neither
               @@ ForkedQuery.run ~ms (fun () ->
-                  (* only [unsat] is read: no stage that can only prove runs *)
-                  PCSatCommon.ShapeProof.with_refutation_only @@ fun () ->
+                  (* only [unsat] is read without [read_proof]: no stage that
+                     can only prove runs then *)
+                  (if read_proof then fun f -> f ()
+                   else PCSatCommon.ShapeProof.with_refutation_only)
+                  @@ fun () ->
                   Z3Smt.Z3interface.with_rlimit ~label:"rgr_first" rlimit
                   @@ fun () ->
+                  PCSatCommon.NoUnknownLadder.with_refute_first @@ fun () ->
                   match decide sub with
-                  | Ok (PCSP.Problem.Unsat _, _) -> true
-                  | _ -> false)
+                  | Ok (PCSP.Problem.Unsat _, _) -> `Refuted
+                  | Ok (PCSP.Problem.Sat _, _) when read_proof -> `Proved
+                  | _ -> `Neither)
             in
             Debug.print
             @@ lazy
@@ -654,8 +789,16 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                     "rec_fun_graph_refute_unknown_free_first: %d constraint(s) \
                      without an unknown %s"
                     (Set.length (PCSP.Problem.formulas_of sub))
-                    (if refuted then "refuted" else "not refuted"));
-            refuted)
+                    (match outcome with
+                    | `Refuted -> "refuted"
+                    | `Proved -> "proved valid and dropped"
+                    | `Neither -> "not refuted"));
+            match outcome with
+            | `Refuted -> `Refuted
+            | `Proved ->
+                Common.PhaseTime.event "rec-fun-graph-first-proved";
+                `Proved (Lazy.force rest)
+            | `Neither -> `Neither)
 
   (* [drop_proved]: [p] without the constraints the encoding would rewrite
      that are proved valid, each asked in a forked copy under the resource
@@ -885,12 +1028,14 @@ module Make (Config : Config.ConfigType) : SolverType = struct
               ~graph_candidates:post.candidates ~keep_functions:post.dynamic p
           in
           let p', added =
-            if
-              (not (List.is_empty added))
-              && refutes_unknown_free_first ~refute_first:post.refute_first
-                   ~decide p
-            then (refuted_problem p, [])
-            else (p', added)
+            if List.is_empty added then (p', added)
+            else
+              match
+                unknown_free_first ~refute_first:post.refute_first ~decide p
+              with
+              | `Refuted -> (refuted_problem p, [])
+              | `Proved rest -> (rest, [])
+              | `Neither -> (p', added)
           in
           Debug.print
           @@ lazy
@@ -911,7 +1056,6 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             PCSP.Problem.clauses_of_opt ~full_clauses:false p' )
         with
         | Some before, Some after ->
-            Atomic.set PCSatCommon.RecFunDynamic.on true;
             PCSatCommon.RecFunDynamic.solve ~guarded_counter ~solve
               ~candidates:(Set.inter before after) p'
         | _ -> solve p'
@@ -942,12 +1086,14 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 p
           in
           let p', added =
-            if
-              (not (List.is_empty added))
-              && refutes_unknown_free_first ~refute_first:post.refute_first
-                   ~decide p
-            then (refuted_problem p, [])
-            else (p', added)
+            if List.is_empty added then (p', added)
+            else
+              match
+                unknown_free_first ~refute_first:post.refute_first ~decide p
+              with
+              | `Refuted -> (refuted_problem p, [])
+              | `Proved rest -> (rest, [])
+              | `Neither -> (p', added)
           in
           Debug.print
           @@ lazy
@@ -990,13 +1136,17 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      the race duplicate check's probe depth
      ([PCSatCommon.ParallelRace.Duplicate.enter_probe]), so that a race started
      before the probe is not compared with the probe's problem, which the
-     process solves under a budget for one verdict and does not go on to solve *)
-  let enter_probe () =
+     process solves under a budget for one verdict and does not go on to solve;
+     [reading] (the probe's name) labels the instruments' dump files for the
+     probe's duration ([Common.ForkGuard.reading]) *)
+  let enter_probe reading =
     probing () := true;
+    Common.ForkGuard.set_reading reading;
     PCSatCommon.ParallelRace.Duplicate.enter_probe ()
 
   let leave_probe () =
     probing () := false;
+    Common.ForkGuard.set_reading "main";
     PCSatCommon.ParallelRace.Duplicate.leave_probe ()
 
   let probes = config.probes
@@ -1009,7 +1159,8 @@ module Make (Config : Config.ConfigType) : SolverType = struct
   let true_precondition_probe_on () =
     probe_on probes.true_precondition.mode
     && ((not (List.is_empty probes.true_precondition.names))
-       || probes.true_precondition.witness_causing)
+       || probes.true_precondition.witness_causing
+       || probes.true_precondition.quantified_heads)
 
   (* [true_precondition_probe]: [Some] only with a [sat] answer of the input
      re-read with the named unknowns defined as [true], extended with those
@@ -1037,11 +1188,43 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       PCSatCommon.NoUnknownLadder.with_read r f
     else f ()
 
-  let with_probe_deadline_reads f =
-    PCSatCommon.SolveDeadline.with_preprocessing_check
-      probes.deadline_in_preprocessing
-    @@ fun () ->
-    PCSatCommon.SolveDeadline.with_stage_check probes.deadline_at_stages f
+  (* the process the outermost solve runs in ([solve_cell] sets it); a raced
+     probe's forked copy continues that solve under another pid *)
+  let solving_pid : Pid.t option ref = ref None (* global-ok: a process id, the same for every solve, file and domain of this process; a fork's copy compares its own *)
+
+  let in_solving_process () =
+    match !solving_pid with
+    | Some pid -> Pid.equal pid (Core_unix.getpid ())
+    | None -> false
+
+  (* [with_probe_deadline_reads f]: [f], which runs a probe's nested solve
+     under the probe's strict deadline ([SolveDeadline.within ~strict_budget]),
+     with the readers of that deadline the configuration selects.
+     Guarantees: with [probes.every_read_in_process], [every_read] (default
+     [true]) and in the solving process itself (not a raced copy), every reader
+     reads the deadline ([SolveDeadline.with_every_read],
+     [with_question_check]), so the probe ends within its budget plus at most
+     one step that reads no deadline (one solver question in flight, one
+     synthesis call); a cut probe raises or answers [unknown], which every
+     caller reads as no answer.  Otherwise the readers are
+     [probes.deadline_in_preprocessing] and [probes.deadline_at_stages], as
+     before the field existed.  Preserves: every reader switch is restored on
+     every exit.  [~every_read:false] is passed by the upper-bound-definition
+     probe, whose [sat] on a satisfiable input was measured arriving only past
+     its per-candidate budget (78-92 s against 60 s) and lost once every
+     reader read that budget; its whole loop has a bound of its own
+     ([probes.upper_bound_definition.whole_budget_ms]). *)
+  let with_probe_deadline_reads ?(every_read = true) f =
+    if every_read && probes.every_read_in_process && in_solving_process ()
+    then (
+      Common.PhaseTime.event "probe-every-read";
+      PCSatCommon.SolveDeadline.with_every_read @@ fun () ->
+      PCSatCommon.SolveDeadline.with_question_check f)
+    else
+      PCSatCommon.SolveDeadline.with_preprocessing_check
+        probes.deadline_in_preprocessing
+      @@ fun () ->
+      PCSatCommon.SolveDeadline.with_stage_check probes.deadline_at_stages f
 
   (* [probes.inner_skolem]: the input read again with every functional witness
      given only the universals its existential's body mentions, and only the
@@ -1079,21 +1262,17 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         (* act counters: the gates above passed, and (below) the re-reading
            removed a witness argument so the copy is solved *)
         Common.PhaseTime.event "inner-skolem/read";
-        let saved_inputs = Ast.LogicOld.get_input_record () in
-        let saved_switch = !PCSP.Problem.skolem_body_variables_only in
         let read =
-          Exn.protect
-            ~finally:(fun () ->
-              PCSP.Problem.skolem_body_variables_only := saved_switch;
-              Ast.LogicOld.set_input_record saved_inputs)
-            ~f:(fun () ->
-              PCSP.Problem.skolem_body_variables_only := true;
-              try
-                Some
-                  (Common.PhaseTime.with_phase "read-inner-skolem" @@ fun () ->
-                   PCSP.Parser.from_smt2_file ~print:Debug.print ~inline:true
-                     ~skolem_pred:true file)
-              with exn_ when not (Common.Timer.is_async exn_) -> None)
+          Common.ReaderPolicy.with_update
+            (fun policy -> { policy with skolem_body_variables_only = true })
+            (fun () ->
+              Ast.LogicOld.with_saved_input_record (fun () ->
+                  try
+                    Some
+                      (Common.PhaseTime.with_phase "read-inner-skolem" @@ fun () ->
+                       PCSP.Parser.from_smt2_file ~print:Debug.print ~inline:true
+                         ~skolem_pred:true file)
+                  with exn_ when not (Common.Timer.is_async exn_) -> None))
         in
         match read with
         | None -> None
@@ -1105,7 +1284,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             Common.PhaseTime.event "inner-skolem/tried";
             let started = Common.Clock.now_s () in
             let refuted =
-              enter_probe ();
+              enter_probe "inner-skolem";
               Exn.protect
                 ~finally:leave_probe
                 ~f:(fun () ->
@@ -1148,6 +1327,102 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                        } ))
             else None))
 
+  (* [goal_candidate_term pcsp w phi]: the solution of [w.pred] that
+     [PCSP.Parser.candidate_formula] read as [phi], when [pcsp] still has the
+     unknown: a lambda over its dependency arguments (the declared set without
+     repetitions, which is how the reader makes the set; named as the
+     universal functions they stand for, as the reader names them) and its
+     declared arguments.  [Ok None] when [pcsp] no longer has the unknown;
+     [Error] when the arities disagree or the term would have a free variable
+     (the reader renamed a parameter). *)
+  let goal_candidate_term pcsp (w : PCSP.GoalRestatedPremise.witness) phi =
+    match Map.Poly.find (PCSP.Problem.senv_of pcsp) (Ast.Ident.Tvar w.pred) with
+    | None -> Ok None
+    | Some sort ->
+        let arg_sorts = Ast.Logic.Sort.args_of sort in
+        let deps = List.stable_dedup w.deps ~compare:String.compare in
+        if List.length arg_sorts <> List.length deps + List.length w.params then
+          Error "arity"
+        else
+          let _, body, _ = Ast.LogicOld.Formula.let_forall_or_formula phi in
+          let binders =
+            List.map2_exn
+              (List.map deps ~f:(fun d -> Ast.Ident.Tvar d)
+              @ List.map w.params ~f:(fun (x, _) -> Ast.Ident.Tvar x))
+              arg_sorts ~f:(fun x s -> (x, s))
+          in
+          let term =
+            Ast.Logic.Term.mk_lambda binders (Ast.Logic.ExtTerm.of_old_formula body)
+          in
+          if Set.is_empty (Ast.Logic.Term.fvs_of term) then Ok (Some term)
+          else Error "free-variable"
+
+  (* [goal_restated_premise_probe]: [Some] only with a [sat] answer proved on
+     the input's s-expressions by [PCSP.GoalRestatedPremise.find] (which states
+     why the model it names is one of the input), with that model as the
+     solution: the chosen unknown as a lambda over its dependency arguments
+     (named as the universal functions they stand for, as the reader names
+     them) and its declared arguments, every other unknown of [pcsp] [true].
+     [None] when the switch is off, a probe is running, the solution is read
+     further ([reads_solution]), the input is no [.smt2] file, the proof does
+     not apply, or the solution term would have a free variable (the reader
+     renamed a parameter): then the caller solves the problem as given.
+     Reading the file sets the reader's record of the input assertions, which
+     is put back.  Phase-report events: [goal-restated-premise/sat]. *)
+  let goal_restated_premise_probe ~reads_solution ~filename pcsp =
+    match filename with
+    | _ when (not probes.goal_restated_premise) || reads_solution || !(probing ()) ->
+        None
+    | Some file
+      when String.is_suffix file ~suffix:".smt2" && Sys_unix.file_exists_exn file -> (
+        let read =
+          Ast.LogicOld.with_saved_input_record (fun () ->
+              try
+                Common.PhaseTime.with_phase "goal-restated-premise" (fun () ->
+                    PCSP.Parser.goal_restated_premise ~print:(fun _ -> ()) file)
+              with exn_ when not (Common.Timer.is_async exn_) -> None)
+        in
+        match read with
+        | None -> None
+        | Some (w, phi) -> (
+            let senv = PCSP.Problem.senv_of pcsp in
+            let ptv = Ast.Ident.Tvar w.pred in
+            let refuse why =
+              Common.PhaseTime.event ("goal-restated-premise/not-answered:" ^ why);
+              None
+            in
+            match goal_candidate_term pcsp w phi with
+            | Error why -> refuse why
+            | Ok sol_p ->
+                Common.PhaseTime.event "goal-restated-premise/sat";
+                Debug.print
+                @@ lazy
+                     (sprintf
+                        "[goal-restated-premise probe] sat: %s := the goal's negated \
+                         conjuncts, %d other unknown(s) true"
+                        w.pred (List.length w.others));
+                let trues =
+                  PCSatCommon.TruePrecondition.true_subst pcsp
+                    (List.filter_map (w.pred :: w.others) ~f:(fun q ->
+                         let t = Ast.Ident.Tvar q in
+                         if Map.Poly.mem senv t then Some t else None))
+                in
+                let sol =
+                  match sol_p with
+                  | Some term -> Map.Poly.set trues ~key:ptv ~data:term
+                  | None -> trues
+                in
+                Some
+                  (Ok
+                     ( PCSP.Problem.Sat sol,
+                       State.
+                         {
+                           num_cegis_iters = 0;
+                           unsat_witness = None;
+                           kind_certificates = Map.Poly.empty;
+                         } ))))
+    | _ -> None
+
   (* [opaque_definitions_probe]: [Some] only with a [sat] answer of the input
      re-read with its eligible definitions as universal functions without a
      body ([PCSP.Parser.opaque_definitions_sexps], which states why such a
@@ -1155,7 +1430,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      the problem as given.  Not tried when [reads_solution]: the solution
      found is one of the re-read problem, whose unknowns may depend on the
      universal functions, and is not one of the input as it stands.  Re-reading
-     the file sets the reader's process-wide record of the input assertions,
+     the file sets the reader's domain-local record of the input assertions,
      which is put back before returning.  Phase-report events:
      [opaque-definitions/read] when something was made universal,
      [opaque-definitions/sat] when the probe answers. *)
@@ -1170,6 +1445,40 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     | PCSatConfig.Bodies_or_goal_congruence ->
         PCSP.Parser.Bodies_or_goal_congruence
           { keep_quantifier_free = p.keep_quantifier_free }
+    | PCSatConfig.Goal_cone_reach -> PCSP.Parser.Goal_cone_reach
+
+  (* [COAR_OPAQUE_TRACE=dir] (instrument only): [with_opaque_trace f] runs
+     [f] with every module's trace on ([Common.Debug.forced]) and this
+     process's stderr sent to [dir/opaque.PID.log], then puts both back.  So
+     the opaque-definitions reading's own solve, raced in a forked copy or run
+     in the process, leaves a whole trace of its own without turning on the
+     trace of anything else of the run.  Copies forked inside [f] inherit both
+     and write to the same file.  Unset, [f ()]. *)
+  let with_opaque_trace f =
+    match Sys.getenv "COAR_OPAQUE_TRACE" with
+    | None -> f ()
+    | Some dir -> (
+        let path =
+          sprintf "%s/opaque.%d.log" dir (Pid.to_int (Core_unix.getpid ()))
+        in
+        match
+          Core_unix.openfile path ~mode:Core_unix.[ O_WRONLY; O_CREAT; O_TRUNC ]
+            ~perm:0o644
+        with
+        | exception exn_ when not (Common.Timer.is_async exn_) -> f ()
+        | fd ->
+            Out_channel.flush stderr;
+            let saved = Core_unix.dup Core_unix.stderr in
+            Core_unix.dup2 ~src:fd ~dst:Core_unix.stderr ();
+            Core_unix.close fd;
+            Atomic.set Common.Debug.forced true;
+            Common.Timer.protect
+              ~finally:(fun () ->
+                Atomic.set Common.Debug.forced false;
+                Out_channel.flush stderr;
+                Core_unix.dup2 ~src:saved ~dst:Core_unix.stderr ();
+                Core_unix.close saved)
+              f)
 
   (* [selection] (default: the configuration's [selection]) is the one this
      reading uses; the copies of [also_raced] pass theirs *)
@@ -1215,26 +1524,44 @@ module Make (Config : Config.ConfigType) : SolverType = struct
              && Sys_unix.file_exists_exn file) ->
         None
     | Some file -> (
-        let saved_inputs = Ast.LogicOld.get_input_record () in
         let made = ref [] in
         let read =
-          try
-            Some
-              (Common.PhaseTime.with_phase "read-opaque-definitions"
-              @@ fun () ->
-              PCSP.Parser.from_smt2_file
-                ~print:(fun _ -> ())
-                ~inline:true ~skolem_pred:true
-                ~opaque_definitions:(selection, made)
-                file)
-          with exn_ when not (Common.Timer.is_async exn_) -> None
+          Ast.LogicOld.with_saved_input_record (fun () ->
+              try
+                Some
+                  (Common.PhaseTime.with_phase "read-opaque-definitions"
+                  @@ fun () ->
+                  PCSP.Parser.from_smt2_file
+                    ~print:(fun _ -> ())
+                    ~inline:true ~skolem_pred:true
+                    ~opaque_definitions:(selection, made)
+                    file)
+              with exn_ when not (Common.Timer.is_async exn_) -> None)
         in
-        Ast.LogicOld.set_input_record saved_inputs;
         match read with
         | None -> None
         | Some _ when List.is_empty !made -> None
         | Some opaque -> (
             Common.PhaseTime.event "opaque-definitions/read";
+            (* [onepoint]: every assertion of the reading through the one-point
+               rule, with negations on a quantifier's spine opened, an
+               equivalence in every model (see the field) *)
+            let opaque =
+              if not p.onepoint then opaque
+              else
+                let saved = !Ast.Evaluator.spine_opens_negations in
+                Ast.Evaluator.spine_opens_negations := true;
+                Common.Timer.protect
+                  ~finally:(fun () ->
+                    Ast.Evaluator.spine_opens_negations := saved)
+                  (fun () ->
+                    Common.PhaseTime.event "opaque-definitions-onepoint/applied";
+                    Common.PhaseTime.with_phase "opaque-definitions-onepoint"
+                    @@ fun () ->
+                    PCSP.Problem.map_old opaque ~f:(fun (uni_senv, phi) ->
+                        ( uni_senv,
+                          Ast.Evaluator.elim_onepoint_and_split_binders phi )))
+            in
             Debug.print
             @@ lazy
                  (sprintf "[opaque-definitions probe] %d universal: %s"
@@ -1245,7 +1572,8 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 (List.length !made);
             let started = Common.Clock.now_s () in
             let answer =
-              enter_probe ();
+              with_opaque_trace @@ fun () ->
+              enter_probe "opaque-definitions";
               Exn.protect
                 ~finally:leave_probe
                 ~f:(fun () ->
@@ -1257,7 +1585,27 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                         Common.PhaseTime.with_phase "probe-opaque-definitions"
                           (fun () ->
                             probe_reads PCSatCommon.NoUnknownLadder.Proof_only
-                              (fun () -> solve_one (encode_reading opaque))))
+                              (fun () ->
+                                (* only a [sat] of this solve is read (any other
+                                   outcome is discarded below), so its
+                                   preprocessing skips the costly stages that
+                                   can only refute
+                                   ([Preprocessing.Preprocessor.refutation_unread]):
+                                   each leaves the problem as it is or replaces it
+                                   by [false], so no [sat] this probe can reach
+                                   is lost.  On two Rust-derived inputs those
+                                   stages (the refutation by unfolding) took 26 s
+                                   of the reading's 66 s against its 60 s budget,
+                                   refuting nothing *)
+                                let unread =
+                                  Preprocessing.Preprocessor.refutation_unread ()
+                                in
+                                let saved_unread = !unread in
+                                unread := true;
+                                Exn.protect
+                                  ~finally:(fun () -> unread := saved_unread)
+                                  ~f:(fun () ->
+                                    solve_one (encode_reading opaque)))))
                   with exn_ when not (Common.Timer.is_async exn_) ->
                     Or_error.of_exn exn_)
             in
@@ -1284,20 +1632,23 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      every Boolean-valued unknown of the ordinary kind selected
      ([PCSP.Parser.from_smt2_file]'s [define_true_all]) in place of the
      configured selection; its answer is sound for the same reason *)
-  let true_precondition_probe ?(all = false) ?(forced = []) ~filename
-      ~solve_one pcsp =
+  let true_precondition_probe_once ?(all = false) ?(forced = [])
+      ?(tried = ref []) ~quantified_heads ~filename ~solve_one pcsp =
     let label = if all then "all-true" else "true-precondition" in
-    let mode, names, witness_causing, budget_ms =
-      if all then (probes.all_true.mode, [], false, probes.all_true.budget_ms)
+    let mode, names, witness_causing, quantified_heads, budget_ms =
+      if all then
+        (probes.all_true.mode, [], false, false, probes.all_true.budget_ms)
       else
         ( probes.true_precondition.mode,
           probes.true_precondition.names,
           probes.true_precondition.witness_causing,
+          quantified_heads,
           probes.true_precondition.budget_ms )
     in
     match (names, filename) with
     | _ when not (probe_on mode) -> None
-    | [], _ when (not witness_causing) && not all -> None
+    | [], _ when (not witness_causing) && (not quantified_heads) && not all ->
+        None
     | _, None -> None
     | _ when !(probing ()) -> None
     | names, Some file
@@ -1307,26 +1658,34 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         ignore names;
         None
     | names, Some file -> (
-        let saved_inputs = Ast.LogicOld.get_input_record () in
         let defined = ref [] in
         let restricted =
-          try
-            Some
-              (Common.PhaseTime.with_phase ("read-" ^ label)
-              @@ fun () ->
-              PCSP.Parser.from_smt2_file
-                 ~print:(fun _ -> ())
-                 ~inline:true ~skolem_pred:true
-                 ~define_true_names:(names @ forced)
-                 ~define_true_witness_causing:witness_causing
-                 ~define_true_all:all ~defined_true:defined file)
-          with exn_ when not (Common.Timer.is_async exn_) -> None
+          Ast.LogicOld.with_saved_input_record (fun () ->
+              try
+                Some
+                  (Common.PhaseTime.with_phase ("read-" ^ label)
+                  @@ fun () ->
+                  PCSP.Parser.from_smt2_file
+                     ~print:(fun _ -> ())
+                     ~inline:true ~skolem_pred:true
+                     ~define_true_names:(names @ forced)
+                     ~define_true_witness_causing:witness_causing
+                     ~define_true_quantified_heads:quantified_heads
+                     ~define_true_all:all ~defined_true:defined file)
+              with exn_ when not (Common.Timer.is_async exn_) -> None)
         in
-        Ast.LogicOld.set_input_record saved_inputs;
-        if not all then PCSatCommon.TruePrecondition.last_probe := `Not_tried;
+        if not all then PCSatCommon.TruePrecondition.set_last_probe `Not_tried;
+        let previously_tried = !tried in
+        tried := List.sort ~compare:Ast.Ident.tvar_compare !defined;
         match restricted with
         | None -> None
         | Some _ when List.is_empty !defined -> None
+        | Some _
+          when (not (List.is_empty previously_tried))
+               && List.equal Ast.Ident.tvar_equal !tried previously_tried ->
+            (* the same unknowns as an attempt that gave no [sat]: solving the
+               same problem again could only repeat it *)
+            None
         | Some _
           when probes.true_precondition.skip_forced_only
                && PCSatCommon.TruePrecondition.only_forced ~forced
@@ -1350,7 +1709,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                        (List.map !defined ~f:Ast.Ident.name_of_tvar)));
             let started = Common.Clock.now_s () in
             let answer =
-              enter_probe ();
+              enter_probe label;
               Exn.protect
                 ~finally:leave_probe
                 ~f:(fun () ->
@@ -1374,7 +1733,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                      (sprintf "[%s probe] sat in %.2f s; answering it" label
                         took);
                 if not all then
-                  PCSatCommon.TruePrecondition.last_probe := `Answered;
+                  PCSatCommon.TruePrecondition.set_last_probe `Answered;
                 let trues =
                   PCSatCommon.TruePrecondition.true_subst pcsp
                     (List.filter !defined
@@ -1395,8 +1754,564 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                          given"
                         label took);
                 if not all then
-                  PCSatCommon.TruePrecondition.last_probe := `Discarded;
+                  PCSatCommon.TruePrecondition.set_last_probe `Discarded;
                 None))
+
+  (* The configured selection first, and only when it gives no [sat] the
+     same selection extended with [PCSP.Parser.quantified_clause_heads]
+     ([probes.true_precondition.quantified_heads]).  The extension is tried
+     second, never in place of the configured selection, because defining
+     more unknowns as [true] strengthens the problem: on inputs whose
+     configured selection answers [sat], the extended one made the re-read
+     problem unsatisfiable and the probe answered nothing, so the input fell
+     back to the full solve and lost its answer.  Either answer is sound on
+     its own (above), so trying both answers whenever either would. *)
+  let true_precondition_probe ?(all = false) ?(forced = []) ~filename
+      ~solve_one pcsp =
+    let tried = ref [] in
+    match
+      true_precondition_probe_once ~all ~forced ~tried ~quantified_heads:false
+        ~filename ~solve_one pcsp
+    with
+    | Some _ as answer -> answer
+    | None when all || not probes.true_precondition.quantified_heads -> None
+    | None ->
+        true_precondition_probe_once ~forced ~tried ~quantified_heads:true
+          ~filename ~solve_one pcsp
+
+  (* [goal_candidate_probe ~reads_solution ~filename ~solve_one pcsp]: [Some]
+     only with a [sat] answer of the input re-read with one unknown [p] of its
+     goal defined as its goal-derived candidate and every other unknown of the
+     ordinary kind defined as [true] ([PCSP.Parser.from_smt2_file]'s
+     [goal_candidate] and [define_true_all]), extended with those [true]s and
+     [p := candidate] ([goal_candidate_term]); the goal's unknowns are tried in
+     the order the goal applies them, at most [max_unknowns] of them, all
+     within one [budget_ms] from the search for candidates on, read by every
+     reader of the deadline ([SolveDeadline.with_every_read]).  Sound for the all-true probe's reason: the re-read
+     problem is the input with closed terms in place of those unknowns, and
+     the candidate mentions only universal functions in [p]'s dependency set
+     ([PCSP.GoalRestatedPremise.find_all]'s check 5).  [None] when the probe is
+     off, a probe is running, the solution is read further ([reads_solution]:
+     the hand-built term of [p] is not one an extension or a kind re-check is
+     known to read), the input is no [.smt2] file, or no candidate's reading
+     answers [sat].  Phase-report events: [goal-candidate/tried],
+     [goal-candidate/sat], [goal-candidate/no-sat],
+     [goal-candidate/not-answered:<why>] ([budget]: the deadline passed
+     before this unknown was tried). *)
+  let goal_candidate_probe ?(part = `Both) ~reads_solution ~filename ~solve_one pcsp =
+    let p = probes.goal_candidate in
+    match filename with
+    | _ when (not (probe_on p.mode)) || reads_solution || !(probing ()) -> None
+    | Some file
+      when String.is_suffix file ~suffix:".smt2" && Sys_unix.file_exists_exn file
+      ->
+        let started_all = Common.Clock.now_s () in
+        let left_s () =
+          (Float.of_int p.budget_ms /. 1000.)
+          -. (Common.Clock.now_s () -. started_all)
+        in
+        (* [COAR_GOAL_CARRIED_CENSUS] set (instrument only): one stderr line
+           with the carried sets the input has (sets, and unknowns defined in
+           all of them), and the process ends with status 0 before anything is
+           solved: where [carry]
+           can act at all *)
+        if
+          (not (Poly.equal part `Plain))
+          && Option.is_some (Sys.getenv "COAR_GOAL_CARRIED_CENSUS")
+        then (
+          let sets =
+            try
+              PCSP.Parser.goal_carried_candidates
+                ~max_conjuncts:p.carry_max_conjuncts ~print:(fun _ -> ()) file
+            with exn_ when not (Common.Timer.is_async exn_) -> []
+          in
+          eprintf "[goal-carried-census] sets=%d defined=%d\n%!" (List.length sets)
+            (List.sum (module Int) sets ~f:List.length);
+          Common.ProcessExit.exit 0);
+        let candidates =
+          if Poly.equal part `Carry then []
+          else
+          Ast.LogicOld.with_saved_input_record (fun () ->
+              try
+                Common.PhaseTime.with_phase "goal-candidate-find" (fun () ->
+                    PCSP.Parser.goal_candidates ~print:(fun _ -> ()) file)
+              with exn_ when not (Common.Timer.is_async exn_) -> [])
+        in
+        let senv = PCSP.Problem.senv_of pcsp in
+        let answer =
+          List.take candidates p.max_unknowns
+          |> List.find_map ~f:(fun ((w : PCSP.GoalRestatedPremise.witness), phi) ->
+                 if Float.(left_s () <= 0.) then (
+                   Common.PhaseTime.event "goal-candidate/not-answered:budget";
+                   None)
+                 else
+                 match goal_candidate_term pcsp w phi with
+                 | Error why ->
+                     Common.PhaseTime.event ("goal-candidate/not-answered:" ^ why);
+                     None
+                 | Ok sol_p -> (
+                     Common.PhaseTime.event "goal-candidate/tried";
+                     let defined = ref [] in
+                     let restricted =
+                       Ast.LogicOld.with_saved_input_record (fun () ->
+                           try
+                             Some
+                               (Common.PhaseTime.with_phase "read-goal-candidate"
+                               @@ fun () ->
+                               PCSP.Parser.from_smt2_file
+                                 ~print:(fun _ -> ())
+                                 ~inline:true ~skolem_pred:true ~define_true_all:true
+                                 ~defined_true:defined ~goal_candidate:w file)
+                           with exn_ when not (Common.Timer.is_async exn_) -> None)
+                     in
+                     match restricted with
+                     | None ->
+                         Common.PhaseTime.event "goal-candidate/not-answered:read";
+                         None
+                     | Some restricted -> (
+                         Debug.print
+                         @@ lazy
+                              (sprintf
+                                 "[goal-candidate probe] trying %s := the goal's \
+                                  negated conjuncts, true for %d other unknown(s)"
+                                 w.pred (List.length !defined));
+                         let started = Common.Clock.now_s () in
+                         let answer =
+                           enter_probe "goal-candidate";
+                           Exn.protect ~finally:leave_probe ~f:(fun () ->
+                               try
+                                 PCSatCommon.SolveDeadline.with_every_read
+                                 @@ fun () ->
+                                 PCSatCommon.SolveDeadline.within ~strict_budget:true
+                                   ~seconds:(Float.max 0.001 (left_s ()))
+                                   (fun () ->
+                                     Common.PhaseTime.with_phase "probe-goal-candidate"
+                                       (fun () ->
+                                         probe_reads
+                                           PCSatCommon.NoUnknownLadder.Proof_only
+                                           (fun () ->
+                                             solve_one (encode_reading restricted))))
+                               with exn_ when not (Common.Timer.is_async exn_) ->
+                                 Or_error.of_exn exn_)
+                         in
+                         let took = Common.Clock.now_s () -. started in
+                         match answer with
+                         | Ok (PCSP.Problem.Sat sol, info) ->
+                             Common.PhaseTime.event "goal-candidate/sat";
+                             Debug.print
+                             @@ lazy
+                                  (sprintf
+                                     "[goal-candidate probe] sat in %.2f s with %s \
+                                      := its candidate; answering it"
+                                     took w.pred);
+                             let trues =
+                               PCSatCommon.TruePrecondition.true_subst pcsp
+                                 (List.filter !defined ~f:(Map.Poly.mem senv))
+                             in
+                             let sol =
+                               Map.Poly.fold trues ~init:sol ~f:(fun ~key ~data acc ->
+                                   Map.Poly.set acc ~key ~data)
+                             in
+                             let sol =
+                               match sol_p with
+                               | Some term ->
+                                   Map.Poly.set sol ~key:(Ast.Ident.Tvar w.pred)
+                                     ~data:term
+                               | None -> sol
+                             in
+                             Some (Ok (PCSP.Problem.Sat sol, info))
+                         | _ ->
+                             Common.PhaseTime.event "goal-candidate/no-sat";
+                             Debug.print
+                             @@ lazy
+                                  (sprintf
+                                     "[goal-candidate probe] no sat in %.2f s with \
+                                      %s := its candidate"
+                                     took w.pred);
+                             None)))
+        in
+        (* [carry]: the carried sets ([PCSP.Parser.goal_carried_candidates]),
+           each read with its unknowns defined, first with every other unknown
+           [true], then with them kept; the set is only a guess: the reading
+           re-checks every assertion, and only its [sat], extended with the
+           [true]s and the set's definitions ([goal_candidate_term] of each),
+           is read.  Events: [goal-candidate/carry-tried],
+           [goal-candidate/carry-sat], [goal-candidate/carry-no-sat],
+           [goal-candidate/carry-not-answered:<why>] *)
+        let answer =
+          match answer with
+          | Some _ -> answer
+          | None when (not p.carry) || Poly.equal part `Plain -> None
+          | None ->
+              (* the carried sets have a deadline of their own, from here: the
+                 candidates above can spend the whole of [budget_ms] *)
+              let started_carry = Common.Clock.now_s () in
+              let left_s () =
+                (Float.of_int p.carry_budget_ms /. 1000.)
+                -. (Common.Clock.now_s () -. started_carry)
+              in
+              let sets =
+                Ast.LogicOld.with_saved_input_record (fun () ->
+                    try
+                      Common.PhaseTime.with_phase "goal-carried-find" (fun () ->
+                          PCSP.Parser.goal_carried_candidates
+                            ~max_conjuncts:p.carry_max_conjuncts
+                            ~print:(fun _ -> ())
+                            file)
+                    with exn_ when not (Common.Timer.is_async exn_) -> [])
+              in
+              (* the sets with fewer defined unknowns first: each defined
+                 unknown is one more clause the guess must satisfy; measured
+                 on one input (1 run), with its larger set (29 unknowns, one
+                 of them concluded by a premise-free clause) tried before the
+                 smaller (10) that answers, the answer came at 291 s of a
+                 300 s cap *)
+              List.take sets p.max_unknowns
+              |> List.stable_sort ~compare:(fun a b ->
+                     Int.compare (List.length a) (List.length b))
+              |> List.find_map ~f:(fun wps ->
+                     let terms =
+                       List.map wps ~f:(fun (w, phi) ->
+                           (w, goal_candidate_term pcsp w phi))
+                     in
+                     match
+                       List.find_map terms ~f:(function
+                         | _, Error why -> Some why
+                         | _ -> None)
+                     with
+                     | Some why ->
+                         Common.PhaseTime.event
+                           ("goal-candidate/carry-not-answered:" ^ why);
+                         None
+                     | None ->
+                         let ws = List.map wps ~f:fst in
+                         (* readings, cheapest first: every other unknown
+                            [true] with the opaque-definitions probe's
+                            selection made universal (and its one-point rule
+                            when that probe has it), the same without, then
+                            the other unknowns kept *)
+                         List.find_map
+                           [ (true, true); (true, false); (false, false) ]
+                           ~f:(fun (all_true, opaque) ->
+                             if Float.(left_s () <= 0.) then (
+                               Common.PhaseTime.event
+                                 "goal-candidate/carry-not-answered:budget";
+                               None)
+                             else (
+                               Common.PhaseTime.event "goal-candidate/carry-tried";
+                               let defined = ref [] in
+                               let made = ref [] in
+                               let po = probes.opaque_definitions in
+                               let restricted =
+                                 Ast.LogicOld.with_saved_input_record (fun () ->
+                                     try
+                                       Some
+                                         (Common.PhaseTime.with_phase "read-goal-carried"
+                                         @@ fun () ->
+                                         PCSP.Parser.from_smt2_file
+                                           ~print:(fun _ -> ())
+                                           ~inline:true ~skolem_pred:true
+                                           ~define_true_all:all_true ~defined_true:defined
+                                           ?opaque_definitions:
+                                             (if opaque then Some (opaque_parser_selection po.selection, made)
+                                              else None)
+                                           ~goal_carried:ws file)
+                                     with exn_ when not (Common.Timer.is_async exn_) -> None)
+                               in
+                               (* the opaque reading: only when it made something
+                                  universal (else it is the next reading); with
+                                  that probe's one-point rule, an equivalence *)
+                               let restricted =
+                                 match restricted with
+                                 | Some _ when opaque && List.is_empty !made -> None
+                                 | Some r when opaque && po.onepoint ->
+                                     Common.PhaseTime.event
+                                       "opaque-definitions-onepoint/carried";
+                                     let saved = !Ast.Evaluator.spine_opens_negations in
+                                     Ast.Evaluator.spine_opens_negations := true;
+                                     Some
+                                       (Common.Timer.protect
+                                          ~finally:(fun () ->
+                                            Ast.Evaluator.spine_opens_negations := saved)
+                                          (fun () ->
+                                            PCSP.Problem.map_old r
+                                              ~f:(fun (uni_senv, phi) ->
+                                                ( uni_senv,
+                                                  Ast.Evaluator
+                                                  .elim_onepoint_and_split_binders phi ))))
+                                 | r -> r
+                               in
+                               match restricted with
+                               | None when opaque -> None
+                               | None ->
+                                   Common.PhaseTime.event
+                                     "goal-candidate/carry-not-answered:read";
+                                   None
+                               | Some restricted -> (
+                                   Debug.print
+                                   @@ lazy
+                                        (sprintf
+                                           "[goal-candidate probe] trying %d carried \
+                                            candidate(s) from %s, other unknowns %s"
+                                           (List.length ws)
+                                           (match ws with
+                                            | (w : PCSP.GoalRestatedPremise.witness) :: _ -> w.pred
+                                            | [] -> "?")
+                                           (if all_true then "true" else "kept"));
+                                   let answer =
+                                     enter_probe "goal-candidate";
+                                     Exn.protect ~finally:leave_probe ~f:(fun () ->
+                                         try
+                                           PCSatCommon.SolveDeadline.with_every_read
+                                           @@ fun () ->
+                                           PCSatCommon.SolveDeadline.within
+                                             ~strict_budget:true
+                                             ~seconds:(Float.max 0.001 (left_s ()))
+                                             (fun () ->
+                                               Common.PhaseTime.with_phase
+                                                 "probe-goal-carried" (fun () ->
+                                                   probe_reads
+                                                     PCSatCommon.NoUnknownLadder.Proof_only
+                                                     (fun () ->
+                                                       solve_one
+                                                         (encode_reading restricted))))
+                                         with exn_ when not (Common.Timer.is_async exn_) ->
+                                           Or_error.of_exn exn_)
+                                   in
+                                   match answer with
+                                   | Ok (PCSP.Problem.Sat sol, info) ->
+                                       Common.PhaseTime.event "goal-candidate/carry-sat";
+                                       let trues =
+                                         PCSatCommon.TruePrecondition.true_subst pcsp
+                                           (List.filter !defined ~f:(Map.Poly.mem senv))
+                                       in
+                                       let sol =
+                                         Map.Poly.fold trues ~init:sol
+                                           ~f:(fun ~key ~data acc ->
+                                             Map.Poly.set acc ~key ~data)
+                                       in
+                                       let sol =
+                                         List.fold terms ~init:sol ~f:(fun acc -> function
+                                           | (w : PCSP.GoalRestatedPremise.witness), Ok (Some term) ->
+                                               Map.Poly.set acc
+                                                 ~key:(Ast.Ident.Tvar w.pred) ~data:term
+                                           | _ -> acc)
+                                       in
+                                       Some (Ok (PCSP.Problem.Sat sol, info))
+                                   | _ ->
+                                       Common.PhaseTime.event
+                                         "goal-candidate/carry-no-sat";
+                                       None))))
+        in
+        (* [COAR_GOAL_CANDIDATE_CENSUS] set (instrument only): one stderr line
+           with how many candidates there were and whether one answered, then
+           the process exits with status 0, so a census of where the probe acts
+           solves nothing else *)
+        if Option.is_some (Sys.getenv "COAR_GOAL_CANDIDATE_CENSUS") then (
+          eprintf "[goal-candidate-census] candidates=%d sat=%b took=%.1f\n%!"
+            (List.length candidates) (Option.is_some answer)
+            (Common.Clock.now_s () -. started_all);
+          Common.ProcessExit.exit 0);
+        answer
+    | _ -> None
+
+  (* [fn_assumption_candidates pcsp]: the assumptions the probe tries on
+     [pcsp], in order, each with its first pass's slice in seconds and how
+     it is applied: the ranked sign assumptions
+     ([FnAssume.ranked_candidates], slice [ranked_slice_ms], substituted)
+     first, then the plain ones ([FnAssume.candidates], slice [slice_ms],
+     pinned); [[]] when the probe is off, inside another probe, or
+     [pcsp] is not eligible.  Computed in the process before any copy is
+     forked, so that an ineligible input never forks a copy and its event
+     ([fn-assumption/ineligible]) is the process's own. *)
+  let fn_assumption_candidates pcsp =
+    let cfg = probes.fn_assumption in
+    if not (probe_on cfg.mode) then []
+    else if !(probing ()) then []
+    else
+      let with_slice how ms =
+        List.map ~f:(fun c -> (Float.of_int ms /. 1000., (how, c)))
+      in
+      let cands =
+        Common.PhaseTime.with_phase "fn-assumption-enumerate" @@ fun () ->
+        try PCSatCommon.FnAssume.candidates ~max:cfg.max_assumptions pcsp
+        with exn_ when not (Common.Timer.is_async exn_) -> []
+      in
+      if List.is_empty cands then (
+        Common.PhaseTime.event "fn-assumption/ineligible";
+        [])
+      else (
+        Common.PhaseTime.event "fn-assumption/eligible";
+        let ranked =
+          Common.PhaseTime.with_phase "fn-assumption-enumerate-ranked"
+          @@ fun () ->
+          try
+            PCSatCommon.FnAssume.ranked_candidates
+              ~drop_unread_signs:cfg.drop_unread_signs
+              ~max:cfg.max_assumptions pcsp
+          with exn_ when not (Common.Timer.is_async exn_) -> []
+        in
+        List.iter ranked ~f:(fun _ ->
+            Common.PhaseTime.event "fn-assumption/ranked-candidate");
+        with_slice `Substituted cfg.ranked_slice_ms ranked
+        @ with_slice `Pinned cfg.slice_ms cands)
+
+  (* [fn_assumption_probe ~solve_with cands pcsp]: [Some] only with a [sat]
+     answer of [pcsp] found under an assumption on its functional unknowns
+     ([PCSatCommon.FnAssume]); [None] otherwise, and then the caller solves
+     [pcsp] as given.  [cands] are [fn_assumption_candidates pcsp].
+     [solve_with oracle p] solves [p] with [oracle] (if any) as the run's
+     oracle solution.
+     An assumption is applied in one of two ways.  [`Pinned]: the problem is
+     [pcsp] itself, the assumed unknowns' templates are their definitions and
+     their atoms are labelled by them.  [`Substituted]: the definitions are
+     substituted into [pcsp], which drops the assumed unknowns, and the
+     problem left is solved as any problem is; a [sat] of it is completed
+     with the definitions.  (On the inputs the ranked assumptions were
+     measured on, substitution answered under the right assumption in 6-7 s
+     where pinning took 7-23 s, and refuted a wrong one in 5 s where pinning
+     had not refuted it after 300 s; pinning is kept for the plain ones,
+     whose right assumption answered in 16 s pinned and 198 s substituted.)
+     Why the answer is sound.  Pinned, the rest of the solve is the
+     problem's own and a [sat] is a candidate validated against every clause
+     of [pcsp].  Substituted, every clause of the problem solved is a clause
+     of [pcsp] with the definitions in place of the assumed unknowns, so a
+     solution of it together with the definitions satisfies every clause of
+     [pcsp]; the definitions have their unknowns' kinds by construction
+     (single-valued and total; well-founded).  Either way the answer is a
+     solution of [pcsp].  An [unsat] under an assumption says only that no
+     solution extends it, and drops it; nothing else is read.
+     The schedule: passes over the assumptions not yet refuted, in the
+     order of [cands], each solve under a strict cooperative deadline of its
+     first-pass slice times four to the number of earlier solves of it, the
+     whole probe within [budget_ms].  The first pass starts no new solve of
+     a ranked assumption once [ranked_first_pass_share_pct] of the budget
+     has passed; the second pass then takes the open assumptions first, in
+     order, then those the first did not reach.  (The ranked assumptions are
+     ordered by their goal score, so a ranked one near the front whose solve
+     needs more than one slice is worth a retry before the tail; the plain
+     ones are an enumeration with no such evidence, and keep the breadth
+     first schedule.)  The
+     schedule decides only which assumptions are solved and for how long,
+     never how an answer is read, so the argument above holds for every
+     schedule. *)
+  let fn_assumption_probe ~solve_with cands pcsp =
+    let cfg = probes.fn_assumption in
+    if not (probe_on cfg.mode) then None
+    else if !(probing ()) then None
+    else if List.is_empty cands then None
+    else
+        let started = Common.Clock.now_s () in
+        let budget_s = Float.of_int cfg.budget_ms /. 1000. in
+        let left () = budget_s -. (Common.Clock.now_s () -. started) in
+        let try_one slice_s (how, (names, oracle)) =
+          Common.PhaseTime.event "fn-assumption/tried";
+          let names, run =
+            match how with
+            | `Pinned -> (names, fun () -> solve_with (Some oracle) pcsp)
+            | `Substituted ->
+                let sub = PCSatCommon.FnAssume.substitution oracle in
+                ( [],
+                  fun () ->
+                    match
+                      solve_with None (PCSP.Problem.subst ~elim:true sub pcsp)
+                    with
+                    | Ok (PCSP.Problem.Sat sol, info) ->
+                        Ok
+                          ( PCSP.Problem.Sat
+                              (Map.Poly.fold sub ~init:sol
+                                 ~f:(fun ~key ~data acc ->
+                                   Map.Poly.set acc ~key ~data)),
+                            info )
+                    | answer -> answer )
+          in
+          let answer =
+            enter_probe "fn-assumption";
+            Exn.protect ~finally:leave_probe ~f:(fun () ->
+                PCSatCommon.FnAssume.with_assumed names @@ fun () ->
+                try
+                  with_probe_deadline_reads @@ fun () ->
+                  PCSatCommon.SolveDeadline.within ~strict_budget:true
+                    ~seconds:(Float.min slice_s (left ()))
+                    (fun () ->
+                      Common.PhaseTime.with_phase "probe-fn-assumption" run)
+                with exn_ when not (Common.Timer.is_async exn_) ->
+                  Or_error.of_exn exn_)
+          in
+          (* [COAR_FN_GOAL_TRACE] (instrument only): each tried assumption's
+             outcome and wall time on stderr, also from a raced copy *)
+          if PCSatCommon.FnAssume.goal_trace then
+            eprintf "[fn-probe] %.1fs slice %.0fs %s: %s\n%!"
+              (Common.Clock.now_s () -. started)
+              slice_s
+              (match answer with
+              | Ok (PCSP.Problem.Sat _, _) -> "sat"
+              | Ok (PCSP.Problem.Unsat _, _) -> "refuted"
+              | _ -> "open")
+              (PCSatCommon.FnAssume.str_of oracle);
+          Debug.print
+          @@ lazy
+               (sprintf "[fn-assumption probe] %s: %s"
+                  (PCSatCommon.FnAssume.str_of oracle)
+                  (match answer with
+                  | Ok (PCSP.Problem.Sat _, _) -> "sat"
+                  | Ok (PCSP.Problem.Unsat _, _) -> "refuted"
+                  | _ -> "open"));
+          match answer with
+          | Ok (PCSP.Problem.Sat _, _) ->
+              Common.PhaseTime.event "fn-assumption/answered";
+              `Answer answer
+          | Ok (PCSP.Problem.Unsat _, _) ->
+              Common.PhaseTime.event "fn-assumption/refuted";
+              `Refuted
+          | _ -> `Open
+        in
+        (* [share]: the part of the budget after which the first pass starts
+           no new solve of a ranked assumption
+           ([ranked_first_pass_share_pct]); at [1.] the first pass ends only
+           with the list or the budget *)
+        let share =
+          Float.of_int
+            (Int.clamp_exn cfg.ranked_first_pass_share_pct ~min:1 ~max:100)
+          /. 100.
+        in
+        let cut_at = started +. (share *. budget_s) in
+        (* each element: (first-pass slice, times tried and left open, the
+           assumption); a solve's slice is its first-pass slice times four to
+           the times tried *)
+        let rec pass first cands =
+          if List.is_empty cands || Float.(left () <= 0.) then None
+          else
+            let rec go acc = function
+              | [] -> `Rest (List.rev acc, [])
+              | (slice_s, tries, ((how, _) as c)) :: cs as unreached ->
+                  if Float.(left () <= 0.) then `Rest ([], [])
+                  else if
+                    first
+                    && Float.(share < 1. && Common.Clock.now_s () >= cut_at)
+                    && Poly.equal how `Substituted
+                  then (
+                    (* the census of [ranked_first_pass_share_pct] counts
+                       this event, or, from a raced copy, whose events are
+                       its own, the trace line *)
+                    Common.PhaseTime.event "fn-assumption/pass-cut";
+                    if PCSatCommon.FnAssume.goal_trace then
+                      eprintf
+                        "[fn-probe] %.1fs pass cut: %d open, %d unreached\n%!"
+                        (Common.Clock.now_s () -. started)
+                        (List.length acc) (List.length unreached);
+                    `Rest (List.rev acc, unreached))
+                  else (
+                    match try_one (slice_s *. Float.int_pow 4. tries) c with
+                    | `Answer a -> `Found a
+                    | `Refuted -> go acc cs
+                    | `Open -> go ((slice_s, tries + 1, c) :: acc) cs)
+            in
+            match go [] cands with
+            | `Found a -> Some a
+            | `Rest (opened, unreached) -> pass false (opened @ unreached)
+        in
+        pass true (List.map cands ~f:(fun (slice_s, c) -> (slice_s, 0, c)))
 
   (* [repeated_premises_probe]: [Some] only with a [sat] answer of [pcsp] in
      clausal form with the premises [PCSatCommon.RepeatedPremises.strengthen]
@@ -1478,7 +2393,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
           in
           let started = Common.Clock.now_s () in
           let answer =
-            enter_probe ();
+            enter_probe "repeated-premises";
             Exn.protect
               ~finally:leave_probe
               ~f:(fun () ->
@@ -1526,16 +2441,15 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      [unsat] reports, is one in which [P] has none.  A [sat] of [P'] says
      nothing about [P] and is never read; nor is anything else.  The
      refutation of [P'] is not one of [P], so the answer carries none.
-     Re-reading the file sets the reader's process-wide record of the input
+     Re-reading the file sets the reader's domain-local record of the input
      assertions, which is put back before returning. *)
   (* [probes.lower_bound.skip_unrelaxable]: every reading records which unknowns the relaxation
      would start from, so that the probe can see from the forced-true reading that it has none *)
   let () =
-    if
-      probes.lower_bound.skip_unrelaxable
+    PCSP.Parser.set_record_relaxable
+      (probes.lower_bound.skip_unrelaxable
       || probe_on probes.upper_bound_definition.mode
-         && probes.upper_bound_definition.skip_no_targets
-    then PCSP.Parser.record_relaxable := true
+         && probes.upper_bound_definition.skip_no_targets)
 
   let lower_bound_probe ?(forced = []) ~filename ~solve_one () =
     match (probes.lower_bound.names, filename) with
@@ -1558,7 +2472,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             (List.length forced);
         Debug.print
         @@ lazy "[lower-bound probe] not tried: nothing to relax";
-        PCSatCommon.TruePrecondition.last_lower_bound_probe := `Not_tried;
+        PCSatCommon.TruePrecondition.set_last_lower_bound_probe `Not_tried;
         None
     | _, Some file
       when not
@@ -1575,25 +2489,24 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 probes.lower_bound.max_input_bytes);
         None
     | names, Some file -> (
-        let saved_inputs = Ast.LogicOld.get_input_record () in
         let relaxed = ref [] in
         let read =
-          try
-            Some
-              (PCSP.Parser.lower_bound_linear_walk :=
-                 probes.relax_linear_walk;
-               Common.PhaseTime.with_phase "read-lower-bound" @@ fun () ->
-              PCSP.Parser.from_smt2_file
-                 ~print:Debug.print ~inline:true ~skolem_pred:true
-                 ~define_true_names:forced ~lower_bound_names:names
-                 ~lower_bound_witness_causing:
-                   probes.lower_bound.witness_causing
-                 ~lower_bound_rounds:probes.lower_bound.rounds ~relaxed
-                 file)
-          with exn_ when not (Common.Timer.is_async exn_) -> None
+          Ast.LogicOld.with_saved_input_record (fun () ->
+              try
+                Some
+                  (PCSP.Parser.with_lower_bound_linear_walk
+                     probes.relax_linear_walk (fun () ->
+                   Common.PhaseTime.with_phase "read-lower-bound" @@ fun () ->
+                  PCSP.Parser.from_smt2_file
+                     ~print:Debug.print ~inline:true ~skolem_pred:true
+                     ~define_true_names:forced ~lower_bound_names:names
+                     ~lower_bound_witness_causing:
+                       probes.lower_bound.witness_causing
+                     ~lower_bound_rounds:probes.lower_bound.rounds ~relaxed
+                     file))
+              with exn_ when not (Common.Timer.is_async exn_) -> None)
         in
-        Ast.LogicOld.set_input_record saved_inputs;
-        PCSatCommon.TruePrecondition.last_lower_bound_probe := `Not_tried;
+        PCSatCommon.TruePrecondition.set_last_lower_bound_probe `Not_tried;
         if read_stages then
           eprintf "[lower-bound probe] read %s, relaxed %d, forced %d\n%!"
             (if Option.is_some read then "done" else "raised")
@@ -1611,7 +2524,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             (* answer-neutral: counts the runs in which the probe solves *)
             Common.PhaseTime.event "lower-bound-probe-solves";
             let answer =
-              enter_probe ();
+              enter_probe "lower-bound";
               Exn.protect
                 ~finally:leave_probe
                 ~f:(fun () ->
@@ -1642,7 +2555,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                      (sprintf "[lower-bound probe] unsat in %.2f s; answering it"
                         took);
                 Common.PhaseTime.event "lower-bound-probe-answers";
-                PCSatCommon.TruePrecondition.last_lower_bound_probe :=
+                PCSatCommon.TruePrecondition.set_last_lower_bound_probe
                   `Answered;
                 Some (Ok (PCSP.Problem.Unsat None, info))
             | _ ->
@@ -1652,7 +2565,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                         "[lower-bound probe] no unsat in %.2f s; solving the \
                          problem as given"
                         took);
-                PCSatCommon.TruePrecondition.last_lower_bound_probe :=
+                PCSatCommon.TruePrecondition.set_last_lower_bound_probe
                   `Discarded;
                 None))
 
@@ -1677,29 +2590,33 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      and so does [unsat].  Re-reading the file sets the reader's process-wide
      record of the input assertions; it is left set to the re-read problem's,
      which is the one solved. *)
-  (* [reader.laws.read_once]: whether the input was already read with the switches
-     this configuration asks for ([set_law_reader_switches] before the first
+  (* [reader.laws.read_once]: whether the input was already read with the policy
+     this configuration asks for ([with_reader_policy] around the first
      reading), so that reading it again would give the same problem *)
-  let already_read file =
-    config.reader.laws.read_once
-    &&
-    match !PCSP.Parser.last_plain_read with
+  let read_matches_policy file =
+    match PCSP.Parser.get_last_plain_read () with
     | Some r ->
-        let reach, dedup, onepoint = law_reader_switches config in
+        let policy = reader_policy config in
         String.(r.file = file)
         && r.inline && r.skolem_pred
-        && Bool.(r.law_reaches_dependents = reach)
-        && Bool.(r.law_dedup_premises = dedup)
-        && Bool.(r.onepoint_constructor_binders = onepoint)
+        && Bool.(r.law_reaches_dependents = policy.law_reaches_dependents)
+        && Bool.(r.law_dedup_premises = policy.law_dedup_premises)
         && Bool.(
-             r.name_quantified_premises
-             = (config.reader.name_quantified_premises
-               || !PCSP.Parser.name_quantified_premises))
+             r.onepoint_constructor_binders
+             = policy.onepoint_constructor_binders)
         && Bool.(
-             r.premise_witness_disjuncts
-             = (config.reader.premise_witness_disjuncts
-               || !SMT.Smtlib2.premise_witness_disjuncts))
+             r.fold_inlined_selector_reads = policy.fold_inlined_selector_reads)
+        && Bool.(
+             r.skolem_body_variables_only = policy.skolem_body_variables_only)
+        && Bool.(r.pointwise_before_skolem = policy.pointwise_before_skolem)
+        && Bool.(r.name_quantified_premises = policy.name_quantified_premises)
+        && Bool.(
+             r.premise_witness_disjuncts = policy.premise_witness_disjuncts)
+        && Bool.(r.pin_indexed_relations = policy.law_pin_indexed_relations)
     | None -> false
+
+  let already_read file =
+    config.reader.laws.read_once && read_matches_policy file
 
   (* [given], when passed, holds the problem the caller solves when this
      returns [None].  With [reader.forced_true_release_given] and a non-empty list
@@ -1735,61 +2652,74 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             PCSP.Parser.forced_true_of_last_read ~file ~valid
           else None
         in
-        PCSP.Parser.last_plain_assertions := None;
+        PCSP.Parser.set_last_plain_assertions None;
         if Option.equal (List.equal Ast.Ident.tvar_equal) known (Some []) then (
           LawDebug.print
           @@ lazy "[forced-true] nothing forced in the first reading; not re-read";
           None)
         else
-        let saved_inputs = Ast.LogicOld.get_input_record () in
         (* a reading with a non-empty known list defines every unknown on it,
            so its answer is [Some] unless it raises: the given problem is
            needed afterwards only on that path, which reads the input again *)
-        (match known with
-        | Some (_ :: _) when config.reader.forced_true_release_given ->
-            LawDebug.print
-            @@ lazy "[forced-true] first problem released before the reading";
-            given := None
-        | _ -> ());
-        match
-          Common.PhaseTime.with_phase "read-forced-true" @@ fun () ->
-          match known with
-          | Some known ->
-              PCSP.Parser.from_smt2_file
-                ~print:(fun _ -> ())
-                ~inline:true ~skolem_pred:true ~define_true_known:known
-                ~defined_true:defined file
-          | None ->
-              PCSP.Parser.from_smt2_file
-                ~print:(fun _ -> ())
-                ~inline:true ~skolem_pred:true ~define_forced_true:valid
-                ~defined_true:defined file
-        with
-        | exception exn_ when not (Common.Timer.is_async exn_) ->
-            Ast.LogicOld.set_input_record saved_inputs;
-            None
-        | _ when List.is_empty !defined ->
-            if read_stages then
-              eprintf "[forced-true] read, nothing defined (known %s)\n%!"
-                (match known with None -> "none" | Some l -> Int.to_string (List.length l));
-            Ast.LogicOld.set_input_record saved_inputs;
-            None
-        | restricted ->
-            (* the reading set the record of the input assertions to the whole
-               assertions; the Houdini pre-pass reads only their digest, which
-               gives it what the assertions do *)
-            Houdini.Candidates.digest_input_assertions ();
-            if read_stages then
-              eprintf "[forced-true] defined %d (known %s)\n%!" (List.length !defined)
-                (match known with None -> "none" | Some l -> Int.to_string (List.length l));
-            Debug.print
-            @@ lazy
-                 (sprintf "[forced-true] defined as true: %s"
-                    (String.concat ~sep:", "
-                       (List.map !defined ~f:Ast.Ident.name_of_tvar)));
-            Some (restricted, !defined))
+        let read =
+          Ast.LogicOld.with_saved_input_record (fun () ->
+            (match known with
+            | Some (_ :: _) when config.reader.forced_true_release_given ->
+                LawDebug.print
+                @@ lazy "[forced-true] first problem released before the reading";
+                (* the firing event of [reader.forced_true_release_given] *)
+                Common.PhaseTime.event "forced-true-release-fire";
+                given := None
+            | _ -> ());
+            match
+              Common.PhaseTime.with_phase "read-forced-true" @@ fun () ->
+              match known with
+              | Some known ->
+                  PCSP.Parser.from_smt2_file
+                    ~print:(fun _ -> ())
+                    ~inline:true ~skolem_pred:true ~define_true_known:known
+                    ~defined_true:defined file
+              | None ->
+                  PCSP.Parser.from_smt2_file
+                    ~print:(fun _ -> ())
+                    ~inline:true ~skolem_pred:true ~define_forced_true:valid
+                    ~defined_true:defined file
+            with
+            | exception exn_ when not (Common.Timer.is_async exn_) -> None
+            | _ when List.is_empty !defined ->
+                if read_stages then
+                  eprintf "[forced-true] read, nothing defined (known %s)\n%!"
+                    (match known with
+                    | None -> "none"
+                    | Some l -> Int.to_string (List.length l));
+                None
+            | restricted ->
+                (* the reading set the record of the input assertions to the whole
+                   assertions; the Houdini pre-pass reads only their digest, which
+                   gives it what the assertions do *)
+                Houdini.Candidates.digest_input_assertions ();
+                if read_stages then
+                  eprintf "[forced-true] defined %d (known %s)\n%!"
+                    (List.length !defined)
+                    (match known with
+                    | None -> "none"
+                    | Some l -> Int.to_string (List.length l));
+                Debug.print
+                @@ lazy
+                     (sprintf "[forced-true] defined as true: %s"
+                        (String.concat ~sep:", "
+                           (List.map !defined ~f:Ast.Ident.name_of_tvar)));
+                Some
+                  (restricted, !defined, Ast.LogicOld.get_input_record ()))
+        in
+        Option.map read ~f:(fun (restricted, defined, inputs) ->
+            (* Unlike the temporary probe readings above, this successful
+               reading supplies the assertion digest used by the Houdini
+               pre-pass, so retain its input record after the protected scope. *)
+            Ast.LogicOld.set_input_record inputs;
+            (restricted, defined)))
     | _ ->
-        PCSP.Parser.last_plain_assertions := None;
+        PCSP.Parser.set_last_plain_assertions None;
         None
 
   (* [witness_seed_probe]: [Some] only with a [sat] of [pcsp] with its
@@ -1806,9 +2736,21 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      definitions makes each constraint of the input the corresponding
      constraint of the re-read one, which holds.  [unsat] does not transfer
      (the choice may be wrong) and is never read.  Re-reading the file sets
-     the reader's process-wide record of the input assertions, which is put
-     back before returning. *)
-  let least_definition_probe ?(forced = []) ~filename ~solve_one given_senv =
+     the reader's domain-local record of the input assertions, which is put
+     back before returning.
+
+     With [probes.least_definition.nested_heads], a reading that gives no
+     [sat] is followed by a second one that also defines as [true] the
+     unknowns [PCSP.Parser.nested_universal_heads] reports (a closure's
+     precondition demanded for every element by a callee's contract); its
+     answer is sound for the same reason, a [true] being a definition that
+     mentions no unknown.  It is not solved when it defines nothing the
+     first reading did not. *)
+  let least_definition_probe ?(forced = [])
+      ~(base : PCSP.Parser.least_definition_base option) ~filename ~solve_one
+      given_senv =
+    let first_trues = ref None in
+    let attempt ~nested =
     match filename with
     | _ when (not (probe_on probes.least_definition.mode)) || !(probing ()) -> None
     | None -> None
@@ -1818,7 +2760,6 @@ module Make (Config : Config.ConfigType) : SolverType = struct
              && Sys_unix.file_exists_exn file) ->
         None
     | Some file -> (
-        let saved_inputs = Ast.LogicOld.get_input_record () in
         let defs = ref [] in
         let trues = ref [] in
         (* the assertions the problem in hand was made from, when their
@@ -1827,9 +2768,10 @@ module Make (Config : Config.ConfigType) : SolverType = struct
            built from them, the same function of the same assertions, with no
            reading of the input *)
         let base =
-          match !PCSP.Parser.least_definition_base with
+          match base with
           | Some b
-            when String.(b.file = file)
+            when (not nested)
+                 && String.(b.file = file)
                  && List.equal String.equal
                       (List.sort ~compare:String.compare
                          (List.map b.defined ~f:Ast.Ident.name_of_tvar))
@@ -1837,34 +2779,47 @@ module Make (Config : Config.ConfigType) : SolverType = struct
               Some b
           | _ -> None
         in
-        PCSP.Parser.least_definition_base := None;
+        PCSP.Parser.set_least_definition_base None;
         let read =
-          try
-            Some
-              (PCSP.Parser.lower_bound_linear_walk :=
-                 probes.relax_linear_walk;
-               match base with
-               | Some b ->
-                   Common.PhaseTime.with_phase "least-definition-from-read"
-                   @@ fun () ->
-                   trues := b.defined;
-                   PCSP.Parser.least_definition_problem ~print:Debug.print
-                     ~rounds:probes.least_definition.rounds
-                     ~lower_bound_defined:defs b.phis b.envs
-               | None ->
-               Common.PhaseTime.with_phase "read-least-definition" @@ fun () ->
-              PCSP.Parser.from_smt2_file ~print:Debug.print ~inline:true
-                 ~skolem_pred:true ~define_true_names:forced
-                 ~defined_true:trues
-                 ~define_lower_bound_witness_causing:true
-                 ~define_lower_bound_rounds:probes.least_definition.rounds
-                 ~lower_bound_defined:defs file)
-          with exn_ when not (Common.Timer.is_async exn_) -> None
+          Ast.LogicOld.with_saved_input_record (fun () ->
+              try
+                Some
+                  (PCSP.Parser.with_lower_bound_linear_walk
+                     probes.relax_linear_walk (fun () ->
+                   match base with
+                   | Some b ->
+                       Common.PhaseTime.with_phase "least-definition-from-read"
+                       @@ fun () ->
+                       trues := b.defined;
+                       PCSP.Parser.least_definition_problem ~print:Debug.print
+                         ~rounds:probes.least_definition.rounds
+                         ~lower_bound_defined:defs b.phis b.envs
+                   | None ->
+                   Common.PhaseTime.with_phase "read-least-definition" @@ fun () ->
+                  PCSP.Parser.from_smt2_file ~print:Debug.print ~inline:true
+                     ~skolem_pred:true ~define_true_names:forced
+                     ~define_true_nested_heads:nested
+                     ~defined_true:trues
+                     ~define_lower_bound_witness_causing:true
+                     ~define_lower_bound_rounds:probes.least_definition.rounds
+                     ~lower_bound_defined:defs file))
+              with exn_ when not (Common.Timer.is_async exn_) -> None)
         in
-        Ast.LogicOld.set_input_record saved_inputs;
+        let sorted_trues () =
+          List.sort ~compare:Ast.Ident.tvar_compare !trues
+        in
+        let previous = !first_trues in
+        if not nested then first_trues := Some (sorted_trues ());
         match read with
         | None -> None
         | Some _ when List.is_empty !defs -> None
+        | Some _
+          when nested
+               && Option.value_map previous ~default:false
+                    ~f:(List.equal Ast.Ident.tvar_equal (sorted_trues ())) ->
+            (* the same definitions as the first reading, which gave no
+               [sat] *)
+            None
         | Some defined_pcsp -> (
             Debug.print
             @@ lazy
@@ -1876,7 +2831,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                        (List.map !trues ~f:Ast.Ident.name_of_tvar)));
             let started = Common.Clock.now_s () in
             let answer =
-              enter_probe ();
+              enter_probe "least-definition";
               Exn.protect
                 ~finally:leave_probe
                 ~f:(fun () ->
@@ -1925,6 +2880,11 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                         "[least-definition probe] no sat in %.2f s; going on"
                         took);
                 None))
+    in
+    match attempt ~nested:false with
+    | Some _ as answer -> answer
+    | None when not probes.least_definition.nested_heads -> None
+    | None -> attempt ~nested:true
 
   (* [upper_bound_definition_probe]: [Some] only with a [sat] answer of the
      input re-read with its witness-causing unknowns defined by one of their
@@ -1940,9 +2900,10 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      (the choice may be wrong) and is never read.  The candidate filter's
      validity questions are asked in forked copies killed after 5 s, since a
      question over sequences can ignore Z3's own budget; an undecided one
-     drops nothing.  Re-reading the file sets the reader's process-wide record
+     drops nothing.  Re-reading the file sets the reader's domain-local record
      of the input assertions, which is put back before returning. *)
-  let upper_bound_definition_probe ?(forced = []) ~filename ~solve_one () =
+  let upper_bound_definition_probe ?(forced = []) ~least_base ~filename
+      ~solve_one () =
     match filename with
     | _ when (not (probe_on probes.upper_bound_definition.mode)) || !(probing ()) -> None
     | None -> None
@@ -2084,7 +3045,6 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         in
         let rec attempt k =
           filter_pos := 0;
-          let saved_inputs = Ast.LogicOld.get_input_record () in
           (* every reading clears the reader's kept least-definition base, and
              this probe runs before the least-definition probe: without
              putting it back, that probe would read the input again whenever
@@ -2092,22 +3052,24 @@ module Make (Config : Config.ConfigType) : SolverType = struct
              of the same file, which this reading does not change, and the
              least-definition probe still checks its file and defined set, so
              putting it back is exact *)
-          let saved_base = !PCSP.Parser.least_definition_base in
+          let saved_base = least_base in
           let defs = ref [] and count = ref 0 and trues = ref [] in
           let read =
-            try
-              Some
-                (Common.PhaseTime.with_phase "read-upper-bound-definition"
-                @@ fun () ->
-                PCSP.Parser.from_smt2_file ~print:Debug.print ~inline:true
-                  ~skolem_pred:true ~define_true_names:forced
-                  ~defined_true:trues
-                  ~define_upper_bound:(k, refuted) ~upper_bound_defined:defs
-                  ~upper_bound_count:count file)
-            with exn_ when not (Common.Timer.is_async exn_) -> None
+            Common.Timer.protect
+              ~finally:(fun () -> PCSP.Parser.set_least_definition_base saved_base)
+              (fun () ->
+                Ast.LogicOld.with_saved_input_record (fun () ->
+                    try
+                      Some
+                        (Common.PhaseTime.with_phase
+                           "read-upper-bound-definition" @@ fun () ->
+                         PCSP.Parser.from_smt2_file ~print:Debug.print ~inline:true
+                           ~skolem_pred:true ~define_true_names:forced
+                           ~defined_true:trues
+                           ~define_upper_bound:(k, refuted)
+                           ~upper_bound_defined:defs ~upper_bound_count:count file)
+                    with exn_ when not (Common.Timer.is_async exn_) -> None))
           in
-          Ast.LogicOld.set_input_record saved_inputs;
-          PCSP.Parser.least_definition_base := saved_base;
           match read with
           | None -> None
           | Some _ when List.is_empty !defs -> None
@@ -2142,7 +3104,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                                 (Ast.LogicOld.Formula.str_of body)))));
               let started = Common.Clock.now_s () in
               let answer =
-                enter_probe ();
+                enter_probe "upper-bound-definition";
                 Preprocessing.Preprocessor.in_upper_bound_probe () := true;
                 (* only [sat] is read below, so the refuting stages of the
                    candidate's preprocessing may be skipped *)
@@ -2157,7 +3119,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                     Preprocessing.Preprocessor.in_upper_bound_probe () := false)
                   ~f:(fun () ->
                     try
-                      with_probe_deadline_reads @@ fun () ->
+                      with_probe_deadline_reads ~every_read:false @@ fun () ->
                       PCSatCommon.SolveDeadline.within ~strict_budget:true
                         ~seconds:
                           (Float.of_int probes.upper_bound_definition.budget_ms
@@ -2294,7 +3256,24 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      has other unknowns or other argument lists, so taking the seeds there
      loses them for the given problem; it cannot give a wrong answer, since
      only a [sat] of the seeded problem is read and it is extended by the
-     seeds it was solved with. *)
+     seeds it was solved with.
+
+     Budget.  Assumes: [solve] is the solve of the preprocessed problem (no
+     preprocessing left before its CEGIS loop).  Guarantees: the seeded solve
+     ends within [probes.witness_seed.budget_ms] plus at most one phase step
+     that reads no deadline (one solver question in flight, one synthesis
+     call), after which [solve p] -- the given problem's own loop -- gets the
+     rest of the run; a cut seeded solve is read as no answer.  Every reader
+     of the strict deadline reads it here ([SolveDeadline.with_every_read]:
+     the stage boundaries and the zero-unknown verdict; and
+     [SolveDeadline.with_question_check]: the validator's clause questions),
+     because this solve runs in place of the given problem's, not beside it:
+     with the readers' default switches its deadline was read only at the
+     CEGIS loop's phase boundaries, and one validation phase asking 70-111
+     clause questions, or one zero-unknown verdict instantiating sequence
+     clauses, kept a 60 s solve running for 77-206 s, past a 300 s limit,
+     so the given problem's loop never started.  Preserves: the readers'
+     switches and the enclosing deadline are restored on every exit. *)
   let seeded_after_preprocessing solve p =
     match !seeds_after_preprocessing with
     | Some _ when !(Preprocessing.Preprocessor.solve_depth ()) = 1 && !(probing ()) ->
@@ -2322,11 +3301,13 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                   Or_error.of_exn exn_
               | seeded ->
                   Atomic.incr seeded_after_preprocessing_solves;
-                  enter_probe ();
+                  enter_probe "witness-seed";
                   Exn.protect
                     ~finally:leave_probe
                     ~f:(fun () ->
                       try
+                        PCSatCommon.SolveDeadline.with_every_read @@ fun () ->
+                        PCSatCommon.SolveDeadline.with_question_check @@ fun () ->
                         PCSatCommon.SolveDeadline.within ~strict_budget:true
                           ~seconds:
                             (Float.of_int probes.witness_seed.budget_ms
@@ -2386,7 +3367,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                       (String.concat ~sep:", "
                          (List.map defs ~f:(fun (w, _) -> Ast.Ident.name_of_tvar w))));
               let answer =
-                enter_probe ();
+                enter_probe "witness-seed";
                 Exn.protect
                   ~finally:leave_probe
                   ~f:(fun () ->
@@ -2414,65 +3395,23 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                          info ))
               | _ -> None))
 
-  (* the input re-read, when the reading in hand was made otherwise, with each
-     [:law] premise also in the assertions that apply an unknown depending on
-     the law's function (the reader's own reading; only a test moves it off);
-     [law_dedup_premises = false]: every premise inserted whole, the reading
-     before the reader's default deduplication (an equivalent problem);
-     [onepoint_constructor_binders = false]: re-read WITHOUT the removal of
-     the existentials a constructor equation fixes, which the reader otherwise
-     applies before skolemisation (any combination).  The reader's switches
-     are only ever moved away from their defaults here, as
-     [simplifier.evaluate_sequences] is, so a later re-read in this process (the
-     forced-[true] reading) keeps them.  The re-read sets the reader's record
-     of the input assertions to its own, which is the problem solved. *)
+  (* Re-read an input handed to the library under a different reader policy.
+     The command-line path installs the configured policy around both reading
+     and solving, so this is normally needed only by direct library callers. *)
   let law_dependents_read ~filename =
-    (* the reader applies the rewrite unless told not to, so only switching it
-       OFF needs a second reading *)
-    let rewritten_first = !PCSP.Problem.onepoint_constructor_binders in
-    if not config.reader.onepoint_constructor_binders then
-      PCSP.Problem.onepoint_constructor_binders := false;
-    (* [name_quantified_premises] is only ever turned on here, like the reader's other
-       switches; a reading that has not named the premises is then read again *)
-    let name_premises =
-      config.reader.name_quantified_premises && not !PCSP.Parser.name_quantified_premises
-    in
-    if config.reader.name_quantified_premises then
-      PCSP.Parser.name_quantified_premises := true;
-    (* [premise_witness_disjuncts] likewise *)
-    let witness_premises =
-      config.reader.premise_witness_disjuncts
-      && not !SMT.Smtlib2.premise_witness_disjuncts
-    in
-    if config.reader.premise_witness_disjuncts then
-      SMT.Smtlib2.premise_witness_disjuncts := true;
     match filename with
     | Some file
-      when ((not !SMT.Smtlib2.law_reaches_dependents)
-           || (not config.reader.laws.dedup_premises)
-           || ((not config.reader.onepoint_constructor_binders) && rewritten_first)
-           || name_premises || witness_premises)
-           && String.is_suffix file ~suffix:".smt2"
+      when String.is_suffix file ~suffix:".smt2"
            && Sys_unix.file_exists_exn file
-           && already_read file ->
+           && read_matches_policy file ->
         LawDebug.print
-        @@ lazy "[law premises] input already read with these switches; not re-read";
+        @@ lazy "[reader policy] input already read with this policy; not re-read";
         None
     | Some file
-      when ((not !SMT.Smtlib2.law_reaches_dependents)
-           || (not config.reader.laws.dedup_premises)
-           || ((not config.reader.onepoint_constructor_binders) && rewritten_first)
-           || name_premises || witness_premises)
-           && String.is_suffix file ~suffix:".smt2"
+      when String.is_suffix file ~suffix:".smt2"
            && Sys_unix.file_exists_exn file ->
-        SMT.Smtlib2.law_reaches_dependents := true;
-        if not config.reader.laws.dedup_premises then
-          SMT.Smtlib2.law_dedup_premises := false;
         LawDebug.print
-        @@ lazy
-             (sprintf "[law premises] input re-read (reach dependents %b, dedup %b)"
-                !SMT.Smtlib2.law_reaches_dependents
-                !SMT.Smtlib2.law_dedup_premises);
+        @@ lazy "[reader policy] input re-read under the configured policy";
         let pcsp =
           Common.PhaseTime.with_phase "read-law" @@ fun () ->
           PCSP.Parser.from_smt2_file
@@ -2522,10 +3461,23 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      the probe answers with, for the duplicate check
      ([PCSatCommon.ParallelRace.start]): a probe that answers only [sat]
      passes the default, and one that answers only [unsat] passes [`None]
-     (its copy is never dropped). *)
-  let race_probe ?(reads = `Sat) ~on ~name probe next =
+     (its copy is never dropped).  [unforked] (default [`Sequential]) is
+     what happens when [on] holds but no copy is forked (the process has a
+     domain, the fork guard refuses, or the copy is too large to fork):
+     [`Sequential] runs the probe in its sequential place, [`Skip] does not
+     run it at all, for a probe whose time in the process would be added to
+     every input it does not answer. *)
+  let race_probe ?(reads = `Sat) ?(unforked = `Sequential) ~on ~name probe next
+      =
     let sequential () =
       match probe () with Some answer -> [ answer ] | None -> next ()
+    in
+    let unforked_run () =
+      match unforked with
+      | `Sequential -> sequential ()
+      | `Skip ->
+          Common.PhaseTime.event (name ^ "/skipped-unforked");
+          next ()
     in
     if not on then sequential ()
     else if
@@ -2535,14 +3487,19 @@ module Make (Config : Config.ConfigType) : SolverType = struct
              ~growth:(Common.ForkGuard.peak_excess_bytes ())
              ())
     then
-      (* too large to copy: the probe in its sequential place *)
-      match Common.PhaseTime.with_phase (name ^ "-in-process") probe with
-      | Some answer -> [ answer ]
-      | None -> next ()
+      (* too large to copy: the probe in its sequential place, unless the
+         caller skips it *)
+      match unforked with
+      | `Skip -> unforked_run ()
+      | `Sequential -> (
+          match Common.PhaseTime.with_phase (name ^ "-in-process") probe with
+          | Some answer -> [ answer ]
+          | None -> next ())
     else
       match
         Common.PhaseTime.with_phase (name ^ "-fork") (fun () ->
             PCSatCommon.ParallelRace.start ~nice:probes.copy_nice ~reads
+              ~site:name
               ~report:(fun () ->
                 Common.PhaseTime.report ~reason:(name ^ "-copy-answered"))
               ~log:(fun msg ->
@@ -2561,36 +3518,66 @@ module Make (Config : Config.ConfigType) : SolverType = struct
           Exn.protect
             ~finally:(fun () -> PCSatCommon.ParallelRace.finish race)
             ~f:next
-      | `Not_started -> sequential ()
+      | `Not_started -> unforked_run ()
 
   let rec solve ?(bpvs = Set.Poly.empty) ?(filename = None) ?(print_sol = false)
       ?(solution_read = true) ?sygus_signature pcsp =
-    solve_cell ~bpvs ~filename ~print_sol ~solution_read ~sygus_signature
-      (ref (Some pcsp))
+    (* the problem is put in its cell here, before the policy scopes below:
+       each scope's closure would otherwise hold [pcsp] for the whole solve,
+       and [solve_cell] could not let it go when it empties the cell (the
+       forced-true reading relies on the first problem being unreachable) *)
+    let cell = ref (Some pcsp) in
+    with_reader_policy config (fun () ->
+    let drop_duplicates, early_duplicates =
+      match config.races.duplicates with
+      | Keep -> (false, false)
+      | Drop_at_end -> (true, false)
+      | Drop_early_and_end -> (true, true)
+    in
+    with_external_policy (fun () ->
+    PCSatCommon.ParallelRace.with_policy
+      {
+        drop_duplicates;
+        early_duplicates;
+        two_claims = config.races.two_claims;
+      }
+      (fun () ->
+    with_seq_axiom_fork_runner config (fun () ->
+    with_left_to_right_creation config (fun () ->
+    with_fp_policy config (fun () ->
+    with_int_to_bv_policy config (fun () ->
+    with_words_policy config (fun () ->
+    with_flat_connective_policy config (fun () ->
+    with_z3_context_policy config (fun () ->
+    Ast.ClauseOld.with_seq_read_range_guard
+      config.simplifier.seq_read_range_guard (fun () ->
+    Ast.RangePin.with_ground_expansion_width config.ground_range_expansion
+      (fun () ->
+    Ast.Evaluator.with_simplifier_policy simplifier_policy (fun () ->
+    Ast.HypSpace.with_normalize_memo config.simplifier.hspace_normalize_memo
+      (fun () ->
+    Ast.Qelim.with_max_subst_growth config.z3.qelim_max_subst_growth (fun () ->
+    with_seq_axiom_policy config (fun () ->
+    Z3Smt.Z3interface.with_definition_query_policy definition_query_policy
+      (fun () ->
+        Ast.ArithShape.with_policy arith_shape_policy (fun () ->
+            Z3Smt.Z3interface.with_known_function_residual_policy
+              known_function_residual_policy (fun () ->
+                Z3Smt.Z3interface.with_runaway_fork_margin runaway_fork_margin
+                  (fun () ->
+                    PCSatCommon.RecFunReconstruct.with_policy
+                      reconstruction_policy (fun () ->
+                        solve_cell ~bpvs ~filename ~print_sol ~solution_read
+                          ~sygus_signature cell)))))))))))))))))))))
 
   and solve_cell ~bpvs ~filename ~print_sol ~solution_read ~sygus_signature
       cell =
     let open Or_error in
+    if not !(probing ()) then solving_pid := Some (Core_unix.getpid ());
     (* the input's own assertions are read by the Houdini pre-pass only, and
        only through a digest that is a fraction of them *)
     Common.PhaseTime.with_phase "digest-input"
       Houdini.Candidates.digest_input_assertions;
-    (* only ever turned ON here: the switch is process-wide, and a second
-       solver in the same process whose configuration leaves it off must not
-       switch it off under one that is running with it on *)
-    if config.simplifier.evaluate_sequences then
-      Atomic.set Ast.Evaluator.evaluate_sequences true;
-    (* only ever turned ON here, for the same reason *)
-    (match config.races.duplicates with
-    | Keep -> ()
-    | Drop_at_end -> PCSatCommon.ParallelRace.Duplicate.drop_duplicates := true
-    | Drop_early_and_end ->
-        PCSatCommon.ParallelRace.Duplicate.drop_duplicates := true;
-        PCSatCommon.ParallelRace.Duplicate.early := true);
-    (* only ever turned ON here, for the same reason *)
-    if config.races.two_claims then PCSatCommon.ParallelRace.two_claims := true;
-    Option.iter config.z3.qelim_max_subst_growth ~f:(fun n ->
-        Atomic.set Ast.Qelim.max_subst_growth (Some n));
     sol_printer >>= fun (module SolPrinter : SolPrinter.SolPrinterType) ->
     preprocessor
     >>= fun (module Preprocessor : Preprocessor.PreprocessorType) ->
@@ -2673,11 +3660,25 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     in
     (* [definitions.prune_unreached]: the problem the CEGIS loop starts from
        keeps in its function environment only the definitions its clauses
-       reach (see [PCSP.Problem.prune_unreached_definitions]) *)
+       reach (see [PCSP.Problem.prune_unreached_definitions]), when every
+       model of the kept definitions extends to one of the omitted ones
+       ([Z3interface.omission_extends_models]); otherwise it keeps them all.
+       Guarantees: an [unsat] or a counterexample of the problem returned is
+       one of [p], since the pruned problem is used only when its refutations
+       carry over, and a solution of it is one of [p] in any case (fewer
+       axioms). *)
     let prune p =
-      if config.recursive_functions.definitions.prune_unreached then
-        PCSP.Problem.prune_unreached_definitions p
-      else p
+      if not config.recursive_functions.definitions.prune_unreached then p
+      else
+        let pruned = PCSP.Problem.prune_unreached_definitions p in
+        if phys_equal pruned p then p
+        else if
+          Z3Smt.Z3interface.omission_extends_models ~id:None
+            ~kept:(PCSP.Problem.fenv_of pruned) (PCSP.Problem.fenv_of p)
+        then pruned
+        else (
+          Common.PhaseTime.event_here "prune-unreached/uncertified-kept-all";
+          p)
     in
     (* the coordinator's solve of a problem on its own, as the nested solve
        of the finite instantiation runs it; what
@@ -2686,7 +3687,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       Context.isolated context (fun () ->
           Coordinator.solve ~witness:config.witness ~oracle:None (prune p))
     in
-    let solve_one =
+    let solve_one_with ~oracle =
       Preprocessor.solve ~witness:config.witness ~bpvs ~oracle ~extend
         ?post_elim:(post_elim_encoding ~decide) ~nested_solver:decide
         (fun ?oracle p ->
@@ -2700,6 +3701,38 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                     else prune p)))
             p)
     in
+    let solve_one = solve_one_with ~oracle in
+    (* the check of a definition the Houdini pre-pass asks under
+       [houdini.definition_check_ms]: [p] (no unknown left) solved as a probe
+       solves its problem -- nested probes off, within a strict budget, only a
+       proof read from the zero-unknown verdict -- and [true] only for its
+       [sat] *)
+    let definition_check ~ms p =
+      if !(probing ()) then false
+      else (
+        enter_probe "definition-check";
+        Exn.protect ~finally:leave_probe ~f:(fun () ->
+            match
+              with_probe_deadline_reads @@ fun () ->
+              PCSatCommon.SolveDeadline.within ~strict_budget:true
+                ~seconds:(Float.of_int ms /. 1000.)
+                (fun () ->
+                  probe_reads PCSatCommon.NoUnknownLadder.Proof_only (fun () ->
+                      solve_one p))
+            with
+            | Ok (PCSP.Problem.Sat _, _) -> true
+            | _ -> false
+            | exception exn_ when not (Common.Timer.is_async exn_) -> false))
+    in
+    (* the problems reach the closure below through a cell it empties on
+       entry: the closure's environment stays alive for the whole solve, and
+       a list named in it would hold the problem as given through the
+       forced-true reading, which [reader.forced_true_release_given] relies
+       on that problem being unreachable during *)
+    let pcsps_cell = ref (Some pcsps) in
+    Houdini.FixedPoint.with_definition_check (Some definition_check) @@ fun () ->
+    let pcsps = Option.value_exn !pcsps_cell in
+    pcsps_cell := None;
     (* the problem solved when the law switches re-read the input; the
        checker below checks against it, not against [!cell] *)
     let law_read =
@@ -2743,6 +3776,10 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                   (encode_rec_fun_graph pcsp, []))
         in
         given := None;
+        (* Worker domains can predate this reading.  Pass its retained base
+           explicitly to probes instead of relying on DLS inheritance from a
+           domain created after the value was installed. *)
+        let least_base = PCSP.Parser.get_least_definition_base () in
         (* reconstruction and the lemmas: applied to the problem that is
            solved, whichever reading produced it.  Under [No_reconstruction]
            the reconstruction-only arguments are passed [false]: with
@@ -2765,12 +3802,6 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             || rf.lemmas.user
                && not (List.is_empty (Ast.LogicOld.get_user_lemmas ()))
           then (
-            (match rf.reconstruction with
-            | PCSatConfig.Reconstruct r ->
-                Atomic.set PCSatCommon.RecFunReconstruct.qual_limit r.quals
-            | No_reconstruction -> ());
-            Atomic.set PCSatCommon.RecFunReconstruct.refuse_seq_quantified
-              rf.refuse_seq_quantified_questions;
             let started = Core_unix.gettimeofday () in
             let out =
               Common.PhaseTime.with_phase "reconstruct-functions" @@ fun () ->
@@ -2826,7 +3857,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         let forced_names = List.map forced ~f:Ast.Ident.name_of_tvar in
         List.map ~f:(with_trues given_senv forced)
         @@
-        (* The probes, in their sequential order: all-true,
+        (* The probes, in their sequential order: all-true, fn-assumption,
            opaque-definitions (and its further selections), repeated-premises,
            inner-Skolem, upper-bound-definition, least-definition,
            witness-seed, true-precondition, lower-bound, then the problem as given.  Each
@@ -2896,7 +3927,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
           (* the process's copy of the base the least-definition probe may
              build from; the probe has taken it (in a forked copy, or before
              this point in order) *)
-          PCSP.Parser.least_definition_base := None;
+          PCSP.Parser.set_least_definition_base None;
           race_probe
             ~on:
               (raced probes.witness_seed.mode
@@ -2906,8 +3937,8 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             after_witness_seed
         in
         let least () =
-          least_definition_probe ~forced:forced_names ~filename ~solve_one
-            given_senv
+          least_definition_probe ~forced:forced_names ~base:least_base ~filename
+            ~solve_one given_senv
         in
         (* [probes.least_definition.mode = Raced]: the probe raced in a forked copy
            against everything after it.  The copy answers only with the
@@ -2927,8 +3958,8 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             ~name:"probe-least-definition" least after_least
         in
         let upper () =
-          upper_bound_definition_probe ~forced:forced_names ~filename
-            ~solve_one ()
+          upper_bound_definition_probe ~forced:forced_names ~least_base
+            ~filename ~solve_one ()
         in
         (* [probes.upper_bound_definition.mode = Raced]: the probe raced in a
            forked copy against everything after it; the copy answers only with
@@ -3041,9 +4072,72 @@ module Make (Config : Config.ConfigType) : SolverType = struct
            a later place in the order was reached.  [Raced], the copy answers
            only with its [sat], sound on its own as the true-precondition
            probe's is (see [true_precondition_probe]) *)
+        (* [probes.goal_restated_premise]: a proof with no solver, in the
+           process before any copy is forked *)
+        race_probe ~on:false ~name:"probe-goal-restated-premise"
+          (fun () -> goal_restated_premise_probe ~reads_solution ~filename pcsp)
+        @@ fun () ->
         race_probe
           ~on:(raced probes.all_true.mode && not !(probing ()))
           ~name:"probe-all-true" all_true
+        @@ fun () ->
+        (* [probes.fn_assumption]: [Raced], the copy answers only with its
+           [sat], sound on its own (see [fn_assumption_probe]).  A copy is
+           forked only for an eligible input, so an ineligible one pays for
+           the enumeration alone.  [`None] for the duplicate check: the copy
+           solves the process's very problem, only under an assumption (its
+           oracle), so its digest at the preprocessor's checkpoints equals
+           the process's, and the check -- which drops such a copy on the
+           ground that the process reaches the same answer by the same
+           questions -- dropped it at the first checkpoint of its first
+           assumption, before any assumption was decided; the process does
+           not ask the questions the assumption makes decidable. *)
+        let fn_cands = lazy (fn_assumption_candidates pcsp) in
+        (* [`Skip] when no copy is forked: run in the process, the probe
+           would add up to [budget_ms] to every input it does not answer.
+           Three smoke rows of OptPCSat, whose improver nests this solver,
+           printed their first answer and then ran into their budget with
+           the probe raced (test2: 150 s against 2 s with it off) *)
+        race_probe ~reads:`None ~unforked:`Skip
+          ~on:
+            (raced probes.fn_assumption.mode
+            && (not !(probing ()))
+            && not (List.is_empty (Lazy.force fn_cands)))
+          ~name:"probe-fn-assumption"
+          (fun () ->
+            fn_assumption_probe
+              ~solve_with:(fun o p -> solve_one_with ~oracle:o p)
+              (Lazy.force fn_cands) pcsp)
+        @@ fun () ->
+        (* [probes.goal_candidate]: next, so that its copy too is forked
+           before any probe that runs in the process.  [Raced], the copy
+           answers only with its [sat], sound on its own (see
+           [goal_candidate_probe]) *)
+        race_probe
+          ~on:(raced probes.goal_candidate.mode && not !(probing ()))
+          ~name:"probe-goal-candidate"
+          (fun () ->
+            goal_candidate_probe
+              ~part:
+                (if probes.goal_candidate.carry && raced probes.goal_candidate.mode
+                 then `Plain
+                 else `Both)
+              ~reads_solution ~filename ~solve_one pcsp)
+        @@ fun () ->
+        (* [probes.goal_candidate.carry], raced: the carried sets in a copy of
+           their own, beside the plain candidates' copy rather than after it,
+           since those can spend their whole budget first *)
+        race_probe
+          ~on:
+            (raced probes.goal_candidate.mode
+            && probes.goal_candidate.carry
+            && not !(probing ()))
+          ~name:"probe-goal-carried"
+          (fun () ->
+            if probes.goal_candidate.carry && raced probes.goal_candidate.mode then
+              goal_candidate_probe ~part:`Carry ~reads_solution ~filename
+                ~solve_one pcsp
+            else None)
         @@ fun () ->
         race_probe ~on:opaque_on ~name:"probe-opaque-definitions"
           (fun () ->
@@ -3228,8 +4322,19 @@ module Make (Config : Config.ConfigType) : SolverType = struct
               negative answer value, and a refutation resting on one is not a
               refutation *)
            Common.PhaseTime.with_phase "check-solution" @@ fun () ->
+           (* [runaway_fork_margin_ms_check_solution]: the checker's
+              sequence-reading questions in killed copies, whatever solving
+              used; [None] keeps the solving scope's margin *)
+           (fun f ->
+             match config.runaway_fork_margin_ms_check_solution with
+             | None -> f ()
+             | Some m -> Z3Smt.Z3interface.with_runaway_fork_margin (Some m) f)
+           @@ fun () ->
            WitnessChecker.check ~seq_as_array:config.seq_as_array_check_solution
              ~retry:config.retry_undecided_check_solution
+             ~singleton_fn:config.singleton_fn_check_solution
+             ~clause_timeout:(Some config.clause_timeout_ms_check_solution)
+             ~budget_s:config.budget_s_check_solution
              ?matched:checker_matched_forms
              ?ladder:(Result.ok (ExtFile.unwrap config.coordinator))
              ~id
@@ -3254,15 +4359,46 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     Or_error.return (solution, info)
 
   let preprocess ?(bpvs = Set.Poly.empty) pcsp =
-    let open Or_error in
-    preprocessor
-    >>= fun (module Preprocessor : Preprocessor.PreprocessorType) ->
-    (* a satisfiability-deciding preprocessing, as it always was: the
-       refuting stages run, and [bpvs] is the set of unknowns kept *)
-    Or_error.return
-      (snd
-      @@ Preprocessor.preprocess
-           ~purpose:(Preprocessing.Preprocessor.Purpose.Decide bpvs) pcsp)
+    with_reader_policy config (fun () ->
+    with_external_policy (fun () ->
+    with_seq_axiom_fork_runner config (fun () ->
+    with_left_to_right_creation config (fun () ->
+    with_fp_policy config (fun () ->
+    with_int_to_bv_policy config (fun () ->
+    with_words_policy config (fun () ->
+    with_flat_connective_policy config (fun () ->
+    with_z3_context_policy config (fun () ->
+    Ast.ClauseOld.with_seq_read_range_guard
+      config.simplifier.seq_read_range_guard (fun () ->
+    Ast.RangePin.with_ground_expansion_width config.ground_range_expansion
+      (fun () ->
+    Ast.Evaluator.with_simplifier_policy simplifier_policy (fun () ->
+    Ast.HypSpace.with_normalize_memo config.simplifier.hspace_normalize_memo
+      (fun () ->
+    Ast.Qelim.with_max_subst_growth config.z3.qelim_max_subst_growth (fun () ->
+    with_seq_axiom_policy config (fun () ->
+    Z3Smt.Z3interface.with_definition_query_policy definition_query_policy
+      (fun () ->
+        Ast.ArithShape.with_policy arith_shape_policy (fun () ->
+          Z3Smt.Z3interface.with_known_function_residual_policy
+            known_function_residual_policy (fun () ->
+              Z3Smt.Z3interface.with_runaway_fork_margin runaway_fork_margin
+                (fun () ->
+                  PCSatCommon.RecFunReconstruct.with_policy
+                    reconstruction_policy (fun () ->
+                      let open Or_error in
+                      preprocessor
+                      >>=
+                      fun (module Preprocessor : Preprocessor.PreprocessorType) ->
+                      (* a satisfiability-deciding preprocessing, as it always
+                         was: the refuting stages run, and [bpvs] is the set of
+                         unknowns kept *)
+                      Or_error.return
+                        (snd
+                        @@ Preprocessor.preprocess
+                             ~purpose:
+                               (Preprocessing.Preprocessor.Purpose.Decide bpvs)
+                             pcsp)))))))))))))))))))))
 
   let reset () = Context.reset context
   let push () = Context.push context

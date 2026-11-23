@@ -1,0 +1,11 @@
+// The program of benchmarks/pfwnCSP/cav2021rel/InfBranchTS_GNI_sat.clp:
+//   if (high) { while (x > 0) { x = x - max(*, 1); } }
+//   else      { while (x > 0) { x = x - 1; } }
+// max(*, 1) ranges over the integers >= 1, which is r here.
+START: 0;
+FROM: 0; assume(high != 0); TO: 1;
+FROM: 0; assume(high == 0); TO: 2;
+FROM: 1; assume(x > 0); r := nondet(); assume(r >= 1); x := x - r; TO: 1;
+FROM: 1; assume(x <= 0); TO: 3;
+FROM: 2; assume(x > 0); x := x - 1; TO: 2;
+FROM: 2; assume(x <= 0); TO: 3;

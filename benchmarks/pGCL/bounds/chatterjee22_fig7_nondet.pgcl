@@ -1,0 +1,13 @@
+# Source: Chatterjee, Goharshady, Meggendorfer and Žikelić, CAV 2022, https://doi.org/10.1007/978-3-031-13185-1_4 (the
+# figures are in its full version, HAL hal-03675086, Appendix J), Fig. 7 (nested probabilistic and nondeterministic
+# branches). Written from the paper: its variables, loop and branches, probabilities and start. Renders
+# QFL/bounds/pldi2026/chatterjee22_fig7_{lb,ub}.qhes: the nondeterministic choice is resolved demonically (min, 0.75)
+# for the lower bound and angelically (max, 1) for the upper bound, as the two sources do.
+{
+	{
+		{ while (true) { skip } }[]{ skip }
+	}[0.5]{ skip }
+}[0.5]{ skip }
+
+?Ex [1] >= 0.75
+?Ex [1] <= 1

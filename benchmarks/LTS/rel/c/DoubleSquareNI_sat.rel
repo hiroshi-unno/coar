@@ -1,0 +1,8 @@
+; the C form of ../DoubleSquareNI_sat.rel (copies written in C, translated by clang and llvm2lts)
+; 2-safety of doubleSquare with h unconstrained in both copies: the reference is
+; benchmarks/pfwnCSP/cav2021rel/DoubleSquareNI_sat.clp, of which
+; Table 1's DoubleSquareNI_h*.clp are the four cases of h_1 and h_2
+(property ksafety)
+(copies (P1 "DoubleSquareNI.c") (P2 "DoubleSquareNI.c"))
+(pre (= x_1 x_2))
+(post (= y_1 y_2))

@@ -1,0 +1,7 @@
+# A program with no query asks for the value of its termination probability, which the pGCL path does not
+# compute (only a bound query is reduced to a solvable problem): the run must say so and exit 1.
+int x;
+
+while (0 <= x){
+	{ x := x + 1; }[0.8]{ x := x - 2; }
+}

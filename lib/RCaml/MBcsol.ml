@@ -75,6 +75,53 @@ module Make (Config : Config.ConfigType) = struct
 
   exception Solve_failure of string
 
+  (* The union of [ref_id], the sort instantiations [MBcgen]'s traversal
+     recorded at occurrences, and [stheta], the sort substitution of [solve]'s
+     solution (shared by the RCaml and EffCaml front ends); both are
+     closed under each other.  A sort variable both bind is first unified:
+     when one side is a sort variable [b] that neither binds, [b] is bound
+     to the other side in both.  This arises for a function whose result is
+     never produced (OCaml type [int -> 'a], every branch raising): an
+     occurrence records the result variable at the sort the context gives
+     it, while the solver relates that variable to another free one.
+     Contract: returns a substitution extending [stheta] that agrees with
+     [ref_id] on [ref_id]'s keys (after the added bindings), or raises when
+     two bindings of one variable differ in a way that binding a free
+     variable does not reconcile (the [Map.force_merge] failure). *)
+  let merge_sort_substs ref_id stheta =
+    let rec go fuel ref_id stheta =
+      let conflict =
+        Map.Poly.fold ref_id ~init:None ~f:(fun ~key ~data acc ->
+            match (acc, Map.Poly.find stheta key) with
+            | None, Some d when not (Stdlib.( = ) d data) -> Some (data, d)
+            | _ -> acc)
+      in
+      match conflict with
+      | None -> Map.force_merge ref_id stheta
+      | Some (a, b) -> (
+          let free sv =
+            (not (Map.Poly.mem ref_id sv)) && not (Map.Poly.mem stheta sv)
+          in
+          let binding =
+            match (a, b) with
+            | _, Sort.SVar sv
+              when free sv && not (Set.mem (Term.svs_of_sort a) sv) ->
+                Some (sv, a)
+            | Sort.SVar sv, _
+              when free sv && not (Set.mem (Term.svs_of_sort b) sv) ->
+                Some (sv, b)
+            | _ -> None
+          in
+          match binding with
+          | Some (sv, t) when fuel > 0 ->
+              let th = Map.Poly.singleton sv t in
+              let sub = Map.Poly.map ~f:(Term.subst_sorts_sort th) in
+              go (fuel - 1) (sub ref_id)
+                (Map.Poly.set (sub stheta) ~key:sv ~data:t)
+          | _ -> Map.force_merge ref_id stheta)
+    in
+    go (Map.Poly.length ref_id + Map.Poly.length stheta) ref_id stheta
+
   (* A read-only firing census of [solve_main]'s last-resort steps, printed to
      stderr when the environment variable COAR_MBCSOL_CENSUS is set: one line
      per firing (with what [Forced_shape] would do differently there) and one

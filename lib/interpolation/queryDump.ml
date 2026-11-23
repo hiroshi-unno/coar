@@ -29,7 +29,10 @@ open Ast.LogicOld
 
 (* evaluated now: a [lazy] forced by two domains at once raises [Lazy.Undefined] *)
 let dir = Lazy.from_val (Sys.getenv "COAR_INTERP_DUMP_DIR")
-let counter = ref 0
+let counter = Atomic.make 0 (* global-ok: process-wide suffix supply prevents artifact names colliding across solves *)
+let skip_lock = Stdlib.Mutex.create ()
+
+let next_index () = Atomic.fetch_and_add counter 1 + 1
 
 let sort_name s =
   if Term.is_int_sort s then Some "Int"
@@ -38,8 +41,9 @@ let sort_name s =
   else None
 
 let skip d reason =
-  Out_channel.with_file ~append:true (Filename.concat d "skipped.txt")
-    ~f:(fun oc -> fprintf oc "%s\n" reason)
+  Stdlib.Mutex.protect skip_lock (fun () ->
+      Out_channel.with_file ~append:true (Filename.concat d "skipped.txt")
+        ~f:(fun oc -> fprintf oc "%s\n" reason))
 
 (* [record args phi1 phi2]: the query written to a new file of the dump
    directory, when there is one.  Never raises but an asynchronous
@@ -103,12 +107,12 @@ let record args phi1 phi2 =
                     sprintf "%s:%s" (Ident.name_of_tvar y)
                       (Option.value_exn (sort_name s))))
             in
-            incr counter;
+            let index = next_index () in
             let file =
               Filename.concat d
                 (sprintf "q%d_%06d.smt2"
                    (Core_unix.getpid () |> Pid.to_int)
-                   !counter)
+                   index)
             in
             let argv = Sys.get_argv () in
             Out_channel.with_file file ~f:(fun oc ->

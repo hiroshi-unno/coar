@@ -1,0 +1,11 @@
+-- An assertion that depends on a system variable: JKind admits an environment input only when some system choice
+-- satisfies the assertions, so x <= 1 (no y with 0 < y < x) is not admissible and for x >= 2 the system picks
+-- y = 1: REALIZABLE.  Reading the assertion as binding the system only (the assumption then empty) answers
+-- unrealizable at x = 1.
+node top(x : int; y : int) returns (ok : bool);
+let
+  assert y > 0 and y < x;
+  ok = y = 1;
+  --%PROPERTY ok;
+  --%REALIZABLE x;
+tel;

@@ -212,7 +212,21 @@ let query_from_string ~print =
    and the negations the simplifier made, as pairs (the negation as a formula,
    the simplifier's result), so that a caller can check each is an
    equivalence instead of trusting [Evaluator.simplify_neg]. *)
-let get_dual_with_pairs muclp =
+(* Built inside one sharing scope of the negation substitution and of the
+   simplifier ([LogicOld.with_shared_negs], [Evaluator.with_shared_simplify_scope]):
+   both remember a node's result by identity and are exact (the same values,
+   the same fresh-name draws), so the dual is the same problem; a part the
+   input shares on many paths is negated and simplified once and stays shared
+   instead of becoming a copy per path. *)
+let rec get_dual_with_pairs muclp =
+  LogicOld.share_checked "dual" ~show:(fun (p, _) -> str_of p)
+    ~plain:(fun () -> get_dual_with_pairs_unshared muclp)
+    ~shared:(fun () ->
+      LogicOld.with_shared_negs @@ fun () ->
+      Evaluator.with_shared_simplify_scope @@ fun () ->
+      get_dual_with_pairs_unshared muclp)
+
+and get_dual_with_pairs_unshared muclp =
   let pvars = List.map muclp.preds ~f:(fun pred -> pred.name) in
   let pvars = Set.Poly.of_list pvars in
   let subst formula = Formula.subst_negs pvars formula in
@@ -241,6 +255,745 @@ let get_dual_with_pairs muclp =
 
 (*val get_dual : t -> t*)
 let get_dual muclp = fst (get_dual_with_pairs muclp)
+
+(* [defining_value_of x phi]: [Some t] when [phi] is an equation that reads
+   as [x = t] with [t] free of [x] (isolated through sums and differences),
+   [None] otherwise. *)
+let defining_value_of x phi =
+  match phi with
+  | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _) ->
+      let occurs t = Set.mem (Term.tvs_of t) x in
+      Option.filter ~f:(Fn.non occurs)
+      @@ Evaluator.isolate_target
+           ~is_target:(function
+             | Term.Var (y, _, _) -> Ident.tvar_equal x y | _ -> false)
+           ~occurs t1 t2
+  | _ -> None
+
+(* [definition_of x g]: [Some v] when [g] holds exactly when [x = v], whatever
+   the other variables and the predicate variables are, [v] a term free of
+   [x]; [None] when [g] is not recognised as such.  Two shapes are
+   recognised: [x = t] (value [t]), and [(c1 /\ x = a) \/ (c2 /\ x = b)] where
+   [c1], [c2], [a], [b] are free of [x] and [c2] is, as the simplifier writes
+   it, the negation of [c1] (value [ite(c1, a, b)]: exactly one disjunct's
+   condition holds, and its equation fixes [x]).  Terms denote in every
+   model, so [v] always has a value. *)
+let definition_of x g =
+  let free_of_x phi = not (Set.mem (Formula.tvs_of phi) x) in
+  match defining_value_of x g with
+  | Some t -> Some t
+  | None -> (
+      match Formula.disjuncts_list_of g with
+      | [ d1; d2 ] -> (
+          let split d =
+            let eqs, rest =
+              List.partition_tf (Formula.conjuncts_list_of d) ~f:(fun l ->
+                  Option.is_some (defining_value_of x l))
+            in
+            match List.filter_map eqs ~f:(defining_value_of x) with
+            | [ t ]
+              when (not (List.is_empty rest)) && List.for_all rest ~f:free_of_x
+              ->
+                Some (Formula.and_of rest, t)
+            | _ -> None
+          in
+          match (split d1, split d2) with
+          | Some (c1, a), Some (c2, b) ->
+              let same p q =
+                String.equal (Formula.str_of p) (Formula.str_of q)
+              in
+              if
+                same (Evaluator.simplify_neg c1) (Evaluator.simplify c2)
+                || same (Evaluator.simplify_neg c2) (Evaluator.simplify c1)
+              then Some (T_bool.ifte c1 a b)
+              else None
+          | _ -> None)
+      | _ -> None)
+
+(* [defines x g]: [g] holds for exactly one value of [x] whatever the other
+   variables are ([definition_of] finds that value). *)
+let defines x g = Option.is_some (definition_of x g)
+
+(* [definitional_exists_as_forall phi]: [phi] with every existential
+   [exists x. g /\ psi] whose conjunct [g] defines [x] ([defines]) written as
+   the universal [forall x. not g \/ psi].
+
+   Why it is an equivalence: when [g] holds for exactly one value [v] of [x],
+   both [exists x. g /\ psi] and [forall x. g => psi] say [psi] at [v].
+
+   Why: a frontend that names a conditional value [v = ite(c, a, b)] by a
+   universal [forall x. (c /\ x = a) \/ (not c /\ x = b) => k x] (one copy of
+   the rest [k] instead of two) gives a problem whose dual, the negation,
+   holds an existential per name; eliminating those existentials rebuilt the
+   whole rest under each of them.  Read as universals, the dual has the
+   primal's shape.
+
+   A block [exists x1 .. xn. body] is read variable by variable: those no
+   conjunct defines ([U]) stay existential and outermost; the others are
+   taken outermost first, each [xi] by a conjunct [gi] defining it that
+   mentions no variable of the block still to be taken, giving
+   [exists U. forall xi1. not gi1 \/ (.. forall xik. not gik \/ exists L. psi)],
+   [L] the definable variables left over and [psi] the other conjuncts.  Each
+   step is the equivalence above, after [exists Z. g /\ psi'] is read as
+   [g /\ exists Z. psi'] for [g] free of [Z].
+
+   Walks [phi] as the graph it is in memory (a node met again gets the
+   result it got the first time), so a shared subformula is rewritten once
+   and stays shared.  [count] is told [`Rewritten] for each variable taken
+   and [`Declined (x, body)] for each one left existential.  Bodies of [LetRec] and [LetFormula]
+   nodes are left as they are. *)
+let definitional_exists_as_forall ?(count = fun _ -> ()) phi =
+  let module Phys = Stdlib.Hashtbl.Make (struct
+    type t = Formula.t
+
+    let equal = phys_equal
+    let hash = Common.Ext.Hashtbl.phys_hash
+  end) in
+  let memo = Phys.create 1024 in
+  let rec go phi =
+    match Phys.find_opt memo phi with
+    | Some r -> r
+    | None ->
+        let r =
+          match phi with
+          | Formula.Atom _ | LetRec _ | LetFormula _ -> phi
+          | UnaryOp (op, p, info) ->
+              let p' = go p in
+              if phys_equal p p' then phi else Formula.mk_unop ~info op p'
+          | BinaryOp (op, a, b, info) ->
+              let a' = go a and b' = go b in
+              if phys_equal a a' && phys_equal b b' then phi
+              else Formula.mk_binop ~info op a' b'
+          | Bind (Formula.Exists, senv, body, info) -> (
+              let body' = go body in
+              let conj = Formula.conjuncts_list_of body' in
+              (* the bound variables no conjunct defines stay existential,
+                 outermost; the others are taken outermost first, each by a
+                 defining conjunct that mentions no bound variable still to
+                 be taken *)
+              let undefinable =
+                List.filter senv ~f:(fun (x, _) ->
+                    not (List.exists conj ~f:(defines x)))
+              in
+              let in_undef x =
+                List.exists undefinable ~f:(fun (y, _) -> Ident.tvar_equal x y)
+              in
+              let rec take picked todo conj =
+                let mentions_todo x g =
+                  let tvs = Formula.tvs_of g in
+                  List.exists todo ~f:(fun (y, _) ->
+                      (not (Ident.tvar_equal x y)) && Set.mem tvs y)
+                in
+                let found =
+                  List.find_map todo ~f:(fun (x, s) ->
+                      List.find conj ~f:(fun g ->
+                          defines x g && not (mentions_todo x g))
+                      |> Option.map ~f:(fun g -> (x, s, g)))
+                in
+                match found with
+                | None -> (List.rev picked, todo, conj)
+                | Some (x, s, g) ->
+                    take ((x, s, g) :: picked)
+                      (List.filter todo ~f:(fun (y, _) ->
+                           not (Ident.tvar_equal x y)))
+                      (List.filter conj ~f:(fun h -> not (phys_equal h g)))
+              in
+              let picked, left, rest =
+                take []
+                  (List.filter senv ~f:(fun (x, _) -> not (in_undef x)))
+                  conj
+              in
+              List.iter undefinable ~f:(fun (x, _) -> count (`Declined (x, body')));
+              List.iter left ~f:(fun (x, _) -> count (`Declined (x, body')));
+              if List.is_empty picked then
+                if phys_equal body body' then phi
+                else Formula.mk_bind ~info Formula.Exists senv body'
+              else (
+                List.iter picked ~f:(fun _ -> count `Rewritten);
+                let inner =
+                  let psi = Formula.and_of rest in
+                  if List.is_empty left then psi
+                  else Formula.mk_bind ~info Formula.Exists left psi
+                in
+                let univ =
+                  List.fold_right picked ~init:inner ~f:(fun (x, s, g) acc ->
+                      Formula.mk_bind ~info Formula.Forall [ (x, s) ]
+                        (Formula.or_of [ Evaluator.simplify_neg g; acc ]))
+                in
+                if List.is_empty undefinable then univ
+                else Formula.mk_bind ~info Formula.Exists undefinable univ))
+          | Bind (binder, senv, body, info) ->
+              let body' = go body in
+              if phys_equal body body' then phi
+              else Formula.mk_bind ~info binder senv body'
+        in
+        Phys.replace memo phi r;
+        r
+  in
+  go phi
+
+(* [definitional_exists_as_forall_problem muclp]: [definitional_exists_as_forall]
+   on every body and the query; the predicates, their kinds and order are
+   kept.  Returns the problem and how many existentials were rewritten and
+   declined. *)
+let definitional_exists_as_forall_problem muclp =
+  let rewritten = ref 0 and declined = ref 0 in
+  (* [COAR_DUAL_DEFN_TRACE] set (a diagnostic): each declined existential's
+     variable and the start of its body on stderr *)
+  let trace = Option.is_some (Sys.getenv "COAR_DUAL_DEFN_TRACE") in
+  let count = function
+    | `Rewritten -> incr rewritten
+    | `Declined (x, body) ->
+        incr declined;
+        if trace then
+          Out_channel.eprintf "[dual-definitional-declined] %s: %s\n%!"
+            (Ident.name_of_tvar x)
+            (String.prefix (Formula.str_of body) 300)
+  in
+  let f = definitional_exists_as_forall ~count in
+  let muclp =
+    make
+      (List.map muclp.preds ~f:(fun pred -> { pred with body = f pred.body }))
+      (f muclp.query)
+  in
+  (muclp, !rewritten, !declined)
+
+(* [branch_conjunctive ?count phi]: [phi] with every two-way branch that is
+   written as a disjunction rewritten as a conjunction.  A disjunction with
+   two disjuncts [G1 /\ E1] and [x /\ E2], where [x] is a conjunct that
+   mentions no predicate variable, the conjuncts of [Evaluator.simplify_neg x]
+   (each compared structurally after [Evaluator.simplify]) are distinct
+   conjuncts of the first disjunct ([G1] their conjunction, [E1] the first
+   disjunct's other conjuncts, [E2] the second's, an empty conjunction being
+   [true]), and [E1] or [E2] mentions a predicate variable, has the pair
+   replaced by [(G1 \/ E2) /\ (x \/ E1)] (a conjunct that is [true] left
+   out); its other disjuncts are kept, before the replaced pairs.  Bottom-up,
+   under every connective and binder; [let] formulas and fixpoint
+   definitions are kept as they are.  [count] is called once per rewritten
+   pair.
+   Assumes: [Evaluator.simplify_neg x] is equivalent to the negation of [x]
+   and [Evaluator.simplify] preserves meaning (both are relied on throughout
+   the tree).
+   Guarantees: the result is equivalent to [phi] under every interpretation
+   of the predicate variables and every assignment of the free variables:
+   with [G1] equivalent to [not x], where [x] holds both sides are [E2] and
+   where it does not both are [E1]; the replacement lies in the same scope as
+   the pair, so nothing is captured.
+   Why: the two forms are the same if-then-else, and the clausal form treats
+   them differently.  The clausal form of a disjunction is the product of its
+   operands' clause sets, so a chain of n branches written as disjunctions,
+   [(not g1 /\ ((not g2 /\ ...) \/ (g2 /\ R2))) \/ (g1 /\ R1)], has about
+   2^n clauses, and written as conjunctions,
+   [(g1 \/ ((g2 \/ ...) /\ (not g2 \/ R2))) /\ (not g1 \/ R1)], about n.  A
+   program's conditional reaches a fixpoint problem in one form and its
+   negation in the other, since negating either gives the other, so one side
+   of a primal-dual pair carries the disjunctive form: on the RERS 2012
+   event-condition-action programs (a chain of 114 rule guards in one
+   function) that side never finished its clausal form within 600 s, and
+   with the chain rewritten by hand it did in about 10 s. *)
+let branch_conjunctive ?(count = fun () -> ()) phi =
+  let module Phys = Stdlib.Hashtbl.Make (struct
+    type t = Formula.t
+
+    let equal = phys_equal
+    let hash = Common.Ext.Hashtbl.phys_hash
+  end) in
+  let memo = Phys.create 1024 in
+  let is_pure psi = Set.is_empty (Formula.pvs_of psi) in
+  (* each disjunct read once: its conjuncts, each with its simplified form,
+     and, for a pure conjunct, the simplified conjuncts of its negation *)
+  let digest d =
+    Formula.conjuncts_list_of d
+    |> List.map ~f:(fun c ->
+        let negs =
+          if is_pure c then
+            Some
+              (Formula.conjuncts_list_of (Evaluator.simplify_neg c)
+              |> List.map ~f:Evaluator.simplify)
+          else None
+        in
+        (c, Evaluator.simplify c, negs))
+  in
+  (* [pair d1 d2]: [Some (g1, x, e1, e2)] when [d2] has a pure conjunct [x]
+     whose negation's conjuncts are distinct conjuncts of [d1], and what is
+     left of the two mentions a predicate variable *)
+  let pair d1 d2 =
+    List.find_map d2 ~f:(fun (x, _, negs) ->
+        match negs with
+        | None | Some [] -> None
+        | Some negs -> (
+            let rec take negs rest picked =
+              match negs with
+              | [] -> Some (List.rev picked, rest)
+              | n :: negs' -> (
+                  match List.findi rest ~f:(fun _ (_, s, _) -> Stdlib.( = ) s n) with
+                  | None -> None
+                  | Some (i, (c, _, _)) ->
+                      take negs'
+                        (List.filteri rest ~f:(fun j _ -> j <> i))
+                        (c :: picked))
+            in
+            match take negs d1 [] with
+            | None -> None
+            | Some (g1, rest1) ->
+                let e1 = List.map rest1 ~f:fst3 in
+                let e2 =
+                  List.filter_map d2 ~f:(fun (c, _, _) ->
+                      if phys_equal c x then None else Some c)
+                in
+                if List.for_all e1 ~f:is_pure && List.for_all e2 ~f:is_pure
+                then None
+                else Some (Formula.and_of g1, x, e1, e2)))
+  in
+  let branch (g1, x, e1, e2) =
+    (* [G1 \/ E2] and [x \/ E1], an empty side's conjunct being [true] *)
+    let side guard = function
+      | [] -> None
+      | es -> Some (Formula.or_of [ guard; Formula.and_of es ])
+    in
+    Formula.and_of (List.filter_opt [ side g1 e2; side x e1 ])
+  in
+  let rewrite_disjuncts ds =
+    (* pair greedily, in order: each disjunct with the first later one that
+       makes a branch with it, either way round *)
+    let rec go acc_rest acc_pairs = function
+      | [] -> (List.rev acc_rest, List.rev acc_pairs)
+      | (d, dg) :: ds -> (
+          let found =
+            List.find_mapi ds ~f:(fun i (_, dg') ->
+                match pair dg dg' with
+                | Some p -> Some (i, p)
+                | None -> Option.map (pair dg' dg) ~f:(fun p -> (i, p)))
+          in
+          match found with
+          | None -> go (d :: acc_rest) acc_pairs ds
+          | Some (i, p) ->
+              count ();
+              go acc_rest (branch p :: acc_pairs)
+                (List.filteri ds ~f:(fun j _ -> j <> i)))
+    in
+    let rest, pairs = go [] [] ds in
+    if List.is_empty pairs then None else Some (Formula.or_of (rest @ pairs))
+  in
+  let rec go phi =
+    match Phys.find_opt memo phi with
+    | Some r -> r
+    | None ->
+        let r =
+          match phi with
+          | Formula.Atom _ | LetRec _ | LetFormula _ -> phi
+          | UnaryOp (op, p, info) ->
+              let p' = go p in
+              if phys_equal p p' then phi else Formula.mk_unop ~info op p'
+          | BinaryOp (Or, _, _, _) -> (
+              let ds = Formula.disjuncts_list_of phi in
+              let ds' = List.map ds ~f:go in
+              let changed = not (List.for_all2_exn ds ds' ~f:phys_equal) in
+              (* only a disjunction with two or more disjuncts that mention a
+                 predicate variable can hold a branch worth rewriting *)
+              let impure = List.count ds' ~f:(Fn.non is_pure) in
+              match
+                if impure >= 1 && List.length ds' >= 2 then
+                  rewrite_disjuncts (List.map ds' ~f:(fun d -> (d, digest d)))
+                else None
+              with
+              | Some r -> r
+              | None -> if changed then Formula.or_of ds' else phi)
+          | BinaryOp (op, a, b, info) ->
+              let a' = go a and b' = go b in
+              if phys_equal a a' && phys_equal b b' then phi
+              else Formula.mk_binop ~info op a' b'
+          | Bind (binder, senv, body, info) ->
+              let body' = go body in
+              if phys_equal body body' then phi
+              else Formula.mk_bind ~info binder senv body'
+        in
+        Phys.replace memo phi r;
+        r
+  in
+  go phi
+
+(* [branch_conjunctive_problem muclp]: [branch_conjunctive] on every body
+   and the query; the predicates, their kinds and order are kept.  Returns
+   the problem and how many branches were rewritten. *)
+let branch_conjunctive_problem muclp =
+  let rewritten = ref 0 in
+  let f = branch_conjunctive ~count:(fun () -> incr rewritten) in
+  let muclp =
+    make
+      (List.map muclp.preds ~f:(fun pred -> { pred with body = f pred.body }))
+      (f muclp.query)
+  in
+  (muclp, !rewritten)
+
+(* The substitution [definitional_binders_as_values] carries down a formula:
+   each name taken so far mapped to its value, and the free variables of
+   those values (a superset is allowed: it is used only to detect a binder
+   that could capture one of them). *)
+type definitional_subst = {
+  sub : (Ident.tvar, Term.t) Map.Poly.t;
+  range_fvs : Ident.tvar Set.Poly.t;
+}
+
+(* [definitional_binders_as_values phi]: [phi] with every bound variable
+   that a guard of its binder defines replaced by its value: [forall X. body]
+   where [body] is [g => r], or has a disjunct [not g] (also in negation
+   normal form: a disjunct [x <> t], or a small conjunction whose simplified
+   negation is [g]), and [g] defines [x] in [X] with value [v]
+   ([definition_of]), becomes [forall (X - x). r'[v/x]] ([r'] the other
+   disjuncts); [exists X. body] with a conjunct [g] likewise.  [v] must not
+   mention the other variables of [X].
+
+   Why it is an equivalence: [g] holds exactly when [x = v], so
+   [forall x. g => r] and [exists x. g /\ r] both say [r] at [v] (the
+   one-point rule), and universals (existentials) of one block commute.
+   Every step holds at every interpretation of the predicate variables.
+
+   Why: a frontend that names a conditional value [ite(c, a, b)] by
+   [forall x. (c /\ x = a) \/ (not c /\ x = b) => k x] writes the rest [k]
+   once, which a bounded search for a violating path reads well; but the
+   ground solve declines any quantifier over a non-Boolean variable, and
+   the clausal forms of the primal and the dual multiply such guards out.
+   This turns each name back into the conditional term [k (ite(c, a, b))].
+   The muCLP optimizer's one-point step reads only literal equations, so it
+   leaves these binders in place.
+
+   The substitution is carried down and applied at the atoms; a binder that
+   could capture a variable of its range has its subtree rewritten afresh
+   and the substitution applied by [Formula.subst], which renames.  [LetRec]
+   and [LetFormula] nodes get the substitution and nothing is taken inside
+   them.  A node met again under the same substitution gets its first
+   result, so sharing is kept.  [count] is told [`Rewritten] for each
+   variable replaced and [`Kept n] for each quantifier block left with [n]
+   variables. *)
+let definitional_binders_as_values ?(count = fun _ -> ()) phi =
+  let module Phys = Stdlib.Hashtbl.Make (struct
+    type t = Formula.t
+
+    let equal = phys_equal
+    let hash = Common.Ext.Hashtbl.phys_hash
+  end) in
+  let memo : (definitional_subst * Formula.t) list Phys.t = Phys.create 1024 in
+  let module PhysTerm = Stdlib.Hashtbl.Make (struct
+    type t = Term.t
+
+    let equal = phys_equal
+    let hash = Common.Ext.Hashtbl.phys_hash
+  end) in
+  (* [tvs_of v] is [Term.tvs_of v] (an equal set), with a subterm met again
+     by physical identity answered from a table that lives for this call.
+     [Term.tvs_of] reads only the term and the set of defined function
+     names, which nothing here changes.  Why: each value taken has the
+     values taken before it substituted in, physically shared, so a chain of
+     definitions (a program's conditional values, each named and used by the
+     next) makes values that are small as graphs and exponential as trees,
+     and reading their variables as trees took minutes on an SV-COMP input
+     (uthash_SAX_test3-2). *)
+  let tvs_tbl : Ident.tvar Set.Poly.t PhysTerm.t = PhysTerm.create 1024 in
+  let rec tvs_of (t : Term.t) =
+    match t with
+    | Var (x, _, _) -> Set.Poly.singleton x
+    | FunApp (_, [], _) -> tvs_node t
+    | _ -> (
+        match PhysTerm.find_opt tvs_tbl t with
+        | Some s -> s
+        | None ->
+            let s = tvs_node t in
+            PhysTerm.replace tvs_tbl t s;
+            s)
+  and tvs_node (t : Term.t) =
+    match t with
+    | Var (x, _, _) -> Set.Poly.singleton x
+    | FunApp (fsym, args, _) -> (
+        let args = List.map args ~f:tvs_of in
+        Set.Poly.union_list
+        @@
+        match fsym with
+        | FVar (tvar, _, _)
+          when not @@ Hash_set.Poly.mem LogicOld.defined_fvars tvar ->
+            Set.Poly.singleton tvar :: args
+        | T_bool.Formula phi -> Formula.tvs_of phi :: args
+        | T_array.ALambda ((x, _), _) -> List.map args ~f:(Fn.flip Set.remove x)
+        | _ -> args)
+    | LetTerm (tvar, _, def, body, _) ->
+        Set.union (tvs_of def) (Set.remove (tvs_of body) tvar)
+  in
+  let empty = { sub = Map.Poly.empty; range_fvs = Set.Poly.empty } in
+  let apply env phi =
+    if Map.Poly.is_empty env.sub then phi else Formula.subst env.sub phi
+  in
+  (* whether [phi] has at most [n] formula nodes (an atom counts one) *)
+  let size_at_most n phi =
+    let rec go budget phi =
+      if budget < 0 then budget
+      else
+        match phi with
+        | Formula.Atom _ -> budget - 1
+        | UnaryOp (_, p, _) -> go (budget - 1) p
+        | BinaryOp (_, a, b, _) -> go (go (budget - 1) a) b
+        | Bind (_, _, b, _) -> go (budget - 1) b
+        | LetRec _ | LetFormula _ -> -1
+    in
+    go n phi >= 0
+  in
+  (* the candidate guards of a universal's body, each with the rest of the
+     body (lazily: most candidates define nothing) *)
+  let forall_guards body =
+    match body with
+    | Formula.BinaryOp (Formula.Imply, g, r, _) -> [ (g, lazy r) ]
+    | _ ->
+        let ds = Formula.disjuncts_list_of body in
+        if List.length ds < 2 then []
+        else
+          List.filter_mapi ds ~f:(fun i d ->
+              let g =
+                match d with
+                | Formula.UnaryOp (Formula.Not, g, _) -> Some g
+                | Formula.Atom
+                    (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _) ->
+                    Some (Formula.eq t1 t2)
+                | Formula.BinaryOp (Formula.And, _, _, _) when size_at_most 64 d ->
+                    Some (Evaluator.simplify_neg d)
+                | _ -> None
+              in
+              Option.map g ~f:(fun g ->
+                  ( g,
+                    lazy
+                      (Formula.or_of (List.filteri ds ~f:(fun j _ -> j <> i)))
+                  )))
+  in
+  let exists_guards body =
+    let cs = Formula.conjuncts_list_of body in
+    List.mapi cs ~f:(fun i c ->
+        (c, lazy (Formula.and_of (List.filteri cs ~f:(fun j _ -> j <> i)))))
+  in
+  let rec go env phi =
+    let cached =
+      match Phys.find_opt memo phi with
+      | Some l ->
+          List.find_map l ~f:(fun (e, r) ->
+              if phys_equal e env then Some r else None)
+      | None -> None
+    in
+    match cached with
+    | Some r -> r
+    | None ->
+        let r =
+          match phi with
+          | Formula.Atom _ | LetRec _ | LetFormula _ -> apply env phi
+          | UnaryOp (op, p, info) ->
+              let p' = go env p in
+              if phys_equal p p' then phi else Formula.mk_unop ~info op p'
+          | BinaryOp (op, a, b, info) ->
+              let a' = go env a and b' = go env b in
+              if phys_equal a a' && phys_equal b b' then phi
+              else Formula.mk_binop ~info op a' b'
+          | Bind (((Formula.Forall | Formula.Exists) as binder), senv, body, info)
+            -> (
+              let guards =
+                match binder with
+                | Formula.Forall -> forall_guards body
+                | _ -> exists_guards body
+              in
+              let in_block v =
+                let tvs = tvs_of v in
+                List.exists senv ~f:(fun (y, _) -> Set.mem tvs y)
+              in
+              let found =
+                List.find_map guards ~f:(fun (g, rest) ->
+                    List.find_map senv ~f:(fun (x, _) ->
+                        match definition_of x g with
+                        | Some v when not (in_block v) -> Some (x, v, rest)
+                        | _ -> None))
+              in
+              match found with
+              | Some (x, v, rest) ->
+                  count `Rewritten;
+                  let v =
+                    if Map.Poly.is_empty env.sub then v
+                    else Term.subst env.sub v
+                  in
+                  let env' =
+                    {
+                      sub = Map.Poly.set env.sub ~key:x ~data:v;
+                      range_fvs = Set.union env.range_fvs (tvs_of v);
+                    }
+                  in
+                  let senv' =
+                    List.filter senv ~f:(fun (y, _) ->
+                        not (Ident.tvar_equal x y))
+                  in
+                  go env'
+                    (Formula.mk_bind_if_bounded ~info binder senv'
+                       (Lazy.force rest))
+              | None ->
+                  count (`Kept (List.length senv));
+                  rebind env phi binder senv body info)
+          | Bind (binder, senv, body, info) -> rebind env phi binder senv body info
+        in
+        Phys.replace memo phi
+          ((env, r) :: Option.value (Phys.find_opt memo phi) ~default:[]);
+        r
+  (* a binder nothing is taken from: the substitution goes under it, minus
+     the variables it binds, unless it could capture a variable of the
+     substitution's range or binds a [Random] variable (whose distribution's
+     parameters are outside its scope), when its subtree is rewritten afresh
+     and the substitution applied by [Formula.subst] *)
+  and rebind env phi binder senv body info =
+    let bound = List.map senv ~f:fst in
+    if Map.Poly.is_empty env.sub then
+      let body' = go empty body in
+      if phys_equal body body' then phi
+      else Formula.mk_bind ~info binder senv body'
+    else
+      let random = match binder with Formula.Random _ -> true | _ -> false in
+      if random || List.exists bound ~f:(Set.mem env.range_fvs) then
+        apply env (Formula.mk_bind ~info binder senv (go empty body))
+      else
+        let env' =
+          if List.exists bound ~f:(Map.Poly.mem env.sub) then
+            { env with sub = Map.remove_keys env.sub bound }
+          else env
+        in
+        Formula.mk_bind ~info binder senv (go env' body)
+  in
+  go empty phi
+
+(* [definitional_binders_as_values_problem muclp]:
+   [definitional_binders_as_values] on every body and the query; the
+   predicates, their kinds, arguments and order are kept.  Returns the
+   problem, how many bound variables were replaced and how many quantifier
+   blocks were left (each counted once, a shared one too). *)
+let definitional_binders_as_values_problem muclp =
+  let rewritten = ref 0 and kept = ref 0 in
+  let count = function `Rewritten -> incr rewritten | `Kept _ -> incr kept in
+  let f = definitional_binders_as_values ~count in
+  let muclp =
+    make
+      (List.map muclp.preds ~f:(fun pred -> { pred with body = f pred.body }))
+      (f muclp.query)
+  in
+  (muclp, !rewritten, !kept)
+
+(* [havoc_summaries muclp]: the problem with every predicate of [summaries]
+   given the body [false] (name, kind, arguments and order kept), and the list
+   of those predicates.
+
+   [summaries] is the greatest set [S] of predicates such that every occurrence
+   of a member outside the bodies of [S]'s members is in summary position: an
+   atom [X(..)] that is a disjunct of the body of a universal [forall ys. ..]
+   and has every variable of [ys] among its arguments as a bare variable.
+   That is the shape of a call's return summary [forall r. T(x, r) \/ k(r)]
+   (the continuation [k] holds of every result [r] that [T] does not exclude),
+   and [false] for such a summary is the continuation holding of every result
+   of the call: the callee's effect havocked.  Predicates referred to only
+   from members' bodies are members too.
+
+   Guarantee: the query of the result implies the query of [muclp] at every
+   interpretation of the remaining predicates' fixpoints.  A muCLP is monotone
+   in its predicates, and [false] lies below every fixpoint; so a valid result
+   means a valid [muclp] (sound for [Valid] only; an [Invalid] of the result
+   says nothing).  The choice of [S] decides only what is tried: any set gives
+   the guarantee.  A problem with a predicate application that may stand at a
+   negative position (beneath a negation, in an operand of an implication or
+   an equivalence, or in a [LetRec] or [LetFormula]) is returned unchanged with
+   no summaries, since monotonicity is not checked there.
+
+   Walks each formula as the graph it is in memory (a node met again gets its
+   first result).  The bodies of [LetRec] and [LetFormula] nodes count every
+   predicate they mention as an occurrence outside summary position. *)
+let havoc_summaries muclp =
+  let module Phys = Stdlib.Hashtbl.Make (struct
+    type t = Formula.t
+
+    let equal = phys_equal
+    let hash = Common.Ext.Hashtbl.phys_hash
+  end) in
+  let memo = Phys.create 1024 in
+  let summary_shaped senv = function
+    | Formula.Atom (Atom.App (Predicate.Var _, args, _), _) ->
+        (not (List.is_empty senv))
+        && List.for_all senv ~f:(fun (y, _) ->
+               List.exists args ~f:(function
+                 | Term.Var (x, _, _) -> Ident.tvar_equal x y
+                 | _ -> false))
+    | _ -> false
+  in
+  (* the predicates with an occurrence in [phi] outside summary position *)
+  let rec plain phi =
+    match Phys.find_opt memo phi with
+    | Some r -> r
+    | None ->
+        let r =
+          match phi with
+          | Formula.Atom (Atom.App (Predicate.Var (p, _), _, _), _) ->
+              Set.Poly.singleton p
+          | Atom _ -> Set.Poly.empty
+          | LetRec _ | LetFormula _ -> Formula.pvs_of phi
+          | UnaryOp (_, a, _) -> plain a
+          | BinaryOp (_, a, b, _) -> Set.union (plain a) (plain b)
+          | Bind (Formula.Forall, senv, body, _) ->
+              Set.Poly.union_list
+                (List.map (Formula.disjuncts_list_of body) ~f:(fun d ->
+                     if summary_shaped senv d then Set.Poly.empty else plain d))
+          | Bind (_, _, body, _) -> plain body
+        in
+        Phys.replace memo phi r;
+        r
+  in
+  (* whether a predicate application in [phi] may stand at a negative
+     position (beneath a negation, or in an operand of an implication or an
+     equivalence): monotonicity, which the guarantee rests on, holds only of
+     positive occurrences, so such a problem gets no summaries *)
+  let memo_neg = Phys.create 1024 in
+  let rec nonpositive phi =
+    match Phys.find_opt memo_neg phi with
+    | Some r -> r
+    | None ->
+        let r =
+          match phi with
+          | Formula.Atom _ -> false
+          | LetRec _ | LetFormula _ -> true
+          | UnaryOp (_, a, _) -> Fn.non Set.is_empty (Formula.pvs_of a)
+          | BinaryOp ((Formula.And | Formula.Or), a, b, _) ->
+              nonpositive a || nonpositive b
+          | BinaryOp (_, a, b, _) ->
+              Fn.non Set.is_empty (Formula.pvs_of a)
+              || Fn.non Set.is_empty (Formula.pvs_of b)
+          | Bind (_, _, body, _) -> nonpositive body
+        in
+        Phys.replace memo_neg phi r;
+        r
+  in
+  if
+    nonpositive muclp.query
+    || List.exists muclp.preds ~f:(fun (pred : Pred.t) -> nonpositive pred.body)
+  then (muclp, [])
+  else
+  let of_query = plain muclp.query in
+  let of_pred =
+    List.map muclp.preds ~f:(fun (pred : Pred.t) -> (pred.name, plain pred.body))
+  in
+  (* greatest fixpoint: drop a member that occurs outside summary position in
+     the query or in a non-member's body, until nothing changes *)
+  let rec shrink s =
+    let outside =
+      List.fold of_pred ~init:of_query ~f:(fun acc (p, occ) ->
+          if Set.mem s p then acc else Set.union acc occ)
+    in
+    let s' = Set.diff s outside in
+    if Set.length s' = Set.length s then s else shrink s'
+  in
+  let s =
+    shrink (Set.Poly.of_list (List.map muclp.preds ~f:(fun (p : Pred.t) -> p.name)))
+  in
+  ( make
+      (List.map muclp.preds ~f:(fun (pred : Pred.t) ->
+           if Set.mem s pred.name then { pred with body = Formula.mk_false () }
+           else pred))
+      muclp.query,
+    List.filter_map muclp.preds ~f:(fun (pred : Pred.t) ->
+        if Set.mem s pred.name then Some pred.name else None) )
 
 (*val get_greatest_approx : t -> t*)
 let get_greatest_approx muclp =
@@ -355,6 +1108,14 @@ let of_formula phi =
   let query, preds, _ = of_formula_with_env [] [] [] Set.Poly.empty phi in
   make preds query
 
+(* [rename_args group]: one predicate's defining clauses, or the goal clauses,
+   with the head's arguments replaced by shared fresh variables and the
+   equations to the old arguments added to the body.  Assumes [group] is
+   non-empty and either every clause has no positive atom (the goals) or every
+   clause has exactly one, an application of the same predicate variable --
+   which [of_chc] establishes by refusing a clause with two or more positive
+   atoms before it groups the clauses; the two [assert false] arms are that
+   assumption, not reachable input shapes. *)
 let rename_args group =
   let _, a1, _, _ = List.hd_exn group in
   match Set.to_list a1 with
@@ -394,10 +1155,36 @@ let of_chc ~print ?(only_pos = true) ?(fixpoints = []) chc =
   LogicOld.update_dtenv (PCSP.Problem.dtenv_of chc);
   LogicOld.update_fenv (PCSP.Problem.fenv_of chc);
   let chc = PCSP.Problem.(to_cnf @@ to_nnf chc) in
-  let groups =
+  let clauses =
     chc |> PCSP.Problem.clauses_of
     |> Ast.ClauseSet.to_old_clause_set (PCSP.Problem.senv_of chc)
     |> Set.to_list
+  in
+  (* The reduction reads each predicate as the least fixpoint of the
+     disjunction of its defining clauses' bodies, which is a solution of the
+     clauses -- and the least one, so the goals can be checked there alone --
+     only when every clause has at most one unknown in its head.  A clause
+     [P(x) \/ Q(y) <= phi] has no least solution in general (the
+     interpretations making either disjunct true are incomparable), so a
+     problem with one is outside what this reduction can state, whatever the
+     back end, and the grouping below assumes it away.  Such clauses are
+     ordinary input: extended CHC with disjunctive heads is what ReTHFL
+     (Katsura et al., APLAS 2020) writes for non-termination.  The check runs
+     here rather than at a back end's entry because a caller's preprocessing
+     may resolve such clauses away first. *)
+  (match List.find clauses ~f:(fun (_, ps, _, _) -> Set.length ps > 1) with
+  | None -> ()
+  | Some (_, ps, _, _) ->
+      Common.Refusal.refuse
+        "the reduction of a predicate constraint problem to fixpoint logic \
+         needs every clause to have at most one predicate variable in its \
+         head, but a clause has %d (%s).  Use PCSat."
+        (Set.length ps)
+        (String.concat_map_list ~sep:" \\/ " (Set.to_list ps) ~f:(fun atm ->
+             if Atom.is_pvar_app atm then Ident.name_of_pvar (Atom.pvar_of atm)
+             else Atom.str_of atm)));
+  let groups =
+    clauses
     |> List.classify (fun (_, ps1, _, _) (_, ps2, _, _) ->
         match (Set.to_list ps1, Set.to_list ps2) with
         | [], [] -> true
@@ -913,27 +1700,15 @@ let rec of_lts ~print ?(live_vars = None) ?(cut_points = None) = function
 
 (* [universal_parity ~accepting ~rejecting lts]: the muCLP system stating that
    every run of [lts] from an initial state satisfies the parity condition
-   with two priorities, the [BUCHI] locations B at the higher one.  Each
-   location l has one predicate [state_l] over its live variables, defined as
-   the conjunction over l's transitions of the weakest precondition of the
-   successor's predicate (the universal next-state operator); a location
-   without transitions is [true], since no run passes it.
+   with two priorities, the [BUCHI] locations B at the more significant one.
    - [~accepting:Nu ~rejecting:Mu]: every run visits B infinitely often
-     (Buechi).  The equations of B come first (outermost), as greatest
-     fixpoints, those of the other cut points after them as least fixpoints:
-     the standard reduction of a parity condition to a hierarchical equation
-     system, each location's equation at the location's priority, the higher
-     priority outermost.  Max-parity: B at 2, the rest at 1.
+     (Buechi): B at priority 0, the other locations at 1.
    - [~accepting:Mu ~rejecting:Nu]: every run visits B only finitely often
-     (co-Buechi; B at 1, the rest at 0).
-   Locations that are not cut points are [MuOrNu] and come after every cut
-   point: every cycle through one passes a cut point, so it decides no
-   run's parity.  This holds only because B is added to the cut points
-   (a cycle through a B location then has that location's own equation,
-   at the higher priority, on it) and because [LTS.Problem.analyze] keeps
-   every B location as a vertex.  The query is [forall x. state_start(x)]. *)
+     (co-Buechi): B at 1, the others at 2.
+   It is [parity_of_lts] with that priority, B as the significant locations and the
+   less significant priority as [top]. *)
 and universal_parity ~print ~live_vars ~cut_points ~accepting ~rejecting lts =
-  let start, _types, _error, _cutpoint, transitions, buchi = lts in
+  let _, _, _, _, _, buchi = lts in
   let buchi =
     match buchi with
     | Some b -> Set.Poly.of_list b
@@ -941,6 +1716,43 @@ and universal_parity ~print ~live_vars ~cut_points ~accepting ~rejecting lts =
         Common.Refusal.refuse
           "a Buechi mode needs a BUCHI line naming the Buechi locations"
   in
+  let p_b, top =
+    match (accepting, rejecting) with
+    | Predicate.Nu, Predicate.Mu -> (0, 1)
+    | Predicate.Mu, Predicate.Nu -> (1, 2)
+    | _ -> failwith "universal_parity: one fixpoint of each kind expected"
+  in
+  parity_of_lts ~print ~live_vars ~cut_points ~significant:buchi
+    ~priority:(fun l -> if Set.mem buchi l then p_b else top)
+    lts
+
+(* [parity_of_lts ~significant ~priority lts]: the muCLP system stating that every
+   run of [lts] from an initial state satisfies the min-even parity
+   condition of [priority] (a run is accepted iff the least priority of the
+   locations it visits infinitely often is even).
+   Assumes: [priority l] is the same value [top] for every location not in
+   [significant], and [top] is at least every other priority; when the
+   system was contracted by [LTS.Problem.analyze], [significant] were kept
+   as vertices (it keeps the start and the [BUCHI] locations).
+   Each location l has one predicate [state_l] over its live variables,
+   defined as the conjunction over l's transitions of the weakest
+   precondition of the successor's predicate (the universal next-state
+   operator); a location without transitions is [true], since no run passes
+   it.  The equations of the cut points come in increasing priority, the
+   least (most significant) outermost, each a greatest fixpoint when its
+   priority is even and a least one when it is odd: the standard reduction
+   of a parity condition to a hierarchical equation system (Emerson and
+   Jutla, FOCS 1991; the outermost equation unfolded infinitely often on a
+   run is the one of the least priority visited infinitely often).  Within
+   a priority, the locations keep the order of their first transition.
+   Locations that are not cut points are [MuOrNu] and come after every cut
+   point: every cycle passes a cut point, so it decides no run's parity.
+   This holds only because [significant] is added to the cut points: a
+   cycle's least priority is then that of a cut point on it (a location
+   outside [significant] is at [top], the greatest).  The query is
+   [forall x. state_start(x)]. *)
+and parity_of_lts ~print ~live_vars ~cut_points ~significant ~priority lts =
+  let start, _types, _error, _cutpoint, transitions, _ = lts in
   let pvar_of s = Ident.Pvar ("state_" ^ s) in
   let tenv_of =
     match live_vars with
@@ -960,7 +1772,7 @@ and universal_parity ~print ~live_vars ~cut_points ~accepting ~rejecting lts =
           try Set.to_list (live_vars s)
           with Stdlib.Not_found -> failwith ("not found: " ^ s))
   in
-  let cut_points = Option.map cut_points ~f:(Set.union buchi) in
+  let cut_points = Option.map cut_points ~f:(Set.union significant) in
   print @@ lazy (sprintf "LTS:\n%s" @@ LTS.Problem.str_of_lts lts);
   let classified =
     transitions
@@ -979,19 +1791,28 @@ and universal_parity ~print ~live_vars ~cut_points ~accepting ~rejecting lts =
             Common.PhaseTime.with_phase "simplify" @@ fun () ->
             Normalizer.normalize @@ Evaluator.simplify phi
           in
-          let kind, rank =
+          let rank =
             match cut_points with
-            | Some cps when not (Set.mem cps from) -> (Predicate.MuOrNu, 2)
-            | _ -> if Set.mem buchi from then (accepting, 0) else (rejecting, 1)
+            | Some cps when not (Set.mem cps from) -> None
+            | _ -> Some (priority from)
+          in
+          let kind =
+            match rank with
+            | None -> Predicate.MuOrNu
+            | Some p -> if p % 2 = 0 then Predicate.Nu else Predicate.Mu
           in
           let senv = tenv_of from in
           ( rank,
             Pred.make kind (pvar_of from) senv
               ~arg_original_names:(Pred.tvars_of_list senv) body ))
   in
+  let ranks =
+    List.dedup_and_sort ~compare:Int.compare
+      (List.filter_map classified ~f:fst)
+  in
   let ordered rank =
     List.filter_map classified ~f:(fun (r, p) ->
-        if r = rank then Some p else None)
+        if Option.equal Int.equal r rank then Some p else None)
   in
   match start with
   | None ->
@@ -1014,4 +1835,7 @@ and universal_parity ~print ~live_vars ~cut_points ~accepting ~rejecting lts =
         @@ Formula.mk_atom
         @@ Atom.pvar_app_of_senv (pvar_of start) tenv
       in
-      make (ordered 0 @ ordered 1 @ ordered 2 @ undef_preds) query
+      make
+        (List.concat_map ranks ~f:(fun r -> ordered (Some r))
+        @ ordered None @ undef_preds)
+        query

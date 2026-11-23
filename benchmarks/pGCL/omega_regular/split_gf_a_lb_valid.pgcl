@@ -1,0 +1,6 @@
+# One coin decides between a loop emitting only a and one emitting only b:
+# a recurs with probability 1/2.
+nat n
+n := 0
+{ while (true) { event(a) } } [1/2] { while (true) { event(b) } }
+?Omega["G F a"] >= 0.5

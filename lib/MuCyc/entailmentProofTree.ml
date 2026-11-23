@@ -160,8 +160,8 @@ let pr_all =
        pr pt;
        Format.printf "---------QED(No.%a)----------@." Int.pp i)
 
-let buff_lems = ref []
-let pr_tex pt =
+let pr_tex_with_lemmas pt =
+  let buff_lems = ref [] in
   let name_count = ref 0 in
   let fresh_name () =
     name_count:=(!name_count + 1);
@@ -223,22 +223,24 @@ let pr_tex pt =
     | Abort j -> ()
   in
   Format.printf "@.$$@.";
-  inner [] pt
+  inner [] pt;
+  List.rev !buff_lems
+
+let pr_tex pt = ignore (pr_tex_with_lemmas pt : (string * t) list)
 
 let pr_all_tex =
   List.iteri
     (fun i pt ->
        Format.printf "@.Theorem proving(No.%a)@." Int.pp i;
-       pr_tex pt;
+       let lemmas = pr_tex_with_lemmas pt in
        Format.printf "QED(No.%a)@." Int.pp i;
        Format.printf "where@.";
-       buff_lems := List.rev (!buff_lems);
        List.iter
          (function
              (name, Node (j, _)) ->
              Format.printf "\\section{%s}@." name;
              pr_judgement_tex j
-           | _ -> failwith "unmatch prooftree in EntailmentProofTree.pr_all_tex") !buff_lems)
+           | _ -> failwith "unmatch prooftree in EntailmentProofTree.pr_all_tex") lemmas)
 
 let rec pr_outline ppf pt =
   match pt with

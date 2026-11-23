@@ -1,0 +1,14 @@
+# Constants whose definitions have no sort on their own: a Boolean one (small), one that mixes a
+# nat variable with an Iverson bracket, which is real (scaled), and one naming a constant declared
+# after it (twice).  A constant is a name for its definition, so each use takes the sorts its
+# context gives it.  The loop counts n down to 0, where [small] is 1, so the expectation of
+# [small] * c is c and the bound holds with equality.  Expected: valid.
+nat n;
+nat c;
+const small := n <= 5;
+const scaled := [n = 0] * (n + 1) * twice;
+const twice := 2 * 1;
+while (0 < n) {
+	n := n - 1;
+}
+?Ex [[small] * c] <= c

@@ -1,0 +1,10 @@
+# A sample before the first loop: x is drawn from the geometric distribution (mean 1) and counted down, one tick
+# per step, so the expected runtime is E[x] = 1.  The preexpectation starts with the sampling binder, which is not a
+# function of the system.  Expected: valid (the exact value).
+nat x;
+x := geometric(1/2);
+while (x > 0) {
+	tick(1);
+	x := x - 1;
+}
+?Ert [0] <= 1

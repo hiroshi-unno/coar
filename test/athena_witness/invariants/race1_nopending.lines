@@ -1,0 +1,6 @@
+(thread (index 0) (errors (45 24)))
+(thread (index 1) (errors (28 24)) (created-by 0 (loc 43 3)))
+(thread-step (thread 0) (loc 43 3) (before (42 13)))
+(thread-create (thread 0) (child 1) (loc 43 3))
+(thread-step (thread 0) (loc 44 3) (before (43 3)))
+(thread-step (thread 1) (loc 27 3) (before))

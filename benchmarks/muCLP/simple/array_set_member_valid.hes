@@ -1,0 +1,4 @@
+/* a set over int as an array of Booleans: x is a member of s with x inserted: valid */
+forall (s: int ->> bool) (x: int). Mem (store s x tt) x
+s.t.
+Mem (s: int ->> bool) (x: int): bool =mu s[x];

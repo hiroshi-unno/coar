@@ -21,6 +21,13 @@
             "Filename",
             "./config/solver/strat_synth_determ_forward.json"
         ],
-        "chain_pair_lex_candidate_const_first": 1
+        "chain_pair_lex_candidate_const_first": 1,
+        "bounded_counterplay": [
+            "Reask_isolated_outlier",
+            [
+                "Largest_literal"
+            ]
+        ],
+        "isolated_outlier_factor": 2
     }
 ]

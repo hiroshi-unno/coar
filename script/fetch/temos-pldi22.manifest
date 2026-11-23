@@ -1,0 +1,22 @@
+# benchmarks/upstream/temos-pldi22: the 16 TSL-MT specifications of Temos's evaluation (Choi, Finkbeiner, Piskac and
+# Santolucito, Can Reactive Synthesis and Syntax-Guided Synthesis Be Friends?, PLDI 2022, doi:10.1145/3519939.3523429),
+# github.com/Barnard-PL-Labs/temos branch art-eval-pldi22 at 6eb22b2f9339917c3a6d7e3533f9c496455e26de, GNU AGPL
+# (LICENSE.md): fetched, never redistributed.  script/gen_temos_tslmt.py translates them into issy's TSL-MT dialect
+# and makes their .hes with script/gen_issy_hes.py.  source <TAB> destination <TAB> sha256; upstream's bytes.
+LICENSE.md	benchmarks/upstream/temos-pldi22/LICENSE.md	32a0a7381bbcb97b043b34595a1f440557d5cfe904f4d91770b0abb465e8db25
+benchmarks/escalator/bidirectional/bidirectional.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/escalator/bidirectional/bidirectional.tslmt	7840a2cbc433697d2478f71295382040066f2babb51fea89ce28e98589c0febe
+benchmarks/escalator/counting/counting.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/escalator/counting/counting.tslmt	049c76422eb924a020d119f10c85e4e38accc6932312220388072b889e960d47
+benchmarks/escalator/simple/simple.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/escalator/simple/simple.tslmt	ff5fee51b6a3a1e8beecefd614b5d90c67762cd1589196fcf9c99c286572987c
+benchmarks/escalator/smart/smart.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/escalator/smart/smart.tslmt	dc412ab3a85ccff494cbb63472f0e3e6739588474726ef20cc207f40b1ded299
+benchmarks/music/intertwined/intertwined.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/music/intertwined/intertwined.tslmt	e82236c49ca31f6b0e84a233ab62878eb241ef70bb8ed775ea7208a150393de2
+benchmarks/music/modulation/modulation.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/music/modulation/modulation.tslmt	0596538b30c7e625a47011217703b1ac6f1d5e24999630aae57301c4d7df71ec
+benchmarks/music/multieffect/multieffect.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/music/multieffect/multieffect.tslmt	88bfd658842cee2fe89bd09985a6275f6d39c213d4381b9823a625c8a3a007de
+benchmarks/music/vibrato/vibrato.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/music/vibrato/vibrato.tslmt	f5c6d792859920d1469223890b5b3b90647fd88994b3813b416a0182cb42e643
+benchmarks/pong/automatic/automatic.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/pong/automatic/automatic.tslmt	0f7d219257c2b27238e2063c70a1b44c456ddc2977437d54bcce785387c85311
+benchmarks/pong/bouncing/bouncing.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/pong/bouncing/bouncing.tslmt	ec3beaab04bd8ca2a169d85b571fd2ba0f8f075e9c0ba5aafbb929cf1e9f6a39
+benchmarks/pong/single/single.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/pong/single/single.tslmt	f5f99c8d4a73204df5c514cfd81deec4a46cadaa4ed13b9bfa292f74dfb4754d
+benchmarks/pong/two_player/two_player.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/pong/two_player/two_player.tslmt	2353e30b2b607946546122f3a9cebfd649a856ffdebda9f2d20c13b188e6cffc
+benchmarks/scheduler/cfs/cfs.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/scheduler/cfs/cfs.tslmt	1ab6c5fee4ade8836a03c3e463ae2b876131dd72c64129bcbfdcef72974df60e
+benchmarks/scheduler/load_balancer/load_balancer.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/scheduler/load_balancer/load_balancer.tslmt	ecb4854a69bdc685be99ac2ffa291a3084759bc551fc2e3c14ee7e9c755381ae
+benchmarks/scheduler/preemptive/preemptive.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/scheduler/preemptive/preemptive.tslmt	ed5a78d0d475e3378faf36b4f649bdb1fbaf2fb683a386c45082a91e2eb70be0
+benchmarks/scheduler/rr/rr.tslmt	benchmarks/upstream/temos-pldi22/benchmarks/scheduler/rr/rr.tslmt	643f3a2b1abd156c1271f22edde89e637e37bda2b420d63d31b1ff50559b28e1

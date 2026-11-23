@@ -1,0 +1,10 @@
+/* `hd nil` is a value the theory leaves open: each model of the datatype
+   theory chooses it.  P nil 0 holds exactly in the models where it is 1,
+   and P nil 2 only through P nil 0, so the query holds in some models and
+   not in others: it is not valid in every model, and `valid` is wrong.
+   The dual side has no ranking and no Skolem key, and its check is
+   unsatisfiable only in the models where `hd nil = 1`. */
+(declare-datatypes ((L 0)) (((nil) (cons (hd Int) (tl L)))))
+P nil 2
+s.t.
+P (l: L) (n: int): bool =mu (n = 0 /\ hd l = 1) \/ (n > 0 /\ P l (n - 1));

@@ -1,0 +1,6 @@
+; the C form of ../SimpleTS_GNI2_inc_only_eqhigh_sat.rel (copies written in C, translated by clang and llvm2lts)
+; SimpleTS_GNI2_inc_only_unsat.rel with equal high inputs, where the property holds
+(property tsgni)
+(copies (P1 "SimpleTS_GNI2_inc_only.c") (P2 "SimpleTS_GNI2_inc_only.c"))
+(pre (= high_1 high_2))
+(post (= x_1 x_2))

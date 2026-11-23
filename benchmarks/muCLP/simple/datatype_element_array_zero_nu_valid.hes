@@ -1,0 +1,7 @@
+/* An array whose elements are an enumeration datatype: starting from an array
+   that is s1 at every index, writing s1 at index 2 forever keeps index 0 at
+   s1: valid. */
+(declare-datatypes ((ServerId 0)) (((s1) (s2) (s3))))
+exists (a: (int ->> ServerId)). (forall (i: int). a[i] = s1) /\ P a
+s.t.
+P (b: (int ->> ServerId)): bool =nu b[0] = s1 /\ P (store b 2 s1);

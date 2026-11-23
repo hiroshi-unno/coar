@@ -88,14 +88,19 @@ let rec separate vs phis =
    answers "unknown" on as soon as arrays are involved and may not answer at
    all -- turning a decided [unsat] into [unknown] or a hang. *)
 (* Whether a sequence read proved in range by its own formula counts as fixed.
-   A process-wide setting rather than a parameter, because the function is
-   called from the preprocessor, the resolver, the qualifier generator, the
-   labeler and example construction, none of which carries a configuration the
-   others see.  It is set by a solver's construction, before any solving domain
-   exists, and only ever from [false] to [true]; an [Atomic] keeps reads from
-   parallel domains well defined. *)
-let seq_read_range_guard = Atomic.make false
-let enable_seq_read_range_guard () = Atomic.set seq_read_range_guard true
+   Every phase invoked by one solver observes the same scoped value, including
+   child domains, while nested and subsequent solvers restore their own value. *)
+let seq_read_range_guard =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> false)
+
+let with_seq_read_range_guard enabled f =
+  let previous = Domain.DLS.get seq_read_range_guard in
+  Domain.DLS.set seq_read_range_guard enabled;
+  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set seq_read_range_guard previous)
+
+(* Compatibility for direct callers that intentionally enable the current
+   domain outside a solver scope. *)
+let enable_seq_read_range_guard () = Domain.DLS.set seq_read_range_guard true
 
 (* An integer term as a linear form: the non-arithmetic subterms it is built
    from with their coefficients, and a constant.  A length [seq.len s] is keyed
@@ -258,6 +263,12 @@ let theory_open_symbol = function
   | FVar _ | T_int.Div _ | T_int.Rem _ | T_real.RDiv | T_seq.SqNth _
   | T_int.Power | T_real.RPower ->
       true
+  (* SMT-LIB FloatingPoint leaves open [fp.min]/[fp.max] of [+0] and [-0],
+     [fp.to_real] of an infinity or NaN, and [fp.to_sbv]/[fp.to_ubv] of a
+     value that does not fit; by symbol, like the divisions above.  The
+     operations that round are total ([fp.div] by zero is an infinity or
+     NaN, fixed by the theory). *)
+  | (T_fp.FPOp _ | T_fp.FPConv _) as f -> T_fp.underspecified_fsym f
   | _ -> false
 
 (* [phi] with every tester-guarded selector read replaced by a placeholder
@@ -369,7 +380,7 @@ let interpretation_dependent phi =
   in
   if not (Set.exists fsyms ~f:open_symbol) then false
   else if
-    Atomic.get seq_read_range_guard
+    Domain.DLS.get seq_read_range_guard
     && Set.for_all fsyms ~f:(fun f -> is_seq_read f || not (open_symbol f))
   then
     (* the only open symbol is a sequence read: report the formula only if a
@@ -377,6 +388,17 @@ let interpretation_dependent phi =
     Set.exists ~f:is_seq_read @@ Formula.funsyms_of
     @@ settle_in_range_seq_reads phi
   else true
+
+(* [formula_fvs] is [Formula.fvs_of] and [atom_fvs] is [Atom.fvs_of], possibly
+   remembered ([fvs_memo] below) *)
+type fvs_memo = {
+  formula_fvs : Formula.t -> Ident.tvar Set.Poly.t;
+  atom_fvs : Atom.t -> Ident.tvar Set.Poly.t;
+  clause_fvs :
+    Atom.t Set.Poly.t -> Atom.t Set.Poly.t -> Formula.t -> Ident.tvar list;
+      (** [clause_fvs ps ns phi]: the free variables of the atoms of [ps] and
+          [ns] and of [phi], each once, in no particular order *)
+}
 
 (* A clause holds when it holds in every model of the background theory, so
    the question about a disjunct is validity and not satisfiability.
@@ -403,17 +425,49 @@ let interpretation_dependent phi =
    the Z3 query sequence on interpreted problems is unchanged.  An undecided
    check (Z3 timeout/unknown, e.g. on arrays or datatypes) keeps every
    disjunct. *)
-let simplify ?(check_sat_forall = fun _ -> `Unknown) unknowns check_valid
-    (senv, pos, neg, phi) =
+(* [?fvs_memo], when given, supplies the free variables of the disjuncts and
+   the atoms ([fvs_memo]); the result is the same with or without it. *)
+(* one value of [false] for [fvs_memo]'s [clause_fvs] asked of atoms alone: its
+   variables are none, and as one physical value it is remembered once *)
+let no_pure_part = Formula.mk_false ()
+
+let simplify ?(check_sat_forall = fun _ -> `Unknown) ?fvs_memo unknowns
+    check_valid (senv, pos, neg, phi) =
+  let formula_fvs, atom_fvs =
+    match fvs_memo with
+    | Some m -> (m.formula_fvs, m.atom_fvs)
+    | None -> (Formula.fvs_of, Atom.fvs_of)
+  in
   let phi = Evaluator.simplify phi in
   let phis =
     Set.Poly.map (Formula.disjuncts_of phi) ~f:(fun phi ->
-        (Formula.fvs_of phi, phi))
+        (formula_fvs phi, phi))
+  in
+  (* with [fvs_memo], the two unions below are read by marking variable ids
+     ([clause_fvs]), each variable once, rather than by merging one set per
+     disjunct and per atom: the same sets (a disjunction binds nothing, so
+     the variables of [phi] are those of its disjuncts), and they are read
+     only through set operations.  Why: a clause of a large clausal form
+     carries dozens of atoms over hundreds of state variables, and the
+     pairwise unions were most of the bounds step's simplification on one
+     SV-COMP task's dual *)
+  let union_of ps ns phi =
+    match fvs_memo with
+    | Some m -> Some (Set.Poly.of_list (m.clause_fvs ps ns phi))
+    | None -> None
   in
   if Set.are_disjoint pos neg then
-    let fvs_phi = Set.concat_map ~f:fst phis in
+    let fvs_phi =
+      match union_of Set.Poly.empty Set.Poly.empty phi with
+      | Some s -> s
+      | None -> Set.concat_map ~f:fst phis
+    in
     if Set.are_disjoint fvs_phi unknowns then
-      let fvs_pos_neg = Set.concat_map (Set.union pos neg) ~f:Atom.fvs_of in
+      let fvs_pos_neg =
+        match union_of pos neg no_pure_part with
+        | Some s -> s
+        | None -> Set.concat_map (Set.union pos neg) ~f:atom_fvs
+      in
       let phis1, phis2 = separate fvs_pos_neg phis in
       let or_of phis =
         Formula.or_of @@ Set.to_list (Set.Poly.map ~f:snd phis)
@@ -563,8 +617,15 @@ let fvs_of ((_senv, ps, ns, phi) : t) =
   Set.union (Formula.fvs_of phi)
   @@ Set.concat_map (Set.union ps ns) ~f:Atom.fvs_of
 
+(* [senv] restricted to the free variables of the clause.  The variables are
+   filtered by membership in [senv] rather than intersected with its key set:
+   the same set, without building the key set of an environment that, during
+   predicate elimination, holds the variables of every input formula and is
+   shared by thousands of clauses. *)
 let reduce_sort_map ((senv, ps, ns, phi) : t) =
-  let fvs = Set.inter (Map.key_set senv) (fvs_of (senv, ps, ns, phi)) in
+  let fvs =
+    Set.filter (fvs_of (senv, ps, ns, phi)) ~f:(Map.Poly.mem senv)
+  in
   ( Map.of_set_exn
     @@ Set.Poly.map fvs ~f:(fun x -> (x, Map.Poly.find_exn senv x)),
     ps,
@@ -591,23 +652,25 @@ module PhysAtom = Stdlib.Hashtbl.Make (struct
   let hash = Common.Ext.Hashtbl.phys_hash
 end)
 
-(* [reduce_sort_map] for many clauses that share subformulas: the returned
-   function gives what [reduce_sort_map] gives on every clause, and keeps,
-   for as long as it is held, the free variables of every atom and of every
-   maximal non-disjunction subformula of a pure part it has met, by physical
-   identity.  Exact: [Formula.fvs_of] of a disjunction is the union of its two
-   sides' (both its term and its predicate variables are unions there), and a
-   value met again physically is the value whose variables were computed.
-   Why: the conjunctive normal form multiplies the alternatives of a
-   disjunction of conjunctions, so thousands of clauses can carry the same
-   large pure disjuncts as physically shared leaves under freshly built
-   disjunctions, and [reduce_sort_map] recomputed their free variables once
-   per clause. *)
-let reduce_sort_map_shared () =
+(* Free variables remembered by physical identity, for many clauses that
+   share subformulas: [formula_fvs phi] is [Formula.fvs_of phi] and
+   [atom_fvs a] is [Atom.fvs_of a], and each keeps, for as long as the memo
+   is held, the free variables of every atom and of every maximal
+   non-disjunction subformula it has met.  Exact: [Formula.fvs_of] of a
+   disjunction is the union of its two sides' (both its term and its
+   predicate variables are unions there), and a value met again physically
+   is the value whose variables were computed.  Why: the conjunctive normal
+   form multiplies the alternatives of a disjunction of conjunctions, so
+   thousands of clauses can carry the same large pure disjuncts and the same
+   atoms as physically shared leaves under freshly built disjunctions, and
+   computing their free variables once per clause was most of the clausal
+   form's and the last simplification's time on such inputs. *)
+let fvs_memo () =
   let ft = PhysFormula.create 256 and at = PhysAtom.create 256 in
-  let rec phi_fvs phi =
+  let rec formula_fvs phi =
     match phi with
-    | Formula.BinaryOp (Formula.Or, a, b, _) -> Set.union (phi_fvs a) (phi_fvs b)
+    | Formula.BinaryOp (Formula.Or, a, b, _) ->
+        Set.union (formula_fvs a) (formula_fvs b)
     | _ -> (
         match PhysFormula.find_opt ft phi with
         | Some s -> s
@@ -624,16 +687,144 @@ let reduce_sort_map_shared () =
         PhysAtom.add at a s;
         s
   in
-  fun ((senv, ps, ns, phi) : t) ->
-    let fvs =
-      Set.union (phi_fvs phi) @@ Set.concat_map (Set.union ps ns) ~f:atom_fvs
+  (* [clause_fvs]: each variable gets an integer id, each atom and each
+     maximal non-disjunction subformula the array of its variables' ids
+     (remembered physically), and a clause's variables are collected by
+     marking ids with a stamp fresh for the clause.  The union of the
+     variable sets of a clause's atoms, built pairwise as balanced trees,
+     was most of the clausal form's sort-map time on a product of
+     thousands of clauses with dozens of atoms each; marking costs one
+     array access per variable occurrence. *)
+  let var_id : (Ident.tvar, int) Stdlib.Hashtbl.t = Stdlib.Hashtbl.create 256 in (* global-ok: local to one [fvs_memo ()] *)
+  let vars = ref (Array.create ~len:256 (Ident.Tvar "")) in (* global-ok: local to one [fvs_memo ()] *)
+  let marks = ref (Array.create ~len:256 0) in (* global-ok: local to one [fvs_memo ()] *)
+  let stamp = ref 0 in (* global-ok: local to one [fvs_memo ()] *)
+  let ids_of set =
+    Array.of_list
+    @@ List.map (Set.to_list set) ~f:(fun x ->
+        match Stdlib.Hashtbl.find_opt var_id x with
+        | Some i -> i
+        | None ->
+            let i = Stdlib.Hashtbl.length var_id in
+            Stdlib.Hashtbl.add var_id x i;
+            if i >= Array.length !vars then (
+              let len = 2 * Array.length !vars in
+              let v = Array.create ~len (Ident.Tvar "") in
+              Array.blit ~src:!vars ~src_pos:0 ~dst:v ~dst_pos:0
+                ~len:(Array.length !vars);
+              vars := v;
+              let mk = Array.create ~len 0 in
+              Array.blit ~src:!marks ~src_pos:0 ~dst:mk ~dst_pos:0
+                ~len:(Array.length !marks);
+              marks := mk);
+            !vars.(i) <- x;
+            i)
+  in
+  let fid = PhysFormula.create 256 and aid = PhysAtom.create 256 in
+  let atom_ids a =
+    match PhysAtom.find_opt aid a with
+    | Some ids -> ids
+    | None ->
+        let ids = ids_of (atom_fvs a) in
+        PhysAtom.add aid a ids;
+        ids
+  in
+  let leaf_ids phi =
+    match PhysFormula.find_opt fid phi with
+    | Some ids -> ids
+    | None ->
+        let ids = ids_of (formula_fvs phi) in
+        PhysFormula.add fid phi ids;
+        ids
+  in
+  let clause_fvs ps ns phi =
+    incr stamp;
+    let st = !stamp and acc = ref [] in
+    let visit ids =
+      Array.iter ids ~f:(fun i ->
+          let marks = !marks in
+          if marks.(i) <> st then (
+            marks.(i) <- st;
+            acc := !vars.(i) :: !acc))
     in
-    let fvs = Set.inter (Map.key_set senv) fvs in
-    ( Map.of_set_exn
-      @@ Set.Poly.map fvs ~f:(fun x -> (x, Map.Poly.find_exn senv x)),
-      ps,
-      ns,
-      phi )
+    let rec pure phi =
+      match phi with
+      | Formula.BinaryOp (Formula.Or, a, b, _) ->
+          pure a;
+          pure b
+      | _ -> visit (leaf_ids phi)
+    in
+    (* [visit] reads the current [marks] array: a growth while ids are
+       made copies the marks set so far *)
+    Set.iter ps ~f:(fun a -> visit (atom_ids a));
+    Set.iter ns ~f:(fun a -> visit (atom_ids a));
+    pure phi;
+    !acc
+  in
+  { formula_fvs; atom_fvs; clause_fvs }
+
+(* Sort maps with the same bindings, kept once: a weak set of the maps
+   [reduce_sort_map_with] has built, hashed by their keys and compared by
+   their bindings.  A map found there is returned in place of the one just
+   built, which is equal to it and of the same tree: both are built by the
+   same insertions in increasing key order ([Set.Poly.map] folds in that
+   order, then [Map.of_set_exn]), so the tree depends on the bindings alone,
+   and the clause sets, which compare clauses by the polymorphic order (it
+   reads the trees), cannot tell the two apart.  Why: the clausal form of
+   one large formula gives a million clauses over a few dozen variables,
+   most of them with the same free variables, and each kept its own copy of
+   the same map.  The set is weak, so it keeps no map alive that no clause
+   holds, and it is per domain. *)
+module SortMapSet = Stdlib.Weak.Make (struct
+  type t = Logic.sort_env_map
+
+  let equal a b = Map.Poly.equal Stdlib.( = ) a b
+
+  let hash m =
+    Map.Poly.fold m ~init:0 ~f:(fun ~key:(Ident.Tvar x) ~data:_ h ->
+        (h * 31) + String.hash x)
+    land Int.max_value
+end)
+
+let sort_map_census =
+  Option.is_some (Stdlib.Sys.getenv_opt "COAR_SORT_MAP_CENSUS")
+
+let sort_maps_replaced = Atomic.make 0 (* global-ok: a census count, read by nothing *)
+
+let sort_maps : SortMapSet.t Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> SortMapSet.create 1024)
+
+(* [reduce_sort_map] with the free variables taken from [m]: the same result
+   (an equal map of the same tree, possibly one already held by another
+   clause) *)
+let reduce_sort_map_with m ((senv, ps, ns, phi) : t) =
+  let fvs =
+    Set.Poly.of_list
+    @@ List.filter (m.clause_fvs ps ns phi) ~f:(Map.Poly.mem senv)
+  in
+  let map =
+    Map.of_set_exn
+    @@ Set.Poly.map fvs ~f:(fun x -> (x, Map.Poly.find_exn senv x))
+  in
+  let kept = SortMapSet.merge (Domain.DLS.get sort_maps) map in
+  if not (phys_equal kept map) then (
+    (* diagnostics, read by nothing: with COAR_SHARE_CHECK, whether the map
+       kept is the one just built as the polymorphic order reads it; with
+       COAR_SORT_MAP_CENSUS, the count of maps replaced, printed at each
+       power of two (a firing trace that survives a kill) *)
+    if share_check then
+      Stdlib.Printf.eprintf "[share-check] sort-map %s\n%!"
+        (if Stdlib.compare kept map = 0 then "same" else "DIFF");
+    if sort_map_census then
+      let n = Atomic.fetch_and_add sort_maps_replaced 1 + 1 in
+      if n land (n - 1) = 0 then
+        Stdlib.Printf.eprintf "[sort-map-share] replaced=%d\n%!" n);
+  (kept, ps, ns, phi)
+
+(* [reduce_sort_map] for many clauses that share subformulas: the returned
+   function gives what [reduce_sort_map] gives on every clause, with one
+   [fvs_memo] for as long as it is held *)
+let reduce_sort_map_shared () = reduce_sort_map_with (fvs_memo ())
 
 let to_formula (senv, ps, ns, phi) =
   ( senv,
@@ -688,6 +879,21 @@ let subst_preds psub (senv, ps, ns, phi) =
    configuration when a solve starts. *)
 let condense_up_to_linear = ref false
 
+let condense_up_to_linear_key : bool option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_condense_up_to_linear_policy enabled f =
+  let previous = Domain.DLS.get condense_up_to_linear_key in
+  Domain.DLS.set condense_up_to_linear_key (Some enabled);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set condense_up_to_linear_key previous)
+
+let condense_up_to_linear_policy () =
+  Option.value (Domain.DLS.get condense_up_to_linear_key)
+    ~default:!condense_up_to_linear
+
+let condense_up_to_linear_fired = Atomic.make false (* global-ok: a once-per-process trace flag *)
+
 let match_private priv sub pat t =
   let same a b = try Stdlib.(a = b) with Invalid_argument _ -> false in
   let sort_of t =
@@ -715,7 +921,14 @@ let match_private priv sub pat t =
   (* with the switch off and the act census on, a pair equal up to its linear
      normal form is reported and still treated as different *)
   let equal_int a b =
-    if !condense_up_to_linear then linear_equal a b
+    if condense_up_to_linear_policy () then (
+      let r = linear_equal a b in
+      (* the firing event of [condense_up_to_linear], once per process: two
+         integer terms not syntactically equal matched up to their linear
+         normal form *)
+      if r && not (Atomic.exchange condense_up_to_linear_fired true) then
+        Common.PhaseTime.event "condense-linear-fire";
+      r)
     else (
       if Common.ActCensus.on () && linear_equal a b then
         Common.ActCensus.note "condensation.up_to_linear";
@@ -724,7 +937,7 @@ let match_private priv sub pat t =
   let rec go sub pat t =
     let closed = Set.are_disjoint (Term.tvs_of pat) priv in
     if closed && (same pat t || equal_int pat t) then Some sub
-    else if closed && not !condense_up_to_linear then None
+    else if closed && not (condense_up_to_linear_policy ()) then None
     else
       (* with the switch set, a constructor application is descended into
          whether or not it mentions a private variable, so that an integer
@@ -1266,7 +1479,80 @@ let drop_derived_premises ~unknowns ?(budget = 1_000) ?(is_old = fun _ -> false)
    [condense_linear_duplicates_dropped] counts these drops in the process. *)
 let condense_linear_duplicates_dropped = Atomic.make 0
 
-let condense ~unknowns (ps, ns, phi) =
+(* [condense_by_pvar ~unknowns (ps, ns, phi)]: [condense ~unknowns (ps, ns,
+   phi)], computed with two exact shortcuts.  Pre and post as [condense].
+   (1) A literal is tried only when it is a predicate-variable application
+   and another literal of its side applies the same predicate variable:
+   [match_private_atom] answers [None] for every other literal (it matches
+   only two applications of one predicate variable), and the rest of the
+   test is pure, so skipping it changes neither which literal is found first
+   nor the result.  (2) The free variables of [phi] and of the other side
+   are computed once per side rather than once per tried literal; the
+   private variables of a tried literal [n] are then those of [n] that occur
+   in neither of those, in no other literal of the side, and are not
+   unknowns, as before.
+   Why: a resolvent of a long derivation carries hundreds of literals, most
+   of them applications of distinct predicates, and the plain loop rebuilt
+   the free variables of the whole clause for each of them and again after
+   each drop, which made condensation quadratic in the clause and the
+   largest cost of eliminating a counter-play's clauses. *)
+let condense_by_pvar ~unknowns (ps, ns, phi) =
+  let pvar_of = function
+    | Atom.App (Predicate.Var (p, _), _, _) -> Some p
+    | _ -> None
+  in
+  let phi_fvs = Formula.fvs_of phi in
+  let condense_side side other =
+    let fixed = Set.union phi_fvs (Set.concat_map other ~f:Atom.fvs_of) in
+    let rec loop side =
+      let count = Hashtbl.Poly.create () in
+      Set.iter side ~f:(fun a ->
+          Option.iter (pvar_of a) ~f:(fun p -> Hashtbl.incr count p));
+      let shared n =
+        match pvar_of n with
+        | Some p -> Option.value ~default:0 (Hashtbl.find count p) >= 2
+        | None -> false
+      in
+      let found =
+        Set.find_map side ~f:(fun n ->
+            if not (shared n) then None
+            else
+              let rest = Set.remove side n in
+              let in_rest =
+                lazy (Set.concat_map rest ~f:Atom.fvs_of)
+              in
+              let priv =
+                Set.filter (Atom.tvs_of n) ~f:(fun x ->
+                    (not (Set.mem fixed x))
+                    && (not (Set.mem unknowns x))
+                    && not (Set.mem (Lazy.force in_rest) x))
+              in
+              let no_priv = Set.is_empty priv in
+              if
+                ((not no_priv) || condense_up_to_linear_policy ())
+                && Set.exists rest ~f:(fun m ->
+                       Option.is_some (match_private_atom priv n m))
+              then Some (n, no_priv)
+              else None)
+      in
+      match found with
+      | Some (n, no_priv) ->
+          if no_priv then (
+            Atomic.incr condense_linear_duplicates_dropped;
+            Common.PhaseTime.event_here "condense-linear-duplicate");
+          loop (Set.remove side n)
+      | None -> side
+    in
+    loop side
+  in
+  let ns = condense_side ns ps in
+  let ps = condense_side ps ns in
+  (ps, ns, phi)
+
+let condense ?(by_pvar = false) ~unknowns (ps, ns, phi) =
+  if by_pvar then (
+    Common.PhaseTime.event_here ~in_copy:false "condense-by-pvar";
+    condense_by_pvar ~unknowns (ps, ns, phi)) else
   let condense_side side other =
     let rec loop side =
       (* the first droppable literal, and whether it had no private
@@ -1288,7 +1574,7 @@ let condense ~unknowns (ps, ns, phi) =
             in
             let no_priv = Set.is_empty priv in
             if
-              ((not no_priv) || !condense_up_to_linear)
+              ((not no_priv) || condense_up_to_linear_policy ())
               && Set.exists rest ~f:(fun m ->
                   Option.is_some (match_private_atom priv n m))
             then Some (n, no_priv)
@@ -2005,6 +2291,9 @@ type condense_profile = {
   mutable miss_s : float;
   mutable bag_n : int;
   mutable pattern_hit : int;
+  mutable memo_tests : int;
+  mutable memo_hits : int;
+  mutable memo_disagree : int;
 }
 
 let condense_profile =
@@ -2039,6 +2328,9 @@ let condense_profile =
     miss_s = 0.;
     bag_n = 0;
     pattern_hit = 0;
+    memo_tests = 0;
+    memo_hits = 0;
+    memo_disagree = 0;
   }
 
 (* [COAR_CONDENSE_DIAG] (instrument only): one stderr line per seed variable
@@ -2082,7 +2374,10 @@ let condense_profile_reset () =
   p.miss_n <- 0;
   p.miss_s <- 0.;
   p.bag_n <- 0;
-  p.pattern_hit <- 0
+  p.pattern_hit <- 0;
+  p.memo_tests <- 0;
+  p.memo_hits <- 0;
+  p.memo_disagree <- 0
 
 let condense_profile_str () =
   let p = condense_profile in
@@ -2094,12 +2389,13 @@ let condense_profile_str () =
     "%s | %s seeds=%d searched=%d in-f=%.2fs refused: budget=%d binds=%d ok=%d \
      (no same-shaped live disjunct=%d) merge-only=%d | %s | merge-patterns: nf=%d (remembered=%d) any=%d pruned=%d \
      doomed=%d/%.2fs patterns=%.2fs bags=%.2fs named=%.2fs possible-hits=%d occ-skipped=%d \
-     cbag: n=%d key=%.2fs find=%.2fs miss=%d/%.2fs"
+     cbag: n=%d key=%.2fs find=%.2fs miss=%d/%.2fs memo: tests=%d hits=%d disagree=%d"
     (ph 0 "setup") (ph 1 "joint") p.seeds p.seeds_searched p.seed_f_s
     p.refused_budget p.refused_binds p.refused_ok p.refused_ok_shape
     p.refused_merge_only (ph 2 "passes")
     p.pattern_nf p.pattern_hit p.pattern_any p.pruned p.doomed_n p.doomed_s p.pattern_s
     p.pattern_bag_s p.named_s p.possible_hit p.occ_skipped p.bag_n p.key_s p.find_s p.miss_n p.miss_s
+    p.memo_tests p.memo_hits p.memo_disagree
 
 (* Hash table keys of [condense_pure]'s search, over integers only, compared
    and hashed by functions of their own.  The polymorphic hash reads at most
@@ -2172,6 +2468,35 @@ let condense_dt_symbols phi =
   in
   String.Set.of_list (fs @ ps)
 
+(* [has_quantified_binder phi]: whether [Formula.quantified_sort_env_of phi]
+   is non-empty, decided without building that set.  The two walk the same
+   binders -- quantifiers, [let]s of formulas and terms, array lambdas, and
+   formulas embedded in terms -- and [Formula.exists_quantified_sort] with a
+   predicate true of every sort answers whether that walk meets one, stopping
+   at the first.  The condensation asks this of every normal form it builds
+   (each merge-pattern image and each bag), and building the set made the
+   question a union of sets over the whole formula each time. *)
+let has_quantified_binder_agree = Atomic.make 0 (* global-ok: a process-wide instrument count, printed once at exit *)
+
+(* [COAR_CONDENSE_BINDER_CHECK] (instrument only): every call of
+   [has_quantified_binder] also builds the set and prints a line when the
+   two answers differ; the count of agreements is printed at exit *)
+let has_quantified_binder_check =
+  Option.is_some (Stdlib.Sys.getenv_opt "COAR_CONDENSE_BINDER_CHECK")
+  && (Stdlib.at_exit (fun () ->
+          eprintf "[condense-binder-check] agree=%d\n%!"
+            (Atomic.get has_quantified_binder_agree));
+      true)
+
+let has_quantified_binder phi =
+  let r = Formula.exists_quantified_sort ~f:(fun _ -> true) phi in
+  if has_quantified_binder_check then
+    if Bool.equal r (not (Set.is_empty (Formula.quantified_sort_env_of phi)))
+    then Atomic.incr has_quantified_binder_agree
+    else
+      eprintf "[condense-binder-check] DISAGREE on %s\n%!" (Formula.str_of phi);
+  r
+
 (* [condense_cbag phi]: the multiset (its sorted tokens joined by spaces:
    one string, which a hash table's hash reads whole, where a list's hash
    read only its first tokens, the same in most bags) of the printed
@@ -2203,7 +2528,7 @@ let condense_cbag =
     let bound = Str.regexp (Str.quote bound_prefix ^ "[0-9]+") in
     let free = Str.regexp (Str.quote free_prefix ^ "[0-9]+") in
     let phi =
-      if Set.is_empty (Formula.quantified_sort_env_of phi) then phi
+      if not (has_quantified_binder phi) then phi
       else
         let k = ref 0 in
         Formula.aconv_tvar_norm
@@ -2301,7 +2626,60 @@ let condense_cbag_key ~keep phi =
    the bag of the formula asked (the key's contract and the bag's invariance),
    and computing a bag draws no fresh name, so the condensation asks the same
    questions with the same names. *)
+type condensation_policy = {
+  cbag_memo : bool;
+  memo_state_cache : bool;
+  memo_group_prefix : bool;
+  pattern_memo : bool;
+}
+
+let condensation_policy_key : condensation_policy option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_condensation_policy policy f =
+  let previous = Domain.DLS.get condensation_policy_key in
+  Domain.DLS.set condensation_policy_key (Some policy);
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set condensation_policy_key previous)
+
+let condensation_setting field fallback =
+  match Domain.DLS.get condensation_policy_key with
+  | Some policy -> field policy
+  | None -> Atomic.get fallback
+
 let condense_cbag_memo = Atomic.make true
+
+(* [condense_memo_state_cache]: the failure memo's hit test in
+   [condense_pure]'s search reads each variable's state at a read level at
+   most once per test, from a table stamped by the test, instead of once per
+   remembered group that reads it.  Exact: [state_at] is a function of the
+   bindings, the fixed set, the level and the variable, none of which
+   changes during one test (the test reads only; [rd_at] runs after the
+   group that hits, when the scan stops), so every group gets the vector it
+   got before, the groups are scanned in the same order and the same group
+   hits.  Why: with many groups per key every search call rebuilt one state
+   vector per group by map and set lookups, and on a Rust-derived resolvent
+   those lookups were most of 0.47 ms per search call over 10^5 calls.
+   [condense_memo_check] (from [COAR_CONDENSE_MEMO_CHECK], instrument only)
+   also runs the old test and counts disagreements in the profile. *)
+let condense_memo_state_cache = Atomic.make false (* global-ok: direct-helper fallback; configured preprocessing overrides it in inherited DLS *)
+
+(* [condense_memo_group_prefix] (with [condense_memo_state_cache]): each
+   remembered group also keeps the set of the packed first two entries of its
+   vectors, and the hit test passes a group whose set lacks the current
+   state's prefix without building the group's vector.  Exact: a vector in
+   the group's table has its prefix in the set (both are added together and
+   never removed), so a group passed this way has no vector equal to the
+   current one; the groups are still tried in the same order and the first
+   that holds the current vector is the one found, so the same group hits.
+   Why: a DWARF profile of a condensation of 283,417 search calls put 76 % of
+   the time in the scan over a key's groups, 59 % in building one state
+   vector per group and 16 % in hashing them, and reading the states once
+   per test did not change the call's time. *)
+let condense_memo_group_prefix = Atomic.make false (* global-ok: direct-helper fallback; configured preprocessing overrides it in inherited DLS *)
+
+let condense_memo_check =
+  Option.is_some (Stdlib.Sys.getenv_opt "COAR_CONDENSE_MEMO_CHECK")
 
 (* [condense_cbag_memo_mutant] (for tests only): the key keeps the free
    variables' names out of it entirely, so formulas that differ by a merge of
@@ -2313,7 +2691,8 @@ let condense_cbag_memo_mutant = ref false
    cannot hash or compare (a value the polymorphic hash rejects) is computed
    directly *)
 let condense_cbag_through tbl ?(keep = fun _ -> false) phi =
-  if not (Atomic.get condense_cbag_memo) then condense_cbag ~keep phi
+  if not (condensation_setting (fun p -> p.cbag_memo) condense_cbag_memo) then
+    condense_cbag ~keep phi
   else
     let p = condense_profile in
     p.bag_n <- p.bag_n + 1;
@@ -2472,18 +2851,22 @@ let condense_occ_why = ref ""
 let condense_occ_profile phi =
   let exception Outside in
   let outside what = condense_occ_why := what; raise Outside in
-  let counts = Hashtbl.Poly.create () in
+  (* keyed by the variables' names: a term variable is [Ident.Tvar name],
+     so two variables are equal exactly when their names are, and a table
+     over strings hashes and compares the name without the polymorphic
+     functions the profile spent its time in *)
+  let counts = Hashtbl.create (module String) in
   (* the free term variables' names, and the function sort of each head of an
      application of a function variable, to tell at the end whether one name
      stands for two things *)
-  let var_names = Hash_set.Poly.create () in
-  let heads = Hashtbl.Poly.create () in
+  let var_names = Hash_set.create (module String) in
+  let heads = Hashtbl.create (module String) in
   let rec term bvs = function
-    | Term.Var (x, _, _) ->
+    | Term.Var (Ident.Tvar x, _, _) ->
         if not (Set.mem bvs x) then (
           Hashtbl.incr counts x;
           Hash_set.add var_names x)
-    | Term.FunApp (FVar (x, sargs, sret), args, _) ->
+    | Term.FunApp (FVar (Ident.Tvar x, sargs, sret), args, _) ->
         if Set.mem bvs x then outside "fvar-bound";
         let s = Sort.mk_fun (sargs @ [ sret ]) in
         (match Hashtbl.find heads x with
@@ -2491,7 +2874,7 @@ let condense_occ_profile phi =
         | Some s' ->
             if not (try Stdlib.(s = s') with Invalid_argument _ -> false) then
               outside "fvar-sorts");
-        if not (Hash_set.mem defined_fvars x) then Hashtbl.incr counts x;
+        if not (Hash_set.mem defined_fvars (Ident.Tvar x)) then Hashtbl.incr counts x;
         List.iter args ~f:(term bvs)
     | Term.FunApp (T_bool.Formula phi, args, _) ->
         formula bvs phi;
@@ -2509,11 +2892,13 @@ let condense_occ_profile phi =
         formula bvs l;
         formula bvs r
     | Formula.Bind ((Formula.Forall | Formula.Exists), ps, phi, _) ->
-        formula (Set.union bvs (Set.Poly.of_list (List.map ps ~f:fst))) phi
+        formula
+          (List.fold ps ~init:bvs ~f:(fun acc (Ident.Tvar x, _) -> Set.add acc x))
+          phi
     | Formula.Bind (Formula.Random _, _, _, _) -> outside "random"
     | Formula.LetFormula _ | Formula.LetRec _ -> outside "let"
   in
-  match formula Set.Poly.empty phi with
+  match formula String.Set.empty phi with
   | exception Outside -> None
   | () when Hashtbl.existsi heads ~f:(fun ~key ~data:_ -> Hash_set.mem var_names key) ->
       condense_occ_why := "fvar-var";
@@ -3022,6 +3407,144 @@ let condense_pattern_intern t s =
       s
 
 
+
+(* [condense_private_copies ~unknowns (ps, ns, phi)] drops each group of
+   disjuncts of [phi] that is a copy of an earlier group up to a renaming of
+   its private variables, and returns the remaining disjuncts (in their
+   order) with the number dropped.  A variable is private when it is not an
+   unknown and occurs in no atom of [ps] or [ns]; the groups are the classes
+   of disjuncts linked by sharing a private variable (a disjunct with none is
+   a group of its own), so every private variable occurs in one group only.
+   Two groups are copies when the sorted lists of their disjuncts are
+   syntactically equal once each group's private variables are renamed, in
+   the order of their names, to one fixed sequence of placeholders of the
+   same sorts, and the binders of each quantified disjunct by a counter of
+   its own.  No normal form is computed: a copy made by renaming is equal
+   to its original as written, and normalising every disjunct cost 81 s of
+   a 365 s preprocessing on a 6 MB Thrust input.
+
+   Contract.  Requires [unknowns] to hold every variable of the clause that
+   stands for an unknown.  Guarantees that the universal closure of the
+   result clause [(ps, ns, phi')] is equivalent to the input clause's in
+   every model and for every interpretation of the unknowns: if group [G2]
+   is dropped for [G1], with private variables [X1] and [X2], then
+   [forall X1. \/G1] and [forall X2. \/G2] are the same formula up to the
+   names of bound variables and the order of disjuncts, and since [X1] and
+   [X2] occur nowhere else in the clause, the closure of [A \/ G1 \/ G2 \/ R] is the
+   closure of [A \/ (forall X1. \/G1) \/ (forall X2. \/G2) \/ R], which
+   is that of [A \/ G1 \/ R].  A group with no private variable is a single
+   disjunct and is dropped only for an earlier one equal to it up to the
+   names of its binders ([D \/ D] is [D]).  Two copies whose names sort
+   differently, or that differ in a way only a normal form removes, are both
+   kept: the pass can miss a copy, never drop a non-copy.  Returns [phi]
+   itself (physically) when nothing is dropped, and does nothing when a free variable of the clause has a placeholder's
+   spelling (a binder of that spelling is renamed with the others).  With
+   [~atom_free:false] a clause with no atom is returned as it is, as
+   [condense_pure] does with the same argument (the zero-unknown verdict
+   asks such a clause as it stands).  On a Thrust input whose carried-goal
+   copy answered in 10-26 s (8 of 8 runs), dropping duplicates from its
+   unknown-free resolvents sent that copy into the zero-unknown ladder,
+   and the run gave no answer in 120 s (7 of 8).
+
+   Why: resolution unions the pure parts of the two clauses it resolves, so
+   a resolvent can hold a renamed copy of a group of constraints whose
+   variables only that group mentions.  [condense_pure]'s search finds such
+   drops one seed at a time inside a normalisation budget: on four Thrust
+   inputs the condensations during predicate elimination took 72-168 s
+   this way, and 1-3 s after this pass.  This pass is linear in the clause up to the
+   sorting of each group, and runs before that search, which then starts
+   from the smaller clause. *)
+let condense_private_copies ~unknowns ?(atom_free = true) (ps, ns, phi) =
+  if (not atom_free) && Set.is_empty ps && Set.is_empty ns then (phi, 0)
+  else
+  let ds = Array.of_list (Formula.disjuncts_list_of phi) in
+  let n = Array.length ds in
+  let dvs =
+    if n < 2 then [||]
+    else Common.PhaseTime.with_phase "pc-vars" (fun () -> Array.map ds ~f:Formula.tvs_of)
+  in
+  let placeholder x =
+    let x = Ident.name_of_tvar x in
+    String.is_prefix x ~prefix:"#cpc" || String.is_prefix x ~prefix:"#cpb"
+  in
+  if n < 2 || Array.exists dvs ~f:(Set.exists ~f:placeholder) then (phi, 0)
+  else
+    let anchored =
+      Set.union
+        (Set.concat_map ps ~f:Atom.tvs_of)
+        (Set.concat_map ns ~f:Atom.tvs_of)
+    in
+    let is_priv x = (not (Set.mem anchored x)) && not (Set.mem unknowns x) in
+    (* union-find over disjunct numbers, linked through private variables *)
+    let parent = Array.init n ~f:Fn.id in
+    let rec find i = if parent.(i) = i then i else (
+        let r = find parent.(i) in
+        parent.(i) <- r;
+        r)
+    in
+    let first = Hashtbl.Poly.create () in
+    Array.iteri dvs ~f:(fun i vs ->
+        Set.iter vs ~f:(fun x ->
+            if is_priv x then
+              match Hashtbl.find first x with
+              | None -> Hashtbl.set first ~key:x ~data:i
+              | Some j ->
+                  let a = find i and b = find j in
+                  if a <> b then parent.(max a b) <- min a b));
+    (* the groups, each as its members in increasing order, by root *)
+    let members = Hashtbl.create (module Int) in
+    for i = n - 1 downto 0 do
+      Hashtbl.add_multi members ~key:(find i) ~data:i
+    done;
+    let key root =
+      Common.PhaseTime.with_phase "pc-key" @@ fun () ->
+      let is = Hashtbl.find_exn members root in
+      let priv =
+        List.fold is ~init:Set.Poly.empty ~f:(fun acc i ->
+            Set.union acc
+              (Set.filter (Formula.term_sort_env_of ds.(i)) ~f:(fun (x, _) ->
+                   is_priv x)))
+      in
+      let ren =
+        Map.Poly.of_alist_exn
+          (List.mapi (Set.to_list priv) ~f:(fun k (x, s) ->
+               (x, Term.mk_var (Ident.Tvar (sprintf "#cpc%d" k)) s)))
+      in
+      List.map is ~f:(fun i ->
+          let d =
+            if Map.Poly.is_empty ren then ds.(i) else Formula.subst ren ds.(i)
+          in
+          if has_quantified_binder d then
+            let k = ref 0 in
+            Formula.aconv_tvar_norm
+              (fun () ->
+                incr k;
+                Ident.Tvar (sprintf "#cpb%d" !k))
+              d
+          else d)
+      |> List.sort ~compare:Stdlib.compare
+    in
+    (* keyed on lists of formulas: a hash that reads the whole key *)
+    let seen = Common.Ext.Hashtbl.PolyDeep.create () in
+    let drop = Array.create ~len:n false in
+    let dropped = ref 0 in
+    (* groups in the order of their first disjunct, so the earliest copy is
+       the one kept *)
+    for i = 0 to n - 1 do
+      if find i = i then (
+        let k = key i in
+        if Common.PhaseTime.with_phase "pc-table" (fun () -> Hashtbl.mem seen k) then
+          List.iter (Hashtbl.find_exn members i) ~f:(fun j ->
+              drop.(j) <- true;
+              incr dropped)
+        else Hashtbl.set seen ~key:k ~data:())
+    done;
+    if !dropped = 0 then (phi, 0)
+    else
+      ( Formula.or_of
+          (List.filteri (Array.to_list ds) ~f:(fun i _ -> not drop.(i))),
+        !dropped )
+
 (* [condense_pure ~unknowns ?max_checks (ps, ns, phi)] is condensation of a
    clause (Joyner) applied to the literals of its pure part: it looks for a
    substitution [sigma] of variables to variables, defined on a set [D] of
@@ -3399,7 +3922,7 @@ let condense_pure ~unknowns ?(max_checks = 20_000) ?(seed_checks = 500)
   let prof_t0 = Common.Clock.now_s () in
   let nf_uncounted l =
     let c = Normalizer.normalize @@ Evaluator.simplify l in
-    if alpha_canon && not (Set.is_empty (Formula.quantified_sort_env_of c))
+    if alpha_canon && has_quantified_binder c
     then
       let k = ref 0 in
       Formula.aconv_tvar_norm
@@ -3415,7 +3938,7 @@ let condense_pure ~unknowns ?(max_checks = 20_000) ?(seed_checks = 500)
     condense_profile.nf_n.(!prof_phase) <- condense_profile.nf_n.(!prof_phase) + 1;
     condense_profile.nf_s.(!prof_phase) <-
       condense_profile.nf_s.(!prof_phase) +. (Common.Clock.now_s () -. t0);
-    if alpha_canon && not (Set.is_empty (Formula.quantified_sort_env_of c))
+    if alpha_canon && has_quantified_binder c
     then
       let k = ref 0 in
       Formula.aconv_tvar_norm
@@ -3810,7 +4333,9 @@ let condense_pure ~unknowns ?(max_checks = 20_000) ?(seed_checks = 500)
   let possible_tbl = Hashtbl.create (module CondenseKeys.Image) in
   (* [condense_pattern_memo], read once per call; with it off nothing of the
      memo is allocated or computed *)
-  let pattern_memo_on = Atomic.get condense_pattern_memo in
+  let pattern_memo_on =
+    condensation_setting (fun p -> p.pattern_memo) condense_pattern_memo
+  in
   (* the disjuncts' hashes, for [condense_pattern_memo]'s keys *)
   let dhash =
     if pattern_memo_on then
@@ -4188,6 +4713,23 @@ let condense_pure ~unknowns ?(max_checks = 20_000) ?(seed_checks = 500)
      same way and fails too: it is answered from here without being searched.
      Cleared when a condensation changes which disjuncts are live. *)
   let failures = Hashtbl.create (module CondenseKeys.Call) in
+  (* [condense_memo_state_cache]: per-test stamps and values of [state_at],
+     indexed by (level - 1) * nv + variable for the read levels 1 to 3 *)
+  let st_stamp = Array.create ~len:(if memo_failures then 3 * nv else 0) 0 in
+  let st_val = Array.create ~len:(if memo_failures then 3 * nv else 0) 0 in
+  let st_gen = ref 0 in
+  let prefix_fired = ref false in
+  let state_cache_fired = ref false in
+  (* [condense_memo_group_prefix]: the first two entries of a state vector
+     (fewer for a shorter one) packed into one integer; states lie in
+     [-2, nv), so [x + 3] lies in [1, nv + 3) and the packing is injective *)
+  let memo_prefix_of len get =
+    let enc x = x + 3 and base = nv + 4 in
+    if len = 0 then 0
+    else if len = 1 then enc (get 0)
+    else (enc (get 0) * base) + enc (get 1)
+  in
+  let memo_prefix vs = memo_prefix_of (Array.length vs) (fun p -> vs.(p)) in
   let cuts = ref 0 in
   (* what a read at level [l] saw of [k]'s state *)
   let state_at sigma fixed l k =
@@ -4242,14 +4784,18 @@ let condense_pure ~unknowns ?(max_checks = 20_000) ?(seed_checks = 500)
                 g
           in
           (match
-             List.find !groups ~f:(fun (ks', ls', _) ->
+             List.find !groups ~f:(fun (ks', ls', _, _) ->
                  Array.equal Int.equal ks' ks && Array.equal Int.equal ls' ls)
            with
-          | Some (_, _, tbl) -> Hash_set.add tbl vs
+          | Some (_, _, tbl, pre) ->
+              Hash_set.add tbl vs;
+              Hash_set.add pre (memo_prefix vs)
           | None ->
               let tbl = Hash_set.create (module CondenseKeys.States) in
               Hash_set.add tbl vs;
-              groups := (ks, ls, tbl) :: !groups)
+              let pre = Hash_set.create (module Int) in
+              Hash_set.add pre (memo_prefix vs);
+              groups := (ks, ls, tbl, pre) :: !groups)
       | _ -> ());
       read_len := start;
       frame_start := saved_start;
@@ -4278,11 +4824,74 @@ let condense_pure ~unknowns ?(max_checks = 20_000) ?(seed_checks = 500)
                 match Hashtbl.find failures k with
                 | None -> false
                 | Some groups ->
-                    List.exists !groups ~f:(fun (ks, ls, tbl) ->
-                        Hash_set.mem tbl
-                          (Array.mapi ks ~f:(fun p x -> state_at sigma fixed ls.(p) x))
-                        && (Array.iteri ks ~f:(fun p x -> rd_at ls.(p) x);
-                            true))
+                    let old_test () =
+                      List.find !groups ~f:(fun (ks, ls, tbl, _) ->
+                          Hash_set.mem tbl
+                            (Array.mapi ks ~f:(fun p x -> state_at sigma fixed ls.(p) x)))
+                    in
+                    let found =
+                      if
+                        not
+                          (condensation_setting
+                             (fun p -> p.memo_state_cache)
+                             condense_memo_state_cache)
+                      then old_test ()
+                      else (
+                        (* [condense_memo_state_cache]: one read per (level,
+                           variable) per test; counted once per call *)
+                        if not !state_cache_fired then (
+                          state_cache_fired := true;
+                          Common.PhaseTime.event_here ~in_copy:false
+                            "memo-state-cache");
+                        incr st_gen;
+                        let g = !st_gen in
+                        let st l x =
+                          let idx = ((l - 1) * nv) + x in
+                          if st_stamp.(idx) = g then st_val.(idx)
+                          else
+                            let v = state_at sigma fixed l x in
+                            st_stamp.(idx) <- g;
+                            st_val.(idx) <- v;
+                            v
+                        in
+                        let found =
+                          List.find !groups ~f:(fun (ks, ls, tbl, pre) ->
+                              (* [condense_memo_group_prefix]: a group none of
+                                 whose vectors starts as the current state
+                                 does is passed without building its vector *)
+                              ((not
+                                  (condensation_setting
+                                     (fun p -> p.memo_group_prefix)
+                                     condense_memo_group_prefix))
+                              || Hash_set.mem pre
+                                   (memo_prefix_of (Array.length ks) (fun p ->
+                                        st ls.(p) ks.(p)))
+                              || (if not !prefix_fired then (
+                                    (* once per call: the firing census's mark *)
+                                    prefix_fired := true;
+                                    Common.PhaseTime.event_here "memo-prefix-skip");
+                                  false))
+                              && Hash_set.mem tbl (Array.mapi ks ~f:(fun p x -> st ls.(p) x)))
+                        in
+                        if condense_memo_check then (
+                          let same =
+                            match (found, old_test ()) with
+                            | None, None -> true
+                            | Some a, Some b -> phys_equal a b
+                            | _ -> false
+                          in
+                          if not same then
+                            condense_profile.memo_disagree <-
+                              condense_profile.memo_disagree + 1);
+                        found)
+                    in
+                    condense_profile.memo_tests <- condense_profile.memo_tests + 1;
+                    match found with
+                    | None -> false
+                    | Some (ks, ls, _, _) ->
+                        condense_profile.memo_hits <- condense_profile.memo_hits + 1;
+                        Array.iteri ks ~f:(fun p x -> rd_at ls.(p) x);
+                        true
           in
           if hit then None
           else

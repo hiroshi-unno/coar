@@ -9,7 +9,7 @@
 ;   Lookup : forall X:(int,int). (unit)  -> ((v:int) -> (s:{s | s = v}) -> {z | X(z,s)})
 ;                                        -> ((s:int) -> {z | X(z,s)})
 ; Their implementation cannot give operations predicate-polymorphic types and passes the client's
-; local variable as a ghost parameter instead (benchmarks/OCaml/popl24/arm/state-SAT.ml).  Here
+; local variable as a ghost parameter instead (benchmarks/OCaml/safety/popl24/arm/state-SAT.ml).  Here
 ; the two clauses are checked against the polymorphic signatures directly, for a universally
 ; quantified X, and the client supplies the instantiation as a curried lambda array.
 ;

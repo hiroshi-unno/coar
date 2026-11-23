@@ -1,0 +1,6 @@
+/* An 8-bit unsigned counter counted down by 1 reaches 0 from every start
+   (255 steps at most): the least fixpoint holds everywhere.  Its twin
+   counts down by 2 and never reaches 0 from an odd start. */
+forall (x: bv8). W x
+s.t.
+W (x: bv8): bool =mu x = 0b00000000 \/ W (x sub8 0b00000001);

@@ -1,0 +1,9 @@
+# Each round draws y uniformly from [0, 1] and emits a when y <= 0.3:
+# a recurs with probability 1 (continuous sampling).
+real y
+y := 0
+while (true) {
+  y := unif_c(0, 1)
+  if (y <= 0.3) { event(a) } else { event(b) }
+}
+?Omega["G F a"] >= 0.9

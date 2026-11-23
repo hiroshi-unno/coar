@@ -1,0 +1,15 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, SafeRWalk1 (arXiv
+# 2405.17304v1, App. B.2). Written from the paper: x_{t+1} = x + k + (2.0 * w - 1.0), w ~ Bernoulli(0.5), x0 = 50,
+# property G(x < 100); each step emits ok or bad. The controller is declared (rparam) and not assigned, so it is
+# universally quantified, where the file (and the paper) asks whether some controller works: pGCL has no existential
+# parameter.
+real x
+real w
+rparam k
+x := 50.0
+while (true) {
+  if (x < 100.0) { event(ok) } else { event(bad) }
+  { w := 1.0 } [1/2] { w := 0.0 }
+  x := x + k + (2.0 * w - 1.0)
+}
+?Omega["G ok"] >= 1

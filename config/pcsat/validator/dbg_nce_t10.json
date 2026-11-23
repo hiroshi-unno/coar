@@ -1,0 +1,10 @@
+{
+    "verbose": true,
+    "questions": {
+        "timeout_ms": 10000
+    },
+    "cex_strategy": [
+        "AllExamples"
+    ],
+    "check_part_sol_with_lbs": false
+}

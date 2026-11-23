@@ -72,35 +72,25 @@ let default_options =
   { subst = false; pudlak = false; lift = true; simp = true }
 
 let flags_of opts =
-  String.concat ~sep:" "
+  List.concat
   @@ List.filter_opt
        [
-         Some "--produce-interpolants";
-         Option.some_if opts.subst "--interpolants-subst";
-         Option.some_if opts.pudlak "--interpolants-algo pudlak";
-         Option.some_if (not opts.lift) "--interpolants-lift=false";
-         Option.some_if opts.simp "--interpolants-simp";
+         Some [ "--produce-interpolants" ];
+         Option.some_if opts.subst [ "--interpolants-subst" ];
+         Option.some_if opts.pudlak [ "--interpolants-algo"; "pudlak" ];
+         Option.some_if (not opts.lift) [ "--interpolants-lift=false" ];
+         Option.some_if opts.simp [ "--interpolants-simp" ];
        ]
 
-let run ~opts ~timeout file =
-  let cmd =
-    sprintf "%s %s %s %s" binary (flags_of opts)
-      (match timeout with
-      | None -> ""
-      | Some secs -> sprintf "-t %d" (secs * 1000))
-      (Filename.quote file)
+let run ~opts ~timeout query =
+  let args =
+    flags_of opts
+    @ Option.value_map timeout ~default:[] ~f:(fun secs ->
+          [ "-t"; Int.to_string (secs * 1000) ])
   in
-  let cin = Core_unix.open_process_in cmd in
-  let lines =
-    let rec loop acc =
-      match In_channel.input_line cin with
-      | None -> List.rev acc
-      | Some l -> loop (l :: acc)
-    in
-    loop []
-  in
-  ignore (Core_unix.close_process_in cin : Core_unix.Exit_or_signal.t);
-  lines
+  ExternalSmt.ExtProcess.run ~bin:binary ~args ?wall_s:timeout
+    ~prefix:"coar_interp" query
+  |> String.split_lines
 
 (* Read the interpolant back as a formula, with the repository's own SMT-LIB
    reader -- its bit-vector coverage is what parses the benchmarks.
@@ -153,31 +143,22 @@ let answer_of_output ?max_size args lines =
 let interpolate ?(opts = default_options) ?timeout ?max_size args phi1 phi2 =
   if not (available ()) then Unavailable "no bitwuzla binary"
   else
-    let file = Filename_unix.temp_file "coar_interp" ".smt2" in
-    Exn.protect
-      ~finally:(fun () ->
-        (* only a failed unlink is ignored: a catch-all here would also
-           swallow a timeout raised during the clean-up *)
-        try Core_unix.unlink file with Core_unix.Unix_error _ -> ())
-      ~f:(fun () ->
-        match
-          let cfg = [ ("model", "true") ] in
-          let ctx = Z3.mk_context cfg in
-          let dtenv = Z3Smt.Z3interface.z3_dtenv_of_dtenv ctx (get_dtenv ()) in
-          let fenv =
-            Z3Smt.Z3interface.z3_fenv_of ~id:None ctx [] [] (get_fenv ()) dtenv
-          in
-          let to_z3 =
-            Z3Smt.Z3interface.of_formula_with_z3fenv ~id:None ctx [] [] fenv
-              dtenv
-          in
-          let ea = to_z3 @@ name_shared_subterms phi1 in
-          let eb = to_z3 @@ name_shared_subterms (Formula.mk_neg phi2) in
-          let decls = declarations ctx [ ea; eb ] in
-          let a = Z3.Expr.to_string ea and b = Z3.Expr.to_string eb in
-          Out_channel.write_all file ~data:(query_of ~decls ~a ~b);
-          run ~opts ~timeout file
-        with
-        | exception exn_ when not (Common.Timer.is_async exn_) ->
-            Unavailable (Exn.to_string exn_)
-        | lines -> answer_of_output ?max_size args lines)
+    match
+      let cfg = [ ("model", "true") ] in
+      let ctx = Z3.mk_context cfg in
+      let dtenv = Z3Smt.Z3interface.z3_dtenv_of_dtenv ctx (get_dtenv ()) in
+      let fenv =
+        Z3Smt.Z3interface.z3_fenv_of ~id:None ctx [] [] (get_fenv ()) dtenv
+      in
+      let to_z3 =
+        Z3Smt.Z3interface.of_formula_with_z3fenv ~id:None ctx [] [] fenv dtenv
+      in
+      let ea = to_z3 @@ name_shared_subterms phi1 in
+      let eb = to_z3 @@ name_shared_subterms (Formula.mk_neg phi2) in
+      let decls = declarations ctx [ ea; eb ] in
+      let a = Z3.Expr.to_string ea and b = Z3.Expr.to_string eb in
+      run ~opts ~timeout (query_of ~decls ~a ~b)
+    with
+    | exception exn_ when not (Common.Timer.is_async exn_) ->
+        Unavailable (Exn.to_string exn_)
+    | lines -> answer_of_output ?max_size args lines

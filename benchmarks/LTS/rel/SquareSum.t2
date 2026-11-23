@@ -1,0 +1,12 @@
+// squaresSum of Shemer et al. (CAV 2019), the program of
+// benchmarks/pfwnCSP/cav2021rel/SquareSum_sat.clp; the result is c at location 2.
+//   squaresSum(int a, int b) {
+//     assume(0 < a < b);
+//     int c = 0;
+//     while (a < b) { c += a*a; a++; }
+//     return c;
+//   }
+START: 0;
+FROM: 0; assume(0 < a); assume(a < b); c := 0; TO: 1;
+FROM: 1; assume(a < b); c := c + a * a; a := a + 1; TO: 1;
+FROM: 1; assume(a >= b); TO: 2;

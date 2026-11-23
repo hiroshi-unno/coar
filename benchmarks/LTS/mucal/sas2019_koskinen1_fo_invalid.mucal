@@ -1,0 +1,4 @@
+; SAS 2019, koskinen1_fo: some run violates "F Done", i.e. EG not Done.
+(lts "sas2019_koskinen1_fo.t2")
+(mucal
+  (nu Z (and (not (at Done)) (dia Z))))

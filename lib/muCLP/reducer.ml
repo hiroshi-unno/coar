@@ -21,24 +21,25 @@ type prefix_entry = Copy | Flag
    simplifier and the clausal form -- recorded as pairs (formula before,
    conjunction of the universally closed clauses after) while
    [with_recorded_rewrites] runs, so that a caller can check each pair is an
-   equivalence instead of trusting the two rewrites.  The recorder is one
-   process-wide slot: only a caller in a single domain may use it, and a
-   reduction run in another domain meanwhile would add its pairs too (which
-   would only add questions, never remove one). *)
-let rewrite_recorder : (Formula.t * Formula.t) list ref option ref = ref None
+   equivalence instead of trusting the two rewrites.  A child reduction
+   inherits its operation's recorder, while an overlapping validator domain
+   owns another slot. *)
+let rewrite_recorder_key :
+    (Formula.t * Formula.t) list ref option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
 
 let record_rewrite before after_clauses =
-  Option.iter !rewrite_recorder ~f:(fun r ->
+  Option.iter (Domain.DLS.get rewrite_recorder_key) ~f:(fun r ->
       r := (before, Formula.and_of after_clauses) :: !r)
 
 (* [with_recorded_rewrites f]: [f ()] and the rewrites recorded while it ran,
    in the order they were made. *)
 let with_recorded_rewrites f =
   let r = ref [] in
-  let saved = !rewrite_recorder in
-  rewrite_recorder := Some r;
+  let saved = Domain.DLS.get rewrite_recorder_key in
+  Domain.DLS.set rewrite_recorder_key (Some r);
   Exn.protect
-    ~finally:(fun () -> rewrite_recorder := saved)
+    ~finally:(fun () -> Domain.DLS.set rewrite_recorder_key saved)
     ~f:(fun () ->
       let res = f () in
       (res, List.rev !r))
@@ -101,7 +102,7 @@ module Config = struct
   type fixpoint_reduction =
     | Wf_reduction of {
         restrict_ranking_to_cycles : bool; [@default true]
-        record_on_head : bool; [@default false]
+        record_on_head : bool; [@default true]
         one_relation_per_block : bool; [@default false]
       }
         (** one well-foundedness unknown per least-fixpoint predicate [pred], with copies
@@ -135,7 +136,7 @@ module Config = struct
             [false] treats every earlier predicate as mutually recursive with [pred],
             adds the unknown always and passes the flag to every member.
 
-            [record_on_head] keeps the copies of [pred]'s arguments on [pred] itself
+            [record_on_head] (on by default) keeps the copies of [pred]'s arguments on [pred] itself
             whenever [pred] alone cuts every cycle of its component, that is, when the
             members' calls among themselves form no cycle (read only with
             [restrict_ranking_to_cycles] and without [use_dwf]).  The members' definitions
@@ -150,8 +151,11 @@ module Config = struct
             encoding: unfolding a definition into another equation of the same
             greatest-fixpoint block changes no solution, and the flag is true at every
             call [pred]'s body makes.  When the members do form a cycle the flagged
-            encoding is used.  The unfolded body is a copy of every path through the
-            members, so its size is the number of such paths.
+            encoding is used, and so it is when some member is applied more than once
+            over [pred]'s and the members' bodies taken together: unfolding would then
+            copy that member's body (and everything below it) at each application, so
+            the switch unfolds only where the unfolded body is at most the bodies'
+            sum.
 
             [one_relation_per_block] reduces a maximal run of consecutive
             least-fixpoint equations (a block) at once whenever at least two of
@@ -198,9 +202,99 @@ module Config = struct
                 component per nesting level from the start.  It departs from the
                 published reassignment (Kura and Unno, Def. 7.7-7.8): on by default, and a
                 configuration that is to run that paper's method states [false]. *)
-        loop_levels_from : loop_levels_from; [@default Reduction]
+        loop_levels_packed : bool; [@default true]
+            (** with [loop_levels], pack the loop-hierarchy priorities in
+                pairs as [pack_rank_components] packs alternation depth's: a
+                head of depth [d] (priority [2d - 1]) and the other
+                predicates of its node ([2d]) share component [d], so a
+                nesting depth of [d] gives [d] components.  [false] keeps
+                them unpacked (one component per priority, the form of Kura
+                and Unno's Def. 7.7): a head of depth [d] then compares
+                [2d - 1] components, the even ones between its nesting
+                levels being lexicographic positions of its own.  The
+                acceptance of every predicate is the same either way (it is
+                read off the priority, never the component count), and at a
+                fixed template shape the unpacked template contains the
+                packed one (the packed component [k] is the unpacked [2k - 1],
+                every even component held constant), so only the search
+                changes.  Why: the family's lexicographic width per component
+                is one shape shared by every tag, so on a deep loop nest the
+                packed form gives an inner loop's head only as many positions
+                as its depth, and a ranking that needs more stays out of
+                reach until the whole family's shape grows; on a nest of
+                depth four the packed family never answered within 300 s
+                where the unpacked one and the per-predicate (no alternation
+                depth) form did.  Read only when [alternation_depth] and
+                [loop_levels] both hold, and only for the families that take
+                the loop-hierarchy priorities; alternation depth's own
+                priorities follow [pack_rank_components]. *)
+        loop_levels_per_node : bool; [@default false]
+            (** with [loop_levels], give every node of the loop hierarchy a
+                level of its own instead of one level per nesting depth: the
+                nodes are numbered in preorder (a node before its children,
+                siblings in the order of [preds]) and node number [k] takes
+                the priorities [2k - 1] (its head) and [2k] (its other
+                predicates), where [false] gives [2d - 1] and [2d] at depth
+                [d], shared by the siblings of a depth.  Sound for the same
+                reason (see [loop_level_priorities]): every predicate of a
+                node's subtree is numbered after the node, so a walk that
+                stays in a node and in none of its children still has the
+                node's head as its least recurring priority.  What it buys:
+                two sibling loops of a depth no longer share one component,
+                so a call from one into the other is not a comparison at a
+                common position.  On a loop nest with sequential inner loops
+                at depths 1, 2, 2, 3, 4, 4 the shared-depth family was
+                unrankable at the initial template shape and had to grow the
+                shared lexicographic width of the whole family, where the
+                per-predicate (no alternation depth) form, one component per
+                predicate, ranked at the initial shape.  Read only when
+                [alternation_depth] and [loop_levels] both hold. *)
+        loop_levels_self_loops : bool; [@default true]
+            (** with [loop_levels], a head that calls itself directly and
+                whose node holds other predicates too takes the level below
+                its node's: at depth [d] (or node number [d] with
+                [loop_levels_per_node]) such a head gets the priority
+                [2(d + 1) - 1] and the other predicates of its node
+                [2(d + 1)], while its child nodes keep depth [d + 1].  Sound
+                for the reason [loop_level_priorities] gives: every predicate
+                of a node's subtree still has a priority at least its head's,
+                and the head's is odd.  What it buys: a head's direct
+                self-call is an inner loop of its node, and its exit into the
+                node's other loops often changes no variable (a guard only),
+                so the exit must decrease strictly at a level the self-call
+                does not also decrease on; with the self-call at the node's
+                own level the two compete for one affine function per tag
+                and the family is unrankable until the shared lexicographic
+                width grows, while the extra level leaves level [d] to the
+                node's cycle (constant offsets suffice there).  A node of
+                the head alone (a lone self-loop, or an innermost loop) is
+                left as it is: its exits leave the node, so the parent's
+                levels serve them, and bumping it too gave every lone
+                self-recursive component two components instead of one and
+                lost answers on inputs with no nested loop.  On a loop
+                nest of self-looping heads at depths 1, 2, 2, 3, 4, 4 whose
+                exits change no variable, the shared-depth family grew the
+                whole family's width three times and timed out where the
+                per-predicate (no alternation depth) form ranked at the
+                initial shape.  Read only when [alternation_depth] and
+                [loop_levels] both hold. *)
+        loop_levels_from : loop_levels_from;
+            [@default Reduction_unless_unrankable]
             (** when [loop_levels]'s priorities take effect; read only when
-                [alternation_depth] and [loop_levels] both hold *)
+                [alternation_depth] and [loop_levels] both hold.  By default
+                [Reduction_unless_unrankable]: the loop levels give a nested
+                loop a component per level, but a family whose bare
+                transitions have no lexicographic linear ranking (a
+                non-terminating loop nest, or one whose ranking needs
+                invariants) was observed to lose the refutation alternation
+                depth's single component finds in a few seconds -- the wider
+                template is refuted later and by counterexamples that do not
+                chain -- and that family alone keeps alternation depth's
+                priorities.  The choice reads the clauses only, so it is
+                deterministic; both priority functions are sound for such a
+                family, so the answer cannot change, only the search.
+                [Reduction] is the loop levels everywhere, as a configuration
+                that is to run a static assignment states. *)
       }
         (** the parity progress measure: one ranking over the priorities *)
   [@@deriving yojson]
@@ -216,7 +310,7 @@ module Config = struct
           Wf_reduction
             {
               restrict_ranking_to_cycles = true;
-              record_on_head = false;
+              record_on_head = true;
               one_relation_per_block = false;
             }]
   }
@@ -281,9 +375,20 @@ module Make (Cfg : Config.ConfigType) = struct
               @@ Atom.mk_pvar_app (Ident.uninterp_pvar pvar) sorts
               @@ Term.of_sort_env params ))
 
-  let rec elim_nu_aux (*?(id=None)*) psenv bpvs query = function
+  (* [psub ()]: [psub_of_psenv] of the problem's predicates outside the bound
+     ones, the same map at every call.  Its formals are placeholders that
+     [Formula.subst_preds] replaces by each occurrence's arguments, so one map
+     serves the query and every equation; building it per equation drew fresh
+     formals for every predicate of the problem at every equation, which is
+     quadratic in the number of predicates (thousands, for a translated state
+     machine).  A call after the first skips the names a rebuild would have
+     drawn, so the fresh names drawn afterwards are the ones they were when
+     each call built its own map. *)
+  (* [rm_quant] is [Formula.rm_quant ~forall:true], or a version of it that
+     returns the same values ([Formula.rm_quant_shared]). *)
+  let rec elim_nu_aux (*?(id=None)*) ~rm_quant psub query = function
     | [] ->
-        let before = Formula.subst_preds (psub_of_psenv psenv bpvs) query in
+        let before = Formula.subst_preds (psub ()) query in
         let after =
           before |> Evaluator.simplify |> Formula.to_cnf
           |> Set.Poly.map
@@ -300,7 +405,7 @@ module Make (Cfg : Config.ConfigType) = struct
       when Stdlib.( = ) pred.Pred.kind Predicate.Nu
            || Stdlib.( = ) pred.Pred.kind Predicate.MuOrNu ->
         let pvar' = Ident.uninterp_pvar pred.name in
-        let bounds, phi = LogicOld.Formula.rm_quant ~forall:true pred.body in
+        let bounds, phi = rm_quant pred.body in
         (*let bounds(* ToDo: this should be empty *) =
           Set.Poly.filter_map (Formula.tvs_of phi)
           ~f:(fun x -> if List.Assoc.mem ~equal:Stdlib.(=) args x then None else Some (x, LogicOld.T_int.SInt))
@@ -308,10 +413,10 @@ module Make (Cfg : Config.ConfigType) = struct
         let uni_senv =
           Map.of_set_exn @@ Set.union (Set.Poly.of_list pred.args) bounds
         in
-        let queries, clauses = elim_nu_aux psenv bpvs query preds in
+        let queries, clauses = elim_nu_aux ~rm_quant psub query preds in
         let before =
           phi
-          |> Formula.subst_preds (psub_of_psenv psenv bpvs)
+          |> Formula.subst_preds (psub ())
           |> Formula.mk_imply
                (Formula.mk_atom @@ Atom.pvar_app_of_senv pvar' pred.args)
         in
@@ -328,9 +433,46 @@ module Make (Cfg : Config.ConfigType) = struct
 
   let elim_nu (*?(id=None)*) query preds unknowns =
     let psenv = Pred.pred_sort_env_of_list preds in
-    ( elim_nu_aux psenv
-        (Map.to_set @@ Kind.pred_sort_env_map_of unknowns)
-        query preds,
+    let bpvs = Map.to_set @@ Kind.pred_sort_env_map_of unknowns in
+    let built = ref None in
+    let psub () =
+      match !built with
+      | Some (psub, drawn) ->
+          if Ident.replaying_fresh_names () then
+            for _ = 1 to drawn do
+              ignore (Ident.mk_fresh_tvar ())
+            done
+          else Ident.skip_fresh_tvars drawn;
+          psub
+      | None ->
+          let psub = psub_of_psenv psenv bpvs in
+          let drawn =
+            Map.Poly.fold psub ~init:0 ~f:(fun ~key:_ ~data:(params, _) n ->
+                n + List.length params)
+          in
+          built := Some (psub, drawn);
+          psub
+    in
+    (* inside one sharing scope of the predicate substitution and of the
+       simplifier, and with the quantifiers of the bodies removed by one
+       table for all of them ([Formula.rm_quant_shared]), and the free
+       variables the clausal form and the sort maps ask for read once per
+       shared node ([LogicOld.with_shared_tvs]): all exact (the
+       same values, the same draws), so these are the same clauses, with a
+       part the bodies share on many paths stripped, substituted and
+       simplified once instead of copied per path *)
+    ( LogicOld.share_checked "elim-nu"
+        ~plain:(fun () ->
+          elim_nu_aux ~rm_quant:(Formula.rm_quant ~forall:true) psub query
+            preds)
+        ~shared:(fun () ->
+          LogicOld.with_shared_subst_preds @@ fun () ->
+          Evaluator.with_shared_simplify_scope @@ fun () ->
+          LogicOld.with_shared_tvs @@ fun () ->
+          let tbl = PhysMemo.create () in
+          elim_nu_aux
+            ~rm_quant:(Formula.rm_quant_shared ~tbl ~forall:true)
+            psub query preds),
       Kind.add_pred_env_set unknowns Kind.Ord
       @@ Set.Poly.map psenv ~f:(Tuple2.map_fst ~f:Ident.uninterp_pvar) )
 
@@ -792,7 +934,9 @@ module Make (Cfg : Config.ConfigType) = struct
        Assumes: [indirect_rec_called] are exactly the members of [pred]'s
        component (by [restrict_ranking_to_cycles]), and the member call graph
        is acyclic (checked here), so the unfolding stops after at most as many
-       rounds as there are members.  Guarantees: the body mentions no member;
+       rounds as there are members; it is used only when every member is
+       applied at most once over [pred]'s and the members' bodies (checked
+       here), so the unfolded body is no larger than those bodies together.  Guarantees: the body mentions no member;
        every call of [pred] in it -- [pred]'s own direct calls and those the
        unfolded members made -- is [pred ys /\ WF_pred xs ys] with [xs]
        [pred]'s own parameters, exactly what the flagged encoding builds for a
@@ -832,11 +976,63 @@ module Make (Cfg : Config.ConfigType) = struct
         in
         Set.for_all member_names ~f:(visit Set.Poly.empty)
       in
-      if
-        record_on_head && (not use_dwf) && restrict_ranking_to_cycles && dir_rec
+      (* the unfolding copies no body: every member is applied exactly once
+         in [pred]'s body and the members' bodies taken together (counting
+         both polarities).  Then each body is substituted once, and the
+         unfolded body is at most the sum of the bodies.  A member applied
+         twice -- a component whose control flow branches and joins again --
+         is substituted at each application, everything below it with it,
+         and the copies multiply along the component: on a control-flow loop
+         whose members branch and join, the head's body grew from 15 to 298
+         nodes, the members' own clauses stayed beside it for their other
+         callers, and an answer the flagged encoding gives in about 40 s was
+         no longer found within 120 s; on a loop through five straight-line
+         locations it grows from 15 to 23.  Both encodings are exact, so
+         declining here changes which equisatisfiable problem is solved,
+         never a verdict. *)
+      let copies_no_body () =
+        let occurrences =
+          List.fold
+            (pred.body :: List.map indirect_rec_called ~f:(fun (p : Pred.t) -> p.body))
+            ~init:Map.Poly.empty ~f:(fun acc phi ->
+              List.fold (Formula.count_pvar_apps phi) ~init:acc
+                ~f:(fun acc (p, (pc, nc)) ->
+                  if Set.mem member_names p then
+                    Map.Poly.update acc p ~f:(function
+                      | None -> pc + nc
+                      | Some n -> n + pc + nc)
+                  else acc))
+        in
+        Set.for_all member_names ~f:(fun p ->
+            match Map.Poly.find occurrences p with
+            | Some n -> n <= 1
+            | None -> true)
+      in
+      let shape_applies () =
+        (not use_dwf) && restrict_ranking_to_cycles && dir_rec
         && (not (List.is_empty indirect_rec_called))
         && members_acyclic ()
-      then begin
+      in
+      let applies () = shape_applies () && copies_no_body () in
+      (* act census: report the components the switch unfolds (or, off,
+         would have unfolded); nothing computed here is used *)
+      if Common.ActCensus.on () then begin
+        (* reached: a component of a least fixpoint was reduced, so a run
+           that reports this and not the next was decided as not acting *)
+        Common.ActCensus.note "record_on_head(reached)";
+        if applies () then Common.ActCensus.note "record_on_head"
+        else if shape_applies () then
+          Common.ActCensus.note "record_on_head(declined:copies)"
+      end;
+      if record_on_head && shape_applies () && not (copies_no_body ()) then
+        Debug.print ~id
+        @@ lazy
+             (sprintf
+                "record_on_head: %s keeps the flagged encoding: unfolding its \
+                 %d member(s) would copy a member's body"
+                (Ident.name_of_pvar pred.name)
+                (List.length indirect_rec_called));
+      if record_on_head && applies () then begin
         let msub =
           Map.Poly.of_alist_exn
           @@ List.map indirect_rec_called ~f:(fun (p : Pred.t) ->
@@ -1394,10 +1590,28 @@ module Make (Cfg : Config.ConfigType) = struct
      alternation depth gives all the predicates of such a component priority 1
      (one component, a strict decrease on every call); that relation is the
      one this gives with every component after the first held constant, except
-     that a non-head may now decrease non-strictly. *)
-  let loop_level_priorities ~id ~(query : Formula.t) ~(all_preds : Pred.t list)
-      (preds : Pred.t list) : Ident.pvar -> int =
+     that a non-head may now decrease non-strictly.
+
+     [~per_node:true] numbers the nodes in preorder and uses a node's number
+     where this says its depth, so siblings no longer share a level; the
+     argument above holds as it stands, since it uses of the depth only that a
+     node's descendants have larger ones.  [~self_loops:true] gives a head
+     that calls itself and is not alone in its node (and the other
+     predicates of that node) the level
+     [d + 1] in place of [d], its children keeping [d + 1]: a node's
+     descendants then have levels at least, not above, the head's, and the
+     argument still holds, since a child's head is odd and at most every
+     priority of the child's own subtree, so the least recurring priority of a
+     walk that stays in the node and in none of its children is still an odd
+     head's (the node's, or a child head's equal to it). *)
+  let loop_level_priorities ?(per_node = false) ?(self_loops = false) ~id
+      ~(query : Formula.t)
+      ~(all_preds : Pred.t list) (preds : Pred.t list) : Ident.pvar -> int =
     let pri = Hashtbl.Poly.create () in
+    (* with [per_node], the preorder number of the node being visited, used in
+       place of its depth: a node's descendants are numbered after it, which
+       is all the soundness argument above uses of the depth *)
+    let next_node = ref 0 in
     let query_pvs = Formula.pvs_of query in
     let bodies_pvs =
       List.map all_preds ~f:(fun p -> (p.Pred.name, Formula.pvs_of p.Pred.body))
@@ -1426,6 +1640,12 @@ module Make (Cfg : Config.ConfigType) = struct
     (* [node]: a strongly connected list of predicates in the order of
        [preds], with a cycle *)
     let rec decompose depth (node : Pred.t list) =
+      let level =
+        if per_node then (
+          incr next_node;
+          !next_node)
+        else depth
+      in
       let head =
         match
           List.find node ~f:(fun p -> is_mu p && entered_from_outside node p)
@@ -1434,9 +1654,18 @@ module Make (Cfg : Config.ConfigType) = struct
         | None -> List.find node ~f:is_mu
       in
       match head with
-      | None -> List.iter node ~f:(set (2 * depth))
+      | None -> List.iter node ~f:(set (2 * level))
       | Some head ->
-          set ((2 * depth) - 1) head;
+          (* with [self_loops], a head that calls itself and shares its
+             node with other predicates is one level deeper than its node;
+             its children keep [depth + 1], which is at least the head's
+             level, so the subtree order holds *)
+          let level =
+            if self_loops && calls_itself head && List.length node >= 2 then
+              level + 1
+            else level
+          in
+          set ((2 * level) - 1) head;
           let rest =
             List.filter node ~f:(fun p ->
                 not (Ident.pvar_equal p.Pred.name head.name))
@@ -1450,10 +1679,10 @@ module Make (Cfg : Config.ConfigType) = struct
               in
               List.iter comp ~f:(fun p -> Hash_set.add in_comp p.Pred.name);
               match comp with
-              | [ p ] when not (calls_itself p) -> set (2 * depth) p
+              | [ p ] when not (calls_itself p) -> set (2 * level) p
               | _ -> decompose (depth + 1) comp);
           List.iter rest ~f:(fun p ->
-              if not (Hash_set.mem in_comp p.Pred.name) then set (2 * depth) p)
+              if not (Hash_set.mem in_comp p.Pred.name) then set (2 * level) p)
     in
     decompose 1 preds;
     fun p -> Hashtbl.Poly.find_exn pri p
@@ -1534,8 +1763,13 @@ module Make (Cfg : Config.ConfigType) = struct
     (Map.Poly.of_alist_exn res, Integer.max_list @@ List.map ~f:snd res)
 
   let elim_mu_ppm_scc ?(id = None) ~(all_preds : Pred.t list)
-      (use_alt_dep, pack_rank_components, loop_levels, loop_levels_from)
-      (query : Formula.t) (preds : Pred.t list) scc_i =
+      ( use_alt_dep,
+        pack_rank_components,
+        loop_levels,
+        loop_levels_packed,
+        loop_levels_per_node,
+        loop_levels_self_loops,
+        loop_levels_from ) (query : Formula.t) (preds : Pred.t list) scc_i =
     let (dg0 : DepGraph.t) = DepGraph.gen_init_graph query preds in
     Debug.print ~id
     @@ lazy
@@ -1575,7 +1809,7 @@ module Make (Cfg : Config.ConfigType) = struct
            set -- where [floor] is a lower bound on the largest priority
            ([amax + 1] for alternation depth, so that its accepting set is
            Def. 7.7's even numbers up to [amax + 1]) *)
-        let priorities_of ~what ~floor pri_of : Kind.priorities =
+        let priorities_of ~pack ~what ~floor pri_of : Kind.priorities =
           (* the largest priority actually assigned: [amax + 1] from
              alternation depth, or twice the depth of the loop hierarchy *)
           let pmax =
@@ -1589,13 +1823,13 @@ module Make (Cfg : Config.ConfigType) = struct
              the same either way, so every consumer must test acceptance on
              the priority and use [trunc] only for the component count. *)
           let max_pri =
-            if pack_rank_components then
+            if pack then
               if pmax mod 2 = 0 then pmax / 2 else (pmax + 1) / 2
             else pmax
           in
           Debug.print ~id @@ lazy (sprintf "#ord%s = %d" what max_pri);
           let trunc =
-            if pack_rank_components then fun sigma_i ->
+            if pack then fun sigma_i ->
               if sigma_i mod 2 = 0 then sigma_i / 2 else (sigma_i + 1) / 2
             else Fn.id
           in
@@ -1622,11 +1856,27 @@ module Make (Cfg : Config.ConfigType) = struct
           (max_pri, sigma, trunc, acc_set)
         in
         let ad_priorities () =
-          priorities_of ~what:"" ~floor:(amax + 1) (Map.Poly.find_exn pri0)
+          priorities_of ~pack:pack_rank_components ~what:"" ~floor:(amax + 1)
+            (Map.Poly.find_exn pri0)
         in
         let loop_priorities ~what =
-          priorities_of ~what ~floor:1
-            (loop_level_priorities ~id ~query ~all_preds preds)
+          let ((_, sigma, _, _) as res) =
+            priorities_of ~pack:loop_levels_packed ~what ~floor:1
+              (loop_level_priorities ~per_node:loop_levels_per_node
+                 ~self_loops:loop_levels_self_loops ~id ~query
+                 ~all_preds preds)
+          in
+          (* the packed and the unpacked forms differ exactly when some
+             predicate has a priority of 2 or more: [ceil (p/2) = p] only at
+             [p = 1] *)
+          if
+            Common.ActCensus.on ()
+            && Map.Poly.exists sigma ~f:(fun p -> p >= 2)
+          then
+            Common.ActCensus.note
+              (if loop_levels_packed then "loop_levels_packed.would_unpack"
+               else "loop_levels_packed.unpacked");
+          res
         in
         (* With [First_shape_failure] the family starts with alternation
            depth's priorities and carries the loop-hierarchy ones as its
@@ -1663,7 +1913,8 @@ module Make (Cfg : Config.ConfigType) = struct
                   && Map.Poly.for_all sigma0 ~f:(fun p ->
                       Bool.equal (Set.mem acc0 p) (Set.mem acc1 p))
                 then (initial, None)
-                else
+                else (
+                  Common.ActCensus.note "loop_levels_from.unrankable_switch_built";
                   ( initial,
                     Some
                       Kind.
@@ -1671,7 +1922,7 @@ module Make (Cfg : Config.ConfigType) = struct
                           target;
                           switched = Stdlib.Atomic.make false;
                           gate = Kind.Unrankable_at_start;
-                        } )
+                        } ))
             | (Config.First_shape_failure | Config.First_rankable_shape_failure)
               as from ->
                 let gate =
@@ -1835,8 +2086,14 @@ module Make (Cfg : Config.ConfigType) = struct
         use_alt_dep,
         pack_rank_components,
         loop_levels,
+        loop_levels_packed,
+        loop_levels_per_node,
+        loop_levels_self_loops,
         loop_levels_from )
       (query : Formula.t) (preds : Pred.t list) unknowns =
+    (* lets a census tell a run that reached this reduction from one that
+       ended before it *)
+    Common.ActCensus.note "ppm.reduction_reached";
     let sccs =
       if use_scc then call_graph_sccs preds
       else [ List.init (List.length preds) ~f:Fn.id ]
@@ -1855,7 +2112,13 @@ module Make (Cfg : Config.ConfigType) = struct
           then (preds, (Map.Poly.empty, Map.Poly.empty))
           else
             elim_mu_ppm_scc
-              (use_alt_dep, pack_rank_components, loop_levels, loop_levels_from)
+              ( use_alt_dep,
+                pack_rank_components,
+                loop_levels,
+                loop_levels_packed,
+                loop_levels_per_node,
+                loop_levels_self_loops,
+                loop_levels_from )
               ~id ~all_preds query preds scc_i)
     in
     ( ( query,
@@ -1883,6 +2146,9 @@ module Make (Cfg : Config.ConfigType) = struct
           alternation_depth;
           pack_rank_components;
           loop_levels;
+          loop_levels_packed;
+          loop_levels_per_node;
+          loop_levels_self_loops;
           loop_levels_from;
         } ->
         elim_mu_ppm ~id
@@ -1890,6 +2156,9 @@ module Make (Cfg : Config.ConfigType) = struct
             alternation_depth,
             pack_rank_components,
             loop_levels,
+            loop_levels_packed,
+            loop_levels_per_node,
+            loop_levels_self_loops,
             loop_levels_from )
     | Wf_reduction
         { restrict_ranking_to_cycles; record_on_head; one_relation_per_block } ->
@@ -2103,16 +2372,36 @@ module Make (Cfg : Config.ConfigType) = struct
       ~messenger (muclp : Problem.t) unknowns =
     (*Debug.set_id id;*)
     Debug.print ~id @@ lazy "**************** elim_mu ***********";
+    (* inside one sharing scope of the predicate substitution and of the
+       renaming ([LogicOld.with_shared_subst_preds],
+       [LogicOld.with_shared_rename]): exact (the same values, the same
+       draws), so a body part the predicates share on many paths (the
+       optimizer's inlining output) is substituted and renamed once by each
+       of the reduction's maps instead of copied per path *)
     let (query', preds'), nu_wfs =
-      elim_mu ~id ~conv_nu ?layout muclp (Map.Poly.empty, Map.Poly.empty)
+      Common.PhaseTime.with_phase "reduce-elim-mu" @@ fun () ->
+      LogicOld.share_checked "elim-mu"
+        ~show:(fun ((query, preds), _) ->
+          Problem.str_of (Problem.make preds query))
+        ~plain:(fun () ->
+          elim_mu ~id ~conv_nu ?layout muclp (Map.Poly.empty, Map.Poly.empty))
+        ~shared:(fun () ->
+          LogicOld.with_shared_subst_preds @@ fun () ->
+          LogicOld.with_shared_rename @@ fun () ->
+          elim_mu ~id ~conv_nu ?layout muclp (Map.Poly.empty, Map.Poly.empty))
     in
     Debug.print ~id @@ lazy (Problem.str_of @@ Problem.make preds' query');
+    (* with COAR_SHARE_CENSUS set, the sharing after each elimination (an
+       instrument: prints only) *)
+    Common.DagCensus.report "reduce: after elim-mu" (preds', query');
     Debug.print ~id @@ lazy "**************** elim_nu ***********";
     let (queries, clauses), (exi_senv, kind_map) =
+      Common.PhaseTime.with_phase "reduce-elim-nu" @@ fun () ->
       elim_nu query' preds'
         ( Map.force_merge (fst nu_wfs) (fst unknowns),
           Map.force_merge (snd nu_wfs) (snd unknowns) )
     in
+    Common.DagCensus.report "reduce: after elim-nu" (queries, clauses);
     let queries, clauses =
       if not merge_witness_vars then (queries, clauses)
       else
@@ -2162,5 +2451,15 @@ module Make (Cfg : Config.ConfigType) = struct
         ~stable_clauses ~dtenv:(LogicOld.get_dtenv ())
         ~fenv:(LogicOld.get_fenv ()) exi_senv
     in
-    (PCSP.Problem.of_old_formulas ~params clauses (* Insert metadata *), nu_wfs)
+    (* converted in one exact conversion scope: [of_old] draws no name, so
+       the scope gives equal formulas, with a subformula the clauses share on
+       many paths converted once instead of copied per path *)
+    let formulas =
+      LogicOld.share_checked "reducer-of-old"
+        ~plain:(fun () -> Set.Poly.map clauses ~f:Logic.ExtTerm.of_old)
+        ~shared:(fun () ->
+          Logic.ExtTerm.with_exact_term_conversion @@ fun () ->
+          Set.Poly.map clauses ~f:Logic.ExtTerm.of_old)
+    in
+    (PCSP.Problem.of_formulas ~params formulas (* Insert metadata *), nu_wfs)
 end

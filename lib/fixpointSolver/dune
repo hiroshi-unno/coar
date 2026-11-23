@@ -1,0 +1,20 @@
+; The backends a mid-level route hands a muCLP or an LTS problem to (MuVal,
+; MuCyc, MuStrat, PCSat, Printer), as one configuration variant, so
+; that such a route need not depend on lib/solver.ml.  The muCLP/LTS
+; counterpart of lib/pCSPSolver.
+
+(library
+ (name FixpointSolver)
+ (public_name CoAR.FixpointSolver)
+ (preprocess
+  (pps ppx_deriving_yojson CoAR.ppx_config_full_json))
+ (libraries
+  core
+  yojson
+  CoAR.common
+  CoAR.MuVal
+  CoAR.MuCyc
+  CoAR.MuStrat
+  CoAR.PCSat
+  CoAR.Printer)
+ (modules config))

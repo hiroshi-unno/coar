@@ -1,0 +1,4 @@
+/* E[z^2] = 2 s^2 = 32 for z ~ rayleigh(4) */
+P <= 32.0
+where
+P : real =mu draw z ~ rayleigh(4.0). z * z;

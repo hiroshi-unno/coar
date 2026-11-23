@@ -128,8 +128,66 @@ let mk_const_bounds_real t lb ub seeds =
     every other template bounds by [L1]. *)
 type norm_type = L1 | L2_squared [@@deriving yojson]
 
-let mk_coeffs_bounds norm_type ts lb ub be =
-  if avoid_ite_coeffs && (match norm_type with L1 -> true | L2_squared -> false)
+(* [l1_box_of cs ub] is the box [-ub <= c_i <= ub] on each integer
+   coefficient of [cs] when there are at least [l1_box_min] of them, and
+   nothing otherwise.  [mk_coeffs_bounds ~l1_box:true] conjoins it to the L1
+   bound [|c_1| + ... + |c_n| <= ub], which implies it: the conjunction has
+   exactly the models of the sum alone.
+   Why the box: a function template over a few hundred candidate terms (the
+   integer result of a functional unknown whose parameters are many
+   sequences and records) bounds that many coefficients in one sum, and Z3
+   (5.1.0, also 5.3.2 and the nightly of 2026-11-10) did not decide
+   [|c_1| + ... + |c_n| <= 1] alone within 20 s for n from 140 to 266 -- a
+   question the all-zero vector answers -- while with the box it answered every
+   n from 20 to 266 in under 1.6 s over three random seeds.  Unanswered, that
+   query is the template synthesis's first, asked before any example, and a
+   run spends its whole budget re-asking it with doubled timeouts.  Below
+   [l1_box_min] the sum alone was answered within a second, and the box is
+   left out so that small templates ask the question they always asked. *)
+let l1_box_min = 64
+
+let l1_box_of cs ub =
+  if List.length cs < l1_box_min then []
+  else (
+    Common.PhaseTime.event "l1-coefficient-box";
+    List.concat_map cs ~f:(fun c ->
+        [ Formula.leq c (T_int.mk_int ub); Formula.geq c (T_int.mk_int (Z.neg ub)) ]))
+
+(* [l1_split]: state the L1 bound over the signed parts of each coefficient,
+   [c_i = p_i - n_i] with [p_i, n_i >= 0] and [p_1 + n_1 + ... <= ub], instead
+   of over if-then-else absolute values -- the branch below that
+   [avoid_ite_coeffs] selects for every L1 bound, here selected per call and
+   only where the rewrite is exact and was measured to matter: an L1 bound with
+   an upper bound and no lower bound, over at least [l1_box_min] coefficients.
+   Exact there: the parts' sum bounds [|c_i|] from above, and [p_i =
+   max(c_i, 0)], [n_i = max(-c_i, 0)] attain it, so the coefficients satisfying
+   the split bound are exactly those satisfying the sum of absolute values (the
+   parts are template parameters of their own, returned in the first
+   component, and no template term reads them).  Not exact with a LOWER bound
+   ([p_i = n_i = 1] makes the parts' sum 2 at [c_i = 0]), which is why a call
+   with one keeps the absolute values, and so does a coefficient that is not an
+   integer variable.
+   Why: with a few hundred coefficients, a synthesis question holding the
+   absolute-value sum and example constraints over the same coefficients was
+   heavy-tailed in Z3 5.1.0 -- 4 of 18 such questions (six questions of one
+   run, three seeds, 20 s) answered -- while the same questions with the
+   split bound answered 14 of 18; the question with the bound alone answered
+   in under 0.7 s at every seed, where the absolute values did not answer in
+   20 s. *)
+let mk_coeffs_bounds ?(l1_box = false) ?(l1_split = false) norm_type ts lb ub
+    be =
+  let split_here =
+    l1_split
+    && (match (norm_type, lb, ub) with
+       | L1, None, Some _ -> true
+       | _ -> false)
+    && List.length ts >= l1_box_min
+    && List.for_all ts ~f:(fun t -> Term.is_var t && T_int.is_sint t)
+  in
+  if split_here then Common.PhaseTime.event "l1-coefficient-split";
+  if
+    (avoid_ite_coeffs || split_here)
+    && match norm_type with L1 -> true | L2_squared -> false
   then (* ToDO: support bitvectors *)
     let xps, xns =
       List.unzip
@@ -153,9 +211,10 @@ let mk_coeffs_bounds norm_type ts lb ub be =
       @ List.map2_exn ts ts' ~f:Formula.eq
       @ Formula.mk_range_opt norm lb ub
       @
-      match be with
-      | None -> []
-      | Some be ->
+      match (be, ub) with
+      | None, Some ub when l1_box -> l1_box_of ts ub
+      | None, _ -> []
+      | Some be, _ ->
           List.concat_map ts' ~f:(fun t -> Formula.mk_range t (Z.neg be) be) )
   else
     let ts =
@@ -170,10 +229,11 @@ let mk_coeffs_bounds norm_type ts lb ub be =
       Evaluator.simplify @@ Formula.and_of
       @@ Formula.mk_range_opt norm lb ub
       @
-      match be with
-      | None -> []
-      | Some be ->
-          List.concat_map ts ~f:(fun t -> Formula.mk_range t (Z.neg be) be) )
+      match (be, norm_type, ub) with
+      | Some be, _, _ ->
+          List.concat_map ts ~f:(fun t -> Formula.mk_range t (Z.neg be) be)
+      | None, L1, Some ub when l1_box -> l1_box_of ts ub
+      | None, _, _ -> [] )
 
 let mk_coeffs_bounds_of_real norm_type ts lb ub be =
   if avoid_ite_coeffs && (match norm_type with L1 -> true | L2_squared -> false)
@@ -380,6 +440,14 @@ type fun_tfsp = {
   lbcc : Z.t option;
   beec : Z.t option;
   becc : Z.t option;
+  bxec : bool;
+      (** box the expression coefficients beside their L1 bound
+          ([mk_coeffs_bounds ~l1_box]) *)
+  bxcc : bool;  (** the same for the condition coefficients *)
+  spec : bool;
+      (** state the expression coefficients' L1 bound over their signed parts
+          ([mk_coeffs_bounds ~l1_split]) *)
+  spcc : bool;  (** the same for the condition coefficients *)
 }
 
 (* [extra_terms] are further candidate results, appended after the
@@ -423,7 +491,7 @@ let gen_cond_and_exps_of_fun ?(extra_terms = []) ~print tf_params tf_sub_params
            it, which means inventing an element of a type it knows nothing
            about. Repeat the last candidate instead. *)
         match (sret, List.last terms) with
-        | (Sort.SVar _ | T_seq.SSeq _), Some t -> t
+        | (Sort.SVar _ | T_seq.SSeq _ | T_fp.SFP _), Some t -> t
         | _ -> Term.mk_dummy sret
       in
       List.fold_right (List.mapi terms ~f:Tuple2.create) ~init:default
@@ -475,7 +543,8 @@ let gen_cond_and_exps_of_fun ?(extra_terms = []) ~print tf_params tf_sub_params
         @@ List.init (nd - 1) ~f:(fun i ->
             List.unzip
             @@ List.init (List.nth_exn tf_params.shp i) ~f:(fun j ->
-                mk_coeffs_bounds L1
+                mk_coeffs_bounds ~l1_box:tf_sub_params.bxcc
+                  ~l1_split:tf_sub_params.spcc L1
                   (Array.to_list
                   @@ Array.slice dc.(i).(j) 1 (Array.length dc.(i).(j)))
                   tf_sub_params.lbcc tf_params.ubcc tf_sub_params.becc))
@@ -703,7 +772,8 @@ let gen_irb_fun ?(linear_own_args_only = false) ?(real_const = false) ~print
       let expr_pos_neg_maps, phis =
         List.unzip
         @@ List.init nd ~f:(fun i ->
-            mk_coeffs_bounds L1
+            mk_coeffs_bounds ~l1_box:tf_sub_params.bxec
+              ~l1_split:tf_sub_params.spec L1
               (Array.to_list @@ Array.slice rc.(i) 1 (Array.length rc.(i)))
               tf_sub_params.lbec tf_params.ubec tf_sub_params.beec)
       in
@@ -724,7 +794,8 @@ let gen_irb_fun ?(linear_own_args_only = false) ?(real_const = false) ~print
         @@ List.init (nd - 1) ~f:(fun i ->
             List.unzip
             @@ List.init (List.nth_exn tf_params.shp i) ~f:(fun j ->
-                mk_coeffs_bounds L1
+                mk_coeffs_bounds ~l1_box:tf_sub_params.bxcc
+                  ~l1_split:tf_sub_params.spcc L1
                   (Array.to_list
                   @@ Array.slice dc.(i).(j) 1 (Array.length dc.(i).(j)))
                   tf_sub_params.lbcc tf_params.ubcc tf_sub_params.becc))
@@ -986,7 +1057,8 @@ let gen_prop_fun ~print ~is_integ tf_params tf_sub_params params (vret, sret) :
       let expr_pos_neg_maps, phis =
         List.unzip
         @@ List.init nd ~f:(fun i ->
-            mk_coeffs_bounds L1
+            mk_coeffs_bounds ~l1_box:tf_sub_params.bxec
+              ~l1_split:tf_sub_params.spec L1
               (Array.to_list @@ Array.slice rc.(i) 1 (Array.length rc.(i)))
               tf_sub_params.lbec tf_params.ubec tf_sub_params.beec)
       in
@@ -1327,12 +1399,13 @@ let seq_candidates cfg ~terms se params =
   in
   dedup (List.take atoms cap @ cuts @ List.take concats cap)
 
-let rec gen_fun ?linear_own_args_only ?real_const ?record_leaf_depth ~print
-    ~ignore_bool ?seq_result tf_params
+let rec gen_fun ?linear_own_args_only ?real_const ?record_leaf_depth
+    ?(fp_result = false) ~print ~ignore_bool ?seq_result tf_params
     tf_sub_params params ret : templ_func =
   gen_fun_bool_branch ~ignore_bool
     ~f:(fun () ->
       (match (ret, seq_result) with
+      | (_, T_fp.SFP _), _ when fp_result -> gen_fp_fun
       | (_, T_bool.SBool), _ -> gen_bool_fun
       | (_, (T_int.SInt | T_real.SReal | T_bv.SBV _)), _ ->
           gen_irb_fun ?linear_own_args_only ?real_const
@@ -1409,6 +1482,42 @@ and gen_array_fun ?linear_own_args_only ~print tf_params tf_sub_params params
           })
   | sort -> no_template_for ~what:"gen_array_fun" sort
 
+and gen_fp_fun ~print tf_params tf_sub_params params (vret_opt, sret) :
+    templ_func =
+  (* A floating-point result, built only when the caller passes [fp_result]
+     to [gen_fun]: an [ite] chain, under learned conditions over the
+     arguments, choosing among the arguments of the result's sort, the
+     floating-point constants of that sort the problem mentions, and one
+     fresh parameter of that sort that the synthesizer solves for.  The
+     parameter is what makes the template able to name a value that no
+     argument holds -- a skolem function for a nondeterministic float, whose
+     witness is usually a particular constant -- and the solver that fixes
+     the template's parameters decides it in the floating-point theory, so
+     any value of the format, NaN and the infinities included, is in the
+     hypothesis space.  Arithmetic on the arguments is not: a witness that
+     must be [x + 1.0] lies outside.  Every member is a total function of the
+     arguments, as with the other result sorts. *)
+  let c = Term.mk_var (Ident.mk_fresh_parameter ()) sret in
+  let args =
+    List.filter_map params ~f:(fun (x, s) ->
+        if Stdlib.(s = sret) then Some (Term.mk_var x s) else None)
+  in
+  let consts =
+    List.filter tf_params.consts ~f:(fun t -> Stdlib.(Term.sort_of t = sret))
+  in
+  let templ =
+    gen_cond_and_exps_of_fun ~extra_terms:(args @ consts @ [ c ]) ~print
+      { tf_params with terms = []; quals = quals_over tf_params.quals params }
+      tf_sub_params params (vret_opt, sret)
+  in
+  {
+    templ with
+    templ_params =
+      Map.Poly.set templ.templ_params
+        ~key:(fst (fst (Term.let_var c)))
+        ~data:(Logic.ExtTerm.of_old_sort sret);
+  }
+
 and gen_svar_fun ~print tf_params tf_sub_params params (vret_opt, sret) :
     templ_func =
   match sret with
@@ -1475,9 +1584,22 @@ type pred_tfp = {
 
 type pred_tfsp = { bec : Z.t option }
 
+(* A template parameter bound that is not hard is left out of the synthesis
+   question for an unknown of at least this many arguments (the solver's rule;
+   it reads this value), so a caller relying on such a bound being asserted
+   checks the arity against it first. *)
+let soft_bounds_arity_limit = 64
+
+(* [single_term_atoms]: the caller asserts every coefficient bound this
+   returns ([coeffs_bounds]) beside every use of the template, so where that
+   bound is an L1 bound of at most 1 the affine atoms may choose their one term
+   by a chain instead of summing a term per coefficient
+   ([T_irb.affine_exp_of ~single_term], which says when the two are equal).
+   It changes nothing elsewhere: real coefficients, a larger or no bound. *)
 let gen_dnf ~print ?(eq_atom = false) ?(real_coeff = false)
-    ?(ignore_hole = false) ~br_bools ~only_bools tf_params tfs_params params :
-    templ_pred =
+    ?(ignore_hole = false) ?(hidden = Set.Poly.empty)
+    ?(single_term_atoms = false) ~br_bools ~only_bools tf_params tfs_params
+    params : templ_pred =
   (* A qualifier is a statement about the predicate's parameters, so one
      mentioning anything else is not a statement this template can make: the
      hole it would go into is a function of [params] alone, and the variable
@@ -1502,21 +1624,51 @@ let gen_dnf ~print ?(eq_atom = false) ?(real_coeff = false)
                 @@ Set.diff (Formula.tvs_of q) ps)));
     { tf_params with quals }
   in
+  (* [hidden]: parameters the template is not to read yet (a tier
+     restriction); no qualifier and no term of an affine atom mentions one.
+     Every other parameter is read as without it, and the predicate is still
+     a function of all of [params]. *)
+  let tf_params =
+    if Set.is_empty hidden then tf_params
+    else
+      {
+        tf_params with
+        quals =
+          List.filter tf_params.quals ~f:(fun q ->
+              Set.are_disjoint (Formula.tvs_of q) hidden);
+      }
+  in
   let terms =
     let terms =
       List.map ~f:(fun t -> (t, Term.sort_of t))
       @@ Term.of_sort_env params
       @ terms_over tf_params.terms params
     in
+    let terms =
+      if Set.is_empty hidden then terms
+      else
+        List.filter terms ~f:(fun (t, _) ->
+            Set.are_disjoint (Term.tvs_of t) hidden)
+    in
     if only_bools then List.filter terms ~f:(snd >> Term.is_bool_sort)
     else terms
   in
   let gen_atom_templ =
     (* generate template affine equality (if eq_atom) or inequality (otherwise) *)
-    T_irb.(if eq_atom then eq_of ~real_coeff else ineq_of ~real_coeff)
-    @@
-    if List.is_empty terms && real_coeff then T_real.SReal
-    else T_irb.num_sort_of terms
+    let sort =
+      if List.is_empty terms && real_coeff then T_real.SReal
+      else T_irb.num_sort_of terms
+    in
+    let single_term =
+      single_term_atoms && (not real_coeff)
+      && match tf_params.ubc with Some ubc -> Z.leq ubc Z.one | None -> false
+    in
+    if single_term && Term.is_bv_sort sort then
+      Common.PhaseTime.event "single-term-bv-atoms";
+    T_irb.(
+      if eq_atom then eq_of ~real_coeff ~single_term
+      else ineq_of ~real_coeff ~single_term)
+      sort
   in
   let num_ts = T_irb.num_terms_of terms in
   let ( templ_paramss,
@@ -1602,12 +1754,12 @@ type templ_func_pred = {
   cond_const_bounds : Formula.t;
 }
 
-let gen_fn_predicate ?linear_own_args_only ?record_leaf_depth ~print
+let gen_fn_predicate ?linear_own_args_only ?record_leaf_depth ?fp_result ~print
     ~ignore_bool ?seq_result tf_params tf_sub_params params : templ_func_pred =
   let params, (xret, sret) = List.rest_last params in
   (* assert (Fn.non Term.is_bool_sort (snd ret)); *)
   let templ =
-    gen_fun ?linear_own_args_only ?record_leaf_depth ~print ~ignore_bool
+    gen_fun ?linear_own_args_only ?record_leaf_depth ?fp_result ~print ~ignore_bool
       ?seq_result tf_params
       tf_sub_params params
       (Some xret, sret)
@@ -1643,7 +1795,7 @@ let gen_fn_predicate ?linear_own_args_only ?record_leaf_depth ~print
     and constants are reported under the condition labels), and its shape is
     [shp], the same number of disjuncts and conjuncts as the function's
     guards. *)
-let gen_tot_fun_predicate ?linear_own_args_only ?record_leaf_depth ~print
+let gen_tot_fun_predicate ?linear_own_args_only ?record_leaf_depth ?fp_result ~print
     ~ignore_bool ~universal
     ~relation ?seq_result (tf_params : fun_tfp) (tf_sub_params : fun_tfsp) params : templ_func_pred =
   let us, vs =
@@ -1654,8 +1806,8 @@ let gen_tot_fun_predicate ?linear_own_args_only ?record_leaf_depth ~print
   let graphs, _ =
     List.fold vs ~init:([], us) ~f:(fun (acc, args) (xret, sret) ->
         let templ =
-          gen_fun ?linear_own_args_only ?record_leaf_depth ~print ~ignore_bool
-            ?seq_result tf_params tf_sub_params args (Some xret, sret)
+          gen_fun ?linear_own_args_only ?record_leaf_depth ?fp_result ~print
+            ~ignore_bool ?seq_result tf_params tf_sub_params args (Some xret, sret)
         in
         ( acc @ [ (Formula.eq (Term.mk_var xret sret) templ.func, templ) ],
           args @ [ (xret, sret) ] ))
@@ -2055,7 +2207,8 @@ let gen_adm_predicate ~print ~adm ~ignore_bool ~enable_lhs_param tf_params
   let templs =
     List.map pxs ~f:(fun _ ->
         gen_prop ~print ~ignore_bool tf_params
-          { lbec = None; lbcc = None; beec = None; becc = None }
+          { lbec = None; lbcc = None; beec = None; becc = None; bxec = false; bxcc = false;
+            spec = false; spcc = false }
           params ret)
   in
   let templ_params, pred =
@@ -2107,7 +2260,8 @@ let gen_adm_predicate ~print ~adm ~ignore_bool ~enable_lhs_param tf_params
                     Formula.leq (T_real.mk_rmin exp_x (T_real.rone ())) x;
                   ] )
           | _ -> no_template_for ~what:"gen_adm_predicate (liberal)" (snd ret))
-      | Kind.Adm_expectation | Kind.Adm_probability | Kind.Adm_conditional ->
+      | Kind.Adm_expectation | Kind.Adm_probability | Kind.Adm_conditional
+      | Kind.Adm_finite ->
           let at_most_one x =
             match adm with
             | Kind.Adm_probability -> [ Formula.leq x (T_real.rone ()) ]
@@ -2172,7 +2326,8 @@ let gen_integ_predicate ~print ~ignore_bool ~enable_lhs_param tf_params params :
   let templs =
     List.map pxs ~f:(fun _ ->
         gen_prop ~print ~ignore_bool ~is_integ:true tf_params
-          { lbec = None; lbcc = None; beec = None; becc = None }
+          { lbec = None; lbcc = None; beec = None; becc = None; bxec = false; bxcc = false;
+            spec = false; spcc = false }
           params ret)
   in
   let templ_params, pred =
@@ -3315,9 +3470,19 @@ let gen_simplified_nwf_predicate ~print (rcs, dcs, qds) tfp tsfp
       find_and_update dcs tag_y ~f:(fun _ ->
           gen_params_2d_flex num_sort np tfp.shp (List.length num_tys + 1)),
       find_and_update qds tag_x ~f:(fun _ ->
-          gen_params_1d num_sort np (List.length quals_x)),
+          (* qualifier keys are integer-sorted whatever [num_sort] is:
+             [gen_from_qualifiers] compares each key with the integer 0, and
+             [gen_params_1d] gives the first parameter [num_sort] when it is
+             a bit-vector sort, which made a key a word that the instantiated
+             template compared with an integer *)
+          gen_params_1d T_int.SInt np (List.length quals_x)),
       find_and_update qds tag_y ~f:(fun _ ->
-          gen_params_1d num_sort np (List.length quals_y)) )
+          (* qualifier keys are integer-sorted whatever [num_sort] is:
+             [gen_from_qualifiers] compares each key with the integer 0, and
+             [gen_params_1d] gives the first parameter [num_sort] when it is
+             a bit-vector sort, which made a key a word that the instantiated
+             template compared with an integer *)
+          gen_params_1d T_int.SInt np (List.length quals_y)) )
   in
   let t =
     mk_decrease ~print ~strict:true tfp tsfp np params num_sort
@@ -3427,9 +3592,19 @@ let gen_simplified_parity_predicate ?(nested_levels = false) ~print
           Array.init max_pri ~f:(fun _ ->
               gen_params_2d_flex num_sort np tfp.shp (List.length num_tys + 1))),
       find_and_update qds tag_x ~f:(fun _ ->
-          gen_params_1d num_sort np (List.length quals_x)),
+          (* qualifier keys are integer-sorted whatever [num_sort] is:
+             [gen_from_qualifiers] compares each key with the integer 0, and
+             [gen_params_1d] gives the first parameter [num_sort] when it is
+             a bit-vector sort, which made a key a word that the instantiated
+             template compared with an integer *)
+          gen_params_1d T_int.SInt np (List.length quals_x)),
       find_and_update qds tag_y ~f:(fun _ ->
-          gen_params_1d num_sort np (List.length quals_y)) )
+          (* qualifier keys are integer-sorted whatever [num_sort] is:
+             [gen_from_qualifiers] compares each key with the integer 0, and
+             [gen_params_1d] gives the first parameter [num_sort] when it is
+             a bit-vector sort, which made a key a word that the instantiated
+             template compared with an integer *)
+          gen_params_1d T_int.SInt np (List.length quals_y)) )
   in
   print
   @@ lazy (Ident.name_of_tvar tag_x ^ ": " ^ Int.to_string (List.length quals_x));
@@ -3577,12 +3752,23 @@ let terms_of degree args =
    [cond_branches_follow_ite] say whether the branches an annotation or one of
    the [num_conds] template conditions selects are built that way too or as one
    affine template.  Without [use_orig_ite] both are one affine template, so
-   the two flags change nothing. *)
+   the two flags change nothing.  With [use_orig_ite], a non-ite subterm of
+   [body] that [fixed_leaf] accepts is kept as itself (no parameter) instead of
+   becoming an affine template; the default accepts none.  Assumes such a leaf
+   is a real-sorted term over [args]. *)
 let gen_quant_template ?(coeffs = None) ?(annot_branches_follow_ite = false)
-    ?(cond_branches_follow_ite = true) ~use_orig_ite ~num_conds ~cond_degree
-    ~term_degree args body annots : templ_quant_pred =
+    ?(cond_branches_follow_ite = true) ?(fixed_leaf = fun _ -> false)
+    ~use_orig_ite ~num_conds ~cond_degree ~term_degree args body annots :
+    templ_quant_pred =
+  (* a body's condition over a variable that is not an argument (a sample
+     of an integral, a let-bound name, a universally quantified variable of
+     the constraint) is not a condition on the function's arguments: copying
+     it would make the template depend on that variable, so the subterm is a
+     leaf *)
+  let argvars = Set.Poly.of_list (List.map args ~f:fst) in
   let rec aux = function
-    | Term.FunApp (T_bool.IfThenElse, [ cond; t1; t2 ], _) when use_orig_ite ->
+    | Term.FunApp (T_bool.IfThenElse, [ cond; t1; t2 ], _)
+      when use_orig_ite && Set.is_subset (Term.fvs_of cond) ~of_:argvars ->
         let t1' = aux t1 in
         let t2' = aux t2 in
         {
@@ -3590,6 +3776,8 @@ let gen_quant_template ?(coeffs = None) ?(annot_branches_follow_ite = false)
           templ_constrs = t1'.templ_constrs @ t2'.templ_constrs;
           quant_pred = T_bool.mk_if_then_else cond t1'.quant_pred t2'.quant_pred;
         }
+    | t when use_orig_ite && fixed_leaf t ->
+        { templ_params = Map.Poly.empty; templ_constrs = []; quant_pred = t }
     | _ -> mk_affine ~coeffs @@ terms_of term_degree args
   in
   let init =

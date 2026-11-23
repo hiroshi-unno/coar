@@ -32,6 +32,11 @@
    [a ++ (b ++ c)] without an associativity axiom, which no sequence prelude of
    a deployed verifier states as a quantified fact (it loops under matching).
 
+   DEFINED FUNCTIONS.  [encode_with_defs] also translates the definitions
+   the formula reaches, with the same tables, so that a call and its
+   definition name the same new sorts; why an [unsat] stays a proof with the
+   translated definitions asserted is stated there.
+
    WHAT IT DECLINES.  Anything it cannot translate faithfully: a sequence under
    a reference, an arrow or a polymorphic sort, a [Random] binder, a fixpoint,
    a recursive let, a datatype cycle through a copied datatype, or anything
@@ -56,6 +61,9 @@ type family = {
   empty : Ident.tvar;
   extract : Ident.tvar;
   store : Ident.tvar;
+  diff : Ident.tvar;
+      (** an index at which two sequences of equal length differ; used only
+          by the extensionality axiom, which the caller may leave out *)
 }
 
 (* Copying any member renames the whole declaration group, including
@@ -106,8 +114,19 @@ let mentions_seq phi =
 
 let suffix = "#seqax"
 
-(* One translation, with its own family table and datatype copies. *)
-let encode_exn ?(context = []) ?(sorts = []) phi =
+(* A defined function as a function environment holds it: formal parameters,
+   result sort, defining body, whether it is recursive, and its recorded
+   property (a universal over the formals, or [true]). *)
+type definition =
+  Ident.tvar * (sort_env_list * Sort.t * Term.t * bool * Formula.t)
+
+(* One translation, with its own family table and datatype copies.  [defs]
+   are translated with the same tables, so a call of a defined function in
+   [phi] (an [FVar] application, whose sorts are translated like any other)
+   and the definition's translated formals, result, body and property name
+   the same sorts and the same new functions. *)
+let encode_defs_exn ?(context = []) ?(sorts = []) ?(defs : definition list = [])
+    phi =
   (* Generated declarations share the solver's symbol tables with the input
      and its defining context. Reserve those names before allocating any. *)
   let reserved = ref Set.Poly.empty in
@@ -168,6 +187,14 @@ let encode_exn ?(context = []) ?(sorts = []) phi =
     Set.iter (Formula.terms_of phi) ~f:reserve_term
   in
   List.iter (phi :: context) ~f:reserve_formula;
+  List.iter defs ~f:(fun (name, (params, sret, body, _, property)) ->
+      reserve (Ident.name_of_tvar name);
+      List.iter params ~f:(fun (x, s) ->
+          reserve (Ident.name_of_tvar x);
+          reserve_sort s);
+      reserve_sort sret;
+      reserve_term body;
+      reserve_formula property);
   List.iter sorts ~f:reserve_sort;
   let allocate candidates =
     let rec choose n =
@@ -190,7 +217,7 @@ let encode_exn ?(context = []) ?(sorts = []) phi =
     | None ->
         let base = sprintf "%s#%d" (Term.str_of_sort elem) (List.length !families) in
         let key n = if n = 0 then base else sprintf "%s#%d" base n in
-        let ops = [ "len"; "nth"; "concat"; "unit"; "empty"; "extract"; "store" ] in
+        let ops = [ "len"; "nth"; "concat"; "unit"; "empty"; "extract"; "store"; "diff" ] in
         let chosen = allocate (fun n ->
             ("seqax!" ^ key n)
             :: List.map ops ~f:(fun op -> sprintf "seqax!%s!%s" op (key n))) in
@@ -207,6 +234,7 @@ let encode_exn ?(context = []) ?(sorts = []) phi =
             empty = name "empty";
             extract = name "extract";
             store = name "store";
+            diff = name "diff";
           }
         in
         families := !families @ [ (elem, fam) ];
@@ -401,10 +429,66 @@ let encode_exn ?(context = []) ?(sorts = []) phi =
      function does not know would keep one, and asking such a copy would mix
      the two theories.  Declining is the answer then, not a guess. *)
   if mentions_seq phi' then decline "a sequence survived the translation";
-  (phi', List.map !families ~f:snd, List.map !copies ~f:snd)
+  let defs' =
+    List.map defs ~f:(fun (name, (params, sret, body, is_rec, property)) ->
+        let params' = List.map params ~f:(fun (x, s) -> (x, sort s)) in
+        let sret' = sort sret in
+        let body' = term body in
+        let property' = formula property in
+        if
+          List.exists params' ~f:(snd >> mentions_seq_sort)
+          || mentions_seq_sort sret'
+          || mentions_seq (Formula.eq body' body')
+          || mentions_seq property'
+        then
+          decline "a sequence survived the translation of the definition of %s"
+            (Ident.name_of_tvar name);
+        (name, (params', sret', body', is_rec, property')))
+  in
+  (phi', defs', List.map !families ~f:snd, List.map !copies ~f:snd)
+
+let encode_exn ?context ?sorts phi =
+  let phi', _, families, copies = encode_defs_exn ?context ?sorts phi in
+  (phi', families, copies)
 
 let encode ?context ?sorts phi =
   match encode_exn ?context ?sorts phi with
+  | r -> Ok r
+  | exception Decline reason -> Error reason
+  | exception exn_ when not (Common.Timer.is_async exn_) ->
+      Error ("the translation raised " ^ Exn.to_string exn_)
+
+(* [encode_with_defs ~defs phi]: [encode phi], with the definitions [defs]
+   (those [phi] reaches, as a function environment holds them) translated by
+   the same tables, returned as [(phi', defs', families, copies)].
+
+   Assumes: [defs] holds every defined function a call in [phi], or in a body
+   or property of [defs], applies (the caller passes the reached closure).
+   Guarantees: each member of [defs'] has the name, the recursion flag and the
+   arity of its original, and its formals, result, body and property are the
+   original's under the sort and operation substitution [phi'] is made with;
+   nothing in [phi'] or [defs'] mentions a sequence ([Error] otherwise).
+
+   Why that keeps an [unsat] of the copy a proof (the header's argument,
+   extended).  Take a model [M] of the negation of [phi] in which every
+   defined function satisfies its defining equation [f x = body] and its
+   recorded property -- the reading the native checks give a definition: it
+   is declared to Z3 as a recursive function, whose semantics is that the
+   equation holds at every argument, and the property is conjoined at each
+   call.  Interpret the new sorts, operations and copied datatypes from [M]
+   as the header says, and each defined function as [M]'s own.  The
+   translated body then evaluates at every argument exactly as the original
+   body does, by the same induction on terms, so the translated equation and
+   the translated property hold too; [M] thus gives a model of the copy's
+   negation, its axioms and its translated definitions.  Hence "unsat" of the
+   latter implies "unsat" of the original negation in every such [M].
+   Nothing here needs the definition to determine its function uniquely
+   (termination): any function satisfying the equation is carried over, and
+   a copy with fewer translated facts (one direction of the equation, or no
+   property) would be weaker but equally sound, since every fact asserted
+   holds in the image of [M]. *)
+let encode_with_defs ?context ?sorts ~defs phi =
+  match encode_defs_exn ?context ?sorts ~defs phi with
   | r -> Ok r
   | exception Decline reason -> Error reason
   | exception exn_ when not (Common.Timer.is_async exn_) ->

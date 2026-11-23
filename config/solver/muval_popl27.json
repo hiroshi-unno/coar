@@ -16,6 +16,12 @@
                     "Refutation_cone"
                 ]
             }
+        ],
+        "fixpoint_reduction": [
+            "Wf_reduction",
+            {
+                "record_on_head": false
+            }
         ]
     }
 ]

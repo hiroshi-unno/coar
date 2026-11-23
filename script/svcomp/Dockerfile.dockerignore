@@ -1,0 +1,29 @@
+.git
+_build
+.vscode
+
+cav21ae_dt
+cav21ae_rel
+popl24ae
+icfp24ae
+script/starexec
+learner
+script
+!script/llvm2kittel_route
+!script/svcomp/llvm2kittel
+!script/svcomp/benchmarks
+!script/svcomp/helpers
+!script/svcomp/smoketest.sh
+!script/svcomp/self_contained_zip.license
+!script/svcomp/sv-witness
+!script/svcomp/WitnessComposor
+
+# Build outputs of the athena tools, built again inside the image
+lib/Ptr2ArrFC/_build
+lib/llvm2lts/_build
+lib/llvm2lts/_build_llvm2lts
+lib/athenaWitness/_build
+
+# Build directories of script/llvmfront/dune.sh and script/llvm2lts/dune.sh at the root
+_build_llvmfront
+_build_llvm2lts

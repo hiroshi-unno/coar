@@ -1,0 +1,24 @@
+/* Source: A. Abate, M. Giacobbe, D. Roy, "Quantitative Supermartingale Certificates", CAV 2025
+   (arXiv:2504.05065v1); artifact doi:10.5281/zenodo.15315525, MIT licence, (c) 2024 Diptarko Sur Roy
+   (see README.md in this directory).
+   Chain: Reactivity 1 (control) (App. I.6, eqs. (167)-(168); Table 2, row Reactivity1 (d = 2)).
+     as Reactivity 1 with up 1/2 + kappa inside (0, 6), kappa = -1/4: up 1/4, down 3/4
+   Specification: GF(x <= 6) -> GF(x <= 0).
+   Reduction: in 0 < x < 6 the walk moves +-1; at x <= 0 it decreases forever, so x <= 0 holds at every later step
+   and the implication holds; at x >= 6 it stays (x = 6 forever), so GF(x <= 6) holds and GF(x <= 0) does
+   not.  From 5 the walk leaves (0, 6) almost surely, at 0 or at 6, so the value is the probability of
+   reaching 0 before 6: the probability of [x <= 0] after while (0 < x < 6) { x := x + 1 [1/4] x := x - 1 }.
+   kappa synthesised by the authors' artifact: set4/reactivityOneControlSynth.py, run unchanged (z3-solver 4.15.4, sympy 1.10.1,
+   2026-11-24); its model gives deltaControlParameter = 1/4-1/4, so kappa =  (the script's down probability is 1/2 + delta) in the model of its best bound 3/16.  The paper prints no value.
+   Exact value 243/364 ~ 0.6675824: the characteristic roots are 1 and 3, h(x) = (729 - 3^x)/728
+   with h(0) = 1 and h(6) = 0, and h(5) = 486/728.  The loop terminates almost surely.
+   Certificates (derived by hand): affine-exponential, a + b 3^x.
+
+   This file: start 5, value ~ 0.6675824; asked: 99/100 of the exact value as an upper bound, <= ~ 0.6609066.
+   Expected: invalid. */
+P 5.0 <= 24057.0 / 36400.0
+s.t.
+P (x : real) : real =mu
+  if x >= 6.0 then 0.0
+  else if x <= 0.0 then 1.0
+  else (1.0 / 4.0) * P (x + 1.0) + (3.0 / 4.0) * P (x - 1.0);

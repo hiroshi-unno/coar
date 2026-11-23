@@ -1,0 +1,6 @@
+/* An array indexed by an enumeration datatype: starting from an array that
+   is zero at every server, writing zero at s2 forever keeps s1 zero: valid. */
+(declare-datatypes ((ServerId 0)) (((s1) (s2) (s3))))
+exists (a: (ServerId ->> int)). (forall (s: ServerId). a[s] = 0) /\ P a
+s.t.
+P (b: (ServerId ->> int)): bool =nu b[s1] = 0 /\ P (store b s2 0);

@@ -1,0 +1,29 @@
+[
+    "MuCyc",
+    {
+        "pcsp_solver": [
+            "Filename",
+            "./config/solver/spacer_sol.json"
+        ],
+        "proof_search": [
+            "Uchc_refine"
+        ],
+        "uchc_ite_witness_defs": true,
+        "uchc_shifted_directions": true,
+        "uchc_level_free_closure": true,
+        "uchc_drop_empty_premises": true,
+        "uchc_direction_pair_sums": true,
+        "uchc_threshold_halves": true,
+        "uchc_derived_region_facts": true,
+        "uchc_raise_single_faces": true,
+        "uchc_drop_self_instances": true,
+        "uchc_flat_disjunction_naming": true,
+        "uchc_clause_atom_faces": true,
+        "uchc_win_first_choice": true,
+        "uchc_win_first_moves_only": true,
+        "uchc_pfwn_translation": true,
+        "uchc_rank_refute": true,
+        "uchc_rank_refute_depth": 0,
+        "uchc_pfwn_split_bools": true
+    }
+]

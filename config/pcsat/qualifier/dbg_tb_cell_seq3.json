@@ -1,0 +1,20 @@
+{
+  "verbose": true,
+  "extract_pcsp": true,
+  "add_bool": true,
+  "add_homogeneous": true,
+  "filter_out_quantified": true,
+  "families": {
+    "arg_transpositions": [
+      "Transpositions",
+      {}
+    ],
+    "lift": {
+      "index": [
+        "Lift",
+        {}
+      ]
+    },
+    "seq_store_equalities": true
+  }
+}

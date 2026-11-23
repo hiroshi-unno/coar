@@ -1,0 +1,35 @@
+# Expected verdicts of MuFolder's 25 formulas (benchmarks/muCLP/mufolder-tacas20, fetch entry mufolder-tacas20), read
+# as MuArith validity problems: every predicate is a least (mu) or greatest (nu) fixpoint over the integers, and the
+# file asks whether G holds for every integer argument.  Every file is valid.  The TACAS 2020 paper (Kobayashi,
+# Fedyukovich, Gupta, https://doi.org/10.1007/978-3-030-45237-7_12, Table 1, read in its PDF on 2026-11-15) states that
+# its 12 formulas are valid and were proved; it names no file, so the row column is a match by the input formula and,
+# where two files share it, by the output formula the table prints.  "-" means no row of Table 1 is this file.
+# Every verdict is also argued by hand below (Mult x y r holds iff y >= 0 and r = x*y; Plus x y r iff y >= 0 and
+# r = x + y; MultAcc x y a r iff y >= 0 and r = a + x*y; Even x iff x >= 0 is even; Odd x iff x >= 1 is odd; each
+# Neg/Not/D-prefixed predicate is the exact De Morgan dual, as a nu-equation, of the mu-predicate it negates).
+# Columns: file <TAB> expected <TAB> Table 1 row <TAB> argument
+even_implies_odd.smt2	valid	1	NotEven x \/ Odd (x+1): Odd (x+1) is Even x
+even_or_odd.smt2	valid	-	x < 0 \/ Even x \/ Odd x: every x >= 0 is even or odd
+even_or_odd_2.smt2	valid	-	as even_or_odd, with x > 0 guards in the definitions that change nothing for x >= 0
+fib_termination.smt2	valid	-	x < 0 \/ exists r. Fib x r: Fib x (fib x) for every x >= 0 (the recursion reaches 0 and 1 from x >= 2)
+mult1.smt2	valid	4	Mult (x+y) z r implies z >= 0, so Mult x z (x*z)
+mult2.smt2	valid	5	Mult (x+y) z r implies z >= 0 and r = x*z + y*z
+mult3.smt2	valid	-	three summands, as mult2
+mult4.smt2	valid	-	four summands, as mult2
+mult5.smt2	valid	-	Mult (2x) z r implies r = 2*(x*z)
+mult6.smt2	valid	-	Mult (2x+5) z r implies r = 5z + 2*(x*z)
+mult7.smt2	valid	6	Mult (2x+3y) z r implies r = 2*(x*z) + 3*(y*z)
+mult_implies_mult.smt2	valid	7	NegMult x y r \/ Mult x y r: NegMult is Mult's dual
+mult_implies_multacc.smt2	valid	-	Mult x y r implies MultAcc x y a (r+a) (the accumulator a is kept, r counts down); Table 1 row 8's input formula, but its output formula is the other file's
+mult_implies_multacc_2.smt2	valid	8	as mult_implies_multacc with the accumulating MultAcc (a grows by x); row 8 by its output formula Z(x, y-1, x+a, r-x)
+mult_termination.smt2	valid	9	y < 0 \/ exists r. Mult x y r: r = x*y
+multacc_implies_mult.smt2	valid	-	MultAcc x y a (r+a) implies Mult x y r (the converse of row 8)
+multacc_implies_mult_2.smt2	valid	-	as multacc_implies_mult with the accumulating MultAcc
+not_even_or_not_odd.smt2	valid	2	no x is both Even and Odd
+not_even_or_not_odd_2.smt2	valid	-	as not_even_or_not_odd with x > 0 guards; row 2's output formula has no such guard
+odd_implies_even.smt2	valid	3?	Even x \/ NotOdd (x-1): Odd (x-1) is Even (x-2), which implies Even x.  Row 3 prints Even(x) \/ NotOdd(x+1) (output nu Z(x). x = 0 \/ Z(x-2)); no file has that formula and this is the nearest, so the match is uncertain
+plus1.smt2	valid	10	Plus (x+y) z r implies z >= 0, so Plus x z (x+z)
+plus2.smt2	valid	-	Plus (x+y) z r implies r + z = (x+z) + (y+z)
+plus3.smt2	valid	-	three summands, r + 2z = (x+z) + (y+z) + (w+z)
+plus4.smt2	valid	-	Plus (2x) z r implies r = (x+z) + x
+plus5.smt2	valid	11	Plus (4x-3y) z r implies r = 4(x+z) - 3(y+z)

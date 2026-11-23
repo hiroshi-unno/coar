@@ -78,7 +78,7 @@ sudo docker run --rm -it mucyc_cav26ae:latest /bin/bash --login
 We can run individual benchmarks as follows:
 
 ```
-timeout 300 ./_build/default/main.exe -c ./config/solver/mucyc_qsat_deepest_own_projected_repeatedly.json -p smt ./benchmarks/QSMT/LRA/2010-Monniaux-QE/mjollnir1/formula_001.smt2
+timeout 300 ./_build/default/main.exe -c ./config/solver/mucyc_qsat_deepest_own_projected_repeatedly_reset.json -p smt ./benchmarks/QSMT/LRA/2010-Monniaux-QE/mjollnir1/formula_001.smt2
 ```
 
 The expected output for this particular benchmark is:
@@ -88,7 +88,7 @@ unsat
 
 In general, the output could also be `sat`, `unsat`, `unknown`, or timeout.
 
-The above command executes the approach in which the progress property is ensured: after learning a lemma, the search returns to the level of the lemma's deepest variable of the losing player, and projects away the variables below that level repeatedly until the level no longer changes. Here, `./config/solver/mucyc_qsat_deepest_own_projected_repeatedly.json` can be replaced by `./config/solver/mucyc_qsat_deepest_own.json` for executing the approach in which the progress property is not ensured (the return of Bjorner and Janota's algorithm, without the projection). Similarly, `./config/solver/z3_smt.json` can be used to check the `Z3` approach.
+The above command executes the approach in which the progress property is ensured: after learning a lemma, the search returns to the level of the lemma's deepest variable of the losing player, and projects away the variables below that level repeatedly until the level no longer changes. Here, `./config/solver/mucyc_qsat_deepest_own_projected_repeatedly_reset.json` can be replaced by `./config/solver/mucyc_qsat_deepest_own_reset.json` for executing the approach in which the progress property is not ensured (the return of Bjorner and Janota's algorithm, without the projection). Similarly, `./config/solver/z3_smt.json` can be used to check the `Z3` approach.
 
 Moreover, `2010-Monniaux-QE/mjollnir1/formula_001.smt2` can be replaced with any other benchmark from the benchmark collection.
 
@@ -109,10 +109,10 @@ Inside the container, move to the artifact folder and run the LRA experiments:
 cd /home/opam/coar/cav26ae
 ./run.sh LRA
 ```
-This writes `LRA_mucyc_qsat_deepest_own_projected_repeatedly.csv`, `LRA_mucyc_qsat_deepest_own.csv` and `LRA_z3_smt.csv` beside the script, one per arm, each arm named by
+This writes `LRA_mucyc_qsat_deepest_own_projected_repeatedly_reset.csv`, `LRA_mucyc_qsat_deepest_own_reset.csv` and `LRA_z3_smt.csv` beside the script, one per arm, each arm named by
 its configuration `config/solver/<arm>.json` (`./run.sh LRA z3_smt`
 runs one arm; `./run.sh LIA` runs the LIA experiments). Each arm is a row of the repository's table of runs,
-`script/bench_runs.txt` (corpus `cav26ae`, runs `LRA_mucyc_qsat_deepest_own_projected_repeatedly_300`, `LRA_mucyc_qsat_deepest_own_300`, `LRA_z3_smt_300` and their `LIA_`
+`script/bench_runs.txt` (corpus `cav26ae`, runs `LRA_mucyc_qsat_deepest_own_projected_repeatedly_reset_300`, `LRA_mucyc_qsat_deepest_own_reset_300`, `LRA_z3_smt_300` and their `LIA_`
 counterparts), which `script/run_corpus.sh` runs; `script/run_corpus.sh --dry-run cav26ae LRA_z3_smt_300` prints the
 command a run issues.
 It will take around 15 hours to run the full set of benchmarks.
@@ -123,18 +123,18 @@ Finally, generate the plots (Python 3 and gnuplot are required):
 ```
 
 The following `csv` files are generated:
-- `LRA_mucyc_qsat_deepest_own.csv`: results of execution time of all benchmarks when using the approach in which the progress property is not ensured.
-- `LRA_mucyc_qsat_deepest_own_projected_repeatedly.csv`: results of execution time of all benchmarks when using the approach in which the progress property is ensured.
+- `LRA_mucyc_qsat_deepest_own_reset.csv`: results of execution time of all benchmarks when using the approach in which the progress property is not ensured.
+- `LRA_mucyc_qsat_deepest_own_projected_repeatedly_reset.csv`: results of execution time of all benchmarks when using the approach in which the progress property is ensured.
 - `LRA_z3_smt.csv`: results of execution time of all benchmarks when using the SMT solver `Z3`.
 
 These files are then used to generate the plots depicted in Figure 1:
-- `LRA_mucyc_qsat_deepest_own_projected_repeatedly_vs_mucyc_qsat_deepest_own.pdf`: plot comparing approach with and without progress property
-- `LRA_mucyc_qsat_deepest_own_projected_repeatedly_vs_z3_smt.pdf`: plot comparing approach with progress property and `Z3` solver.
+- `LRA_mucyc_qsat_deepest_own_projected_repeatedly_reset_vs_mucyc_qsat_deepest_own_reset.pdf`: plot comparing approach with and without progress property
+- `LRA_mucyc_qsat_deepest_own_projected_repeatedly_reset_vs_z3_smt.pdf`: plot comparing approach with progress property and `Z3` solver.
 
 Plot preparation validates nonempty input CSVs and joins comparisons by benchmark
 name. Missing or duplicate names, unequal benchmark sets, invalid elapsed times,
 and contradictory `sat`/`unsat` answers stop plotting. The generated
-`LRA_mucyc_qsat_deepest_own_projected_repeatedly_vs_mucyc_qsat_deepest_own.csv` and `LRA_mucyc_qsat_deepest_own_projected_repeatedly_vs_z3_smt.csv` contain six columns
+`LRA_mucyc_qsat_deepest_own_projected_repeatedly_reset_vs_mucyc_qsat_deepest_own_reset.csv` and `LRA_mucyc_qsat_deepest_own_projected_repeatedly_reset_vs_z3_smt.csv` contain six columns
 (name, verdict, time for each approach); raw result CSVs are preserved. A
 enforced-timeout row records the run's time limit in seconds as its time (300 for the
 runs above), and each figure draws its timeouts at that limit, with axes
@@ -154,11 +154,6 @@ quote-only toy identities worked, but preparation conservatively rejects both
 to retain the producer's domain. Validation completes before derived comparison
 files are replaced; malformed inputs produce an error diagnostic.
 
-To check plotting preparation on small fixtures without running solvers:
-```bash
-python3 script/check_cav26ae_plots.py
-```
-
 The six runs go through the repository's shared runner `script/run_bench.sh`
 (`run.sh` changes to the repository root first, so it can be started from any
 directory). The runner discovers every input before launching workers, preserves
@@ -176,11 +171,6 @@ lines go to standard error; an input list that names no files writes nothing
 and exits 0.
 The `cmd` and `options` environment variables retain their whitespace-tokenized
 command interface; quoting characters inside their values are not shell syntax.
-
-Check these boundaries without running benchmarks:
-```bash
-python3 script/check_cav26ae_runner.py
-```
 
 The unquoted iteration field must also contain no comma, quotation mark or
 carriage return. Malformed metadata follows the retry/abort policy, and abort

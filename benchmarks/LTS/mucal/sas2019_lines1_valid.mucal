@@ -1,0 +1,5 @@
+; SAS 2019, lines1: forall a b. F a b, F =mu G \/ F (a + 2) (b + 1), G =nu a > b /\ G (a + 2) (b + 1).
+(lts "sas2019_lines1.t2")
+(mucal
+  (mu F (or G (dia F)))
+  (nu G (and (> a b) (dia G))))

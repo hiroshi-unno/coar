@@ -1,0 +1,41 @@
+# Almost-sure termination (?Ex [1] >= 1) of McCarthy's 91 function as two loops, from every initial valuation: a
+# deterministic program that terminates on every input.  The bound checker's lower-bound rule finds no certificate
+# here, and refuting the bound means proving its false negation, a search that need not end; the almost-sure
+# procedure proves the bound in seconds by a ranking supermartingale.  The default order (the bound checker first,
+# then the almost-sure procedure) must therefore reach that proof without waiting for the refutation to end.
+# Expected: valid.
+# Source: the LazyLexRSM examples (Takisaka et al., CAV 2024), ForExperiments/sipma91.prob, converted to pGCL by
+# script/gen_lexrsm_qhes.py --pgcl.
+real v_x;
+real v_y1;
+real v_y2;
+real v_z;
+
+v_y1 := v_x;
+v_y2 := 1.0;
+if (v_y1 > 100.0) {
+	v_z := (v_y1 - 10.0);
+} else {
+	while (v_y1 <= 100.0) {
+		v_y1 := (v_y1 + 11.0);
+		v_y2 := (v_y2 + 1.0);
+	}
+	while (v_y2 > 1.0) {
+		v_y1 := (v_y1 - 10.0);
+		v_y2 := (v_y2 - 1.0);
+		if (((v_y1 > 100.0) & (v_y2 >= 1.0)) & (v_y2 <= 1.0)) {
+			v_z := (v_y1 - 10.0);
+		} else {
+			if (v_y1 > 100.0) {
+				v_y1 := (v_y1 - 10.0);
+				v_y2 := (v_y2 - 1.0);
+			} else {
+				skip;
+			}
+			v_y1 := (v_y1 + 11.0);
+			v_y2 := (v_y2 + 1.0);
+		}
+	}
+}
+
+?Ex [1] >= 1

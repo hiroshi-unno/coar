@@ -7,7 +7,8 @@
         "fixpoint_reduction": [
             "Wf_reduction",
             {
-                "one_relation_per_block": true
+                "one_relation_per_block": true,
+                "record_on_head": false
             }
         ]
     }

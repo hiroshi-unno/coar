@@ -377,8 +377,20 @@ struct
             in
             (pvar, List.map ~f:Logic.ExtTerm.of_old_term ts))
       in
+      (* with the datatypes the play's clauses mention and those of the
+         global function environment's size functions: preprocessing and the
+         refinement built from them declare [PCSP.Problem.dtenv_of].  Not the
+         whole global datatype environment, which holds datatypes seeded into
+         every process: declaring those to an integer game's solver contexts
+         changed the search.  Only declarations are added; the generalised
+         variants below are over the same sorts. *)
       let params =
-        PCSP.Params.make @@ Logic.of_old_sort_env_map @@ Map.of_set_exn
+        PCSP.Params.make
+          ~dtenv:
+            (DTEnv.force_merge
+               (DTEnv.of_formulas (Set.to_list cs))
+               (datatypes_of_fenv (get_fenv ())))
+        @@ Logic.of_old_sort_env_map @@ Map.of_set_exn
         @@ Set.concat_map cs
              ~f:(Formula.pred_sort_env_of >> Term.pred_to_sort_env)
       in
@@ -473,6 +485,226 @@ struct
     let senv_problem = Map.force_merge wf_senv_problem fn_senv_problem in
     { keys_wf; keys_fn; senv_problem }
 
+  (* [inline_segments ~keep pairs]: the clauses [pairs] (each its universals
+     and its formula [body => head], as the counter-play's clauses are read)
+     with every inlinable predicate inlined, and the predicates inlined.
+
+     A predicate [p] is inlinable when it is not in [keep], heads exactly one
+     clause [D_p] (its definition, of the shape [B => p(h)] with every free
+     variable among the clause's universals), occurs exactly once besides,
+     as a premise atom (a top-level conjunct of a clause's body), occurs in
+     no other position, and lies on no cycle of definitions through
+     inlinable predicates.  Each premise atom [p(t)] of a clause that is not
+     a definition being inlined is replaced by a fresh copy of [D_p]'s body
+     with [h = t] (each head argument that is a variable not yet bound is
+     substituted instead, the one-point rule), recursively; the copy's
+     universals that remain join the clause's.  Definitions of inlined
+     predicates are dropped.
+
+     Meaning: replacing the one use of a non-recursive [p] with one
+     definition by its resolvent with [D_p] and dropping [D_p] is one step of
+     predicate elimination by resolution, so for every interpretation of the
+     other predicates the result holds exactly when the input holds for some
+     interpretation of [p] (take [p] the least one, the instances of [h]
+     where [B] holds).  The steps compose, so the result is that elimination
+     of every inlined predicate at once.  Clauses with no inlinable premise
+     come back unchanged (physically).  Fresh names are drawn for the copies'
+     variables. *)
+  let inline_segments ~(keep : Ident.tvar Set.Poly.t) pairs =
+    let open Ast.LogicOld in
+    (* each predicate's argument sorts, as its atoms spell them *)
+    let sorts_of = Hashtbl.Poly.create () in
+    let pvar_atom = function
+      | Formula.Atom (Atom.App (Predicate.Var (p, sorts), args, _), _) ->
+          Hashtbl.set sorts_of ~key:p ~data:sorts;
+          Some (p, args)
+      | _ -> None
+    in
+    (* each clause split into its premise atoms, its other conjuncts and its
+       head; [None] for a formula of another shape *)
+    let split (uni, phi) =
+      if not (Formula.is_imply phi) then None
+      else
+        let body, head, _ = Formula.let_imply phi in
+        let atoms, pure =
+          List.partition_map (Formula.conjuncts_list_of body) ~f:(fun c ->
+              match pvar_atom c with
+              | Some a -> Either.First a
+              | None -> Either.Second c)
+        in
+        Some (uni, atoms, pure, head)
+    in
+    let clauses = Set.to_list pairs in
+    let parts = List.map clauses ~f:(fun c -> (c, split c)) in
+    let uses = Hashtbl.Poly.create () and defs = Hashtbl.Poly.create () in
+    let blocked = Hash_set.Poly.create () in
+    let block_pvs phi = Set.iter (Formula.pvs_of phi) ~f:(Hash_set.add blocked) in
+    List.iter parts ~f:(fun ((_, phi), sp) ->
+        match sp with
+        | None -> block_pvs phi
+        | Some (uni, atoms, pure, head) ->
+            List.iter atoms ~f:(fun (p, _) -> Hashtbl.incr uses p);
+            List.iter pure ~f:block_pvs;
+            (match pvar_atom head with
+            | Some (p, hargs) ->
+                let closed =
+                  Set.for_all (Formula.tvs_of phi) ~f:(Map.Poly.mem uni)
+                in
+                if not closed then Hash_set.add blocked p;
+                Hashtbl.add_multi defs ~key:p ~data:(uni, atoms, pure, hargs)
+            | None -> block_pvs head));
+    let candidate p =
+      (not (Set.mem keep (Ident.pvar_to_tvar p)))
+      && (not (Hash_set.mem blocked p))
+      && (match Hashtbl.find uses p with Some 1 -> true | _ -> false)
+      && match Hashtbl.find defs p with Some [ _ ] -> true | _ -> false
+    in
+    let inlinable = Hash_set.Poly.create () in
+    Hashtbl.iter_keys defs ~f:(fun p ->
+        if candidate p then Hash_set.add inlinable p);
+    (* no cycle through inlinable definitions: a predicate met again on the
+       current path is no longer inlinable *)
+    let state = Hashtbl.Poly.create () in
+    let rec visit p =
+      match Hashtbl.find state p with
+      | Some `Done -> ()
+      | Some `Open -> Hash_set.remove inlinable p
+      | None -> (
+          Hashtbl.set state ~key:p ~data:`Open;
+          (match Hashtbl.find defs p with
+          | Some [ (_, atoms, _, _) ] ->
+              List.iter atoms ~f:(fun (q, _) ->
+                  if Hash_set.mem inlinable q then visit q)
+          | _ -> ());
+          Hashtbl.set state ~key:p ~data:`Done)
+    in
+    Hash_set.iter (Hash_set.copy inlinable) ~f:visit;
+    if Hash_set.is_empty inlinable then (pairs, Set.Poly.empty)
+    else
+      let def_of p =
+        match Hashtbl.find defs p with
+        | Some [ d ] -> d
+        | _ -> assert false
+      in
+      (* the conjuncts and new universals that replace the premise atom
+         [p(t)] *)
+      let rec expand (p, ts) =
+        let uni_d, atoms_d, pure_d, hargs = def_of p in
+        let fresh =
+          Map.Poly.mapi uni_d ~f:(fun ~key:_ ~data:s ->
+              (Ident.mk_fresh_tvar (), s))
+        in
+        let ren =
+          Map.Poly.map fresh ~f:(fun (v, s) -> Term.mk_var v s)
+        in
+        let sub, eqs =
+          List.fold2_exn hargs ts ~init:(Map.Poly.empty, [])
+            ~f:(fun (sub, eqs) h t ->
+              match Term.subst ren h with
+              | Term.Var (v, _, _)
+                when Map.Poly.exists fresh ~f:(fun (w, _) -> Ident.tvar_equal v w)
+                     && not (Map.Poly.mem sub v) ->
+                  (Map.Poly.set sub ~key:v ~data:t, eqs)
+              | h' -> (sub, (h', t) :: eqs))
+        in
+        let inst phi = Formula.subst sub (Formula.subst ren phi) in
+        let inst_t t = Term.subst sub (Term.subst ren t) in
+        let uni =
+          Map.Poly.of_alist_exn
+          @@ List.filter (Map.Poly.data fresh) ~f:(fun (v, _) ->
+                 not (Map.Poly.mem sub v))
+        in
+        let pure =
+          List.map pure_d ~f:inst
+          @ List.rev_map eqs ~f:(fun (h, t) -> Formula.eq (Term.subst sub h) t)
+        in
+        let atoms = List.map atoms_d ~f:(fun (q, args) -> (q, List.map args ~f:inst_t)) in
+        expand_atoms uni atoms pure
+      and expand_atoms uni atoms pure =
+        List.fold atoms ~init:(uni, [], pure) ~f:(fun (uni, kept, pure) (q, args) ->
+            if Hash_set.mem inlinable q then
+              let uni', kept', pure' = expand (q, args) in
+              (Map.force_merge uni uni', kept @ kept', pure @ pure')
+            else (uni, kept @ [ (q, args) ], pure))
+      in
+      let atom_of (q, args) =
+        Formula.mk_atom
+        @@ Atom.mk_pvar_app q (Hashtbl.find_exn sorts_of q) args
+      in
+      let out =
+        List.filter_map parts ~f:(fun (c, sp) ->
+            match sp with
+            | None -> Some c
+            | Some (uni, atoms, pure, head) -> (
+                match pvar_atom head with
+                | Some (p, _) when Hash_set.mem inlinable p -> None
+                | _ ->
+                    if
+                      not
+                        (List.exists atoms ~f:(fun (q, _) ->
+                             Hash_set.mem inlinable q))
+                    then Some c
+                    else
+                      let uni', atoms', pure' = expand_atoms Map.Poly.empty atoms [] in
+                      Some
+                        ( Map.force_merge uni uni',
+                          Formula.mk_imply
+                            (Formula.and_of
+                               (List.map atoms' ~f:atom_of @ pure @ pure'))
+                            head )))
+      in
+      (Set.Poly.of_list out, Set.Poly.of_list (Hash_set.to_list inlinable))
+
+  (* [inline_problem ~keep raw]: [raw] (the clauses read off a counter-play,
+     not in clausal form) with [inline_segments] applied, the inlined
+     predicates removed from its signature; [raw] itself when nothing is
+     inlinable or the clauses cannot be read (traced).  Counted in the phase
+     account: the event [mustrat-refine-inlined] per refinement that inlined,
+     and the row [inlined-predicates] with how many. *)
+  let inline_problem ~keep raw =
+    Common.PhaseTime.with_phase "mustrat-cex-inline" @@ fun () ->
+    try
+      let params = PCSP.Problem.params_of raw in
+      let pairs =
+        Set.Poly.map (PCSP.Problem.formulas_of raw) ~f:(fun (uni, t) ->
+            let phi =
+              Logic.ExtTerm.to_old_fml params.PCSP.Params.senv uni t
+            in
+            let uni = Logic.to_old_sort_env_map uni in
+            if LogicOld.Formula.is_forall phi then
+              let senv, body, _ = LogicOld.Formula.let_forall phi in
+              (Map.force_merge uni (Map.Poly.of_alist_exn senv), body)
+            else (uni, phi))
+      in
+      let out, inlined = inline_segments ~keep pairs in
+      if Set.is_empty inlined then raw
+      else (
+        Common.PhaseTime.event "mustrat-refine-inlined";
+        Common.PhaseTime.add_here "inlined-predicates" ~secs:0.
+          ~count:(Set.length inlined);
+        Debug.print
+        @@ lazy
+             (sprintf
+                "## inlined %d predicate(s) of the counter-play: %d clause(s) \
+                 -> %d"
+                (Set.length inlined) (Set.length pairs) (Set.length out));
+        let drop = Set.Poly.map inlined ~f:Ident.pvar_to_tvar in
+        PCSP.Problem.of_old_formulas
+          ~params:
+            {
+              params with
+              PCSP.Params.senv =
+                Map.Poly.filter_keys params.PCSP.Params.senv ~f:(fun x ->
+                    not (Set.mem drop x));
+            }
+          out)
+    with exn when not (Common.Timer.is_async exn) ->
+      Debug.print
+      @@ lazy
+           (sprintf "## inlining the counter-play failed (%s): not inlined"
+              (Exn.to_string exn));
+      raw
+
   (* [refinement_clauses ~preprocess r c]: the clauses a refinement problem
      is built from, [r]'s clauses simplified by [preprocess ~keep] with the
      key copies [c] kept.
@@ -529,8 +761,11 @@ struct
           Set.Poly.empty)
       else
         Common.PhaseTime.with_phase "mustrat-cex-preprocess" @@ fun () ->
-        preprocess ~keep:(Map.Poly.key_set senv_problem)
-          (Lazy.force raw_problem)
+        let keep = Map.Poly.key_set senv_problem in
+        let raw = Lazy.force raw_problem in
+        preprocess ~keep
+          (if config.Config.refine_inline_segments then inline_problem ~keep raw
+           else raw)
     in
     Debug.print
     @@ lazy

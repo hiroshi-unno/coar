@@ -1,0 +1,57 @@
+# Whole instances of benchmarks/DQpfwCSP/rcaml_generated/ whose small forms (benchmarks/DQpCSP/rcaml_small/) are made,
+# one stem per line (the file name without its _<label>.smt2, so that a relabelling does not change the list):
+# gen_rcaml_dq_corpus.py --small-of reads the cached file of each stem, and script/check_rcaml_dq_derived.sh
+# re-derives each one.  The universal-interface instances of the ghost-free copies of the POPL 2024 ARM programs
+# (benchmarks/OCaml/safety/pred_poly/ghost_free_*, one per hand-written instance of benchmarks/DQpCSP/arm/) and of
+# popl24/arm/modulus-*.  The full-universal (_fu) instances are left out: the transformation refuses their per-argument
+# universals (the instantiation does not cover the dependency set) and their chained interface.
+# The per-operation-polymorphism (_oppoly) instances of the same ghost-free ARM programs follow the universal-interface
+# ones, with the same instantiation choice.
+popl24_arm_modulus_SAT
+popl24_arm_modulus_UNSAT
+pred_poly_ghost_free_amb_3_simpl_sat
+pred_poly_ghost_free_amb_3_simpl_unsat
+pred_poly_ghost_free_bfs_simpl_sat sigma=spec
+pred_poly_ghost_free_bfs_simpl_unsat sigma=spec
+pred_poly_ghost_free_bfs_simpl_failure_matched_sat sigma=spec
+pred_poly_ghost_free_bfs_simpl_failure_matched_unsat sigma=spec
+pred_poly_ghost_free_choose_all_sat sigma=spec
+pred_poly_ghost_free_choose_all_unsat sigma=spec
+pred_poly_ghost_free_choose_max_sat
+pred_poly_ghost_free_choose_max_unsat
+pred_poly_ghost_free_choose_sum_sat
+pred_poly_ghost_free_choose_sum_unsat
+pred_poly_ghost_free_deferred_2_sat
+pred_poly_ghost_free_deferred_2_unsat
+pred_poly_ghost_free_expectation_sat
+pred_poly_ghost_free_expectation_unsat
+pred_poly_ghost_free_io_read_1_sat
+pred_poly_ghost_free_io_read_1_unsat
+pred_poly_ghost_free_queue_1_sat
+pred_poly_ghost_free_queue_1_unsat
+pred_poly_ghost_free_safe_div_1_sat
+pred_poly_ghost_free_safe_div_1_unsat
+pred_poly_ghost_free_select_sat
+pred_poly_ghost_free_select_unsat
+pred_poly_ghost_free_state_sat
+pred_poly_ghost_free_state_unsat
+pred_poly_ghost_free_yield_sat sigma=spec
+pred_poly_ghost_free_yield_unsat sigma=spec
+pred_poly_ghost_free_shift_sat
+pred_poly_ghost_free_shift_unsat
+pred_poly_ghost_free_amb_3_simpl_sat_oppoly sigma=spec
+pred_poly_ghost_free_amb_3_simpl_unsat_oppoly
+pred_poly_ghost_free_bfs_simpl_sat_oppoly sigma=spec
+pred_poly_ghost_free_bfs_simpl_unsat_oppoly sigma=spec
+pred_poly_ghost_free_choose_all_sat_oppoly sigma=spec
+pred_poly_ghost_free_choose_all_unsat_oppoly sigma=spec
+pred_poly_ghost_free_choose_max_sat_oppoly
+pred_poly_ghost_free_choose_max_unsat_oppoly
+pred_poly_ghost_free_choose_sum_sat_oppoly
+pred_poly_ghost_free_choose_sum_unsat_oppoly
+pred_poly_ghost_free_queue_1_sat_oppoly
+pred_poly_ghost_free_queue_1_unsat_oppoly
+pred_poly_ghost_free_state_sat_oppoly
+pred_poly_ghost_free_state_unsat_oppoly
+pred_poly_queue_handoff_two_contexts_sat
+pred_poly_queue_handoff_two_contexts_unsat

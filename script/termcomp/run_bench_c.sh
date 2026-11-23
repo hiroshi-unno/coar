@@ -20,7 +20,7 @@ TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
 RESULT_DIR="$SCRIPT_DIR/termcomp_bench_results"
 mkdir -p $RESULT_DIR
 
-BENCHMARKS_DIR="$REPO_ROOT_DIR/benchmarks/term-comp/C/"
+BENCHMARKS_DIR="$REPO_ROOT_DIR/benchmarks/upstream/term-comp/C/"
 
 
 TRACKS=(

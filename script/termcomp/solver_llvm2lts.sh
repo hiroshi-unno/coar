@@ -1,7 +1,7 @@
 #! /bin/bash
 # Wrapper for invoking MuVal for (non-)termination verification in accordance with the method specified
-# for termCOMP, on the rewritten C pipeline: the new Ptr2Arr (athena/Ptr2ArrFC, on Frama-C), clang 19.1.7,
-# llvm2lts (athena/llvm2lts), then MuVal on the T2 file.  The arguments are those of solver.sh beside it
+# for termCOMP, on the rewritten C pipeline: the new Ptr2Arr (lib/Ptr2ArrFC, on Frama-C), clang 19.1.7,
+# llvm2lts (lib/llvm2lts), then MuVal on the T2 file.  The arguments are those of solver.sh beside it
 # (--name, --timeout=N, --category=CAT, then the input file); the answer is MuVal's YES or NO, MAYBE
 # only for a reachable memory-safety violation under C_MemorySafety, and abort for every lack of an
 # answer (a step that refused the input, MuVal's own MAYBE, a run that printed nothing, a category
@@ -10,8 +10,8 @@
 # Categories:
 #   C           Ptr2Arr, llvm2lts --mode int-bitwise --unbounded-nondet, -p ltsterm: integers read
 #               as mathematical integers, as termCOMP's C semantics reads them (no over- or underflow,
-#               and a __VERIFIER_nondet_T is any integer, not one of T's range), with the bit
-#               operations by a constant in infinite two's complement
+#               and a __VERIFIER_nondet_T is a value of T's range), with the bit operations by a
+#               constant in infinite two's complement
 #   C_assume    the same with Ptr2Arr --assume-safety (an execution ends at its first out-of-bounds
 #               access, so the verdict is about the in-bounds executions)
 #   C_Mod       Ptr2Arr --wrap-integers, llvm2lts --mode int (nondet values in their type's range),
@@ -19,7 +19,7 @@
 #               narrowing and sign-changing conversions wrap as in C (llvm2lts reads Ptr2Arr's
 #               __p2a_wrap_k calls as the reduction into the type's range); signed arithmetic is
 #               assumed not to overflow
-#   C_BV        Ptr2Arr, llvm2lts --mode bv, -p ltstermbv (every value a bit-vector of its C width)
+#   C_BV        Ptr2Arr, llvm2lts --mode bv, -p ltsterm with t2_integers Bit_vector (every value a bit-vector of its C width)
 #   C_MemorySafety
 #               termination of Ptr2Arr --assume-safety (-p ltsterm; an execution ends at its first
 #               memory-safety violation, which is sound here: a program with a reachable violation has
@@ -52,6 +52,12 @@
 # A step that refuses its input (Ptr2Arr outside its fragment, clang, llvm2lts's UNKNOWN for a
 # construct it does not translate) gives abort, with the reason on stderr; on C_MemorySafety's safety
 # side it only means that no violation is reported.
+#
+# Every C category reads a function the program declares without defining it as termCOMP's rules
+# say: it terminates, has no side effects and returns a value of its return type (external_calls
+# External_no_effect, each such function named on stderr), and a declared-only __VERIFIER_assume(0) as
+# exit(0) (assume Assume_exits), the definition termCOMP's benchmark collection gives the function;
+# a program's own definition of it is its meaning anyway.
 #
 # Every C category is one run of CoAR under an Athena configuration this script writes (the reading of
 # the integers, the options above, the MuVal configuration, clang, Frama-C's share directory): CoAR runs
@@ -102,7 +108,7 @@ while (( $# > 0 )); do
 done
 
 src=""
-for a in "${args_to_coar[@]}"; do
+for a in ${args_to_coar[@]+"${args_to_coar[@]}"}; do
   case "$a" in
     *.c|*.ari)
       src="$a"
@@ -129,7 +135,7 @@ athena_config() {
     local integers="$1" extra="${2:-}" keep="" overflow=""
     [[ "${KEEP_WORK:-0}" == 1 ]] && keep=", \"work_dir\": \"$work/steps\""
     [[ $integers == Unbounded ]] || overflow='"signed_overflow": ["Undefined"], '
-    printf '["Athena", {"route": ["Llvm2lts"], "integers": ["%s"], %s"undefined_behaviour": ["Path_stops"], %s"regions": ["Unbounded_regions"], "hoist": ["Hoisted"], "solver": ["Filename", "%s"], "clang": "%s", "framac_share": "%s"%s}]\n' \
+    printf '["Athena", {"route": ["Llvm2lts"], "integers": ["%s"], %s"undefined_behaviour": ["Path_stops"], %s"external_calls": ["External_no_effect"], "assume": ["Assume_exits"], "regions": ["Unbounded_regions"], "hoist": ["Hoisted"], "wrap_form": ["Wrap_modulo"], "solver": ["Filename", "%s"], "clang": "%s", "framac_share": "%s"%s}]\n' \
         "$integers" "$overflow" "$extra" "$TERM_CONFIG" "$CLANG19" "$FRAMAC_SITE_SHARE" "$keep" > "$work/athena.json"
 }
 

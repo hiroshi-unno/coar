@@ -1,0 +1,16 @@
+// doubleSquare of Shemer et al. (CAV 2019), the program of
+// benchmarks/pfwnCSP/cav2021rel/DoubleSquareNI_*.clp; the Boolean h is an
+// integer here, nonzero for true.  The result is y at location 2.
+//   doubleSquare(bool h, int x) {
+//     int z, y = 0;
+//     if (h) { z = 2*x; } else { z = x; }
+//     while (z > 0) { z--; y = y + x; }
+//     if (!h) { y = 2*y; }
+//     return y;
+//   }
+START: 0;
+FROM: 0; y := 0; assume(h != 0); z := 2 * x; TO: 1;
+FROM: 0; y := 0; assume(h == 0); z := x; TO: 1;
+FROM: 1; assume(z > 0); z := z - 1; y := y + x; TO: 1;
+FROM: 1; assume(z <= 0); assume(h == 0); y := 2 * y; TO: 2;
+FROM: 1; assume(z <= 0); assume(h != 0); TO: 2;

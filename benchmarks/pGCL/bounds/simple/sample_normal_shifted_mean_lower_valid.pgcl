@@ -1,0 +1,7 @@
+# z starts at 3 and x is drawn from the normal distribution of mean z and standard deviation 2:
+# E[x^2] = z^2 + 4 = 13.  Expected: valid (the bound is the exact value).
+real z;
+real x;
+z := 3;
+x := normal(z, 2);
+?Ex [x * x] >= 13

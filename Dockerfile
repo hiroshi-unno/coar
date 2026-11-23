@@ -23,6 +23,16 @@ RUN opam update \
 # build coar
 COPY --chown=opam:opam . /home/opam/coar/
 RUN eval $(opam env) && dune build main.exe
+# The licence texts of the third-party code the image redistributes beside main.exe: Z3 (libz3.so, MIT), Apron (its
+# shared libraries, LGPL-2.1 with a linking exception) and the OCaml library tree (LGPL-2.1 with the OCaml linking
+# exception), at the versions this switch installed. The opam packages of Z3 and Apron install no licence file, so
+# theirs are fetched from the upstream tag of that version; the build fails if one is missing.
+RUN mkdir -p /home/opam/licenses/z3 /home/opam/licenses/apron /home/opam/licenses/ocaml \
+ && z3v=$(opam var z3:version) && apv=$(opam var apron:version) \
+ && case "$apv" in v*) ;; *) apv="v$apv" ;; esac \
+ && curl -fsSL -o /home/opam/licenses/z3/LICENSE.txt "https://raw.githubusercontent.com/Z3Prover/z3/z3-${z3v}/LICENSE.txt" \
+ && curl -fsSL -o /home/opam/licenses/apron/COPYING "https://raw.githubusercontent.com/antoinemine/apron/${apv}/COPYING" \
+ && cp "$(opam var doc)/ocaml/LICENSE" /home/opam/licenses/ocaml/LICENSE
 
 FROM ubuntu:25.10
 RUN apt update \
@@ -46,6 +56,7 @@ COPY --from=builder /home/opam/.opam/5.4/share/apron/lib/*.so /usr/lib/aarch64-l
 COPY --from=builder /home/opam/coar/_build/default/main.exe /root/coar/
 COPY README.md LICENSE CoAR.opam /root/coar/
 COPY config /root/coar/config
+COPY --from=builder /home/opam/licenses /root/coar/licenses
 # Copy ocaml library for ocaml program verification
 COPY --from=builder /home/opam/.opam/5.4/lib/ocaml /home/opam/.opam/5.4/lib/ocaml
 
@@ -64,6 +75,8 @@ RUN if [ "$WITH_CVC5" = "1" ]; then \
    && curl -fsSL -o /tmp/cvc5.zip "https://github.com/cvc5/cvc5/releases/download/cvc5-${CVC5_VERSION}/cvc5-Linux-${a}-static.zip" \
    && unzip -q /tmp/cvc5.zip -d /tmp/cvc5 \
    && install -m 755 "$(find /tmp/cvc5 -type f -path '*/bin/cvc5' | head -1)" /root/coar/cvc5 \
+   && mkdir -p /root/coar/licenses/cvc5 \
+   && curl -fsSL -o /root/coar/licenses/cvc5/COPYING "https://raw.githubusercontent.com/cvc5/cvc5/cvc5-${CVC5_VERSION}/COPYING" \
    && rm -rf /tmp/cvc5 /tmp/cvc5.zip \
    && apt purge -y curl unzip && apt autoremove -y && apt clean && rm -rf /var/lib/apt/lists/* \
    && /root/coar/cvc5 --version ; \

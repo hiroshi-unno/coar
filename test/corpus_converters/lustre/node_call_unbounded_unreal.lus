@@ -1,0 +1,12 @@
+-- A node call (inlined, every instance running every step) inside -> and pre: while the environment keeps d true,
+-- v grows by 1 per step and leaves [0, 10]: UNREALIZABLE.
+node inc(u : int) returns (r : int);
+let r = u + 1; tel;
+node top(d : bool; c : int) returns (ok : bool);
+var v : int;
+let
+  v = 0 -> if d then inc(pre v) else pre v - c;
+  ok = v >= 0 and v <= 10 and c >= 0 and c <= 2;
+  --%PROPERTY ok;
+  --%REALIZABLE d;
+tel;

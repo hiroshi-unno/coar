@@ -1,0 +1,5 @@
+{
+    "grow_disj_when_qpa_inert": false,
+    "restart_ladder": false,
+    "add_mod2_quals": true
+}

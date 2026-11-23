@@ -1,0 +1,17 @@
+/* Almost-sure satisfaction from every state of a declared domain.  Example 3.8 of Kura and Unno,
+   "A Hierarchy of Supermartingales for omega-Regular Verification", PLDI 2026 (doi:10.1145/3808257),
+   over the reals, as in omega_regular/pldi2026/ex3_8.qhes, but asked from every state rather than from (l0, 0):
+   each function declares `requires x >= 0.0`, so its equation is read only at x >= 0, and every call
+   keeps its argument there (x - 1.0 under x >= 1.0, 2.0, 2.0 * x and x under x >= 0.0), so no run
+   leaves the domain.  Expected: valid. */
+forall (x : real). x >= 0.0 => X0 x >= 1.0 s.t.
+X0_2 (x : real) : real requires x >= 0.0 =nu
+  if x >= 1.0 then X0 (x - 1.0) else X1 2.0;
+X1_2 (x : real) : real requires x >= 0.0 =nu
+  (1.0/2.0) * X1 (2.0 * x) + (1.0/2.0) * X0 x;
+X0_3 (x : real) : real requires x >= 0.0 =mu
+  if x >= 1.0 then X0 (x - 1.0) else X1 2.0;
+X0 (x : real) : real requires x >= 0.0 =nu
+  if x >= 1.0 then X0_3 x else X0_2 x;
+X1 (x : real) : real requires x >= 0.0 =nu
+  X1_2 x;

@@ -18,16 +18,70 @@ module Config = struct
     verbose : bool; [@default false]
     classifier : Classifier.Config.t ext_file; [@default Common.Util.ExtFile.Filename "./config/pcsat/classifier/bfsb_nn.json"]
     wf_classifier : WFClassifier.Config.t ext_file; [@default Common.Util.ExtFile.Filename "./config/pcsat/classifier/wf_dt.json"]
+        (** the classifier of the [WF] unknowns.  It must build only
+            well-founded candidates: [guarantees_kind] declares [WF]
+            discharged by construction, so a [sat] is not re-checked for it,
+            and a template classifier of another family here ([TB] with
+            [Ord_DNF], [Ord_Flex], [FN] or [FN_Flex]) would report a relation
+            that is not well-founded unchecked; such a setting is refused at
+            load ([instantiate_ext_files]) *)
     fn_classifier : FNClassifier.Config.t ext_file; [@default Common.Util.ExtFile.Filename "./config/pcsat/classifier/fn_tb.json"] (*with_lb: bool*)
+        (** the classifier of the [FN] unknowns.  It must build only
+            functional candidates: [guarantees_kind] declares [FN] discharged
+            by construction, so a [sat] is not re-checked for it, and [TB]
+            with an ordinary family ([Ord_DNF], [Ord_Flex]) or a [WF] family
+            here would report a non-functional body unchecked; such a setting
+            is refused at load ([instantiate_ext_files]) *)
   }
   [@@deriving yojson]
 
+  (* [wf_family_ok c]: every candidate classifier [c] builds is
+     well-founded -- the decision-tree ranking learner, or the template
+     classifier of a well-founded family.  [fn_family_ok c]: every candidate
+     is functional -- the regression classifier ([ret = t]), or the template
+     classifier of a functional family.  [guarantees_kind] rests on both. *)
+  let wf_family_ok = function
+    | WFClassifier.Config.DT _ -> true
+    | WFClassifier.Config.TB
+        { TB_Classifier.Config.kind = TB_Classifier.Config.(WF _ | WF_Flex _); _ }
+      ->
+        true
+    | WFClassifier.Config.TB _ -> false
+
+  let fn_family_ok = function
+    | FNClassifier.Config.RGB _ -> true
+    | FNClassifier.Config.TB
+        { TB_Classifier.Config.kind = TB_Classifier.Config.(FN _ | FN_Flex _); _ }
+      ->
+        true
+    | FNClassifier.Config.TB _ -> false
+
+  (* Refuses, at load, a [wf_classifier] or [fn_classifier] of a family whose
+     candidates may lack the kind: [guarantees_kind] declares [WF] and [FN]
+     discharged by construction, so with such a family a [sat] would report a
+     relation that is not well-founded, or a body that is not functional,
+     unchecked.  Guarantees on [Ok]: both classifiers build only candidates of
+     their kind. *)
   let instantiate_ext_files cfg =
     let open Or_error in
     Classifier.Config.load_ext_file cfg.classifier >>= fun classifier ->
     WFClassifier.Config.load_ext_file cfg.wf_classifier >>= fun wf_classifier ->
     FNClassifier.Config.load_ext_file cfg.fn_classifier >>= fun fn_classifier ->
-    Ok { cfg with classifier; wf_classifier; fn_classifier }
+    ExtFile.unwrap wf_classifier >>= fun wf ->
+    ExtFile.unwrap fn_classifier >>= fun fn ->
+    if not (wf_family_ok wf) then
+      error_string
+        "wf_classifier: a template classifier of a family that is not \
+         well-founded (Ord_DNF, Ord_Flex, FN, FN_Flex) would report a relation \
+         that is not well-founded unchecked; use a WF or WF_Flex template or \
+         the decision-tree classifier"
+    else if not (fn_family_ok fn) then
+      error_string
+        "fn_classifier: a template classifier of a family that is not \
+         functional (Ord_DNF, Ord_Flex, WF, WF_Flex) would report a body that \
+         is not functional unchecked; use an FN or FN_Flex template or the \
+         regression classifier"
+    else Ok { cfg with classifier; wf_classifier; fn_classifier }
 
   module type ConfigType = sig
     val config : t
@@ -47,7 +101,12 @@ end
    although no total [P] exists.
    [guarantees_kind k]: every candidate this synthesizer builds for an
    unknown of kind [k] has the kind, or [k] states no obligation beyond the
-   clauses.  True of [Ord], [WF], [FN]; of a [Uniq] the clauses entail or the
+   clauses.  True of [Ord], [WF], [FN] -- for [WF] and [FN] only because
+   [wf_classifier] and [fn_classifier] name a well-founded and a functional
+   family; this function reads the kind and not those settings, which is
+   sound because [Config.instantiate_ext_files] refuses any other family for
+   either (a template classifier of an ordinary family there would void the
+   guarantee and the kind re-check below would skip it); of a [Uniq] the clauses entail or the
    least model gives (it restricts the search and adds no obligation, so a
    solution of the clauses is a solution of the problem); and of the function
    kinds, which state no condition on a predicate.  False of [Tot]

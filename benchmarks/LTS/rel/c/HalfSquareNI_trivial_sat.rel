@@ -1,0 +1,8 @@
+; the C form of ../HalfSquareNI_trivial_sat.rel (copies written in C, translated by clang and llvm2lts)
+; 2-safety (non-interference) of halfSquare as its source lists it (y += y, so y stays 0 and the property
+; holds without relating the copies): the reference is
+; benchmarks/pfwnCSP/cav2021rel/HalfSquareNI_trivial_sat.clp
+(property ksafety)
+(copies (P1 "HalfSquareNI_trivial.c") (P2 "HalfSquareNI_trivial.c"))
+(pre (= low_1 low_2))
+(post (= y_1 y_2))

@@ -1,0 +1,16 @@
+HOA: v1
+name: "G F (x > 0) & F G !(y > 0) as a generalised Buchi automaton, written by hand"
+States: 2
+Start: 0
+AP: 2 "x > 0" "y > 0"
+acc-name: generalized-Buchi 2
+Acceptance: 2 Inf(0) & Inf(1)
+properties: trans-labels explicit-labels trans-acc
+--BODY--
+State: 0
+[t] 0
+[!1] 1
+State: 1
+[0&!1] 1 {0 1}
+[!0&!1] 1 {1}
+--END--

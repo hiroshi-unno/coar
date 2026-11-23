@@ -1,0 +1,5 @@
+(state (loc 4 3) (function "main") (vars (i signed 32)) (= i 0))
+(state (loc 4 3) (function "main") (vars (i signed 32)) (= i 1))
+(state (loc 4 3) (function "main") (vars) true)
+(state (loc 4 3) (function "main") (vars) true)
+(cycle (at 7 22 (before (7 22))) (function "main") (vars) true)

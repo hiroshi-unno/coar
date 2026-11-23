@@ -1,0 +1,5 @@
+/* an array that is zero everywhere, written with 1 one cell ahead and then read there: invalid
+   at the second step */
+forall (x: int). Inv (const 0) x
+s.t.
+Inv (a: int ->> int) (x: int): bool =nu a[x] = 0 /\ Inv (store a (x + 1) 1) (x + 1);

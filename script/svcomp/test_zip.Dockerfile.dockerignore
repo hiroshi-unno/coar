@@ -1,0 +1,13 @@
+.git
+_build
+.vscode
+
+cav21ae_dt
+cav21ae_rel
+popl24ae
+icfp24ae
+script/starexec
+learner
+script
+!script/svcomp/helpers
+!script/svcomp/coar.zip

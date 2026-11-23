@@ -1,0 +1,31 @@
+# Correctness witness: x stays within [0, 1000] at every check of the loop condition, so x + 1
+# is at most 1000 and cannot overflow.
+# (A location_invariant before x = x + 1 inside an if-branch was confirmed by UAutomizer but
+# rejected as "invalid invariant" by CPAchecker 4.2.2 for any invariant mentioning x, so the
+# example uses a loop invariant, which both confirm.)
+- entry_type: "invariant_set"
+  metadata:
+    format_version: "2.1"
+    uuid: "416706e4-654a-4dbf-a86d-25091ec505bc"
+    creation_time: "2026-09-29T12:00:00Z"
+    producer:
+      name: "Handcrafted"
+      version: "1.0"
+    task:
+      input_files:
+      - "no-overflow-true.c"
+      input_file_hashes:
+        "no-overflow-true.c": "07427c86112bb01c7cba47ca260ce79862838b38b53518c905171992e8a4e65b"
+      specification: "G ! overflow"
+      data_model: "ILP32"
+      language: "C"
+  content:
+  - invariant:
+      type: "loop_invariant"
+      location:
+        file_name: "no-overflow-true.c"
+        line: 3
+        column: 3
+        function: "main"
+      value: "0 <= x && x <= 1000"
+      format: "c_expression"

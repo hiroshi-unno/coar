@@ -1,4 +1,5 @@
 {
+       "eliminate_tot_preds": true,
        "phase_list": [
               [
                      "S",

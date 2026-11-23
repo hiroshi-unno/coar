@@ -3,7 +3,7 @@
 ## Obtaining benchmarks (for testing)
 If testing is to be performed afterward, clone the CHC COMP benchmark repositories that are registered as submodules.
 ```bash
-git submodule update benchmarks/chc-comp25
+git submodule update benchmarks/upstream/chc-comp25
 ```
 
 ## Creating the Docker image

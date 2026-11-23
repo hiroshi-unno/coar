@@ -1,0 +1,6 @@
+/* an array that is zero everywhere, written with zero one cell ahead, is read at every cell at
+   the next step; the invariant of Inv is quantified over the cells (forall i. a[i] = 0): valid */
+forall (x: int) (y: int). Inv (const 0) x y
+s.t.
+Inv (a: int ->> int) (x: int) (y: int): bool =nu
+  a[y] = 0 /\ (forall (z: int). Inv (store a (x + 1) 0) (x + 1) z);

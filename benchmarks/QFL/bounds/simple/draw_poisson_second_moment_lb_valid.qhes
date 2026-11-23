@@ -1,0 +1,4 @@
+/* E[z^2] = l + l^2 = 6 for z ~ poisson(2) */
+P >= 6.0
+where
+P : real =mu draw z ~ poisson(2.0). z * z;

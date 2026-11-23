@@ -1,0 +1,11 @@
+-- A record input and pre: the system must commit to y before seeing x, and y must equal x.a at the next step:
+-- UNREALIZABLE.
+type t = struct { a : int; b : bool };
+node top(x : t; y : int) returns (ok : bool);
+var s : int;
+let
+  s = 0 -> pre y;
+  ok = true -> (s = x.a);
+  --%PROPERTY ok;
+  --%REALIZABLE x;
+tel;

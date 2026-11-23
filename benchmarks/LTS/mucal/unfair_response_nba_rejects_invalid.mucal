@@ -1,0 +1,4 @@
+; G F (x > 0) -> G F (y > 0) as Spot's Buchi automaton (transition-based) of its negation, given as the automaton of
+; the runs that violate the property.
+(lts "unfair_response.t2")
+(automaton "fair_response_negation_nba.hoa" rejects)

@@ -1,0 +1,15 @@
+[
+    "MuCyc",
+    {
+        "pcsp_solver": [
+            "Filename",
+            "./config/solver/spacer_sol.json"
+        ],
+        "refinement_strategy": [
+            "Solve"
+        ],
+        "ssmt_engine": [
+            "Cad_elimination"
+        ]
+    }
+]

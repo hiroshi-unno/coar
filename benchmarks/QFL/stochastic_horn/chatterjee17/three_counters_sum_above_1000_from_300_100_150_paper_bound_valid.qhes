@@ -1,0 +1,14 @@
+/* After Chatterjee, Novotny and Zikelic, Stochastic Invariants for Probabilistic Termination, POPL 2017,
+   https://doi.org/10.1145/3009837.3009873 (read as arXiv 1611.01063), Section 8, Fig. 7 and Table 1.
+   Fig. 7 (Example 3): while x, y, z >= 0, with probability 0.9 either x, y decrease by 1 or z by 1 (1/2 each),
+   else x, y increase by 0.1, 0.2 or z by 0.1 (1/2 each); PI is x + y + z <= 1000 at the loop's entry.
+   The paper's figure: 1.3e-7, an upper bound on the probability of violating the stochastic invariant PI, certified
+   by a linear repulsing supermartingale (the paper's Theorem on LRepSMs), so the answer is valid. */
+V 300.0 100.0 150.0 <= 13.0 / 100000000.0
+s.t.
+V (x : real) (y : real) (z : real) : real =mu
+  if x + y + z > 1000.0 then 1.0
+  else if x >= 0.0 and y >= 0.0 and z >= 0.0 then
+    0.45 * V (x - 1.0) (y - 1.0) z + 0.45 * V x y (z - 1.0) +
+    0.05 * V (x + 0.1) (y + 0.2) z + 0.05 * V x y (z + 0.1)
+  else 0.0;

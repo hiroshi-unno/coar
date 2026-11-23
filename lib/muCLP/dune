@@ -11,5 +11,5 @@
   (pps ppx_deriving_yojson CoAR.ppx_config_full_json))
  (libraries core CoAR.pCSP CoAR.ast CoAR.common CoAR.LTS CoAR.SMT)
  (modules pred problem lexer parser util onePoint optimizer qelim reducer
-  groundSolve)
+  groundSolve toChc ofUchc fixSmt2 ltsMuCal)
  (synopsis "The definition of muCLP"))

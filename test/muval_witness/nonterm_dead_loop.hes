@@ -1,0 +1,5 @@
+true => W_main_0
+s.t.
+W_main_0: bool =nu forall (n1:int). n1 >= -2147483648 /\ n1 <= 2147483647 => W_test_1 n1;
+W_test_1 (x1:int): bool =mu (not (0 < 4) \/ W_test_1 (x1 + 1)) /\ (0 < 4 \/ W_cleanup_1 x1);
+W_cleanup_1 (x2:int): bool =mu x2 <= 0 \/ W_cleanup_1 (x2 - 1);

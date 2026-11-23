@@ -1,0 +1,22 @@
+-- A numeric if-then-else whose condition folds to a constant after inlining: at the first step edge(x) is false, so
+-- count's condition is not false, and its case split must print the negated constant as a formula the muCLP reader
+-- accepts.  n counts the steps since the last rising edge of x or is 0, never negative: REALIZABLE.
+node count(p : bool) returns (c : int);
+let
+  c = if p then (1 -> pre c + 1) else 0;
+tel;
+
+node edge(p : bool) returns (r : bool);
+let
+  r = false -> ((not (pre p)) and p);
+tel;
+
+node top(x : bool) returns (ok : bool);
+var
+  n : int;
+let
+  n = count(not edge(x));
+  ok = n >= 0;
+  --%PROPERTY ok;
+  --%REALIZABLE x;
+tel;

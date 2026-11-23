@@ -74,7 +74,7 @@ type quick_sweep = {
           stopped a few pieces short; the later stages took 40 s more to prove
           the clause, and the file went from 32-59 s to 78-104 s; with this
           on it answered in 30-31 s.  On by default *)
-  plain_retry : bool; [@default false]
+  plain_retry : bool; [@default true]
       (** a piece the sweep leaves undecided (neither proved nor refuted)
           whose question the integer-binder split
           ([rewrites.split_int_binders_at_ite]) would change is asked once
@@ -89,7 +89,114 @@ type quick_sweep = {
           solver match a read at [x - c] with a ground read, but on a piece
           over a concatenation's range tests Z3 5.1.0 left the split form
           undecided past 20 s under three seeds while the plain form was
-          unsatisfiable in 0.08 s.  Off by default *)
+          unsatisfiable in 0.08 s.  On by default (an equivalence asked
+          only after an undecided answer; no default configuration lost a
+          verdict) *)
+  onepoint_retry : bool; [@default false]
+      (** a piece the sweep leaves undecided (after [plain_retry] and the
+          equation-instance retries, when those are on) is asked once more,
+          by the same route and under the same budget, in the form
+          [Evaluator.elim_onepoint_and_split_binders] gives it, when that
+          changes it.  Exact, by that function's contract, which is this
+          field's whole proof obligation: its result is equivalent to its
+          input in every model of the theory (every sort non-empty) and its
+          free variables are a subset of the input's.  Hence for a piece
+          [phi] and its form [phi'], [phi'] is valid iff [phi] is, and a
+          countermodel of [phi'] extended with any value for a variable it
+          lost is a countermodel of [phi].  Only an undecided answer is retried, and only a decided
+          answer of the rewritten form replaces it.  Why: a premise
+          [forall s i s' i'. i < len s \/ i <> i' \/ s <> s' \/ P(s', i')]
+          offers no trigger that binds [i] and [i'] (they occur only in
+          arithmetic), so Z3 5.1.0 proves a piece needing its instance only
+          when its quantifier search happens on it: from a fresh context
+          under five seeds the piece ran out of 10 s four times, while in
+          the sweep's pooled context it was proved in 0.06 s in some runs and
+          ran out of its 500 ms in others, depending on what that context
+          had been asked before.  With the one-point rule applied the
+          premise is [forall s i. i < len s \/ P(s, i)], whose application
+          is a trigger, and the piece is proved in 0.03 s under every seed.
+          Off by default *)
+  seed_retry : int list; [@default []]
+      (** Z3 random seeds under which a piece is asked again when every ask
+          above left it undecided and every earlier piece of its clause was
+          shown valid or proved this way (so that a proof of it can still
+          record the clause):
+          once per seed, in order, until one proves it, each in a fresh
+          solver context under [seed_retry_ms], by the plain route of the
+          sweep's first ask (Z3's [random_seed] solver parameter set for
+          that question only).  Only a proof ([unsat] of the negation) is
+          read; any other answer, a countermodel included, leaves the piece
+          undecided.  Sound: the seed changes only the order of Z3's search,
+          not the question or the theory, so a proof under any seed is a
+          proof of the same piece.  Cost: per clause the sweep starts, at
+          most one piece retried in vain (a clause with a piece left
+          undecided can no longer be recorded, so its later pieces get no
+          retry), each retry at most [seed_retry_ms] times the number of
+          seeds, plus the retries that proved a piece.  A seeded answer goes
+          through the same certification as every native one, so a seeded
+          [unsat] over sequences of sequences that no second procedure
+          confirms stays undecided.  Why: a valid residual clause of a
+          datatype-heavy input (425 KB, 254 quantifiers) ran past 60 s under
+          Z3 5.1.0's default seed 0, which every other in-process question
+          uses, and was proved (its negation unsat) in 0.9-1.9 s under
+          seeds 1 and 2 as dumped from the process; a longer budget under
+          seed 0 (20 s a question) decided it in none of three runs.  On that input the seeded
+          [unsat] is then declined by the nested-sequence certification, so
+          the retry alone does not decide it.  [[]] (the default) asks
+          nothing more *)
+  seed_retry_ms : int; [@default 2000] (* wallclock-ok: no count measured *)
+      (* no resource count has been measured for seeded questions, and a
+         count set for the sweep's own stage would not fit them; a
+         [budgets.stage_rlimits] entry for the stage name [quick-seed] adds
+         one beside this bound *)
+      (** the wall-clock budget of each [seed_retry] question, in
+          milliseconds *)
+  witness_instances_ms : int; [@default 0] (* wallclock-ok: as [seed_retry_ms], no count measured *)
+      (** when positive: a piece every ask above left undecided, every
+          earlier piece of its clause shown valid, is asked once more, in a
+          fresh solver context under this many milliseconds and by the plain
+          route of the sweep's first ask, as the implication from
+          [PCSatCommon.CongruenceMatch.witness_instances] of it (instances of
+          its premises of the shape [forall v. ... exists t. ...] at the free
+          variables of its existential conclusions) to it.  Exact by that
+          function's contract: the implication is valid exactly when the
+          piece is.  Only a proof is read.  Why: a piece whose conclusion
+          restates such a premise over a variable the clause made free needs
+          the premise's instance at that variable, which no trigger gives;
+          Z3 5.1.0 and cvc5 1.4.2 left one undecided at 60 s.  [0] (the
+          default): not asked *)
+  sibling_premises_retry : bool; [@default false]
+      (** a piece still undecided once every piece of its clause has been
+          asked (with the retries above, when on), every other one valid, is
+          asked once more by the same route and budget as the implication
+          from the conjunction of the clause's pieces proved so far to it
+          ([NoUnknownLadder.quick_sweep]'s [?with_premises]).  Exact: each
+          premise was answered valid, so it holds in every model and the
+          implication holds in exactly the models the piece holds in; a
+          countermodel of the implication falsifies the piece.  Why: one
+          piece of a seven-piece residual clause ran out of 10 s under five
+          Z3 5.1.0 seeds asked alone and was unsatisfiable in 0.04 s under all
+          five with its proved siblings as premises; in the sweep's pooled
+          context it was decided within 500 ms only for some histories of the
+          context, which a change of what the process allocated before could
+          tip either way.  Off by default *)
+  undecided_retry_ms : int; [@default 0] (* wallclock-ok: the sweep's own budget is wall-clock too *)
+      (** when above [per_question_ms]: a piece every ask above left
+          undecided (neither proved nor refuted, after the retries above
+          that are on) is asked once more by the sweep's first route, in the
+          same pooled solver context, under this budget.  Exact: the same
+          question asked again with more time, so a proof or a countermodel
+          it returns is one of the piece.  Cost: at most one such question
+          per undecided piece, and each clause stops being retried at its
+          first piece this leaves undecided as well (only a clause that can
+          still be recorded gets one).  Why: one piece of a six-piece
+          residual clause was proved in the pooled context in 0.34-0.49 s
+          under one history of that context and ran out of 500 ms under
+          another (a change that only altered what the process allocated
+          earlier), while asked from a fresh process it ran out of 10 s under
+          five seeds, alone and with its siblings as premises; with 1.5 s a
+          question the sweep recorded the clause and the later stages, about
+          17 s, were not needed.  [0] (the default) asks nothing more *)
 }
 [@@deriving yojson]
 
@@ -163,7 +270,13 @@ type budgets = {
             per_question_ms = 500;
             whole_ms = 5000;
             finish_clause = true;
-            plain_retry = false;
+            plain_retry = true;
+            onepoint_retry = false;
+            seed_retry = [];
+            seed_retry_ms = 2000;
+            witness_instances_ms = 0;
+            sibling_premises_retry = false;
+            undecided_retry_ms = 0;
           }]
       (** when preprocessing leaves no predicate variable, first ask every
           residual clause -- split into its [ClausePieces] when
@@ -410,7 +523,7 @@ type piece_sharing = {
           without it.  Why: a Rust-derived loop-body
           clause has 64 pieces in families of eight sharing their premise
           part, and their first deep forms, 139,000-307,000 nodes each,
-          took 75 s of a run at load 14.  Off by default: to be measured *)
+          took 75 s of a run at load 14.  On by default, being exact *)
 }
 [@@deriving yojson]
 
@@ -741,6 +854,25 @@ type rewrites = {
           nothing folded is not the same run as off: the attempt draws fresh
           names (the clauses' round trip through the old representation), so
           every later name differs *)
+  project_opaque_fields : bool; [@default true]
+      (** before the zero-unknown verdict asks a clause, and after the fold
+          above, replace every free relation (an array variable read to a
+          Boolean) whose reads all carry, at one index, a constructor field
+          that is a variable bound by the nearest quantifier, used nowhere
+          else, of a sort that reaches a sequence or an array, and bound
+          existentially where the read holds and universally where it fails,
+          by a relation without that field
+          ([Evaluator.project_opaque_fields]).  Exact: the rewritten clause
+          is valid iff the clause is.  Why: a Rust-derived clause relating a
+          value to a tuple whose sequence field the property never reads
+          quantifies a sequence at every read once the tuple is split, so
+          its questions are refused or left open, where the same clause over
+          a tuple of integers is proved in under a second.  On by default.
+          It runs in the fold's pass over the clauses, and its shape test
+          reads each clause as it is, so with the fold on and nothing
+          projected the run is the run with the field off; a clause is split
+          and renamed apart (drawing fresh names) only once the test has
+          found a field *)
   guarded_length_only_sequences : bool; [@default true]
       (** before the zero-unknown verdict asks a clause, replace every
           integer-sequence variable the clause observes only through its
@@ -763,6 +895,46 @@ type rewrites = {
           ([Evaluator.subst_seq_projection_definitions]).  The disjunct is
           kept, so the clause is equivalent to its rewritten form in every
           model.  Off by default *)
+  equation_instances : bool; [@default false]
+      (** before the zero-unknown verdict asks a clause, give each positive
+          existential (negative universal) over a datatype or tuple variable
+          [v] the instances [B[c/v]] at the terms [c] its body equates [v]
+          with, as extra disjuncts (conjuncts), at most four per quantifier
+          ([Evaluator.equation_instance_disjuncts]).  Exact: each instance
+          implies the existential, so the clause is equivalent to its
+          rewritten form in every model.  Why: a goal's witness that is a
+          tuple nested k + 1 deep was found by Z3 only after about 2^(k+1)
+          datatype axioms (4 s per piece at k = 16); stated, the piece is
+          proved in 0.01 s.  Each firing is the phase event
+          [equation-instances].  Off by default *)
+  equation_instances_retry : bool; [@default true]
+      (** in the quick sweep of the zero-unknown verdict, ask a piece left
+          undecided once more with the instances of
+          [rewrites.equation_instances] added
+          ([Evaluator.equation_instance_disjuncts]), leaving the asked clause
+          as it is.  Exact: the rewritten piece is equivalent to the piece.
+          Each retry is the phase event
+          [quick-equation-instances:valid|invalid|undecided].  Why: the
+          replacement form ([equation_instances]) answered the take-chain
+          goals with a witness nested k + 1 deep, but its larger pieces cost
+          an answer elsewhere; as a retry, only pieces the plain question
+          leaves undecided see the rewrite.  On by default (the retry form
+          only; no default configuration lost a verdict) *)
+  equation_instances_first : bool; [@default true]
+      (** in the quick sweep of the zero-unknown verdict, ask a piece whose
+          question [Evaluator.equation_instance_disjuncts] changes in its
+          rewritten form first, by the same route and budget but with the
+          sequence-axiom fallback off, and only if that leaves it undecided
+          ask the piece as without the field (the plain ask, its retries and
+          fallbacks, and [equation_instances_retry]'s re-ask if that is on).
+          Exact: the rewritten piece is equivalent to the piece, so its
+          answer is the piece's.  Each such ask is the phase event
+          [quick-equation-instances-first:valid|invalid|undecided].  Why: on
+          a goal with a witness nested k + 1 deep, every slow piece spent its
+          plain ask, the plain retry and two sequence-axiom fallbacks (about
+          7 s a piece at k = 16) before the re-ask with the instances proved
+          it in 0.01 s.  On by default (it adds a question and removes none;
+          no default configuration lost a verdict) *)
   skolemize_positive_universals : bool; [@default true]
       (** in the sequence instantiation of the zero-unknown verdict, first
           replace every universal of a piece reached through conjunctions,
@@ -772,7 +944,7 @@ type rewrites = {
           become candidate witnesses for a sequence existential beneath it
           and candidate instances of a premise law.  Validity is unchanged
           by that step, so the instantiation's contract is too: only a
-          proof of validity is read.  Off by default *)
+          proof of validity is read.  On by default *)
   split_seq_prefix : seq_prefix_split; [@default Focus_only]
   seq_as_array : bool; [@default true]
       (** when preprocessing leaves no predicate variable, ask each validity
@@ -795,6 +967,20 @@ type rewrites = {
           acted on, it decided step-form iterator specifications the
           sequence route left undecided and cost no answer on any of them.
           [false]: the questions are asked as they are *)
+  prefix_frame_facts : bool; [@default true]
+      (** every sequence-instantiated form of the zero-unknown verdict is
+          asked as [facts => form], [facts] the prefix frame facts of its
+          applications of counted recursive functions
+          ([PCSatCommon.RecFunFrame.with_prefix_facts]):
+          [f(.., P ++ Q, .., len P, ..) = f(.., P, .., len P, ..)] for a
+          function that reads that sequence argument only below its
+          counter, a fact proved once for all by induction on the counter.
+          Exact: every fact is valid in every model, so the question's
+          answer is unchanged in every model; what changes is that Z3,
+          which does no induction, gets the instance it needs (a sum over
+          [s ++ [x]] at [len s + 1] against the sum over [s]).  On by
+          default (each fact is a theorem of the definition it is drawn
+          from; no default configuration lost a verdict) *)
 }
 [@@deriving yojson]
 
@@ -1058,7 +1244,7 @@ type candidates = {
           singleton of the clause: a law at a state one step later, after
           the step produced the item [e].  Sound as the other instances are:
           each implies the existential, so only a proof of validity is
-          read.  Off by default *)
+          read.  On by default *)
   pointwise_concat : bool; [@default true]
       (** in the sequence instantiation of the zero-unknown verdict, also
           offer a positive sequence existential read pointwise and mentioning
@@ -1070,7 +1256,7 @@ type candidates = {
           other instances are: each implies the existential.  Also splits a
           piece whose distribution over its disjunctions would exceed the
           piece bound along one side of the disjunction, the other kept
-          whole, which is exact.  Off by default *)
+          whole, which is exact.  On by default *)
   singleton_extension : bool; [@default true]
       (** in the sequence instantiation of the zero-unknown verdict, also
           offer a positive sequence existential whose element sort has a
@@ -1118,6 +1304,29 @@ type candidates = {
           than dropped.  Sound as every instance is.  On by default, with
           [index_map.shift]: together they answer a filter's [produces] that
           nothing else did, and on a corpus no verdict was lost *)
+  relational_pointwise : bool; [@default false]
+      (** in the sequence instantiation of the zero-unknown verdict, also
+          offer a positive sequence existential read pointwise
+          ([seq.nth x k]) and mentioning a clause sequence
+          [w1 ++ ... ++ wm] OF ANY ELEMENT SORT the terms [u1 ++ ... ++ um]
+          of the binder's sort, where [u_i] is related to [w_i] by a
+          quantified block of the clause that does not mention [x]: a
+          sequence read at the block's bound index [k] beside [w_i[k]]
+          anywhere in the block (the premise
+          [forall k j. R(w_i[k], j) => u_i[k] = j], whose two reads sit in
+          two atoms joined by [j]), or, for a singleton [w_i = unit e], the
+          singleton [unit t] of a free variable [t] that an atom of the
+          block joins to a bound variable an atom with [e] mentions (the
+          premise [forall j. R(e, j) => j = t])
+          ([SeqInstantiation.relational_pointwise_candidates_for]).  Why:
+          the sequence of a list's field weights after one push,
+          [ws ++ unit w], witnesses [exists ts. forall i j.
+          R((fs ++ unit f)[i], j) => ts[i] = j] over the fields, of
+          another element sort, and [candidates.pointwise_concat] reads
+          neither the other sort, nor two reads joined across atoms, nor
+          the element's premise.  Sound as the other instances are: each
+          implies the existential.  Off by default: built for one input,
+          no firing census yet *)
 }
 [@@deriving yojson]
 
@@ -1313,7 +1522,7 @@ type chain_focus = {
           [false]; once with the integer binders left bound and once with
           them instantiated.  Sound for validity only: each instance
           implies its existential and [false] implies anything, so the form
-          implies the piece.  Off by default *)
+          implies the piece.  On by default *)
   push_witnesses : bool; [@default true]
       (** in the chain-focused forms ([chains.focus.form]
           and the pushed forms below), the chain-focused
@@ -1327,7 +1536,7 @@ type chain_focus = {
           quantified and its integer binders instantiated, is asked FIRST
           among the piece's forms (at most two).  Sound for validity only:
           every instance implies its existential and keeping a disjunct is
-          exact, so each form implies the piece.  Off by default *)
+          exact, so each form implies the piece.  On by default *)
 }
 [@@deriving yojson]
 
@@ -1912,6 +2121,76 @@ type point_pin = {
           defaults, recursively), where without it the point is dropped;
           the point is still proved by the validity of the pinned negation,
           so a default costs time and never an answer *)
+  open_values : bool; [@default false]
+      (** in the point pin, keep a guessed point whose values name elements
+          of an uninterpreted sort (a model's [s!val!k]), and leave free a
+          variable of such a sort the model leaves unassigned, where without
+          it the point is dropped ([ScalarPin.point_of ~open_values]); the
+          pinned negation is then proved valid for every value of those
+          variables under the premise that distinct element names are
+          distinct.  It can only turn [unknown]/[timeout] into [unsat].  Why:
+          on Rust-derived inputs the clauses range over generic element types
+          (declared sorts), so every point of such a piece had an element
+          value and was dropped, and the early pin skipped the piece outright.
+          [false]: such points are dropped, as before *)
+  open_relations : bool; [@default false]
+      (** in the point pin's residual question ([drop_valid_premises]), leave
+          free every array variable of the point (an opaque relation or
+          function whose laws the clause states) that occurs in an unproved
+          conjunct and in no proved one, instead of pinning it to the table
+          the guessed model gives it ([ScalarPin.proved_at ~free_relations]);
+          such arrays are reported unassigned in the countermodel.  It can
+          only turn [unknown]/[timeout] into [unsat].  Why: the guess comes
+          from a relaxation that drops those laws, and on Rust-derived
+          reachability twins the table it gave an index map (functional,
+          total, injective) violated them, so the residual question had no
+          model.  [false]: arrays stay pinned, as before *)
+  choose_relations : bool; [@default false]
+      (** in the point pin's residual question ([drop_valid_premises]), when
+          the unproved conjuncts have no model at the guessed tables, ask for
+          one with every array of the point they mention left free (also one a
+          proved conjunct reads) and check the point with the tables that
+          model gives from the start ([ScalarPin.proved_at ~choose_relations]).
+          It can only turn [unknown]/[timeout] into [unsat], and costs at most
+          one more model question and one more point check per point.  Why: on
+          Rust-derived reachability twins the guessed table of a relation that
+          a proved conjunct also reads made an unproved universal false at the
+          point.  [false]: no second table is tried, as before *)
+  fork_unreturning : bool; [@default false]
+      (** the point pin (early and late) asks each of its satisfiability
+          questions -- the guesses, the residual premises and the
+          applicability precheck -- that reads a sequence
+          ([Z3interface.may_ignore_timeout_quantifier_free]) first in a
+          forked copy with the same Z3 timeout, killed one second after it
+          ([ForkedQuery.first_in_copy]), and asks it again in process only
+          when the copy answered [sat], for the model.  The same answers as
+          asking in process whenever that call honours its budget; a call
+          that does not is cut off and read as a timeout.  Why: Z3 5.1.0
+          ignored its 5 s timeout on a point guess of a Rust-derived
+          coroutine input -- a quantifier-free relaxation over sequences of a
+          datatype -- and grew past the memory cap, so the run died with no
+          answer.  A WORKAROUND for Z3 5.1.0, removed with
+          [Z3interface.may_ignore_timeout_quantifier_free] once the Z3 opam
+          installs keeps its timeout on such a question.  [false] (the code
+          default; set in the Thrust coordinator configuration, which is where
+          it was measured): every question is asked in process, as before *)
+  closed_pieces : bool; [@default true]
+      (** in the point pin, also try a piece with no free variable, at the
+          empty point: its negation is then a sentence, proved valid (or, with
+          [drop_valid_premises], its unproved quantified conjuncts shown to
+          have a model) exactly as at any other point, with no guess asked
+          ([ScalarPin.refute ~closed_pieces]).  It can only turn
+          [unknown]/[timeout] into [unsat], and costs at most the proof of
+          one pinned negation per closed piece, under the pin's budget.  Why:
+          when a clause is closed, its validity question is a sentence whose
+          negation is universal over a sequence with an existential inside,
+          which z3 must satisfy by building a model of a sequence universal
+          (it ran out of 15 s, three seeds), while the pinned negation, its
+          universals made free, is refuted by instantiating the guard's own
+          index binder at the index the conclusion reads (0.02 s).  A Rust
+          assumption over every sequence of an enum, whose element guard sits
+          in the premise of a [forall], is that shape.  [false]: a closed
+          piece is skipped, as before *)
 }
 [@@deriving yojson]
 
@@ -1943,6 +2222,26 @@ type length_pin = {
           refutation is still only a model of a strengthening of the
           negation, so it can only turn [unknown]/[timeout] into [unsat].
           The relaxation's model is read for lengths and for nothing else *)
+  stated_lengths : bool; [@default true]
+      (** with [pins.seq_lengths], first of all, clause by clause, pin each
+          free sequence whose length a top-level conjunct of the clause's
+          negation states as a literal (an equation in [seq.len s] and
+          integer literals only, at most 32) to a literal of that many fresh
+          units, and ask that negation ([SeqPin.stated_lengths]).  One more
+          question per clause that states a length.  Exact: the negation
+          [N] states [seq.len s = k], a sequence of length [k] is exactly a
+          concatenation of [k] units, so [N] is equisatisfiable with [N]
+          with [s] replaced by that literal over fresh elements (kept equal
+          to [s]), and every model of the pinned question is a model of [N];
+          a refutation is read only from such a model, so the pin can only
+          turn [unknown]/[timeout] into [unsat].  Why: the other sources reach
+          neither a stated length above 2 (the fixed lengths) nor one whose
+          relaxation the solver leaves undecided (the model-read lengths), as
+          on a nested sequence written at a constant index.  On by default:
+          equisatisfiable, so it can only turn an undecided clause into a
+          refuted one; on 15 of 783 Rust-derived inputs it asks a question
+          and answered two more with no answer lost, and no default
+          configuration lost a verdict *)
   asked_shapes_only : bool; [@default false]
       (** the sequence-length pin (early and late) does not ask a pinned
           negation that [Z3interface.may_not_return] refuses -- one that
@@ -2050,6 +2349,38 @@ type pins = {
           [unknown]/[timeout] into [unsat].  It runs only after the point
           pin has found nothing, so no answer reached without it can be
           reached any later with it *)
+  seq_lengths_polarity : bool; [@default false]
+      (** the sequence-length pin (early and late) is given each clause with
+          its one-polarity relations pinned ([PCSatCommon.PolarityPin]): a
+          universally quantified relation that the clause uses only fully
+          applied, and only in premises (or only in the conclusion), is fixed
+          to the constant [true] (or [false]) relation, the disequation
+          keeping it in the question.  The pinned clause is valid exactly
+          when the clause is (monotonicity in the relation), and its
+          countermodels are the clause's with that value, so the pin still
+          reads only a model of a strengthened negation.  Why: a goal whose
+          conclusion is an opaque relation and whose premises assert a
+          word-tracking and a membership relation at many points was refuted
+          in 0.1 s with those relations pinned and small lengths, and in
+          neither way alone (Z3 5.1.0 and cvc5 300 s without).  Asked after
+          the sequence pin on the clauses as they stand, in a name scope and
+          pools of its own, and only among the early pins of the
+          recursive-function graph step's unknown-free-first copy
+          ([NoUnknownLadder.refute_first]): asked in a zero-unknown verdict,
+          early or late, it cost other files their answers.  Off: the
+          clauses as they stand *)
+  seq_lengths_polarity_int_arrays : bool; [@default false]
+      (** with [seq_lengths_polarity], each length shape of the polarity
+          round whose pinned question has no model is asked once more with
+          every free integer-valued array (an opaque integer function, an
+          integer-array field) fixed to the constant zero array
+          ([PCSatCommon.PolarityPin.int_arrays_zero]); a strengthening, so
+          only a model is read.  Why: on a goal whose premises bound an
+          opaque cardinality by a sequence's length and read a bit set's
+          words under universals, the pinned question was not answered in
+          60 s, and with the cardinality and the words at zero it was
+          satisfiable in 0.1-0.2 s (Z3 5.1.0).  Off: the polarity round as
+          it was *)
   relation_attempts_per_piece : bool; [@default false]
       (** with [relations], the relation pin (early and late) asks at most its
           eight pinned negations per piece instead of eight over all clauses
@@ -2062,6 +2393,30 @@ type pins = {
           never asked.  Reads only models, as before; costs at most eight
           more satisfiability questions per further piece.  Off by
           default *)
+  relation_functional_witnesses : bool; [@default false]
+      (** with [relations], a relation the negated piece constrains only from
+          above at an argument, [forall ys. not r(u) \/ y = t], is also
+          pinned to hold at [u[t/y]] ([RelationPin.functional_witness]):
+          pinned to its least relation, empty, it makes every guard the
+          piece reads it in vacuous, and the countermodel of a goal that
+          asks for a witness agreeing with it (a sequence of the values it
+          relates the items to) is then never found.  Reads only models, as
+          before: any pinned choice is sound.  Off by default: built for one
+          input, no firing census yet *)
+  relation_fixed_length_binders : bool; [@default true]
+      (** with [relations], a pinned negation the solver leaves undecided
+          is asked again with each quantified sequence whose block fixes
+          its length to a numeral (at most 4) written as the concatenation
+          of the units of fresh element binders
+          ([RelationPin.expand_fixed_length_binders]; exact in every
+          model).  Why: once the relation is pinned, the goal's universal
+          over a sequence of one item with a recursive function applied to
+          it was a 30 s timeout for Z3 5.1.0, and the same query over an
+          integer binder [sat] in 0.04 s.  Asked only after the pinned form,
+          never in its place: on another input the expanded form ran into a
+          10 s cap where the pinned one was [sat] in 0.1 s.  On by default
+          (an exact rewrite asked only after the pinned form is undecided;
+          no default configuration lost a verdict) *)
   seq_lengths : seq_length_pin;
       [@default Common.Util.config_default seq_length_pin_of_yojson {|["Length_pin", {}]|}]
   pointwise_array_countermodels : bool; [@default false]
@@ -2073,6 +2428,31 @@ type pins = {
           refutation.  Sound for refutation only: the clause holds for every
           value of its free variables, so a countermodel of an instance is
           one of the clause.  Off by default *)
+  law_relations : bool; [@default false]
+      (** in the zero-unknown verdict, after the quick sweep leaves the
+          problem undecided, sweep once more, under the quick sweep's own
+          budgets, when the input has a law that pins a universally
+          quantified relation to a function
+          ([forall x. r(x, f(x)) /\ forall i. r(x, i) => i = f(x)], recorded
+          by the reader in [SMT.Smtlib2.law_pin_candidates]), every clause
+          with a free relation [r] over [S] and [Int] and exactly one free
+          function [f] over [S] to [Int] (paired by sort: preprocessing
+          renames a clause's universals), with [r]
+          instantiated by [lambda x i. i = f(x)] ([LawPinInstance.instance]),
+          reading only a refutation, to whose model [r]'s lambda is added.
+          Sound for refutation only, whatever the law: the clause holds for
+          every value of its free variables, so a countermodel of an
+          instance is one of the clause; and when the clause carries the law
+          as a premise every countermodel interprets [r] as that lambda, so
+          the instance loses none.  No clause is recorded as valid from this
+          sweep, and a caller that reads only a proof does not run it.  Why:
+          a goal whose premises read [r] at points the question also
+          constrains was left undecided by the whole ladder (200 s) and
+          refuted in 0.6 s by the quick sweep once the reader had replaced
+          [r] by [f]; that replacement, made for the whole problem, made
+          other inputs' solution-validation questions undecidable, and this
+          one touches only the refutation side of this verdict.  Off by
+          default *)
 }
 [@@deriving yojson]
 
@@ -2643,6 +3023,156 @@ type lemmas =
               lemma's first instance left a weak fact and its turn ended,
               so the instance whose premise the negated goal's fact discharges
               was never asked. *)
+      index_universals : bool; [@default false]
+          (** with [lemmas], a universal binding no array or sequence that
+              reads a sequence at one of its integer binders is a hypothesis
+              too (and stays a fact), its integer binder offered, before its
+              matched terms, the positions of the later parts of a closed
+              concatenation it indexes
+              ([PCSatCommon.LemmaApplication.index_universals]).  It adds
+              instances only, so only which questions are asked changes.
+              Why: a closure-preservation goal over a window [p ++ [a] ++
+              [b]] needs the per-item facts assumed for every index of a
+              collection at the index of [b]; z3 and cvc5 leave the goal
+              undecided with the universal as given, and z3 proves it in
+              0.05 s with that one instance added. *)
+      instanced_clauses : bool; [@default false]
+          (** with [lemmas], each clause not yet shown valid is asked once,
+              before it is split into pieces, as
+              [PCSatCommon.LemmaApplication.instanced_clause_question] states
+              it: its negation with existentials opened, extraction reads read
+              through, the partial instances of its per-item premises added,
+              and the conjuncts a solver may not return on left out; a valid
+              answer proves the clause, nothing else is read.  Why: a Rust
+              layout goal's three residual clauses are each proved in 0.1 s
+              asked that way, while piece by piece the instances came only
+              after every piece's forms had spent their budgets. *)
+      instanced_clauses_ms : int option; [@default None] (* wallclock-ok: the kill of a forked copy whose Z3 may ignore its count; the count is [instanced_clauses_rlimit] *)
+          (** with [instanced_clauses], the milliseconds each such question
+              is given (its copy is killed after twice that and one second
+              more); [None]: ten times [ms], with the copy killed as the
+              route's are.  Only when a question is abandoned changes, and
+              only a proof is read, so no answer can become wrong.  Why: the
+              stage is entered on every ladder call, and on an input whose
+              clauses it does not prove it spent 81 s over 6 calls (7
+              questions at the 20 s budget), which pushed an answer found at
+              270-280 s past a 300 s budget; the clauses it does prove were
+              each proved in about 0.1 s by z3 5.1 asked alone. *)
+      instanced_clauses_rlimit : int option; [@default None]
+          (** with [instanced_clauses], the resource count of each such
+              question, native and sequence-axiom fallback alike; [None]:
+              5,000,000.  A count exhausted is an unproved question, so only
+              which questions are proved changes, never what a proof says.
+              Why: an instanced question asked in process (not forked)
+              ignored its 2 s wall clock and ran 8.2 s inside its 5 million
+              units, on an input whose clauses the stage never proves. *)
+      instanced_clauses_total_ms : int option; [@default None] (* wallclock-ok: summed over questions asked in killed copies and in process, which share no work counter *)
+          (** with [instanced_clauses], the milliseconds the stage may spend
+              in this process over all ladder calls: once spent, no further
+              instanced question is asked (a question already started runs
+              to its own budget).  [None]: no total.  A question not asked
+              is an unproved one, so only which clauses are proved changes,
+              never what a proof says.  Why: the stage is entered on every
+              ladder call; on the inputs it answered, its whole cost was 0.8-
+              2.1 s, while on an input whose clauses it never proves it cost
+              17-27 s in the first call alone, and that input's answer, found
+              at 271-291 s without the stage, then missed a 300 s budget in
+              one or two of three runs. *)
+      instanced_clauses_once : bool; [@default false]
+          (** with [instanced_clauses], a question that came back without a
+              proof is not asked again in the same process: its text is
+              remembered and a later ladder call that builds the same text
+              skips it.  Only which questions are asked changes, and only a
+              proof is read, so no answer can become wrong; a skipped
+              question is one the same solver, with the same budget, did not
+              prove.  Why: the stage is entered on every ladder call and the
+              residual clauses of one input recur from call to call. *)
+      route_first_on_partial : bool; [@default false]
+          (** with [lemmas], a piece whose negated goal reads, at one of its
+              own binders, a sequence that a universal conjunct reads at an
+              integer binder ([PCSatCommon.LemmaApplication.partial_index_shape])
+              is asked of the route before any of its forms
+              ([SeqInstantiation.lemma_first]).  Only the order of
+              proofs changes.  Why: on a Rust layout goal the route, with
+              [partial_index_instances], proved the field pieces the forms
+              did not, but only after the forms had spent their budgets, and
+              the run ended before the last clause's pieces were reached. *)
+      extract_reads : bool; [@default false]
+          (** with [lemmas], every read of an extraction in a piece the route
+              is given, [nth (extract s o n) j], is read through it as [if 0
+              <= j < len (extract s o n) then nth s (o + j) else nth (extract
+              s o n) j] ([PCSatCommon.LemmaApplication.read_through_extract]),
+              an identity in every model, before the route tells facts from
+              hypotheses; only which questions are asked changes.  Why: a Rust
+              layout goal reads the prefix [order[..end]] of a collection the
+              premises describe by index; z3 5.1 left three of its route's
+              questions undecided at 30 s and proved each in 0.1 s with that
+              one equation. *)
+      partial_index_instances : bool; [@default false]
+          (** with [lemmas], a hypothesis an integer binder of which reads a
+              sequence, and which has no complete instance, is asked once at
+              each of its partial instances
+              ([PCSatCommon.LemmaApplication.partial_index_instances]): the
+              binders some pattern matches a ground term at -- the facts'
+              ground terms, also with their variables defined as constructor
+              applications substituted and single-constructor arguments
+              expanded into their fields -- are instantiated as the complete
+              instances are, the others left universal, and the instance
+              asked beside the facts as one question.  A partial
+              instance follows from the hypothesis, so only proofs are read,
+              as without it.  Why: a premise over a collection's items whose
+              binders include one that only arithmetic reads (a niche's size)
+              had no complete instance and was never tried, and a Rust layout
+              goal whose proof is that premise at the goal's field stayed
+              undecided; z3 proves the question in 0.1 s with the partial
+              instance added. *)
+      fork_unreturning : bool; [@default false]
+          (** with [lemmas], a route question with a quantifier that reads a
+              sequence ([Z3interface.may_ignore_timeout]) is asked in a forked
+              copy killed after twice its budget and one second more
+              ([PCSatCommon.LemmaApplication.fork_unreturning]); a killed copy
+              is an undecided question.  Only proofs are read, as without it.
+              A WORKAROUND for Z3 5.1.0, whose sequence theory, in a context
+              that has been in a scope, can loop without reading its timeout
+              or its resource limit.  Why: one such question of the route, under
+              a 2 s budget and a 300,000-unit count, grew to a 6 GB memory cap
+              in about 90 s in every run of a Rust-derived input that the
+              rest of the ladder answers in 15 s once the question is not
+              asked; the z3 binary given the question alone answered in
+              0.03 s. *)
+      remember_outcomes : bool; [@default false]
+          (** with [lemmas], a route question asked before in this domain (or
+              before a forked copy's fork) with the same budget, counts and
+              reached definitions, up to bound names, gets the answer it got
+              then instead of being asked again
+              ([PCSatCommon.LemmaApplication.z3_outcome_remembered]).  It
+              still counts against the route's question cap, so the route's
+              path is unchanged wherever Z3's answer is a function of the
+              question (a decision or an exhausted count, not a wall-clock
+              cut).  Why: on a Rust layout goal 689 of the route's 1,116
+              checks repeated an earlier check's text, 253 of 387 s of Z3
+              time summed over the race copies. *)
+      skip_redundant_questions : bool; [@default false]
+          (** with [lemmas], the route leaves out questions whose answer it
+              can already tell ([PCSatCommon.LemmaApplication.skip_redundant]):
+              it simplifies an instance once more after splitting its
+              sequence reads, skips an instance with a disjunct valid on its
+              face (its linear atoms normalised), refutes a literal [false]
+              disjunct unasked, and reuses, within one piece, the answer to a
+              question already asked (the same question up to the names of
+              its bound variables).  Only which questions are asked changes;
+              a skipped instance is valid, and a reused answer is the one the
+              same question got.  Why: on Rust-derived layout goals whose
+              pieces the route proved at 63-64 of its 64 questions, or failed
+              at that cap, about 10-12 of the 64 were such questions. *)
+      trace_disjuncts : bool; [@default false]
+          (** with [lemmas] and a verbose coordinator, the route's trace also
+              prints each question it asks (its fact count before and after
+              the caller's [usable] filter, how many are quantified, the
+              asked disjunct's size, whether the question was refused for its
+              shape, and the answer) and each disjunct it leaves unrefuted in
+              full ([PCSatCommon.LemmaApplication.trace_disjuncts]).  A
+              diagnostic: it changes no question and no answer. *)
     }
       (** in the sequence instantiation of the zero-unknown verdict, a piece
           nothing else proved is given to [PCSatCommon.LemmaApplication]:
@@ -2758,6 +3288,22 @@ type t = {
           the solver with the definitions it applies unfolded, and the
           quantified question is not decided within its budget.  [false]
           (the default): not tried *)
+  fp_relaxation_ms : int option; [@default Some 10000]
+      (** with [Some ms], right after the congruence match each clause with a
+          floating-point symbol is tried by its rounding-error relaxation
+          ([PCSatCommon.FpRelaxProof.valid]: every rounded operation read as
+          the exact real result times [1 + d] plus [e], bounded by the
+          format, beside the obligations that no operation overflows or
+          divides by zero and that no free variable is NaN or infinite), each
+          of its questions asked of a [z3] process within [ms]; a clause so
+          proved is marked valid for every later stage.  Only proofs are
+          read, so it is skipped where only a refutation is read.  Why: on
+          binary32 polynomial range properties the bit-precise questions
+          were undecided by Z3 and cvc5 at 120 s where the relaxation was
+          proved in about 5 s.  [None]: not tried.  Default [Some 10000]: it
+          answered five binary32 polynomial range properties no other stage
+          answered within 60 s and lost no answer on the floating-point CHC
+          inputs (3 runs each) *)
 }
 [@@deriving yojson]
 
@@ -2780,6 +3326,37 @@ module Switch = struct
 
   let quick_sweep_plain_retry z =
     match z.budgets.quick_sweep with Some q -> q.plain_retry | None -> false
+
+  let quick_sweep_onepoint_retry z =
+    match z.budgets.quick_sweep with
+    | Some q -> q.onepoint_retry
+    | None -> false
+
+  (* the seeds and the per-question budget of [quick_sweep.seed_retry];
+     [None] when the sweep is off or the list is empty *)
+  let quick_sweep_seed_retry z =
+    match z.budgets.quick_sweep with
+    | Some { seed_retry = _ :: _ as seeds; seed_retry_ms; _ } ->
+        Some (seeds, seed_retry_ms)
+    | _ -> None
+  (* the budget of [quick_sweep.witness_instances_ms] when positive *)
+  let quick_sweep_witness_instances z =
+    match z.budgets.quick_sweep with
+    | Some { witness_instances_ms = ms; _ } when ms > 0 -> Some ms
+    | _ -> None
+  let quick_sweep_sibling_premises_retry z =
+    match z.budgets.quick_sweep with
+    | Some q -> q.sibling_premises_retry
+    | None -> false
+
+  (* the budget of [quick_sweep.undecided_retry_ms] when it exceeds the
+     per-question budget; [None] when the sweep is off or the field is not
+     above it *)
+  let quick_sweep_undecided_retry z =
+    match z.budgets.quick_sweep with
+    | Some q when q.undecided_retry_ms > q.per_question_ms ->
+        Some q.undecided_retry_ms
+    | _ -> None
 
   let pieces_first z =
     Option.map z.pieces.pieces_first ~f:(fun p -> (p.z3_ms, p.cvc5_ms))
@@ -2952,6 +3529,11 @@ module Switch = struct
   let pin_scalars_binder_free_chain_bound z = (point_pin z).binder_free_chain_bound
   let drop_valid_premises_before_pin z = (point_pin z).drop_valid_premises
   let pin_scalars_default_compound_values z = (point_pin z).default_compound_values
+  let pin_scalars_open_values z = (point_pin z).open_values
+  let pin_scalars_open_relations z = (point_pin z).open_relations
+  let pin_scalars_choose_relations z = (point_pin z).choose_relations
+  let pin_scalars_fork_unreturning z = (point_pin z).fork_unreturning
+  let pin_scalars_closed_pieces z = (point_pin z).closed_pieces
 
   let pin_seq_lengths z =
     match z.pins.seq_lengths with Length_pin _ -> true | No_length_pin -> false
@@ -2963,6 +3545,7 @@ module Switch = struct
     | No_length_pin -> Common.Util.config_default length_pin_of_yojson "{}"
 
   let pin_seq_lengths_from_model z = (length_pin z).from_model
+  let pin_seq_lengths_stated z = (length_pin z).stated_lengths
   let pin_seq_lengths_asked_shapes_only z = (length_pin z).asked_shapes_only
   let late_seq_pin_skips_proved_clauses z = (length_pin z).late_skips_proved
   let seq_pin_fixed_lengths_per_clause z = (length_pin z).fixed_lengths_per_clause
@@ -3053,6 +3636,71 @@ module Switch = struct
     match z.lemmas with
     | Lemmas { law_retry_rlimits = Some r; _ } -> Some (r.native, r.fallback)
     | Lemmas { law_retry_rlimits = None; _ } | No_lemmas -> None
+
+  let lemma_index_universals z =
+    match z.lemmas with
+    | Lemmas { index_universals; _ } -> index_universals
+    | No_lemmas -> false
+
+  let lemma_instanced_clauses z =
+    match z.lemmas with
+    | Lemmas { instanced_clauses; _ } -> instanced_clauses
+    | No_lemmas -> false
+
+  let lemma_instanced_clauses_ms z =
+    match z.lemmas with
+    | Lemmas { instanced_clauses_ms; _ } -> instanced_clauses_ms
+    | No_lemmas -> None
+
+  let lemma_instanced_clauses_rlimit z =
+    match z.lemmas with
+    | Lemmas { instanced_clauses_rlimit; _ } -> instanced_clauses_rlimit
+    | No_lemmas -> None
+
+  let lemma_instanced_clauses_total_ms z =
+    match z.lemmas with
+    | Lemmas { instanced_clauses_total_ms; _ } -> instanced_clauses_total_ms
+    | No_lemmas -> None
+
+  let lemma_instanced_clauses_once z =
+    match z.lemmas with
+    | Lemmas { instanced_clauses_once; _ } -> instanced_clauses_once
+    | No_lemmas -> false
+
+  let lemma_route_first_on_partial z =
+    match z.lemmas with
+    | Lemmas { route_first_on_partial; _ } -> route_first_on_partial
+    | No_lemmas -> false
+
+  let lemma_extract_reads z =
+    match z.lemmas with
+    | Lemmas { extract_reads; _ } -> extract_reads
+    | No_lemmas -> false
+
+  let lemma_partial_index_instances z =
+    match z.lemmas with
+    | Lemmas { partial_index_instances; _ } -> partial_index_instances
+    | No_lemmas -> false
+
+  let lemma_fork_unreturning z =
+    match z.lemmas with
+    | Lemmas { fork_unreturning; _ } -> fork_unreturning
+    | No_lemmas -> false
+
+  let lemma_remember_outcomes z =
+    match z.lemmas with
+    | Lemmas { remember_outcomes; _ } -> remember_outcomes
+    | No_lemmas -> false
+
+  let lemma_skip_redundant_questions z =
+    match z.lemmas with
+    | Lemmas { skip_redundant_questions; _ } -> skip_redundant_questions
+    | No_lemmas -> false
+
+  let lemma_trace_disjuncts z =
+    match z.lemmas with
+    | Lemmas { trace_disjuncts; _ } -> trace_disjuncts
+    | No_lemmas -> false
 
   let lemma_keep_hypotheses z =
     match z.lemmas with

@@ -3,7 +3,7 @@
     {
         "optimizer": [
             "Filename",
-            "./config/muclp/optimizer/dbg_enable_erase_query_onept.json"
+            "./config/muclp/optimizer/dbg_enable_erase_query_onept_no_split_factor.json"
         ],
         "chc_solver": [
             "Filename",
@@ -15,7 +15,7 @@
         ],
         "pcsp_solver": [
             "Filename",
-            "./config/solver/dbg_pcsat_mustrat.json"
+            "./config/solver/dbg_pcsat_mustrat_popl27.json"
         ],
         "pcsp_solver_determ": [
             "Filename",

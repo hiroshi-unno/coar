@@ -1,0 +1,86 @@
+# The 68 threshold tasks of the SAR artifact (Li, Li, Han, Wang, Fu, He, "Structural Abstraction and Refinement for
+# Probabilistic Programs", PACMPL 9 (OOPSLA2), 2025, doi:10.1145/3763115; Zenodo record 15760713), with the results
+# the paper's Tables 1 and 2 report, read from the text of arXiv:2508.12344v1 and of the author PDF
+# (feihe.github.io/materials/oopsla25.pdf) extracted with pdftotext on 2026-11-08: a row's label is centred on the
+# rows it spans, and the assignment of rows to files below was made from that layout by hand (*to be checked against
+# the PDF by eye*).  Columns, tab-separated:
+#   task (benchmark/<dir>/<stem>.txt)  paper (SAR's result: SAT = bound proved, UnSAT = violation probability above
+#   the bound, shown by counterexample traces; TO; N/A)  cegispro2 (✓ = upper bound proved, lower = lower bound
+#   proved, i.e. UnSAT; - = no result)  psi (exact violation probability, - when none)  expect (what CoAR may answer:
+#   valid where a source proves the bound, invalid where one refutes it -- CoAR's bound checker gives no `invalid`
+#   on integer programs, so its answer there is `unknown` and `valid` would be wrong -- and ? where no source decides)
+# InvPend and Vol: no source decides them.  The paper's Table 1 gives each a postcondition (Parameter pAng>100 and
+#   count>3) but no bound ("-"; SAR and CegisPro2 N/A, PSI TO), and the artifact's task files have an empty
+#   postcondition `{}` with beta 0.5; script/gen_sar_pgcl.py asks the paper's postcondition at the artifact's beta.
+#   The two artifact files are byte-identical (both the inverted-pendulum program), so the Vol task asks count>3 of
+#   that program.  By hand: pAng is drawn from {100,...,500} uniformly and never changed, and the loop always stops
+#   after 10 iterations, so InvPend's violation probability is exactly 1/5 and Vol's is 0; both are valid at 0.5.
+# The two LimitV tasks use nondet; script/gen_sar_pgcl.py writes them as .qhes (-p qfl), max at the choice.
+table1_colorado/_1_BeauquierEtal3_0.6	SAT	-	-	valid
+table1_colorado/_2_Cav1_250_0.6	SAT	-	-	valid
+table1_colorado/_2_Cav1_187.5_0.1	SAT	-	-	valid
+table1_colorado/_3_Cav2_0.05	UnSAT(4)	lower	-	invalid
+table1_colorado/_3_Cav2_0.06	UnSAT(7)	lower	-	invalid
+table1_colorado/_4_Cav3_0.5	TO	-	-	?
+table1_colorado/_5_Cav4_x3_0.1	SAT	✓	-	valid
+table1_colorado/_5_Cav4_x8_0.01	SAT	✓	-	valid
+table1_colorado/_6_Cav5_0.5	SAT	-	-	valid
+table1_colorado/_6_Cav5_0.1	UnSAT(8)	-	-	invalid
+table1_colorado/_7_Cav6_3_0.58	SAT	-	-	valid
+table1_colorado/_7_Cav6_4_0.56	SAT	-	-	valid
+table1_colorado/_7_Cav6_5_0.55	SAT	-	-	valid
+table1_colorado/_8_Cav7_0.3	UnSAT(229944)	-	-	invalid
+table1_colorado/_8_Cav7_0.5	TO	-	-	?
+table1_colorado/_9_BookMod_20_0.001	SAT	-	-	valid
+table1_colorado/_9_BookMod_40_0.00025	SAT	-	-	valid
+table1_colorado/_10_Cart_0.5	TO	-	-	?
+table1_colorado/_11_Carton5_8_0.2	SAT	-	-	valid
+table1_colorado/_11_Carton5_7_0.2	SAT	-	-	valid
+table1_colorado/_11_Carton5_6_0.2	UnSAT(820)	-	-	invalid
+table1_colorado/_11_Carton5_5_0.2	UnSAT(205)	-	-	invalid
+table1_colorado/_12_Fig6_0.5	UnSAT(572)	-	-	invalid
+table1_colorado/_12_Fig6_0.9	SAT	-	-	valid
+table1_colorado/_13_Fig7_0.0015	UnSAT(3)	lower	-	invalid
+table1_colorado/_13_Fig7_0.00198	SAT	✓	-	valid
+table1_colorado/_14_invPend_0.5	N/A	N/A	-	?
+table1_colorado/_15_LoopPerf_0.5	TO	N/A	-	?
+table1_colorado/_16_Vol_0.5	N/A	N/A	-	?
+table1_colorado/_17_Herman_0.7	SAT	N/A	-	valid
+table1_colorado/_18_israeli-jalfon-3_0.3	UnSAT(3)	lower	-	invalid
+table1_colorado/_18_israeli-jalfon-3_0.6	SAT	✓	-	valid
+table1_colorado/_19_israeli-jalfon-5_0.3	UnSAT(3)	lower	-	invalid
+table2_cp2_real_amber_ours_psi/cp2_1_RwMultiStep_U_0.45	SAT	-	-	valid
+table2_cp2_real_amber_ours_psi/cp2_1_RwMultiStep_U_0.39	UnSAT(4)	-	-	invalid
+table2_cp2_real_amber_ours_psi/cp2_1_RwMultiStep_B_0.3	SAT	✓	-	valid
+table2_cp2_real_amber_ours_psi/cp2_2_Brp_8b_0.001	TO	✓	-	valid
+table2_cp2_real_amber_ours_psi/cp2_2_Brp_8b_0.00001	TO	✓	-	valid
+table2_cp2_real_amber_ours_psi/cp2_2_Brp_200_0.0001	SAT	✓	-	valid
+table2_cp2_real_amber_ours_psi/cp2_3_Chain_10000_0.4	SAT	-	-	valid
+table2_cp2_real_amber_ours_psi/cp2_4_ChainStepSize_10000000_0.7	TO	✓	-	valid
+table2_cp2_real_amber_ours_psi/cp2_4_ChainStepSize_10000000_0.6	TO	-	-	?
+table2_cp2_real_amber_ours_psi/cp2_4_ChainStepSize_10000000_0.55	TO	-	-	?
+table2_cp2_real_amber_ours_psi/cp2_4_ChainStepSize_200_0.8	SAT	✓	-	valid
+table2_cp2_real_amber_ours_psi/cp2_5_EqualProbGrid_0.6	SAT	-	-	valid
+table2_cp2_real_amber_ours_psi/cp2_5_EqualProbGrid_0.4	UnSAT(3)	-	-	invalid
+table2_cp2_real_amber_ours_psi/cp2_6_Geo_x3_0.3	UnSAT(1)	lower	-	invalid
+table2_cp2_real_amber_ours_psi/cp2_6_Geo_x5_0.9	SAT	✓	-	valid
+table2_cp2_real_amber_ours_psi/cp2_7_Grid_0.93	SAT	-	0.5	valid
+table2_cp2_real_amber_ours_psi/cp2_8_ZeroConf_100000000_0.53	TO	✓	-	valid
+table2_cp2_real_amber_ours_psi/cp2_8_ZeroConf_100000000_0.526	TO	-	-	?
+table2_cp2_real_amber_ours_psi/cp2_8_ZeroConf_200_0.6	SAT	✓	-	valid
+table2_cp2_real_amber_ours_psi/real_1_Coupon5_100_1.5e-9	SAT	✓	1.273E-9	valid
+table2_cp2_real_amber_ours_psi/real_2_Herman3_0.01	SAT	✓	-	valid
+table2_cp2_real_amber_ours_psi/real_3_Reliability_0.01	SAT	N/A	-	valid
+table2_cp2_real_amber_ours_psi/amber_1_SeqLoop_0.3	SAT	N/A	-	valid
+table2_cp2_real_amber_ours_psi/amber_2_NestedLoop_0.4	SAT	N/A	-	valid
+table2_cp2_real_amber_ours_psi/ours_1_Limit_0.5	SAT	N/A	-	valid
+table2_cp2_real_amber_ours_psi/ours_2_LimitV_0.4	UnSAT(7)	N/A	-	invalid
+table2_cp2_real_amber_ours_psi/ours_2_LimitV_0.5	SAT	N/A	-	valid
+table2_cp2_real_amber_ours_psi/ours_3_LimitVP_0.3	UnSAT(3)	N/A	-	invalid
+table2_cp2_real_amber_ours_psi/ours_3_LimitVP_0.45	SAT	N/A	-	valid
+table2_cp2_real_amber_ours_psi/psi_1_Birthday_U_0.5	UnSAT(361)	-	-	invalid
+table2_cp2_real_amber_ours_psi/psi_1_Birthday_U_0.7	UnSAT(1561)	-	-	invalid
+table2_cp2_real_amber_ours_psi/psi_1_Birthday_U_0.99	UnSAT(43888)	-	-	invalid
+table2_cp2_real_amber_ours_psi/psi_1_Birthday_3_0.4	SAT	-	0.388	valid
+table2_cp2_real_amber_ours_psi/psi_1_Birthday_5_0.7	UnSAT(1261)	-	0.85	invalid
+table2_cp2_real_amber_ours_psi/psi_2_Cards_0.3	SAT	-	-	valid

@@ -1,0 +1,7 @@
+/* The running example of the MuStrat paper's Overview, from the fixed start
+   x = 3: at each round the environment picks e in {0, 1}, the controller picks
+   u in {1, 2}, and the controller must reach x <= 0 in finitely many rounds.
+   Verdict: VALID (u = 2 decreases x by at least 1 per round). */
+Reach 3
+s.t.
+Reach (x: int): bool =mu x <= 0 \/ (forall (e: int). e < 0 \/ e > 1 \/ (exists (u: int). 1 <= u /\ u <= 2 /\ Reach (x + e - u)));

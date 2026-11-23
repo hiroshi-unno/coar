@@ -1,0 +1,4 @@
+/* X(x) = x E[z] = x for z ~ geometric(1/2): X(5) <= 5 */
+X 5.0 <= 5.0
+where
+X (x : real) : real =mu if x >= 1.0 then draw z ~ geometric(0.5). (z + X (x - 1.0)) else 0.0;

@@ -435,6 +435,38 @@ let frees_goal = function Lifted_free_goal -> true | Ground | Lifted -> false
     [resynthesise_wf_rankings].
     Every value only proposes the next strategy, which is checked like any
     other, so none changes how an answer is decided. *)
+(* The starting shape of a ranking key's re-synthesis
+   ([wf_resynthesis_shape_floor]).  Each only orders the ranking template's
+   search: a larger shape expresses every ranking a smaller one does. *)
+type shape_floor =
+  | Configured_shape
+      (** the ranking template's configured starting shape, at every
+          refinement *)
+  | Last_shape
+      (** the shape of the key's last installed re-synthesised ranking *)
+  | Next_shape
+      (** as [Last_shape], except that when the template had to grow past the
+          shape that ranking's re-synthesis started from, one growth step
+          ([Diagonal]'s) beyond it: a key whose demand grew within its last
+          refinement starts the next one where that growth would go, and a
+          key whose last ranking fitted its starting shape keeps it *)
+  | Next_shape_once
+      (** as [Next_shape], but a key's shape is stepped beyond at most once in
+          a solve; after that its shapes are kept as fitted ([Last_shape]) *)
+  | Next_shape_past_coeff of int
+      (** as [Last_shape], except one growth step ([Diagonal]'s) beyond it
+          when some ranking component of that ranking has a coefficient mass
+          (the sum of the absolute values of its variables' coefficients) of
+          at least the given number -- with the WF template's default bounds
+          (mass 1 at the start, raised by one per growth), a mass of 3 is the
+          bound's second growth.  A ranking that fits its shape only with
+          large coefficients is read as fitted to the asked points rather
+          than to the relation, and the next refinement starts one shape up;
+          a ranking that grew in shape but fits with small coefficients
+          keeps its shape.  A non-linear or non-integer component counts as
+          mass 0. *)
+[@@deriving yojson]
+
 type refine_rankings = Separate | Joint_guided | Joint_steered of int
 [@@deriving yojson]
 
@@ -456,6 +488,10 @@ let default_refine_interpolant_leaves =
   Interpolation.Interpolant.[ Farkas_lra; Spacer_chc ]
 
 type t = {
+  frontend : Common.FrontendConfig.t; [@default Common.FrontendConfig.default]
+      (** how the input is read before this backend solves it (T2 blocks,
+          C nondeterministic values, the [?Omega], [ltsrel], BTOR2 witness
+          and LLVM IR frontends); the driver reads it, the solver does not *)
   optimizer : MuCLP.Optimizer.Config.t ext_file; [@default Common.Util.ExtFile.Filename "./config/muclp/optimizer/enable_erase_query.json"]
   ground_query_solve : MuCLP.GroundSolve.Config.t;
       [@default MuCLP.GroundSolve.Config.default]
@@ -512,6 +548,27 @@ type t = {
           a depth-first search from the start, independent of the names).
           Every such set gives an encoding with the same solution, so this
           moves which ranking functions are searched for, never a verdict *)
+  automaton : LTS.Problem.automaton;
+      [@default { LTS.Problem.route = LTS.Problem.Universal_deterministic }]
+      (** how [-p ltsmucal] reduces a linear-time property ([(ltl ...)], or
+          [(automaton ... accepts)] with a nondeterministic automaton) to a
+          product with an automaton; MuVal's field of the same name, with a
+          different default.  Here the default is
+          [Universal_deterministic] (a deterministic parity automaton of the
+          property, every run of the product accepted), MuVal's is
+          [Existential_negation]: both are exact, so the choice moves only
+          which answers a budget reaches, and over 1,279 linear-time
+          specifications at 600 s the universal route settled 21 that the
+          existential did not and lost 10, while under MuVal it gained 8,
+          lost 5 and was slower in the typical case *)
+  t2_integers : Ast.IntegerReading.t; [@default Ast.IntegerReading.Mathematical]
+      (** how a T2 file's integer variables and arithmetic are read
+          ([-p ltssafe], [ltsnsafe], [ltsterm], [ltsnterm], [ltsbuchi],
+          [ltsexbuchi], [ltsterminter]): [Mathematical] as integers with no
+          wrap-around, [Bit_vector d] as bit-vectors of the width a [TYPE]
+          line states and of [d.default_width] (signedness
+          [d.default_signed]) where it states none; in JSON [["Bit_vector",
+          {}]] for 32 bits, signed.  Read by the reader, before any solving *)
   t2_division : LTS.Problem.division; [@default LTS.Problem.Exact]
       (** how a T2 file with a [BUCHI] line (the dialect of LTL-VerP,
           Chatterjee et al., FM 2024) reads [/]: [Exact] as exact division by
@@ -521,6 +578,13 @@ type t = {
           [Refuse] refuses such a file when it divides.  A T2 file without a
           [BUCHI] line always truncates.  Read by the reader, before any
           solving *)
+  temporal_semantics : LTS.TemporalSemantics.t;
+      [@default LTS.TemporalSemantics.default]
+      (** the reading of a temporal property of a program, one field per
+          semantic question ([LTS.TemporalSemantics] defines each field and
+          its values): read by the C frontend with [-p cltl] and [-p cctl] and
+          by [-p ltsbuchi], [-p ltsexbuchi] and [-p ltsmucal], before any
+          solving; a value a mode cannot state is refused *)
   chc_solver : PCSPSolver.Config.t ext_file; [@default Common.Util.ExtFile.Filename "./config/solver/gspacer_cex.json"]
       (** The CHC solver that decides a strategy check.  Every MuStrat
           configuration shipped under [config/solver] states it, and those
@@ -548,6 +612,25 @@ type t = {
           refinement problem built afterwards.  The default file asks for an
           unbounded resolution threshold, four boolean arguments eliminated
           and no argument reduction, every other field at its default. *)
+  refine_inline_segments : bool; [@default true]
+      (** Before [refine_preprocessor] runs on a counter-play's clauses,
+          inline each auxiliary predicate that has exactly one defining
+          clause and exactly one use (as a premise atom) and is not a kept
+          key copy, so that every stretch of the derivation between kept
+          copies becomes one clause, built once, instead of being eliminated
+          by one resolution step per predicate, each normalising a growing
+          resolvent.  Exact in meaning: inlining a non-recursive predicate
+          with a single defining clause is one resolution step on it, so for
+          every interpretation of the remaining predicates the clause set
+          after it holds exactly when the one before it holds for some
+          interpretation of the inlined ones; the preprocessor is then asked
+          the same elimination of fewer predicates.  The refinement's clauses
+          only propose a strategy (every candidate is checked), so no verdict
+          rests on their form.  On by default: where a counter-play's
+          elimination was the cost, the inlined form reaches the same
+          elimination in a fraction of the time (summed over the runs of the
+          inputs it was built for, about a fourteenth), and no verdict was
+          seen to change. *)
   determinize : bool; [@default false]
   lra_virtual_terms : bool; [@default false]
       (** Play the real strategy game of [-p smt] with Loos-Weispfenning
@@ -561,10 +644,11 @@ type t = {
       (** Put the primal and the dual reduction's constraint problems in
           negation and conjunctive normal form before solving.  The two forms
           are equivalent, so this changes the shape the backends and the
-          refinement see, not the problem (the conversion is not among the
-          rewrites [validate_verdicts] records); off, the reductions are passed
-          as they are built, which is how every shipped configuration has
-          run. *)
+          refinement see, not the problem; under [validate_verdicts] the
+          conversion of each reduction is recorded and checked to be an
+          equivalence like the rewrites before it; off, the reductions are
+          passed as they are built, which is how every shipped configuration
+          has run. *)
   check_problem : bool; [@default false]
   output_yes_no : bool; [@default false]
   name_opponent_decisions : bool; [@default true]
@@ -631,6 +715,25 @@ type t = {
           guarded union could not, an invalid input on which the union's
           check is won only by choices that read the copy.  Off, every
           refinement disjoins, as before the field existed. *)
+  wf_resynthesis_shape_floor : shape_floor; [@default Configured_shape]
+      (** Read only with [resynthesise_wf_rankings].  Other than
+          [Configured_shape], a refinement that re-synthesises a ranking key's
+          relation starts the ranking template's search from a shape --
+          lexicographic components and pieces -- derived from the key's last
+          installed re-synthesised ranking ([shape_floor]), read off the kind
+          certificate the constraint solver returned with it, instead of the
+          template's configured starting shape (which is kept when it is
+          larger).  Every refinement otherwise starts from one
+          component and one piece, so a key that needed a grown shape
+          re-grows it within each refinement's budget, and a refinement whose
+          new regions need that shape at once can run out of budget before
+          reaching it.  Only the order of the template search changes: a
+          larger shape expresses every ranking a smaller one does, every
+          candidate is still checked against the refinement problem, and only
+          a won strategy check answers.  The re-synthesis attempt is then
+          asked through the call that also returns kind certificates, whose
+          answer is the one the plain call returns.  [Configured_shape]:
+          every refinement starts from the configured shape. *)
   resynthesise_only_on_new_pairs : bool; [@default true]
       (** Read only with [resynthesise_wf_rankings].  An accepted refinement
           changes a ranking key's ranking (by replacement or by a disjoined
@@ -659,6 +762,31 @@ type t = {
           one run of four); with this field it was answered in the one run
           made.  Off, a key's ranking may change on pairs it already
           contains, as before the field existed. *)
+  ranking_contains_exact : bool; [@default true]
+      (** How the test of whether a ranking contains a ground chain pair
+          (the test [resynthesise_only_on_new_pairs] keeps a ranking by)
+          answers when substituting the pair and simplifying leaves a formula
+          that is neither true nor false.  Contract of the test, on: [true]
+          only when the instance is true (it simplifies to true, or the
+          closed ground formula is proved valid); [false] when it simplifies
+          to false or is proved invalid (a decided "not contained"), and
+          also, undecided, when the validity check answers unknown, when a
+          free variable is left, when the formula has a shape the check may
+          not return on, and for a ranking of another arity or a failed
+          conversion.  Off, every instance the simplifier leaves open is
+          also such an undecided [false], so the key's ranking is
+          re-synthesised although it may contain the pair.
+          Why exact: the rule's guarantee that a key's rankings never repeat
+          holds only on a run where every "not contained" is decided, since
+          a ranking re-synthesised on pairs it already holds can return to
+          an earlier ranking under an unchanged demand; on, a pair is left
+          undecided only where the validity check is, and the instance is
+          closed and ground, so its validity is its truth.  On by default:
+          on three termination and game corpora (1,471 inputs, 60 s, one
+          run) the simplifier left no asked pair open, so the validity check
+          was never reached and no measured run changes.  Either way, each
+          run prints the test's outcome counts, the undecided ones included,
+          as one stderr line, [mustrat-ranking-contains:]. *)
   generalise_chain_pairs : bool; [@default true]
       (** Read only with [resynthesise_wf_rankings].  Before a ranking key is
           re-synthesised as one [WF] relation, each chain pair (s, t) the plays
@@ -1123,6 +1251,21 @@ type t = {
           and so the models and what is decided within a question's budget,
           can differ.  A base the session refuses is asked as before.
           Soundness is that of [chain_pair_lex_candidate_depth]. *)
+  chain_pair_lex_candidate_level_refutation : bool; [@default false]
+      (** Read only with [chain_pair_lex_candidate_depth] above 0.  When a
+          level's first question (one component ranking every remaining
+          region) is not answered, ask one more question before the regions
+          one by one: a component that does not increase on any remaining
+          region and decreases on at least one of them, by a slack per region
+          whose sum is at least 1 (no bound from below).  Every question of
+          the one-by-one pass implies it, so when it is unsat the pass could
+          rank nothing and the level is answered "none" without it -- the
+          outcome the pass reaches, every one of its questions being unsat;
+          otherwise the pass is asked as without the field.  So the same
+          components are offered, up to questions undecided within their
+          budget; only the questions asked change (a pass over 55 regions,
+          112 questions of about 50 ms that each found nothing, becomes one).
+          Soundness is that of [chain_pair_lex_candidate_depth]. *)
   chain_pair_lex_candidate_conjunct_memo : bool; [@default true]
       (** Read only with [chain_pair_lex_candidate_depth] above 0.  Ask the
           candidate's linear questions under [Z3interface.with_conjunct_memo]:
@@ -1378,6 +1521,21 @@ type t = {
           that shares nothing with the one before.  The solver may return a
           different play than the unseeded search would, so the trajectory
           can change; an extra play never decides an answer. *)
+  carry_lemmas_across_rungs : bool; [@default true]
+      (** Seed a strategy check asked in this process with the lemmas Spacer
+          learned in the previous in-process ask of the same check that ran
+          out of its budget.  Under [Global_doubling] a check that times out
+          is asked again at twice the budget with nothing changed in between
+          (a side with no strategy unknown, or no refinement since), and each
+          ask started from nothing, re-learning what the previous rung had
+          learned.  "The same check" is decided on the printed problem, so a
+          rebuilt but identical check matches and any other does not; a seed
+          is used once.  Each lemma Spacer added over-approximates the facts
+          the system derives within its level, whether or not the query that
+          learned it finished, so on the same system it excludes nothing:
+          the question asked and the rule reading its answer are unchanged,
+          only where the search starts.  Which checks decide within their
+          budget can change, and with it the trajectory. *)
   extra_plays_budget_factor : float option; [@default None]
       (** Read only when [counter_plays_per_check] is above 1.  [Some c]: ask
           each extra counter-play at [c] times the seconds the check that
@@ -1481,6 +1639,50 @@ type t = {
           safety game whose choices are disjunctions, which are not strategy
           unknowns), Spacer runs out of every rung of the check while
           template-based solving finds the invariant.  [None]: no race. *)
+  strategy_free_race_direct_solver : PCSPSolver.Config.t ext_file option;
+      [@default
+        Some
+          (Common.Util.ExtFile.Filename
+             "./config/solver/gspacer_horn_verdict_noconc.json")]
+      (** A further backend raced, for the whole run, on the same
+          strategy-free check as [strategy_free_race_solver] (a side with both
+          strategy maps empty), started at the same point and under the same
+          guard, but asked the check itself rather than its co-CHC form.  It
+          is meant for a verdict-only Spacer with Z3's rule transformations on
+          ([slice], [inline_linear], [inline_eager], [subsumption_checker]),
+          which the ordinary check cannot use because it reads a
+          counterexample back.  A [Sat] of the copy is read as the check's win
+          (a verdict-only win carries an empty map, which is no certificate:
+          the test that discards a win refuted by its own solution passes it,
+          and [validate_verdicts] refuses it), an [Unsat] as its refutation
+          with no counterexample; anything else ends the copy silently.  The
+          copy takes the run over from its answer as the other race's copy
+          does, and the process goes on as without the field.  Both races may
+          be on at once; each is a copy of its own.  [None]: no race.
+
+          Contract.  Assumes the named solver answers [Sat] only on a
+          satisfiable clause set and [Unsat] only on an unsatisfiable one.
+          Guarantees that no answer rule is added: the copy's answer is read
+          by the arms that read the ordinary check's answer, no refinement is
+          added or accepted through it, and a run in which no checked side is
+          strategy-free (the guard never holds) is the run without the field.
+          Costs a second core while the copy runs.
+
+          On by default, naming a SPACER configuration with [verdict_only],
+          [horn_logic] (the clauses are printed, read back by Z3's parser and
+          asserted to Z3's HORN solver), Z3's default transformations and
+          [gg_concretize] off.  Why: on a nu-only game whose side has no
+          strategy unknown (Cinderella's choice is a disjunction, not a
+          strategy unknown), the ordinary check asked in-process ran out of
+          every rung and the run timed out at 300 s, while the same clauses
+          printed and read back were decided by Z3 in 10 to 20 s; with the
+          race, the two Cinderella games at bucket sizes 2.0 and 2.5 answered
+          in every run against none without it, and on 26 further inputs where
+          the race starts no verdict changed.  The soundness of its answers
+          rests on Z3's transformations, its HORN front end and its
+          print-and-parse round trip preserving derivability, which is not
+          verified and is the trust every verdict-only Spacer call already
+          places in Z3. *)
   name_term_alternatives : bool; [@default true]
       (** How the check of a term-set strategy is encoded.  Off, a clause
           mentioning Skolem keys with term sets [T_1 .. T_m] becomes the
@@ -2257,7 +2459,17 @@ type t = {
             one that is not shown equivalent makes every verdict of the run
             [unknown].
           A check that fails or is undecided turns the verdict into [unknown].
-          Off by default; it can only replace a verdict by [unknown]. *)
+          Off by default; it can only replace a verdict by [unknown].
+          [clausal_reductions]'s normal-form conversion of the two
+          reductions is recorded and checked with them (each reduction's
+          closed formulas before and after it).  It does not record the muCLP
+          optimizer of [optimizer] (the code default
+          [./config/muclp/optimizer/enable_erase_query.json]; the default
+          solver configuration names its one-point variant, and no shipped
+          configuration switches it off), which runs in preprocessing after the recorded
+          simplification and eliminates predicates and arguments: a verdict
+          passing it trusts the optimizer, and the run says so on stderr
+          ([mustrat-validate: muCLP optimizer not validated]). *)
   validate_verdicts_timeout_ms : int; [@default 5000]
       (** The budget of each Z3 question [validate_verdicts] asks. *)
   verbose : bool; [@default false]
@@ -2332,6 +2544,10 @@ let instantiate_ext_files cfg =
     | None -> Ok None
     | Some f -> PCSPSolver.Config.load_ext_file f >>| Option.some)
     >>= fun strategy_free_race_solver ->
+    (match cfg.strategy_free_race_direct_solver with
+    | None -> Ok None
+    | Some f -> PCSPSolver.Config.load_ext_file f >>| Option.some)
+    >>= fun strategy_free_race_direct_solver ->
     PCSPSolver.Config.load_ext_file cfg.reask_inline_chc_solver
     >>= fun reask_inline_chc_solver ->
     Ok
@@ -2346,6 +2562,7 @@ let instantiate_ext_files cfg =
         refine_labels_spacer_solver;
         empty_strategy_chc_solver;
         strategy_free_race_solver;
+        strategy_free_race_direct_solver;
         reask_inline_chc_solver;
       })
 

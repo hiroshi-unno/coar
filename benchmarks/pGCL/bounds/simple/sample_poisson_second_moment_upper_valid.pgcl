@@ -1,0 +1,7 @@
+# x is Poisson of mean 2, so E[x^2] = l + l^2 = 6, and y := x + 1 has E[y^2] = 6 + 4 + 1 = 11.
+# Expected: valid (the bound is the exact value).
+real x;
+real y;
+x := poisson(2);
+y := x + 1;
+?Ex [y * y] <= 11

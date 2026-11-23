@@ -1,0 +1,18 @@
+# Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, Temperature3, Eq. (49)
+# (App. B.9; thresholds, x0 and range from the authors' artifact). Written from the paper: x_{t+1} = x - 0.01 (x -
+# 280) + (a x + b) + 0.1 (2w - 1), w ~ Bernoulli(0.5), x0 = 280, property G(Safe) and (GF Cold -> GF Hot), Hot x >=
+# 300, Cold x <= 280, Safe x <= 310; each step emits hs (Hot and Safe), cs (Cold, hence Safe), ms (neither, Safe) or u
+# (not Safe). The controller is declared (rparam) and not assigned, so it is universally quantified, where the file
+# (and the paper) asks whether some controller works: pGCL has no existential parameter, nor its constraint -5 < a, b
+# < 5.
+real x
+real w
+rparam a
+rparam b
+x := 280.0
+while (true) {
+  if (x > 310.0) { event(u) } else { if (x >= 300.0) { event(hs) } else { if (x <= 280.0) { event(cs) } else { event(ms) } } }
+  { w := 1.0 } [1/2] { w := 0.0 }
+  x := x - 0.01 * (x - 280.0) + (a * x + b) + 0.1 * (2.0 * w - 1.0)
+}
+?Omega["G !u & (G F cs -> G F hs)"] >= 1

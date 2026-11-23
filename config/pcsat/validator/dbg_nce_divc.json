@@ -1,0 +1,13 @@
+{
+  "examples": {
+    "diversify": {
+      "arrays": true,
+      "at_clause_read_indices": true
+    }
+  },
+  "verbose": true,
+  "cex_strategy": [
+    "AllExamples"
+  ],
+  "check_part_sol_with_lbs": false
+}

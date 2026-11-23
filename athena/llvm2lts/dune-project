@@ -1,3 +1,0 @@
-(lang dune 3.15)
-
-(name llvm2lts)

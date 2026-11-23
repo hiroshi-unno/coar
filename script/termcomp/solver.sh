@@ -12,6 +12,10 @@ CONFIG_DIR="${CONFIG_DIR:-/opt/coar/config}"
 # answers into timeouts, and turning them back gained answers and time without a disagreement with
 # the reference results.
 TERM_CONFIG="$CONFIG_DIR/solver/muval_yesno.json"
+# C's direct route solves with muval_yesno_direct_llvmfront_termcomp.json: the same, with MuVal's
+# optimizer withholding pass-through inlining where it would make the problem more than 1000 times
+# larger than inlining the predicates called once (the joins of long branch chains in programs
+# inlined into main), and termcomp.json as the LLVM frontend's configuration.
 LLVM_BIN_PATH="/opt/llvm-3.6.2/bin"
 # The direct route of C, C_Mod and C_BV (and their C_Print* forms): the new Ptr2Arr on Frama-C,
 # clang 19.1.7, then CoAR reading the LLVM IR itself.  Found through these variables, whose
@@ -71,28 +75,29 @@ fi
 
 # The direct route, run in $WORKING_DIR on $src: the new Ptr2Arr (for C_Mod with --wrap-integers,
 # whose conversions are read modulo 2^N), clang 19.1.7 with the flags of the SV-COMP wrapper's
-# direct route (script/svcomp/helpers/solver.sh, LP64), then CoAR with -p llvmterm (llvmtermbv
-# for BV) and the direct frontend's configuration of the category, a file of config/llvmfront/:
-# termCOMP's C reads integers as mathematical ones with nondeterministic values unbounded
-# (unbounded.json), C_Mod reads them modulo 2^N (modulo.json), C_BV has every choice at its
-# default (llvmfront.json).  Arguments: the reading (unbounded, modulo or bv), then the CoAR
-# configuration (TERM_CONFIG to solve, printer.json to print the muCLP problem).  A step that
+# direct route (LP64, the clang command below), then CoAR with -p llvmterm and the direct
+# frontend's configuration of the category, a file of config/llvmfront/:
+# termCOMP's C reads every integer as a member of Z, a nondeterministic value in its type's range, a
+# declared-only function as terminating, without side effects and returning a value of its return
+# type, and a declared-only __VERIFIER_assume(0) as exit(0), as termCOMP's rules and its benchmark
+# collection's definition of the function say (termcomp.json), C_Mod reads them modulo 2^N
+# (modulo.json), C_BV has every choice at its default with bit-vector integers (llvmfront_bv.json).
+# Arguments: the reading (unbounded, modulo or bv), then the CoAR configuration, one whose
+# frontend.llvmfront names that reading's file (the copies of TERM_CONFIG and of
+# muval_yesno_direct.json to solve, those of printer.json to print the muCLP problem).  A step that
 # refuses the input gives MAYBE, with its reason on stderr.
 solve_direct() {
     local reading="$1" coar_config="$2"
     local base_name c_file problem=llvmterm
-    local p2a_opts=(--data-model=LP64 --scalar-cells) llvm_config=()
+    # --externals-no-effect: termCOMP's rules read a function the program only
+    # declares as terminating, without side effects and returning a
+    # nondeterministic value of its return type, the C library's included
+    local p2a_opts=(--data-model=LP64 --scalar-cells --externals-no-effect)
     base_name=$(basename -- "$src" .c)
     case $reading in
-        unbounded ) llvm_config=(--llvm-config "$CONFIG_DIR/llvmfront/unbounded.json") ;;
-        modulo )
-            p2a_opts+=(--wrap-integers)
-            llvm_config=(--llvm-config "$CONFIG_DIR/llvmfront/modulo.json")
-            ;;
-        bv )
-            problem=llvmtermbv
-            llvm_config=(--llvm-config "$CONFIG_DIR/llvmfront/llvmfront.json")
-            ;;
+        unbounded ) ;;
+        modulo ) p2a_opts+=(--wrap-integers) ;;
+        bv ) ;;
     esac
 
     c_file="${base_name}_Ptr2ArrFC.c"
@@ -116,7 +121,7 @@ solve_direct() {
         return 0
     fi
 
-    $COAR_EXE -c "$coar_config" -p "$problem" "${llvm_config[@]}" "${base_name}_direct.ll" || echo "MAYBE"
+    $COAR_EXE -c "$coar_config" -p "$problem" "${base_name}_direct.ll" || echo "MAYBE"
 }
 
 # echo "timeout=${timeout:-<none>}, category=${category:-<none>}"
@@ -131,7 +136,7 @@ case $category in
         $COAR_EXE -c "$TERM_CONFIG" -p "pltsterm" "$base_name.smt2"
         ;;
     C )
-        solve_direct unbounded "$TERM_CONFIG"
+        solve_direct unbounded "$CONFIG_DIR/solver/muval_yesno_direct_llvmfront_termcomp.json"
         ;;
     C_assume )
         # The C pipeline under the assumption that the program is memory safe: Ptr2Arr ends every
@@ -159,10 +164,10 @@ case $category in
         $COAR_EXE -c "$TERM_CONFIG" -p "ltsterm" "${base_name}.t2"
         ;;
     C_Mod )
-        solve_direct modulo "$TERM_CONFIG"
+        solve_direct modulo "$CONFIG_DIR/solver/muval_yesno_llvmfront_modulo.json"
         ;;
     C_BV )
-        solve_direct bv "$TERM_CONFIG"
+        solve_direct bv "$CONFIG_DIR/solver/muval_yesno_llvmfront_llvmfront_bv.json"
         ;;
     C_MemorySafety )
         export PATH="$LLVM_BIN_PATH:$DG_BIN_PATH:$PATH"
@@ -297,13 +302,13 @@ case $category in
         $COAR_EXE -c "$TERM_CONFIG" -p "ltssafe" "${base_name}_safety.t2"
         ;;
     C_Print )
-        solve_direct unbounded "$CONFIG_DIR/solver/printer.json"
+        solve_direct unbounded "$CONFIG_DIR/solver/printer_llvmfront_termcomp.json"
         ;;
     C_Print_Mod )
-        solve_direct modulo "$CONFIG_DIR/solver/printer.json"
+        solve_direct modulo "$CONFIG_DIR/solver/printer_llvmfront_modulo.json"
         ;;
     C_Print_BV )
-        solve_direct bv "$CONFIG_DIR/solver/printer.json"
+        solve_direct bv "$CONFIG_DIR/solver/printer_llvmfront_llvmfront_bv.json"
         ;;
     *)
         echo "no category specified. usage: solver --category=<category> <input file>"

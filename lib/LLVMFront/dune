@@ -14,6 +14,7 @@
   CoAR.ast
   CoAR.muCLP
   CoAR.LLVMWitness
+  CoAR.LLVMBind
   llvm
   llvm.irreader
   llvm.debuginfo
@@ -21,36 +22,4 @@
   llvm.passbuilder
   llvm.target
   llvm_X86)
- (foreign_stubs
-  (language c)
-  (names llvmfront_stubs)
-  (flags
-   (:standard
-    (:include c_flags.sexp))))
- (foreign_stubs
-  (language cxx)
-  (names llvmfront_cxx_stubs)
-  (flags
-   (:include cxx_flags.sexp)))
  (synopsis "LLVM IR to muCLP"))
-
-; The LLVM headers the stubs include, and for the C++ stub the flags LLVM was
-; built with (it is built without RTTI), from the LLVM the bindings were built
-; against.  The rules run only when the library is built, that is, when the
-; bindings are installed.
-
-(rule
- (targets c_flags.sexp)
- (enabled_if %{lib-available:llvm})
- (action
-  (with-stdout-to
-   %{targets}
-   (system "printf '(-I%s)' \"$(llvm-config-19 --includedir)\""))))
-
-(rule
- (targets cxx_flags.sexp)
- (enabled_if %{lib-available:llvm})
- (action
-  (with-stdout-to
-   %{targets}
-   (system "printf '(-fPIC %s)' \"$(llvm-config-19 --cxxflags)\""))))

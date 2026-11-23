@@ -1,0 +1,3 @@
+(executable
+ (name array_printer)
+ (libraries core CoAR.ast CoAR.SyGuS))

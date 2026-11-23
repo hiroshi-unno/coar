@@ -1,0 +1,7 @@
+; the C form of ../DoubleSquareNI_hTT_sat.rel (copies written in C, translated by clang and llvm2lts)
+; 2-safety of doubleSquare with h_1 true and h_2 true: the reference is
+; benchmarks/pfwnCSP/cav2021rel/DoubleSquareNI_hTT_sat.clp
+(property ksafety)
+(copies (P1 "DoubleSquareNI.c") (P2 "DoubleSquareNI.c"))
+(pre (and (= x_1 x_2) (not (= h_1 0)) (not (= h_2 0))))
+(post (= y_1 y_2))

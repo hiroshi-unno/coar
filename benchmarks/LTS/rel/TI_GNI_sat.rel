@@ -1,0 +1,7 @@
+; termination-insensitive GNI with high unconstrained in both copies: the
+; reference is benchmarks/pfwnCSP/cav2021rel/TI_GNI_sat.clp;
+; with frontend.rel_choice = Without_prophecy it is negative/TI_GNI_no_prophecy_unsat.clp
+(property tigni)
+(copies (P1 "TI_GNI.t2") (P2 "TI_GNI.t2"))
+(pre (= low_1 low_2))
+(post (= x_1 x_2))

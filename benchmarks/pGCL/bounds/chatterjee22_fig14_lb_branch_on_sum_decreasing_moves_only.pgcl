@@ -1,0 +1,75 @@
+# Source: Chatterjee, Goharshady, Meggendorfer and Žikelić, CAV 2022, https://doi.org/10.1007/978-3-031-13185-1_4 (the
+# figures are in its full version, HAL hal-03675086, Appendix J), Fig. 14. Written from the .qhes, not from the
+# paper's text: QFL/bounds/pldi2026/chatterjee22_fig14_lb_branch_on_sum_decreasing_moves_only.qhes is the input the
+# PLDI 2026 paper's Table 2(b) row chatterjee22_fig14 ran on, and it is not Fig. 14: it keeps four of the eight moves,
+# those that lower x + y + z (at most one coordinate rises), with their weights 0.8 * 0.2 * 0.2, 0.2 * 0.8 * 0.2, 0.2
+# * 0.2 * 0.8 and 0.2 * 0.2 * 0.2; every other outcome contributes 0, written here as a divergence. Its branching on x
+# + y + z <= 3, >= 1, >= 0 (the same moves in every branch) is the template hint of the PLDI 2026 lower-bound paper's
+# footnote 8 and is kept: the .qhes is the loop below at a = 1 (a is the loop's flag; the exit when x + y + z < 0 sets
+# a := 0, worth 1). Fig. 14 itself is chatterjee22_fig14.pgcl.
+real a;
+real x;
+real y;
+real z;
+
+a := 1.0;
+x := 1.0;
+y := 1.0;
+z := 1.0;
+
+while (not (a = 0.0)){
+	if (x + y + z <= 3.0) {
+		if (x + y + z >= 1.0) {
+			{
+				x := x + 1.0;
+				{ y := y - 1.0; }[0.2]{ while (true) { skip } }
+				{ z := z - 1.0; }[0.2]{ while (true) { skip } }
+			}[0.8]{
+				x := x - 1.0;
+				{
+					y := y + 1.0;
+					{ z := z - 1.0; }[0.2]{ while (true) { skip } }
+				}[0.8]{
+					y := y - 1.0;
+					{ z := z + 1.0; }[0.8]{ z := z - 1.0; }
+				}
+			}
+		} else {
+			if (x + y + z >= 0.0) {
+				{
+					x := x + 1.0;
+					{ y := y - 1.0; }[0.2]{ while (true) { skip } }
+					{ z := z - 1.0; }[0.2]{ while (true) { skip } }
+				}[0.8]{
+					x := x - 1.0;
+					{
+						y := y + 1.0;
+						{ z := z - 1.0; }[0.2]{ while (true) { skip } }
+					}[0.8]{
+						y := y - 1.0;
+						{ z := z + 1.0; }[0.8]{ z := z - 1.0; }
+					}
+				}
+			} else {
+				a := 0.0;
+			}
+		}
+	} else {
+		{
+			x := x + 1.0;
+			{ y := y - 1.0; }[0.2]{ while (true) { skip } }
+			{ z := z - 1.0; }[0.2]{ while (true) { skip } }
+		}[0.8]{
+			x := x - 1.0;
+			{
+				y := y + 1.0;
+				{ z := z - 1.0; }[0.2]{ while (true) { skip } }
+			}[0.8]{
+				y := y - 1.0;
+				{ z := z + 1.0; }[0.8]{ z := z - 1.0; }
+			}
+		}
+	}
+}
+
+?Ex [1] >= 0.001

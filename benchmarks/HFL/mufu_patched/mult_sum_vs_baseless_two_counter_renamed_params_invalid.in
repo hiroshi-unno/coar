@@ -1,0 +1,12 @@
+/* A patched copy of MuFU's input/linearcyclic/eg25.in (github.com/phaysaal/MuFU-Transformer at
+   e0922629d67efc3fff2c93a28dd32aae8039afdc; Copyright (c) 2021 Mahmudul Faisal Al Ameen, MIT licence, whose
+   notice is LICENSE beside this file).  The only edit: in the body of DMult, `r<>0` is `c<>0`.
+   Why: DMult's parameters are a b c, so r is unbound there and the file has no meaning; the file is MuFU's async/async2.in with every predicate's parameters renamed, and async2.in has `DMult x y r =v (y<>0 \/ r<>0) /\ ...`, whose r is the third parameter. So the parameter was renamed and this occurrence was missed.
+   Expected: invalid. Mult2 has no base case, so its least fixpoint is empty, and DMult x 0 0 is false; so x = y = z = r = 0 falsifies DMult x (y+z) r \/ Mult2 x y z r.
+   Everything below this comment is upstream's text with that edit applied. */
+%HES
+
+G x y z r =v DMult x (y+z) r \/ Mult2 x y z r.
+Mult x y r =μ (y=0 /\ r=0) \/ (y>0 /\ Mult x (y-1) (r-x)).
+Mult2 p q o n =μ (q>0 /\ o>0 /\ Mult2 p (q-1) (o-1) (n-2*p)).
+DMult a b c =v (b<>0 \/ c<>0) /\ (b=0 \/ b<0 \/ DMult a (b-1) (c-a)).

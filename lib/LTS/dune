@@ -1,14 +1,26 @@
 (ocamllex
  (modules T2Lexer))
 
+; the tokens are a module of their own so that the lexer and both instances
+; of the grammar functor (one per integer reading) share one token type
 (menhir
- (modules T2Parser))
+ (modules T2Tokens)
+ (flags --only-tokens))
+
+(menhir
+ (modules T2Tokens T2Parser)
+ (merge_into T2Parser)
+ (flags --external-tokens T2Tokens))
 
 (library
  (name LTS)
  (public_name CoAR.LTS)
  (preprocess
   (pps ppx_deriving_yojson CoAR.ppx_config_full_json))
+ ; menhir writes T2Parser.mli's functor signature without using its parameter
+ ; (the reading is used only in the implementation), which warning 67 rejects
+ (flags
+  (:standard -w -67))
  (libraries ocamlgraph CoAR.ast CoAR.Z3Smt)
- (modules T2Parser T2Lexer parser problem)
+ (modules T2Tokens T2Parser T2Lexer parser problem temporalSemantics explicitSearch)
  (synopsis "Labeled Transition Systems"))

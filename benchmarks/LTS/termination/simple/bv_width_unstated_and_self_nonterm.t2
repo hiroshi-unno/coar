@@ -1,0 +1,19 @@
+// A bit-vector variable whose width the file does not state, kept positive by a bitwise and with
+// itself: from any x > 0 the loop at location 1 runs for ever, so the system does not terminate.
+// The width is the reading's default_width (32, signed, by default).  The terminating twin, and(x, 0), is
+// bitwise_and_integer_mode_rejected.t2 in this directory.
+// Expected: -p ltsterm with t2_integers Bit_vector NO, -p ltsnterm with t2_integers Bit_vector YES.
+START: 0;
+
+FROM: 0;
+x := nondet();
+TO: 1;
+
+FROM: 1;
+assume(x > 0);
+x := and(x, x);
+TO: 1;
+
+FROM: 1;
+assume(x <= 0);
+TO: 2;

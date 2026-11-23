@@ -8,7 +8,7 @@ export PATH=./:$PATH
 # Without a certificate path (a word-level run always passes one) the answer is given
 # without a witness, rather than every sat being withheld for want of a file to write.
 if [ -n "$2" ]; then
-  ./main.exe -c ./config/solver/spacer.json -p btor2 --btor2-witness "$2" --btor2-witness-strict "$1" 2> /dev/null
+  ./main.exe -c ./config/solver/spacer_btor2_withheld.json -p btor2 --btor2-witness "$2" "$1" 2> /dev/null
 else
   ./main.exe -c ./config/solver/spacer.json -p btor2 "$1" 2> /dev/null
 fi

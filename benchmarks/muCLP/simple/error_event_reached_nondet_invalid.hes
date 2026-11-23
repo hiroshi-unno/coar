@@ -1,0 +1,10 @@
+/* As error_event_reached_invalid.hes, with the step size chosen
+   nondeterministically (1 or 2), so the reachable states are not a single
+   run: x = 2 is reached (valid_deref), x = 7 never is, since the loop stops
+   at x >= 5 and x is at most 6 there: invalid, and the error reached is
+   Error_event_valid_deref__1. */
+forall (y: int). S 0 y
+s.t.
+S (x: int) (y: int): bool =nu (x = 2 => Error_event_valid_deref__1) /\ (x = 7 => Error_event_valid_free__2) /\ (x < 5 => (forall (d: int). (d = 1 \/ d = 2) => S (x + d) y));
+Error_event_valid_deref__1 : bool =nu false;
+Error_event_valid_free__2 : bool =nu false;

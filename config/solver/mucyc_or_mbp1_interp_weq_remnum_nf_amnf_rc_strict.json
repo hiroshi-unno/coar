@@ -41,20 +41,25 @@
         "backtrack_strategy": [
             "Deepest_own_variable"
         ],
-        "interpolant_search": [
-            "Spacer_blocking",
-            {
-                "max_rounds": 100,
-                "sum_bounds": true,
-                "expand_bounds": [
-                    "Weaken_numerals",
-                    {
-                        "strict": true
-                    }
-                ],
-                "rem_numeral": true,
-                "phi1_bounds": true
-            }
+        "binary_interpolation_methods": [
+            [
+                "Spacer_blocking",
+                {
+                    "max_rounds": 100,
+                    "sum_bounds": true,
+                    "expand_bounds": [
+                        "Weaken_numerals",
+                        {
+                            "strict": true
+                        }
+                    ],
+                    "rem_numeral": true,
+                    "phi1_bounds": true
+                }
+            ],
+            [
+                "Leaves"
+            ]
         ]
     }
 ]

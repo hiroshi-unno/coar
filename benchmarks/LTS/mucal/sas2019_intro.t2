@@ -1,0 +1,16 @@
+// SAS 2019 problem intro (sas2019_intro.hes; Murase et al., POPL 2016):
+//   let rec f x = B; if x < 0 then 0 else if x = 0 then (A; 0) else let _ = f 0 in f 1
+//   let rec loop () = C; loop ()
+//   let rec main () = let x = * in let _ = f x in loop ()
+// F is f's entry (event B) at top level and in the tail call f 1, B0 the call f 0
+// (event B, whose x = 0 branch is A0, event A); A is the event A of the top call;
+// L is loop (event C).
+START: M;
+FROM: M; x := nondet(); TO: F;
+FROM: F; assume(x < 0); TO: L;
+FROM: F; assume(x == 0); TO: A;
+FROM: F; assume(x > 0); TO: B0;
+FROM: A; TO: L;
+FROM: B0; TO: A0;
+FROM: A0; x := 1; TO: F;
+FROM: L; TO: L;

@@ -1,0 +1,7 @@
+# One geometric(1/2) draw decides between a loop emitting only a (g >= 1, probability 1/2) and one
+# emitting only b: a recurs with probability 1/2.
+nat g
+g := 0
+g := geometric(0.5)
+if (g >= 1) { while (true) { event(a) } } else { while (true) { event(b) } }
+?Omega["G F a"] >= 0.5

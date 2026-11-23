@@ -50,7 +50,18 @@ let detail =
     | Some "2" -> true
     | _ -> false)
 
-let round = ref 0
+type report_state = {
+  mutable round : int;
+  mutable seen_values : Z.t Set.Poly.t;
+}
+
+let report_state_key : report_state Domain.DLS.key =
+  Domain.DLS.new_key
+    ~split_from_parent:(fun s ->
+      { round = s.round; seen_values = s.seen_values })
+    (fun () -> { round = 0; seen_values = Set.Poly.empty })
+
+let report_round () = (Domain.DLS.get report_state_key).round
 
 (* every integer an array term stores or defaults to, through stores *)
 let rec array_values acc = function
@@ -137,14 +148,13 @@ let classify ~id fenv ~must_hold (params, phi) cond terms =
   | `Unsat -> if must_hold then About_values else About_indices
   | _ -> Undecided
 
-let seen_values = ref Set.Poly.empty
-
 (* One line for the round: the candidate's literals by class, then per kind of
    refuted atom how many refutations were about values, about indices, or
    undecided, then the distinct integers the round's counterexample arrays
    hold, new ones and all ones seen so far. *)
 let report ~id fenv (cand : CandSolOld.t) (exs : ExClause.t list) =
-  incr round;
+  let state = Domain.DLS.get report_state_key in
+  state.round <- state.round + 1;
   let preds =
     Map.Poly.of_alist_reduce ~f:(fun a _ -> a) @@ Set.to_list (snd cand)
   in
@@ -195,8 +205,8 @@ let report ~id fenv (cand : CandSolOld.t) (exs : ExClause.t list) =
       else if Set.is_empty pos then
         Set.iter neg ~f:(visit "neg" ~must_hold:false)
       else Set.iter pos ~f:(visit "impl" ~must_hold:true));
-  let fresh = Set.diff !values !seen_values in
-  seen_values := Set.union !seen_values !values;
+  let fresh = Set.diff !values state.seen_values in
+  state.seen_values <- Set.union state.seen_values !values;
   let str kind =
     let a, b, c = Hashtbl.find tally kind |> Option.value ~default:(0, 0, 0) in
     sprintf "%s values=%d indices=%d undecided=%d" kind a b c
@@ -205,6 +215,6 @@ let report ~id fenv (cand : CandSolOld.t) (exs : ExClause.t list) =
     "[refutation-census] round %d cand index=%d index-rel=%d value-bound=%d \
      value-rel=%d | %s | %s | %s | array-values round=%d new=%d seen=%d\n\
      %!"
-    !round lits.(0) lits.(1) lits.(2) lits.(3) (str "pos") (str "neg")
+    state.round lits.(0) lits.(1) lits.(2) lits.(3) (str "pos") (str "neg")
     (str "impl") (Set.length !values) (Set.length fresh)
-    (Set.length !seen_values)
+    (Set.length state.seen_values)

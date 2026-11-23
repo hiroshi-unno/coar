@@ -1,0 +1,13 @@
+/* A reachability game with two moves under one existential over the
+   successor (x2, y): the move to Run fixes x2 and never mentions y, the move
+   to Wait fixes y by the environment's input i.  Distributing the existential
+   over the two moves leaves the first disjunct with a binder over y that it
+   does not read; dropping it removes the existential above Run under the
+   universal over i, which brings the query into the UCHC printer's syntax
+   (muclp_format UCHC; printed directly, satisfiable iff the query is
+   invalid).
+   Verdict: VALID (the move to Run increments x until x >= 10). */
+forall (x: int). Run x
+s.t.
+Run (x: int): bool =mu x >= 10 \/ (forall (i: int). exists (x2: int). exists (y: int). (x2 = x + 1 /\ Run x2) \/ (y = i /\ x2 = x + 2 /\ Wait y x2));
+Wait (y: int) (x: int): bool =mu (y > 0 /\ Run (x + 1)) \/ (y <= 0 /\ Run (x + 2));

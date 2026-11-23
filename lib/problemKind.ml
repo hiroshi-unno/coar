@@ -16,6 +16,11 @@ type t =
       (** pfwnCSP Satifiability Checking (CHC, QCHC, DQCHC, pCSP, pfwCSP,
           pfwnCSP) *)
   | PCHCMax  (** CHC Maximization *)
+  | PPQE
+      (** Polynomial Quantified Entailment Solving: find real values of the
+          declared constants making every universally quantified polynomial
+          entailment of the input valid, in the input language of the PolyQEnt
+          tool (SMT-LIB with [declare-const], [assert] and [forall]) *)
   | PMuCLP  (** muCLP Validity Checking *)
   | PMuCLPInter  (** Interactive Conditional muCLP Validity Checking *)
   | PQFL  (** QFL Validity Checking *)
@@ -36,6 +41,10 @@ type t =
   | PCNoOverflow
       (** No-Overflow Verification of C Programs (no signed operation
           overflows), by Athena's route *)
+  | PCNoDataRace
+      (** No-Data-Race Verification of C Programs (no two threads can access
+          one memory location at once, one of them writing and one of the
+          accesses not atomic), by Athena's route *)
   | PCMemCleanup
       (** Memory-Cleanup Verification of C Programs (every allocated block is
           freed before the program ends), by Athena's route *)
@@ -43,25 +52,25 @@ type t =
       (** Termination Verification of C Programs without a reachable
           memory-safety violation (termCOMP's C_MemorySafety), by Athena's
           route *)
-  | PLTSSafe of (* BV mode *) bool
+  | PLTSSafe
       (** Safety Verification of Labeled Transition Systems *)
-  | PLTSNSafe of (* BV mode *) bool
+  | PLTSNSafe
       (** Non-Safety Verification of Labeled Transition Systems *)
-  | PLTSTerm of (* BV mode *) bool
+  | PLTSTerm
       (** Termination Verification of Labeled Transition Systems *)
-  | PLTSNTerm of (* BV mode *) bool
+  | PLTSNTerm
       (** Non-Termination Verification of Labeled Transition Systems *)
-  | PLTSBuchi of (* BV mode *) bool
+  | PLTSBuchi
       (** Universal Buechi Verification of Labeled Transition Systems: every run
           visits the [BUCHI] locations infinitely often *)
-  | PLTSExBuchi of (* BV mode *) bool
+  | PLTSExBuchi
       (** Existential Buechi Verification of Labeled Transition Systems: some
           run visits the [BUCHI] locations infinitely often *)
-  | PLTSMuCal of (* BV mode *) bool
+  | PLTSMuCal
       (** Modal mu-Calculus Model Checking of Labeled Transition Systems *)
-  | PLTSRel of (* BV mode *) bool
+  | PLTSRel
       (** Relational Verification of Labeled Transition Systems *)
-  | PLTSTermInter of (* BV mode *) bool
+  | PLTSTermInter
       (** Interactive Conditional (Non-)Termination Analysis of Labeled
           Transition Systems *)
   | PPLTSTerm
@@ -76,12 +85,15 @@ type t =
       (** Quantitative HFL: bounds of lambda-HFL terms in RCaml's expectation
           modes ([.ml]; [.qhfl] is reserved for a text syntax) *)
   | PBTOR2  (** Safety Verification of Word-Level Hardware Models in BTOR2 *)
-  | PLLVMSafe of (* BV mode *) bool
+  | PLLVMSafe
       (** Safety (unreach-call) Verification of LLVM IR from C, translated
           directly to muCLP *)
-  | PLLVMTerm of (* BV mode *) bool
+  | PLLVMTerm
       (** Termination Verification of LLVM IR from C, translated directly to
           muCLP *)
+  | PLLVMConc
+      (** Per-thread Termination (without fairness) and Deadlock Verification
+          of multi-threaded LLVM IR from C, translated directly to muCLP *)
   | PXMLType
       (** Translation of Regular Tree Expression Types into Tree Automata (a
           conversion with nothing to solve: only the printer accepts it) *)
@@ -96,7 +108,7 @@ type t =
    suggests is not checked at all.  The names exist so that an input can be
    run under the
    name of the class it belongs to; adding one changes nothing but the help
-   string. *)
+   string and [script/check_dispatch.sh]'s output. *)
 let table : (t * string * string list) list =
   [
     (PSAT, "SAT", [ "sat" ]);
@@ -122,6 +134,7 @@ let table : (t * string * string list) list =
         "pfwncsp";
       ] );
     (PCHCMax, "CHCMax", [ "chcmax" ]);
+    (PPQE, "PQE", [ "pqe" ]);
     (PMuCLP, "muCLP", [ "muclp" ]);
     (PMuCLPInter, "muCLPInter", [ "muclpinter"; "muclp-inter" ]);
     (PQFL, "QFL", [ "qfl" ]);
@@ -135,36 +148,25 @@ let table : (t * string * string list) list =
     (PCTermMemSafe, "Ctermmemsafe", [ "ctermmemsafe"; "c-term-memsafe" ]);
     (PCNoOverflow, "Cnooverflow", [ "cnooverflow"; "c-no-overflow" ]);
     (PCMemCleanup, "Cmemcleanup", [ "cmemcleanup"; "c-memcleanup" ]);
-    (PLTSSafe false, "LTSsafe", [ "ltssafe"; "lts-safe" ]);
-    (PLTSSafe true, "LTSsafeBV", [ "ltssafebv"; "lts-safe-bv" ]);
-    (PLTSNSafe false, "LTSnsafe", [ "ltsnsafe"; "lts-nsafe" ]);
-    (PLTSNSafe true, "LTSnsafeBV", [ "ltsnsafebv"; "lts-nsafe-bv" ]);
-    (PLTSTerm false, "LTSterm", [ "ltsterm"; "lts-term" ]);
-    (PLTSTerm true, "LTStermBV", [ "ltstermbv"; "lts-term-bv" ]);
-    (PLTSNTerm false, "LTSnterm", [ "ltsnterm"; "lts-nterm" ]);
-    (PLTSNTerm true, "LTSntermBV", [ "ltsntermbv"; "lts-nterm-bv" ]);
-    (PLTSBuchi false, "LTSbuchi", [ "ltsbuchi"; "lts-buchi" ]);
-    (PLTSBuchi true, "LTSbuchiBV", [ "ltsbuchibv"; "lts-buchi-bv" ]);
-    (PLTSExBuchi false, "LTSexbuchi", [ "ltsexbuchi"; "lts-exbuchi" ]);
-    (PLTSExBuchi true, "LTSexbuchiBV", [ "ltsexbuchibv"; "lts-exbuchi-bv" ]);
-    (PLTSMuCal false, "LTSmucal", [ "ltsmucal"; "lts-mucal" ]);
-    (PLTSMuCal true, "LTSmucalBV", [ "ltsmucalbv"; "lts-mucal-bv" ]);
-    (PLTSRel false, "LTSrel", [ "ltsrel"; "lts-rel" ]);
-    (PLTSRel true, "LTSrelBV", [ "ltsrelbv"; "lts-rel-bv" ]);
-    (PLTSTermInter false, "LTStermInter", [ "ltsterminter"; "lts-term-inter" ]);
-    ( PLTSTermInter true,
-      "LTStermInterBV",
-      [ "ltsterminterbv"; "lts-term-inter-bv" ] );
+    (PCNoDataRace, "Cnodatarace", [ "cnodatarace"; "c-no-data-race" ]);
+    (PLTSSafe, "LTSsafe", [ "ltssafe"; "lts-safe" ]);
+    (PLTSNSafe, "LTSnsafe", [ "ltsnsafe"; "lts-nsafe" ]);
+    (PLTSTerm, "LTSterm", [ "ltsterm"; "lts-term" ]);
+    (PLTSNTerm, "LTSnterm", [ "ltsnterm"; "lts-nterm" ]);
+    (PLTSBuchi, "LTSbuchi", [ "ltsbuchi"; "lts-buchi" ]);
+    (PLTSExBuchi, "LTSexbuchi", [ "ltsexbuchi"; "lts-exbuchi" ]);
+    (PLTSMuCal, "LTSmucal", [ "ltsmucal"; "lts-mucal" ]);
+    (PLTSRel, "LTSrel", [ "ltsrel"; "lts-rel" ]);
+    (PLTSTermInter, "LTStermInter", [ "ltsterminter"; "lts-term-inter" ]);
     (PPLTSTerm, "PLTSterm", [ "pltsterm"; "plts-term" ]);
     (PPLTSNTerm, "PLTSnterm", [ "pltsnterm"; "plts-nterm" ]);
     (POCaml, "ML", [ "ml" ]);
     (PHFL, "HFL", [ "hfl" ]);
     (PQHFL, "QHFL", [ "qhfl" ]);
     (PBTOR2, "BTOR2", [ "btor2" ]);
-    (PLLVMSafe false, "LLVMsafe", [ "llvmsafe"; "llvm-safe" ]);
-    (PLLVMSafe true, "LLVMsafeBV", [ "llvmsafebv"; "llvm-safe-bv" ]);
-    (PLLVMTerm false, "LLVMterm", [ "llvmterm"; "llvm-term" ]);
-    (PLLVMTerm true, "LLVMtermBV", [ "llvmtermbv"; "llvm-term-bv" ]);
+    (PLLVMSafe, "LLVMsafe", [ "llvmsafe"; "llvm-safe" ]);
+    (PLLVMTerm, "LLVMterm", [ "llvmterm"; "llvm-term" ]);
+    (PLLVMConc, "LLVMconc", [ "llvmconc"; "llvm-conc" ]);
     (PXMLType, "XMLType", [ "xmltype" ]);
   ]
 
@@ -182,23 +184,73 @@ let name_of p =
   | _ -> show p
 
 (* Problem classes that are declared -- they have a [-p] name, a constructor
-   and backends that would accept them -- but no implementation: the reduction
-   from an LTS to muCLP needs an input the T2 format does not carry.  The
+   and backends that would accept them -- but no implementation.  The
    check in [main.ml]'s [load_solver_config] refuses them before any file is
-   read, instead of the [failwith "not implemented"] deep in
-   [MuCLP.Util.of_lts].  Implementing them is two separate projects. *)
-let unimplemented = function
-  | PLTSMuCal _ ->
-      Some
-        "modal mu-calculus model checking of an LTS needs the property as an \
-         input, which the T2 format does not carry; the input format and the \
-         product construction are not decided yet"
-  | PLTSRel _ ->
-      Some
-        "relational verification of an LTS needs a relational specification \
-         (which runs are related, which variables are low/high) as an input; \
-         its format and the product construction are not decided yet"
-  | _ -> None
+   read.  None at present. *)
+let unimplemented (_ : t) : string option = None
+
+(* [-p] names that are no longer accepted, each with what replaces it.  The
+   bit-vector reading of a T2 file and of LLVM IR was once chosen by a second
+   name per class ([ltstermbv] beside [ltsterm], [llvmtermbv] beside
+   [llvmterm]); it is now a configuration value (the solver configuration's
+   [t2_integers], the LLVM frontend configuration's [integers]), so those
+   names are refused with a message naming the replacement rather than read
+   as anything else. *)
+let removed : (string * string) list =
+  let bv_names =
+    [
+      ("ltssafebv", "ltssafe");
+      ("lts-safe-bv", "ltssafe");
+      ("ltsnsafebv", "ltsnsafe");
+      ("lts-nsafe-bv", "ltsnsafe");
+      ("ltstermbv", "ltsterm");
+      ("lts-term-bv", "ltsterm");
+      ("ltsntermbv", "ltsnterm");
+      ("lts-nterm-bv", "ltsnterm");
+      ("ltsbuchibv", "ltsbuchi");
+      ("lts-buchi-bv", "ltsbuchi");
+      ("ltsexbuchibv", "ltsexbuchi");
+      ("lts-exbuchi-bv", "ltsexbuchi");
+      ("ltsmucalbv", "ltsmucal");
+      ("lts-mucal-bv", "ltsmucal");
+      ("ltsrelbv", "ltsrel");
+      ("lts-rel-bv", "ltsrel");
+      ("ltsterminterbv", "ltsterminter");
+      ("lts-term-inter-bv", "ltsterminter");
+    ]
+  in
+  let llvm_bv_names =
+    [
+      ("llvmsafebv", "llvmsafe");
+      ("llvm-safe-bv", "llvmsafe");
+      ("llvmtermbv", "llvmterm");
+      ("llvm-term-bv", "llvmterm");
+      ("llvmconcbv", "llvmconc");
+      ("llvm-conc-bv", "llvmconc");
+    ]
+  in
+  List.map bv_names ~f:(fun (old_name, name) ->
+      ( old_name,
+        sprintf
+          "-p %s was removed: the bit-vector reading of a T2 file is the \
+           solver configuration's t2_integers; use -p %s with a \
+           configuration that sets \"t2_integers\": [\"Bit_vector\", {}] (for \
+           MuVal, -c ./config/solver/muval_bv.json)"
+          old_name name ))
+  @ List.map llvm_bv_names ~f:(fun (old_name, name) ->
+        ( old_name,
+          sprintf
+            "-p %s was removed: the bit-vector reading of LLVM IR is the LLVM \
+             frontend configuration's integers; use -p %s with a solver \
+             configuration whose frontend.llvmfront names a file that sets \
+             \"integers\": [\"Bit_vector\", {}] \
+             (-c ./config/solver/muval_yesno_llvmfront_bv.json for the defaults \
+             otherwise)"
+            old_name name ))
+
+(* the replacement of a removed [-p] name, compared case-insensitively *)
+let removed_name s =
+  List.Assoc.find removed ~equal:String.equal (String.lowercase s)
 
 (* the help text's list of problems, derived from [table]; the declared but
    unimplemented ones are marked *)

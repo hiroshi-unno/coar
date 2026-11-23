@@ -1,0 +1,11 @@
+; a sensitive universal copy blocked at its start (shape S1 of the relational
+; encoding's theory, section on blocked states): copy 1 stops, copy 2 has no move
+; from any start pre admits, copy 3 never stops.  Read copy by copy the property
+; fails (copy 1 terminates and the sensitive copy 3 diverges), but scheduling the
+; blocked copy 2 forever satisfies the encoding.  -p ltsrel assumes that no copy
+; other than an insensitive universal one has a blocked state and declines this
+; specification ("not supported").
+(copies (P1 "TwoSteps.t2" forall insensitive)
+        (P2 "PositiveOrBlocked.t2" forall sensitive)
+        (P3 "Diverge.t2" forall sensitive))
+(pre (<= x_2 0))

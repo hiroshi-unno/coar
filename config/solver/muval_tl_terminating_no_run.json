@@ -1,0 +1,8 @@
+[
+    "MuVal",
+    {
+        "temporal_semantics": {
+            "terminating": ["No_run"]
+        }
+    }
+]

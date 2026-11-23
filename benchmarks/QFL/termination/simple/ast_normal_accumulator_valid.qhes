@@ -1,0 +1,5 @@
+/* Almost-sure termination with normal noise accumulated into y, which no guard reads: x decreases
+   by 1 each step.  The normal sample ranges over all reals (no range guard).  Expected: valid. */
+forall (x : real) (y : real). X x y >= 1.0 s.t.
+X (x : real) (y : real) : real =mu if x > 0.0 then draw w ~ normal(0.0, 1.0). X (x - 1.0) (y + w) else Y;
+Y : real =nu Y;

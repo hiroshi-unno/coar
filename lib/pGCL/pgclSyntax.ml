@@ -2,14 +2,16 @@
    its reduction to QFL.  A program has declared variables and constants,
    statements (assignment, conditional, loop, probabilistic choice weighted
    by an expression, observation, cost ticks) and a query: an expected
-   value, a probability, or a bound on an expected value or on an expected
-   runtime.  [Program.wpt] is the weakest-preexpectation transformer: it
+   value, a probability, or a bound on an expected value, on an expected
+   runtime or on a higher moment of the runtime.  [Program.wpt] is the
+   weakest-preexpectation transformer: it
    returns the query's preexpectation as a real-valued term together with
    one least-fixpoint equation per loop, the input of the QFL solver.  An
    observation that fails contributes a given value, 0 unless [Util]'s
    reduction of a conditional expectation asks for another; cost ticks are
    ignored by [wp] and counted by the expected-runtime transformer [ert]
-   ([Program.wpt ~ert:true]); and the bounded [LOOP] statement
+   ([Program.wpt ~ert:true]), and their higher moments by
+   [Program.wpt_moment]; and the bounded [LOOP] statement
    [loop(n) { S }] is unrolled into [n] copies of [S]. *)
 open Core
 open Common.Ext
@@ -85,9 +87,15 @@ and Statement : sig
     | ASSIGN of Ident.tvar * Term.t
     | COMPOUND of t * t
     | CHOICE of Term.t * t * t
+    | NDCHOICE of t * t
+    | SAMPLE of Ident.tvar * string * Term.t list
     | TICK of Term.t
     | OBSERVE of Formula.t
     | SKIP
+    | EVENT of string
+        (** emits a letter of the property's alphabet; no effect on the state *)
+    | UNIFORM of Ident.tvar * Term.t * Term.t
+        (** draws the variable uniformly from the interval [a, b] *)
 
   val is_if : t -> bool
   val is_while : t -> bool
@@ -104,9 +112,13 @@ and Statement : sig
   val mk_assign : Ident.tvar -> Term.t -> t
   val mk_compound : t -> t -> t
   val mk_choice : Term.t -> t -> t -> t
+  val mk_ndchoice : t -> t -> t
+  val mk_sample : Ident.tvar -> string -> Term.t list -> t
   val mk_tick : Term.t -> t
   val mk_observe : Formula.t -> t
   val mk_skip : unit -> t
+  val mk_event : string -> t
+  val mk_uniform : Ident.tvar -> Term.t -> Term.t -> t
   val let_if : t -> Formula.t * t * t
   val let_loop : t -> Term.t * t
   val let_assign : t -> Ident.tvar * Term.t
@@ -124,9 +136,15 @@ end = struct
     | ASSIGN of Ident.tvar * Term.t
     | COMPOUND of t * t
     | CHOICE of Term.t * t * t
+    | NDCHOICE of t * t
+    | SAMPLE of Ident.tvar * string * Term.t list
     | TICK of Term.t
     | OBSERVE of Formula.t
     | SKIP
+    | EVENT of string
+        (** emits a letter of the property's alphabet; no effect on the state *)
+    | UNIFORM of Ident.tvar * Term.t * Term.t
+        (** draws the variable uniformly from the interval [a, b] *)
 
   let is_if = function IF _ -> true | _ -> false
   let is_while = function WHILE _ -> true | _ -> false
@@ -143,9 +161,13 @@ end = struct
   let mk_assign varname term = ASSIGN (varname, term)
   let mk_compound stmt1 stmt2 = COMPOUND (stmt1, stmt2)
   let mk_choice cond stmt1 stmt2 = CHOICE (cond, stmt1, stmt2)
+  let mk_ndchoice stmt1 stmt2 = NDCHOICE (stmt1, stmt2)
+  let mk_sample varname dist params = SAMPLE (varname, dist, params)
   let mk_tick expr = TICK expr
   let mk_observe fml = OBSERVE fml
   let mk_skip () = SKIP
+  let mk_event a = EVENT a
+  let mk_uniform x lo hi = UNIFORM (x, lo, hi)
 
   let let_if = function
     | IF (cond_fml, t_stmt, f_stmt) -> (cond_fml, t_stmt, f_stmt)
@@ -203,10 +225,25 @@ end = struct
           (make_indent indent) (Term.str_of cond)
           (string_of ~indent:(indent + 2) stmt2)
           (make_indent indent)
+    | NDCHOICE (stmt1, stmt2) ->
+        sprintf "%s{\n%s\n%s}[]{\n%s\n%s}" (make_indent indent)
+          (string_of ~indent:(indent + 2) stmt1)
+          (make_indent indent)
+          (string_of ~indent:(indent + 2) stmt2)
+          (make_indent indent)
+    | SAMPLE (varname, dist, params) ->
+        sprintf "%s%s := %s(%s);" (make_indent indent)
+          (Ident.str_of_tvar varname)
+          dist
+          (String.concat_map_list ~sep:", " params ~f:Term.str_of)
     | TICK expr -> sprintf "%stick(%s);" (make_indent indent) (Term.str_of expr)
     | OBSERVE fml ->
         sprintf "%sobserve(%s);" (make_indent indent) (Formula.str_of fml)
     | SKIP -> sprintf "%sskip;" (make_indent indent)
+    | EVENT a -> sprintf "%sevent(%s);" (make_indent indent) a
+    | UNIFORM (x, lo, hi) ->
+        sprintf "%s%s := unif_c(%s, %s);" (make_indent indent)
+          (Ident.str_of_tvar x) (Term.str_of lo) (Term.str_of hi)
 
   let _subst_args sub = List.map ~f:(Term.subst sub)
 
@@ -232,16 +269,22 @@ end = struct
         let stmt1 = subst sub stmt1 in
         let stmt2 = subst sub stmt2 in
         mk_choice (Term.subst sub cond) stmt1 stmt2
+    | NDCHOICE (stmt1, stmt2) -> mk_ndchoice (subst sub stmt1) (subst sub stmt2)
+    | SAMPLE (varname, dist, params) ->
+        mk_sample varname dist (List.map params ~f:(Term.subst sub))
     | TICK expr -> mk_tick (Term.subst sub expr)
     | OBSERVE fml -> mk_observe (Formula.subst sub fml)
-    | SKIP -> stmt
+    | SKIP | EVENT _ -> stmt
+    | UNIFORM (x, lo, hi) -> mk_uniform x (Term.subst sub lo) (Term.subst sub hi)
 
   let get_inner_statements = function
-    | IF (_, stmt1, stmt2) | COMPOUND (stmt1, stmt2) | CHOICE (_, stmt1, stmt2)
-      ->
+    | IF (_, stmt1, stmt2)
+    | COMPOUND (stmt1, stmt2)
+    | CHOICE (_, stmt1, stmt2)
+    | NDCHOICE (stmt1, stmt2) ->
         [ stmt1; stmt2 ]
     | LOOP (_, stmt) | WHILE (_, stmt) -> [ stmt ]
-    | ASSIGN _ | TICK _ | OBSERVE _ | SKIP -> []
+    | ASSIGN _ | SAMPLE _ | TICK _ | OBSERVE _ | SKIP | EVENT _ | UNIFORM _ -> []
 
   let rec get_read_vars_rep used_labels = function
     | IF (cond_fml, t_stmt, f_stmt) ->
@@ -270,11 +313,24 @@ end = struct
           |> Variables.of_tvarset |> Variables.union vars1
           |> Variables.union vars2,
           used_labels )
+    | NDCHOICE (t_stmt, f_stmt) ->
+        let vars1, used_labels = get_read_vars_rep used_labels t_stmt in
+        let vars2, used_labels = get_read_vars_rep used_labels f_stmt in
+        (Variables.union vars1 vars2, used_labels)
     | OBSERVE fml ->
         (Formula.term_sort_env_of fml |> Variables.of_tvarset, used_labels)
     | TICK term ->
         (Term.term_sort_env_of term |> Variables.of_tvarset, used_labels)
-    | SKIP -> (Variables.empty, used_labels)
+    | SAMPLE (_, _, params) ->
+        ( Set.Poly.union_list (List.map params ~f:Term.term_sort_env_of)
+          |> Variables.of_tvarset,
+          used_labels )
+    | SKIP | EVENT _ -> (Variables.empty, used_labels)
+    | UNIFORM (_, lo, hi) ->
+        ( Variables.union
+            (Term.term_sort_env_of lo |> Variables.of_tvarset)
+            (Term.term_sort_env_of hi |> Variables.of_tvarset),
+          used_labels )
 
   let get_read_vars stmt =
     let vars, _ = get_read_vars_rep Variables.empty stmt in
@@ -304,20 +360,42 @@ and Program : sig
     nat_vars : Ident.tvar list;
     stmts : Statement.t;
     query : Query.t;
+    others : Query.t list;
   }
 
   val make :
-    ?nat_vars:Ident.tvar list -> sort_env_list * const list -> Statement.t -> Query.t -> t
+    ?nat_vars:Ident.tvar list ->
+    ?others:Query.t list ->
+    sort_env_list * const list ->
+    Statement.t ->
+    Query.t ->
+    t
+
+  (** one program per query of [t], in the order written *)
+  val split : t -> t list
 
   val str_of : t -> string
   val sort_env_list_of_decls : t -> sort_env_list
   val typeinf_consts : print:(string lazy_t -> unit) -> t -> const list
   val wpt :
     print:(string lazy_t -> unit) ->
+    ?share:bool ->
     ?ert:bool ->
     ?f:Term.t ->
     ?fail:Term.t ->
     ?err:Term.t ->
+    ?nd:[ `Min | `Max ] ->
+    t ->
+    EquationSystem.t
+
+  (** [wpt_moment ~print ~posts pgcl] with [posts = [f; f^2; ...; f^K]]: the
+      [K]-th moment of the runtime plus [f] at termination ([K >= 1]), with
+      one equation per loop and moment; refuses a nondeterministic choice
+      when [K >= 2]; [share] as for [wpt] *)
+  val wpt_moment :
+    print:(string lazy_t -> unit) ->
+    ?share:bool ->
+    posts:Term.t list ->
     t ->
     EquationSystem.t
 end = struct
@@ -338,18 +416,48 @@ end = struct
     nat_vars : Ident.tvar list;
     stmts : Statement.t;
     query : Query.t;
+    others : Query.t list;
+        (** the queries written after [query], in order, as the grammar
+            built them; every consumer but [split] reads [query] only, so
+            the reader splits a program before elaborating it, and a program
+            it returns has [others] empty *)
   }
 
-  let make ?(nat_vars = []) (vars, consts) stmts query =
-    { vars; consts; nat_vars; stmts; query }
+  let make ?(nat_vars = []) ?(others = []) (vars, consts) stmts query =
+    { vars; consts; nat_vars; stmts; query; others }
+
+  (* [split pgcl]: one program per query, in the order written, each with
+     [others] empty, so that a file asking several bounds on one program is
+     several problems *)
+  let split pgcl =
+    List.map (pgcl.query :: pgcl.others) ~f:(fun query ->
+        { pgcl with query; others = [] })
 
   let sort_env_list_of_decls pgcl =
     pgcl.vars @ (pgcl.consts |> List.map ~f:(fun (var, sort, _) -> (var, sort)))
 
+  (* [typeinf_const ~print senv (var, sort, term)]: the constant with the
+     sort its definition has on its own, in [senv] (the declarations and the
+     constants before it).  A definition that has none on its own -- one
+     that mixes a [nat] variable with an Iverson bracket, which is real, or
+     that names a constant declared after it -- is kept as written, with its
+     sort open.  Nothing is lost: a constant is a name for its definition,
+     [Util.inline_consts] replaces every use by the definition (closing the
+     definitions under each other, so the order of declaration does not
+     matter), and [Util.elaborate] then gives each use the sorts its context
+     requires, reading a mixed expression over the reals.  The sort recorded
+     here is only printed.  Before, such a definition stopped the reader
+     with an uncaught sort-unification failure ([const bounds := n <= 5 & i
+     <= 5;] beside [const invar1 := 1 - ([i=n] * (n+1) * rec_pown_2 + ...)]
+     in Caesar's nested-rabin example). *)
   let typeinf_const ~print senv (var, sort, term) =
     let term' =
       match sort with
-      | Sort.SVar _ -> Typeinf.typeinf_term ~print ~default:None ~senv term
+      | Sort.SVar _ -> (
+          try Typeinf.typeinf_term ~print ~default:None ~senv term
+          with Failure msg
+          when String.is_prefix msg ~prefix:"unification failure" ->
+            term)
       | _ -> term
     in
     (var, Term.sort_of term', term')
@@ -432,7 +540,188 @@ end = struct
           (T_real.mk_real q, T_real.mk_real Q.(one - q))
       | _ -> (p, complement p)
 
-  (* With [ert] the transformer is a variant of the expected-runtime calculus
+  (* [settle t]: [t] with each leading conditional whose condition is closed
+     replaced by the branch the condition selects.  A closed condition arises
+     when an assignment of a constant reaches a guard ([c := 0] before
+     [if (c <= 50)]); its value is the evaluator's, so the result equals [t]
+     at every state. *)
+  let rec settle t =
+    match t with
+    | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], _)
+      when Set.is_empty (Term.fvs_of c) -> (
+        let c' = Evaluator.simplify_term c in
+        if T_bool.is_true c' then settle a
+        else if T_bool.is_false c' then settle b
+        else t)
+    | _ -> t
+
+  (* [choice_sum p a q b] is [p * a + q * b], the preexpectation of a choice
+     with weights [p] and [q] between branches with preexpectations [a] and
+     [b], built with the branches' common conditionals outermost: where both
+     are conditionals on one condition (syntactically), the result is
+     [ite(c, choice_sum p a1 q b1, choice_sum p a2 q b2)], and closed
+     conditions are settled first ([settle]).  Exact: [p * ite(c, a1, a2) +
+     q * ite(c, b1, b2)] and [ite(c, p * a1 + q * b1, p * a2 + q * b2)] are
+     equal at every state, whatever [p] and [q] are.
+
+     Why: the weakest preexpectation of a choice followed by a continuation
+     holds one copy of the continuation per branch, each under that branch's
+     assignments.  A guard the branches do not assign is the same in every
+     copy, so a body of [k] sequential [n]-way choices followed by a
+     conditional nest had the nest's guards repeated in [n^k] summands, and
+     the simplifier, which lifts a conditional out of a sum without knowing
+     the conditions above it, split the same guard again inside each copy:
+     on four sequential 4-way choices before an 8-leaf nest (82,187 nodes)
+     it did not return in 300 s, while three such choices took 2 s and grew
+     the term from 19,411 to 83,620 nodes.  Built this way, each guard is
+     tested once above a sum of the branches' leaves, and nothing is left to
+     lift.  A branch that is not a conditional on the same condition is
+     summed as before. *)
+  let rec choice_sum p a q b =
+    match (settle a, settle b) with
+    | ( Term.FunApp (T_bool.IfThenElse, [ c1; a1; a2 ], info),
+        Term.FunApp (T_bool.IfThenElse, [ c2; b1; b2 ], _) )
+      when Stdlib.( = ) c1 c2 ->
+        Term.mk_fsym_app ~info T_bool.IfThenElse
+          [ c1; choice_sum p a1 q b1; choice_sum p a2 q b2 ]
+    | a, b -> T_num.mk_nadd (T_num.mk_nmul p a) (T_num.mk_nmul q b)
+
+  (* [share_threshold]: the number of nodes ([Term.ast_size]) the copies of
+     a continuation that a branching statement makes may have before the
+     continuation is named ([shared_continuation]).  Below it every
+     preexpectation is built inline, as it always was.  It is high enough
+     that the problems of programs with few sequential choices do not change,
+     and low enough that a cart-steering program of 146 choices (eleven-way
+     draws in sequence, in a loop guarded on the cart's position) reduces to
+     20 equations printed in 78 KB, where the inline reduction did not fit in
+     2 GB. *)
+  let share_threshold = 10_000
+
+  (* [copies stmt]: an upper bound on the number of copies of a continuation
+     [X] that [wp(stmt, X)] holds when nothing is named (saturating at
+     [10^6]): one per leaf of the branching statements, multiplied along a
+     sequence; a [while] holds [X] once, in its exit branch. *)
+  let rec copies (stmt : Statement.t) =
+    let sat n = Int.min n 1_000_000 in
+    match stmt with
+    | IF (_, a, b) | CHOICE (_, a, b) | NDCHOICE (a, b) ->
+        sat (copies a + copies b)
+    | COMPOUND (a, b) -> sat (copies a * copies b)
+    | LOOP (Term.FunApp (T_int.Int n, [], _), b) ->
+        let c = copies b in
+        let rec power acc k =
+          if k <= 0 || acc >= 1_000_000 || c = 1 then acc
+          else power (sat (acc * c)) (k - 1)
+        in
+        if Z.fits_int n then power 1 (Z.to_int n) else 1_000_000
+    | LOOP _ | WHILE _ | ASSIGN _ | SAMPLE _ | TICK _ | OBSERVE _ | SKIP
+    | EVENT _ | UNIFORM _ ->
+        1
+
+  (* [shared_continuation ~share pgcl stmt eqs]: [eqs] itself, or, when
+     [share] is set and the continuation [eqs.qf] of the branching statement
+     [stmt] is to be named, [eqs] with [eqs.qf] replaced by [G(x1, ..., xn)]
+     over the declared variables and the equation [G(x1, ..., xn) =mu eqs.qf]
+     added, [G] fresh.  The continuation is named when the [copies stmt]
+     copies of it would have more than [share_threshold] nodes.
+
+     Why: the rules of a branching statement -- a choice, a conditional, a
+     nondeterministic choice -- apply the continuation's preexpectation to
+     each branch, and an assignment substitutes into it, so each branch holds
+     its own copy of the whole continuation.  A sequence of [k] [n]-way
+     choices thus gave a term with [n^k] copies of what follows them.  Where
+     the copies hold a conditional whose condition the branches change
+     ([x := 61], ..., [x := 81] before [if (c + x <= 100)]), the copies'
+     conditions differ, [choice_sum] cannot test them once above the sum, and
+     the simplifier, which lifts a conditional out of a sum, multiplied them
+     further.  Named, the continuation is one application whose arguments the
+     branches substitute into, and the copies a statement makes amount to at
+     most [share_threshold] nodes, or to applications.  The bound is on the
+     copies, not on the continuation alone: a continuation just under a bound
+     of its own, copied into the eleven branches of a draw, still gives the
+     simplifier eleven variants of each of its conditionals to multiply.
+
+     Exact: [G] is not recursive (its body is built before [G] exists), every
+     equation of a [wpt] system is a least fixpoint, and the least solution
+     of a system of least-fixpoint equations is unchanged by naming a subterm
+     with a fresh non-recursive equation (Bekic's lemma), so [G]'s solution
+     is [eqs.qf] as a function of the declared variables, and every other
+     function's solution is what it was.  Requires every free variable of
+     [eqs.qf] to be declared, or applied as a function (a loop's, or the
+     [min]/[max] of a nondeterministic choice); a continuation that has any
+     other is left inline.  [share] is off for the side computations of
+     [Util] that read [qf] alone and drop the equations. *)
+  let shared_continuation ~share pgcl stmt (eqs : EquationSystem.t) :
+      EquationSystem.t =
+    let to_name () =
+      let n = copies stmt in
+      n > 1 && n * Term.ast_size eqs.qf > share_threshold
+    in
+    if not (share && to_name ()) then eqs
+    else
+      let params = sort_env_list_of_decls pgcl in
+      let declared = Set.Poly.of_list (List.map params ~f:fst) in
+      let applied =
+        Set.Poly.filter_map (Term.funsyms_of eqs.qf) ~f:(function
+          | FVar (x, _, _) -> Some x
+          | _ -> None)
+      in
+      if
+        not
+          (Set.for_all (Term.fvs_of eqs.qf) ~f:(fun x ->
+               Set.mem declared x || Set.mem applied x))
+      then eqs
+      else
+        let name = Ident.mk_fresh_tvar () in
+        {
+          qf = Term.fvar_app_of_senv name params T_real.SReal;
+          equations =
+            PredSet.add
+              (Pred.make Predicate.Mu name params eqs.qf)
+              eqs.equations;
+        }
+
+  (* [binomial n i] is the binomial coefficient C(n, i), for [0 <= i <= n] *)
+  let rec binomial n i =
+    if i = 0 || i = n then 1 else binomial (n - 1) (i - 1) + binomial (n - 1) i
+
+  (* [time_elapse a xs]: the moments of a run's remaining cost before a tick
+     of cost [a], given those after it.  [xs] is [[X_1; ...; X_K]], where
+     [X_j] is the [j]-th moment [E[R^j]] of what the run pays from after the
+     tick; the result's [j]-th element is [E[(a + R)^j]] =
+     [a^j + sum_{i = 1..j} C(j, i) * a^(j - i) * X_i] by the binomial
+     theorem and the linearity of expectation, the 0-th moment [E[R^0]]
+     being 1.  This is the time-elapse function [El_a^{K,j}] of Kura, Urabe
+     and Hasuo (Tail Probabilities for Randomized Program Runtimes via
+     Martingales for Higher Moments, TACAS 2019, Definition C.5).  For
+     [K = 1] the result is [[a + X_1]], built as exactly that sum, so the
+     expected-runtime reduction is unchanged.  Requires [a >= 0]: the
+     moments then stay in [0, oo]. *)
+  let time_elapse a xs =
+    let pow n =
+      List.reduce_exn (List.init n ~f:(fun _ -> a)) ~f:T_num.mk_nmul
+    in
+    List.mapi xs ~f:(fun j0 _ ->
+        let j = j0 + 1 in
+        let summands =
+          pow j
+          :: List.filter_mapi xs ~f:(fun i0 x ->
+                 let i = i0 + 1 in
+                 if i > j then None
+                 else
+                   let t = if i = j then x else T_num.mk_nmul (pow (j - i)) x in
+                   let c = binomial j i in
+                   Some
+                     (if c = 1 then t
+                      else T_num.mk_nmul (T_real.mk_real (Q.of_int c)) t))
+        in
+        List.reduce_exn summands ~f:T_num.mk_nadd)
+
+  (* The transformer works on a vector of preexpectations [qfs], one per
+     moment [1..K], sharing one set of equations.  [K = 1] is [wp] and the
+     expected-runtime calculus below; [K >= 2] is the moment calculus.
+
+     With [ert] the transformer is a variant of the expected-runtime calculus
      of Kaminski, Katoen, Matheja and Olmedo (ESOP 2016), which charges one
      unit per statement; here only ticks cost: every rule
      is [wp]'s except [ert(tick(r), X) = r + X], so a tick is the only
@@ -441,41 +730,67 @@ end = struct
      of its body's transformer.  Requires every [r] to be non-negative and
      the program to have no [observe] (checked by the caller): QFL's values
      lie in [0, oo], and the calculus has no rule for conditioning.  Without
-     [ert] a tick costs nothing and this is [wp]. *)
-  let rec wpt_rep ~ert ~fail ~err (pgcl : t) eqs : EquationSystem.t =
-    let wpt_rep = wpt_rep ~ert ~fail ~err in
+     [ert] a tick costs nothing and this is [wp].
+
+     With [K >= 2] components (and [ert]) every rule but the tick's applies
+     [wp]'s rule to each component, and a tick applies [time_elapse]; a loop
+     gives one least-fixpoint function per component, all defined over the
+     same guard and body.  This is the moment transformer [rt^(K)] of Kura,
+     Unno and Tsukada (PLDI 2026, Section 2.3.3, given there for [K = 2]),
+     whose least solution is the vector of the moments of the runtime plus
+     the post when the program has no nondeterminism (Kura, Urabe and Hasuo,
+     TACAS 2019, Theorem C.11).  A nondeterministic choice is refused there:
+     resolving it per component gives only a bound on the moments (their
+     Example 3.8: 37.5 where the moment is 36), not the moments. *)
+  type moments = { qfs : Term.t list; equations : PredSet.t }
+
+  let rec wpt_rep ~share ~ert ~fail ~err ~nd (pgcl : t) (eqs : moments) :
+      moments =
+    let wpt_rep = wpt_rep ~share ~ert ~fail ~err ~nd in
+    let map f = { eqs with qfs = List.map eqs.qfs ~f } in
+    (* [shared_continuation] on each component, the names it adds going into
+       the one set of equations the components share *)
+    let shared_continuation ~share pgcl stmt (eqs : moments) : moments =
+      let equations, qfs =
+        List.fold_map eqs.qfs ~init:eqs.equations ~f:(fun equations qf ->
+            let named = shared_continuation ~share pgcl stmt { qf; equations } in
+            (named.equations, named.qf))
+      in
+      { qfs; equations }
+    in
     match pgcl.stmts with
     | SKIP -> eqs
     | IF (cond_fml, t_stmt, f_stmt) ->
+        let eqs = shared_continuation ~share pgcl pgcl.stmts eqs in
         let eq_t = wpt_rep { pgcl with stmts = t_stmt } eqs in
         let eq_f = wpt_rep { pgcl with stmts = f_stmt } eqs in
         {
-          qf =
-            T_bool.mk_if_then_else (T_bool.of_formula cond_fml) eq_t.qf eq_f.qf;
+          qfs =
+            List.map2_exn eq_t.qfs eq_f.qfs ~f:(fun t f ->
+                T_bool.mk_if_then_else (T_bool.of_formula cond_fml) t f);
           equations = PredSet.union eq_t.equations eq_f.equations;
         }
         (* TODO: calculate arguments of predicate *)
     | WHILE (cond_fml, body_stmt) ->
-        let new_pred_var = Ident.mk_fresh_tvar () in
-        let new_pred_app =
-          Term.fvar_app_of_senv new_pred_var
-            (sort_env_list_of_decls pgcl)
-            T_real.SReal
+        let params = sort_env_list_of_decls pgcl in
+        let new_pred_vars = List.map eqs.qfs ~f:(fun _ -> Ident.mk_fresh_tvar ()) in
+        let new_pred_apps =
+          List.map new_pred_vars ~f:(fun v ->
+              Term.fvar_app_of_senv v params T_real.SReal)
         in
         let eq_body =
-          wpt_rep { pgcl with stmts = body_stmt } { eqs with qf = new_pred_app }
+          wpt_rep { pgcl with stmts = body_stmt } { eqs with qfs = new_pred_apps }
         in
-        let loop_formula =
-          T_bool.mk_if_then_else (T_bool.of_formula cond_fml) eq_body.qf eqs.qf
-        in
-        let loop_pred =
-          Pred.make Predicate.Mu new_pred_var
-            (sort_env_list_of_decls pgcl)
-            loop_formula
+        let loop_preds =
+          List.map3_exn new_pred_vars eq_body.qfs eqs.qfs ~f:(fun v body post ->
+              Pred.make Predicate.Mu v params
+                (T_bool.mk_if_then_else (T_bool.of_formula cond_fml) body post))
         in
         {
-          qf = new_pred_app;
-          equations = PredSet.add loop_pred eq_body.equations;
+          qfs = new_pred_apps;
+          equations =
+            List.fold loop_preds ~init:eq_body.equations ~f:(fun acc p ->
+                PredSet.add p acc);
         }
     | LOOP (n, body_stmt) ->
         (* [loop(n) { S }] runs [S] exactly [n] times, so its weakest
@@ -496,38 +811,104 @@ end = struct
         in
         Fn.apply_n_times ~n (wpt_rep { pgcl with stmts = body_stmt }) eqs
     | ASSIGN (varname, term) ->
-        let map = Map.Poly.of_alist_exn [ (varname, term) ] in
-        { qf = Term.subst map eqs.qf; equations = eqs.equations }
+        let map' = Map.Poly.of_alist_exn [ (varname, term) ] in
+        map (Term.subst map')
     | COMPOUND (stmt1, stmt2) ->
         let f_inter = wpt_rep { pgcl with stmts = stmt2 } eqs in
         wpt_rep { pgcl with stmts = stmt1 } f_inter
     | CHOICE (cond, t_stmt, f_stmt) ->
+        let eqs = shared_continuation ~share pgcl pgcl.stmts eqs in
         let eq_t = wpt_rep { pgcl with stmts = t_stmt } eqs in
         let eq_f = wpt_rep { pgcl with stmts = f_stmt } eqs in
         let p, not_p = weights cond in
         {
-          qf =
-            guard_weight ~err cond
-              (T_num.mk_nadd
-                 (T_num.mk_nmul p eq_t.qf)
-                 (T_num.mk_nmul not_p eq_f.qf));
+          qfs =
+            List.map2_exn eq_t.qfs eq_f.qfs ~f:(fun t f ->
+                guard_weight ~err cond (choice_sum p t not_p f));
           equations = PredSet.union eq_t.equations eq_f.equations;
         }
-    | TICK r when ert -> { eqs with qf = T_num.mk_nadd r eqs.qf }
+    | NDCHOICE _ when List.length eqs.qfs > 1 ->
+        Common.Refusal.refuse
+          "a nondeterministic choice in a moment query is not reduced: \
+           resolving it separately in each moment bounds the moments without \
+           being them, so neither verdict would be about the moment asked"
+    | NDCHOICE (t_stmt, f_stmt) ->
+        (* the demonic reading ([`Min]) for a lower bound and the angelic one
+           ([`Max]) for an upper bound, so that the bound holds for every
+           resolution of the choice ([`Min]) or for some ([`Max]) *)
+        let eqs = shared_continuation ~share pgcl pgcl.stmts eqs in
+        let eq_t = wpt_rep { pgcl with stmts = t_stmt } eqs in
+        let eq_f = wpt_rep { pgcl with stmts = f_stmt } eqs in
+        let name =
+          match nd with
+          | Some `Min -> "min"
+          | Some `Max -> "max"
+          | None ->
+              Common.Refusal.refuse
+                "a nondeterministic choice is resolved only in the \
+                 preexpectation of a bound (min for a lower bound, max for an \
+                 upper bound), not in the side computations this query needs"
+        in
+        {
+          qfs =
+            List.map2_exn eq_t.qfs eq_f.qfs ~f:(fun t f ->
+                Term.mk_fvar_app (Ident.Tvar name) [ T_real.SReal; T_real.SReal ]
+                  T_real.SReal [ t; f ]);
+          equations = PredSet.union eq_t.equations eq_f.equations;
+        }
+    | SAMPLE (varname, dist, params) ->
+        (* [wp(x := D, f) = E_{v ~ D}[f[x := v]]]: the QFL sampling binder,
+           which the bound checker integrates by the distribution's moments *)
+        let sort =
+          List.Assoc.find (sort_env_list_of_decls pgcl) varname
+            ~equal:Ident.tvar_equal
+        in
+        map (QFL.Moments.mk ?sort dist params varname)
+    | TICK r when ert -> { eqs with qfs = time_elapse r eqs.qfs }
     | TICK _ -> eqs
     | OBSERVE fml ->
-        {
-          qf = T_bool.mk_if_then_else (T_bool.of_formula fml) eqs.qf fail;
-          equations = eqs.equations;
-        }
+        map (fun qf -> T_bool.mk_if_then_else (T_bool.of_formula fml) qf fail)
+    (* an event changes no variable, so no expectation sees it *)
+    | EVENT _ -> eqs
+    (* [x := unif_c(a, b)]: the expectation of the continuation over [x]
+       uniform on [a, b], written with the integral binder over [0, 1] at
+       [x = a + (b - a) r] *)
+    | UNIFORM (x, lo, hi) ->
+        let r =
+          Ident.mk_fresh_tvar_avoiding ~prefix:"r"
+            ~taken:(fun v ->
+              List.exists eqs.qfs ~f:(fun qf -> Set.mem (Term.tvs_of qf) v))
+            ()
+        in
+        let at =
+          T_real.mk_radd lo
+            (T_real.mk_rmul (T_real.mk_rsub hi lo) (Term.mk_var r T_real.SReal))
+        in
+        map (fun qf -> QFL.Unif.mk r (Term.subst (Map.Poly.singleton x at) qf))
 
-  let wpt ~print ?(ert = false) ?f ?(fail = T_real.rzero ())
-      ?(err = T_real.rzero ()) (pgcl : t) =
-    let f = Option.value f ~default:(Query.of_term pgcl.query) in
+  (* the preexpectation of the last component, with every equation *)
+  let wpt_vector ~print ~share ~ert ~fail ~err ~nd (pgcl : t) fs =
+    let { qfs; equations } =
+      wpt_rep ~share ~ert ~fail ~err ~nd pgcl
+        { qfs = fs; equations = PredSet.empty }
+    in
     EquationSystem.simplify @@ EquationSystem.normalize
     @@ EquationSystem.typeinf ~print pgcl
-    @@ wpt_rep ~ert ~fail ~err pgcl { qf = f; equations = PredSet.empty }
+    @@ { EquationSystem.qf = List.last_exn qfs; equations }
+
+  (* [share] (off by default) lets the reduction name a large continuation
+     by an equation of its own ([shared_continuation]); a caller that reads
+     [qf] without the equations leaves it off. *)
+  let wpt ~print ?(share = false) ?(ert = false) ?f ?(fail = T_real.rzero ())
+      ?(err = T_real.rzero ()) ?nd (pgcl : t) =
+    let f = Option.value f ~default:(Query.of_term pgcl.query) in
+    wpt_vector ~print ~share ~ert ~fail ~err ~nd pgcl [ f ]
   (* if f is nat, translate into real *)
+
+  let wpt_moment ~print ?(share = false) ~posts (pgcl : t) =
+    if List.is_empty posts then invalid_arg "wpt_moment: no moment asked";
+    wpt_vector ~print ~share ~ert:true ~fail:(T_real.rzero ()) ~err:(T_real.rzero ())
+      ~nd:None pgcl posts
 end
 
 and Query : sig
@@ -541,48 +922,99 @@ and Query : sig
       [wp(S, f) / wp(S, 1)], normalised over the terminating runs.  Without
       [observe], [Cwp] is [wp(S, f)].  [Ert] is not a conditional
       expectation: it is [ert(S, f)], the expected runtime (the expected sum
-      of the ticks) plus [f], defined only for a program without [observe]. *)
-  type transformer = Cwp | Cwlp | R2 | Ert
+      of the ticks) plus [f], defined only for a program without [observe].
+      [Moment k], for [k >= 2], is the [k]-th moment [E[(C + f)^k]] of the
+      runtime [C] (the sum of the ticks a run pays, over the whole run) plus
+      [f] at termination; [Ert] is the case [k = 1], and the grammar reads
+      [?Moment[1]] as [Ert].  Same restriction as [Ert]. *)
+  type transformer = Cwp | Cwlp | R2 | Ert | Moment of int
 
+  (** [finite]: the query is [?Ex[post] < \infty] or [?Ert[post] < \infty],
+      whether the expectation is finite at the initial states; it is then an
+      [Upper], [strict] bound whose [value] is the placeholder [0], which no
+      obligation reads *)
   type bound = {
     post : Term.t;
     kind : bound_kind;
     value : Term.t;
     strict : bool;
     transformer : transformer;
+    finite : bool;
   }
 
-  type t = Expectation of Term.t | Probability of Formula.t | Bound of bound
+  (** [?Omega["phi"] >= b]: a bound on the probability that the run emits
+      infinitely many events and its event word satisfies the LTL formula
+      [phi] (Spot's syntax, events as propositions) *)
+  type omega = { ltl : string; okind : bound_kind; ovalue : Term.t; ostrict : bool }
+
+  type t =
+    | Expectation of Term.t
+    | Probability of Formula.t
+    | Bound of bound
+    | Omega of omega
 
   val mk_expectation : Term.t -> t
   val mk_bound :
     Term.t -> bound_kind -> ?strict:bool -> ?transformer:transformer -> Term.t -> t
+
+  (** [mk_finite post transformer]: [?Ex[post] < \infty] ([Cwp]) or
+      [?Ert[post] < \infty] ([Ert]) *)
+  val mk_finite : Term.t -> transformer -> t
 
   (** [transformer_of_string name] reads [cwp], [cwlp] or [r2] *)
   val transformer_of_string : string -> transformer option
   val mk_probability : Formula.t -> t
   val of_term : t -> Term.t
   val bound_of : t -> bound option
+  val mk_omega : string -> bound_kind -> ?strict:bool -> Term.t -> t
 
   (** which of the three query forms this is, for a message the user reads *)
   val describe : t -> string
 end = struct
   type bound_kind = Upper | Lower
-  type transformer = Cwp | Cwlp | R2 | Ert
+  type transformer = Cwp | Cwlp | R2 | Ert | Moment of int
 
+  (** [finite]: the query is [?Ex[post] < \infty] or [?Ert[post] < \infty],
+      whether the expectation is finite at the initial states; it is then an
+      [Upper], [strict] bound whose [value] is the placeholder [0], which no
+      obligation reads *)
   type bound = {
     post : Term.t;
     kind : bound_kind;
     value : Term.t;
     strict : bool;
     transformer : transformer;
+    finite : bool;
   }
 
-  type t = Expectation of Term.t | Probability of Formula.t | Bound of bound
+  (** [?Omega["phi"] >= b]: a bound on the probability that the run emits
+      infinitely many events and its event word satisfies the LTL formula
+      [phi] (Spot's syntax, events as propositions) *)
+  type omega = { ltl : string; okind : bound_kind; ovalue : Term.t; ostrict : bool }
+
+  type t =
+    | Expectation of Term.t
+    | Probability of Formula.t
+    | Bound of bound
+    | Omega of omega
 
   let mk_expectation expr = Expectation expr
   let mk_bound post kind ?(strict = false) ?(transformer = Cwp) value =
-    Bound { post; kind; value; strict; transformer }
+    Bound { post; kind; value; strict; transformer; finite = false }
+
+  let mk_finite post transformer =
+    Bound
+      {
+        post;
+        kind = Upper;
+        value = T_real.rzero ();
+        strict = true;
+        transformer;
+        finite = true;
+      }
+
+  let mk_omega ltl okind ?(strict = false) ovalue =
+    Omega { ltl; okind; ovalue; ostrict = strict }
 
   let transformer_of_string = function
     | "cwp" -> Some Cwp
@@ -596,13 +1028,21 @@ end = struct
     | Expectation expr -> expr
     | Probability fml -> T_bool.of_formula fml
     | Bound { post; _ } -> post
+    | Omega _ -> T_real.rone ()
 
   let bound_of = function Bound bound -> Some bound | _ -> None
 
   let describe = function
+    | Omega { ltl; _ } -> sprintf "a bound on the probability of the property %s" ltl
     | Expectation _ -> "the expected value of an expression"
     | Probability _ -> "the probability of a condition"
+    | Bound { transformer = Ert; finite = true; _ } ->
+        "whether the expected runtime plus an expression is finite"
+    | Bound { finite = true; _ } ->
+        "whether the expected value of an expression is finite"
     | Bound { transformer = Ert; _ } ->
         "a bound on the expected runtime plus an expression"
+    | Bound { transformer = Moment k; _ } ->
+        sprintf "a bound on the moment of order %d of the runtime plus an expression" k
     | Bound _ -> "a bound on the expected value of an expression"
 end

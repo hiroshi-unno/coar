@@ -34,9 +34,11 @@ let refuse = Common.Refusal.refuse
 (* the reader's keywords: an identifier spelled like one is renamed *)
 let keywords =
   Set.Poly.of_list
-    [ "ASAT"; "dist"; "ensures"; "if"; "then"; "else"; "true"; "false";
+    [ "dist"; "ensures"; "if"; "then"; "else"; "true"; "false";
       "int"; "bool"; "real"; "not"; "and"; "or"; "div"; "tdiv"; "rem"; "mod";
-      "max"; "min"; "unif"; "forall"; "exists"; "where"; "requires" ]
+      "max"; "min"; "unif"; "forall"; "exists"; "where"; "requires";
+      (* infinity on a side of the query's comparison ([F x < oo]) *)
+      "oo" ]
 
 (* an identifier of the lexer: [[a-zA-Z#_][a-zA-Z0-9'_#]*] or [@n] *)
 let is_ident s =
@@ -144,6 +146,34 @@ let rec str_of_term names t =
       match Unif.let_unif t with
       | Some (r, body) -> sprintf "(unif %s. %s)" (ident names r) (term body)
       | None -> refuse "the integral %s has no syntax in .qhes" (Term.str_of t))
+  | FunApp (FVar (Ident.Tvar f, _, _), _, _)
+    when String.is_prefix f ~prefix:"draw_" && Moments.is_draw t -> (
+      match Moments.let_draw t with
+      | Some (d, params, z, body) ->
+          (* the bound variable's sort is written when it is not the
+             reader's default, real: a sample a pGCL program assigns to an
+             integer variable is an integer, and read back as a real it made
+             the body ill-sorted *)
+          let sort =
+            match t with
+            | FunApp (_, FunApp (T_array.ALambda ((_, s), _), _, _) :: _, _)
+              when not (Term.is_real_sort s) ->
+                " : " ^ str_of_sort s
+            | _ -> ""
+          in
+          sprintf "(draw %s%s ~ %s(%s). %s)" (ident names z) sort d
+            (String.concat_map_list ~sep:", " params ~f:term) (term body)
+      | None -> refuse "the draw %s has no syntax in .qhes" (Term.str_of t))
+  | FunApp (FVar (Ident.Tvar "sup", _, _), _, _) -> (
+      match StochBinders.let_sup t with
+      | Some (z, body) -> sprintf "(sup %s. %s)" (ident names z) (term body)
+      | None -> refuse "the supremum %s has no syntax in .qhes" (Term.str_of t))
+  | FunApp (FVar (Ident.Tvar "rnd", _, _), _, _) -> (
+      match StochBinders.let_rnd t with
+      | Some (z, lo, hi, density, body) ->
+          sprintf "(rnd %s in [%s, %s] ~ (%s). %s)" (ident names z) (term lo)
+            (term hi) (term density) (term body)
+      | None -> refuse "the expectation %s has no syntax in .qhes" (Term.str_of t))
   | FunApp (FVar (f, _, _), [], _) -> ident names f
   | FunApp (FVar (f, _, _), args, _) ->
       sprintf "(%s %s)" (ident names f) (String.concat_map_list ~sep:" " args ~f:term)
@@ -192,11 +222,14 @@ let str_of_pred names (pred : Pred.t) =
         refuse "the equation of %s is neither a least nor a greatest fixpoint"
           (Ident.name_of_tvar pred.name)
   in
-  sprintf "%s %s : real%s%s %s\n  %s;"
+  sprintf "%s %s : real%s%s%s %s\n  %s;"
     (ident names pred.name)
     (str_of_bounds names pred.args)
     (if List.is_empty pred.annots then ""
      else " | " ^ str_of_formulas names pred.annots)
+    (match pred.cert with
+     | None -> ""
+     | Some t -> " certificate " ^ str_of_term names t)
     (if List.is_empty pred.arg_constrs then ""
      else " requires " ^ str_of_formulas names pred.arg_constrs)
     fix
@@ -223,24 +256,41 @@ let str_of_query names = function
           op
           (str_of_term names check.bound)
       in
-      (* the reader takes a quantified query only as [forall xs. left => atom],
-         so a query with an antecedent or parameters has both, [true] standing
-         for an absent antecedent *)
-      if List.is_empty check.params && Option.is_none check.left then atom
+      (* [forall xs. left => atom], [forall xs. atom] without an antecedent,
+         then [exists ps [s.t. phi] .] before it for existential parameters.
+         The closing [.] of [s.t. phi] follows a space: the reader lexes an
+         integer literal followed by [.] ([p <= 1.]) as one real literal. *)
+      let univ =
+        if List.is_empty check.params && Option.is_none check.left then atom
+        else
+          sprintf "forall %s. %s"
+            (str_of_bounds names check.params)
+            (match check.left with
+            | None -> atom
+            | Some left -> sprintf "%s => %s" (str_of_formula names left) atom)
+      in
+      if not (Problem.has_eparams check) then univ
+      else
+        sprintf "%s .\n%s"
+          (String.concat ~sep:" "
+          @@ List.filter ~f:(Fn.non String.is_empty)
+               [
+                 "exists";
+                 str_of_bounds names check.eparams;
+                 (if Formula.is_true check.econstr then ""
+                  else "s.t. " ^ str_of_formula names check.econstr);
+               ])
+          univ
+  | Finite f ->
+      let atom = sprintf "%s < oo" (str_of_app names f.name f.args) in
+      if List.is_empty f.params && Option.is_none f.left then atom
       else
         sprintf "forall %s. %s => %s"
-          (str_of_bounds names check.params)
-          (match check.left with
+          (str_of_bounds names f.params)
+          (match f.left with
           | None -> "true"
           | Some left -> str_of_formula names left)
           atom
-  | ASAT (init, params, constr) ->
-      sprintf "ASAT%s %s | %s"
-        (match init with
-        | None -> ""
-        | Some (name, args) -> sprintf " (%s)" (str_of_app names name args))
-        (str_of_bounds names params)
-        (str_of_formula names constr)
   | DistCheck dist ->
       sprintf "dist (%s) ensures %s -> (%s)"
         (str_of_app names dist.name dist.args)
@@ -250,7 +300,7 @@ let str_of_query names = function
 let render names (qfl : Problem.t) =
   if List.is_empty qfl.preds then
     refuse "a problem without equations has no syntax in .qhes";
-  sprintf "%s\ns.t.\n%s\n"
+  sprintf "%s\nwhere\n%s\n"
     (str_of_query names qfl.query)
     (String.concat_map_list ~sep:"\n" qfl.preds ~f:(str_of_pred names))
 

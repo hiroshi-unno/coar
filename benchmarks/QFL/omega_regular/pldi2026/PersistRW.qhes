@@ -1,0 +1,11 @@
+/* Abate, Giacobbe and Roy, "Stochastic Omega-Regular Verification and Control with Supermartingales",
+   CAV 2024 (doi:10.1007/978-3-031-65633-0_18), benchmark PersistRW (arXiv 2405.17304v1, Appendix B.3;
+   the authors' artifact, doi:10.5281/zenodo.11354812, linear_farkas_5.py):
+     x' = x - 0.5 + 0.1 (2w - 1),  w ~ Bernoulli(0.5),  x0 = 50,  property FG(x <= 10). */
+X 50.0 >= 1.0 s.t.
+X1 (x : real) : real =mu
+  (1.0 / 2.0) * X (x - 0.6) + (1.0 / 2.0) * X (x - 0.4);
+X2 (x : real) : real =nu
+  (1.0 / 2.0) * X (x - 0.6) + (1.0 / 2.0) * X (x - 0.4);
+X (x : real) : real =nu
+  if x > 10.0 then X1 x else X2 x;

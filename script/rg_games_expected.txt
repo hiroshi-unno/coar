@@ -30,3 +30,11 @@ nim2222	REACH	Bouton; POPL 2018 table agrees
 nim2223	SAFE	Bouton; POPL 2018 table: timeout
 tag_safe	SAFE	POPL 2018 section 7.2 text (safety strategy synthesised)
 tag_reach	REACH	POPL 2018 section 7.2 text (reachability strategy synthesised)
+# One-parameter variants of the games above at the AAAI 2023 instances (Faella and Parlato, "Reachability Games Modulo
+# Theories with a Bounded Safety Player", https://doi.org/10.1609/aaai.v37i5.25779, which publishes no files):
+# benchmarks/QSMT/rg_games_variants/, our reconstruction, run with --src on that directory.  'monotone' is the argument
+# that a smaller capacity only shrinks SAFE's legal moves (and a larger one only grows them), the rest of the game equal.
+cinderella_cap1_reach_wins	REACH	monotone from cinderella1.4 (REACH); AAAI 2023 table: Stepmother wins at c = 1.0
+cinderella_cap4_safe_wins	SAFE	monotone from cinderella3 (SAFE); AAAI 2023 table: Cinderella wins at c = 4.0
+nim_1_4_5_reach_wins	REACH	Bouton (1 xor 4 xor 5 = 0); AAAI 2023 table: reachability wins
+nim_3_5_6_reach_wins	REACH	Bouton (3 xor 5 xor 6 = 0); AAAI 2023 table: reachability wins

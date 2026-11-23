@@ -161,22 +161,24 @@ let expand_ground ~max_width phi =
   in
   tr phi
 
-(* The width [expand_ground] is applied at in truth-table cells and
-   validation questions; [None] (the default): not applied.  A process-wide
-   cell rather than a parameter because the truth table's cell evaluation is
-   reached from the labeler and the synthesizer through no configuration of
-   its own, which is why its sibling switches (the ground evaluation of
-   recursive qualifiers) are process-wide cells too.  Set once, by the PCSat
-   solver's construction before any solving domain exists, and only ever
-   from [None] to [Some]; a nested solve whose configuration leaves it unset
-   keeps the enclosing run's width.  Being an equivalence, a stale width can
-   change only which questions are decided, never an answer. *)
-let ground_expansion_width : int option Atomic.t = Atomic.make None
-let set_ground_expansion_width w = Atomic.set ground_expansion_width w
+(* The width [expand_ground] uses in truth-table cells and validation
+   questions.  The complete optional value belongs to one solver operation,
+   is inherited by its child domains, and is restored across nested calls. *)
+let ground_expansion_width =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_ground_expansion_width width f =
+  let previous = Domain.DLS.get ground_expansion_width in
+  Domain.DLS.set ground_expansion_width width;
+  Exn.protect ~f ~finally:(fun () ->
+      Domain.DLS.set ground_expansion_width previous)
+
+let set_ground_expansion_width width =
+  Domain.DLS.set ground_expansion_width width
 
 (* [expand_ground] at the configured width, the identity when none is *)
 let expand_ground_configured phi =
-  match Atomic.get ground_expansion_width with
+  match Domain.DLS.get ground_expansion_width with
   | Some max_width when not (Formula.is_quantifier_free phi) ->
       expand_ground ~max_width phi
   | _ -> phi

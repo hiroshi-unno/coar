@@ -1,0 +1,7 @@
+# Programs script/gen_rcaml_dq_corpus.py dumps with `function_field_refinement = Field_parameters`, one path per line
+# (under every encoding it is asked for).  Each one stores a closure in a constructor of a datatype with no type
+# parameter and takes it out after the value has left the definition that built it (a continuation returned to the
+# client in an iterator), where a refinement scoped to one definition cannot follow it; the value's type carries the
+# closure's refinement instead.  A program is listed here or in rcaml-dq.scopedcons, not in both.
+benchmarks/OCaml/safety/pred_poly/ghost_free_yield_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_yield_invalid.ml

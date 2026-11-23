@@ -6,10 +6,31 @@ open LogicOld
 open Grammar
 
 let print _ = ()
+
+(* [refinement phi]: [phi] after one sort inference over the whole formula.
+   Each atom of a refinement is sort-inferred on its own as it is parsed, and a
+   name the refinement does not bind gets a fresh sort variable at each of its
+   occurrences, so a name occurring in two atoms was left at two sorts: in
+   [z = Tuple(u, v) => v = []] the first atom gave [v : int list] and the
+   second [v : 'a list].  The formula then holds two different variables
+   named [v], and a validity question about it (the failing-run search
+   substitutes a result and asks Z3) is answered for the wrong formula: both
+   [((), []) = (u, v) => v = []] and its negation came back not valid.
+   Inferring once over the whole formula makes each name one variable, of
+   one sort, as the refinement means.  Applied wherever a refinement is
+   complete (a refinement type's predicate, an effect's predicate, a
+   constraint, a formula); an inference that fails (a name used at two
+   incompatible sorts, an ill-typed annotation) keeps the per-atom sorts,
+   which is what every reader saw before. *)
+let refinement phi =
+  match Typeinf.typeinf_formula ~print ~default:None phi with
+  | phi' -> phi'
+  | exception exn_ when not (Common.Timer.is_async exn_) -> phi
 %}
 
 //%token <string> UNKNOWN
 %token <string> IDENT
+%token <string> BIND_IDENT // a quantifier's binder name with its ':' (RtypeLexer)
 %token <string> IDENT_T
 %token <string> TYPEVAR
 %token <string> CONST
@@ -175,9 +196,13 @@ term:
   | FLOAT { fun _ -> T_real.mk_real @@ Q.of_float $1 }
   | APPLY IDENT LPAREN terms RPAREN {
     let var = Ident.Tvar $2 in
-    match Rtype.Env.look_up !Rtype.renv_ref var with
+    match Rtype.Env.look_up (Rtype.get_renv ()) var with
     | Some t ->
-      let sargs, sret = Sort.args_ret_of @@ Rtype.sort_of_val t in
+      (* a polymorphic function ([let hd = function x :: _ -> x | ...]) has a
+         sort scheme: instantiated afresh at each application, as a use in the
+         program is, or it would have no argument sorts at all *)
+      let sargs, sret =
+        Sort.args_ret_of @@ Typeinf.instantiate @@ Rtype.sort_of_val t in
       fun env -> Term.mk_fvar_app var sargs sret ($4 env)
     | None ->
       match Map.Poly.find (get_fenv ()) var with
@@ -333,7 +358,7 @@ atom:
     | None ->
       fun env ->
       let ts = $3 env in
-      match Map.Poly.find (Rtype.Env.pred_sort_env_of !Rtype.renv_ref) (Pvar $1) with
+      match Map.Poly.find (Rtype.Env.pred_sort_env_of (Rtype.get_renv ())) (Pvar $1) with
       | Some sorts -> Atom.mk_pvar_app (Pvar $1) sorts ts
       | _ -> Atom.mk_pvar_app (Pvar $1) (List.map ts ~f:Term.sort_of) ts
   }
@@ -387,22 +412,26 @@ binds:
   | bind { [$1] }
   | bind binds { $1 :: $2 }
 bind:
-  | IDENT COLON val_ty /*ToDo*/  {
-    let tvar, ty = Ident.Tvar $1, $3 Map.Poly.empty in
+  | BIND_IDENT val_ty {
+    let tvar, ty = Ident.Tvar $1, $2 Map.Poly.empty in
+    tvar, Rtype.sort_of_val ty
+  }
+  | LPAREN IDENT COLON val_ty RPAREN {
+    let tvar, ty = Ident.Tvar $2, $4 Map.Poly.empty in
     tvar, Rtype.sort_of_val ty
   }
 
 formula:
-  | prop EOF { $1 Map.Poly.empty }
+  | prop EOF { refinement @@ $1 Map.Poly.empty }
 
 val_ty:
   | LPAREN val_ty RPAREN { $2 }
   | IDENT { fun _ ->
-    Rtype.simple_val_of_sort ~config:!Rtype.cgen_config @@
+    Rtype.simple_val_of_sort ~config:(Rtype.get_cgen_config ()) @@
     Typeinf.sort_of_name (get_dtenv ()) $1
   }
   | TYPEVAR {fun _ ->
-    Rtype.simple_val_of_sort ~config:!Rtype.cgen_config @@
+    Rtype.simple_val_of_sort ~config:(Rtype.get_cgen_config ()) @@
     Sort.SVar (Ident.Svar $1)
   }
   | val_ty IDENT /*%prec prec_tyapp*/ {
@@ -440,7 +469,7 @@ val_ty:
     fun env ->
     let x = Ident.Tvar $2 in
     let t = $4 env in
-    Rtype.conj_pred_val (x, $6 (Map.Poly.set env ~key:x ~data:(Rtype.sort_of_val t))) t
+    Rtype.conj_pred_val (x, refinement @@ $6 (Map.Poly.set env ~key:x ~data:(Rtype.sort_of_val t))) t
   }
 val_tys_comma:
   | val_ty COMMA val_ty { fun env -> [$1 env; $3 env] }
@@ -474,12 +503,12 @@ cont_eff_ty:
 comp_ty:
   // T
   | val_ty {
-    fun env -> Rtype.pure_comp_of_val ~config:!Rtype.cgen_config ($1 env)
+    fun env -> Rtype.pure_comp_of_val ~config:(Rtype.get_cgen_config ()) ($1 env)
   }
   | QUESTION {
     fun _ ->
     { op_sig = ALMap.empty, Some (Ident.mk_fresh_rvar ());
-      val_type = Rtype.simple_val_of_sort ~config:!Rtype.cgen_config (Sort.mk_fresh_svar ());
+      val_type = Rtype.simple_val_of_sort ~config:(Rtype.get_cgen_config ()) (Sort.mk_fresh_svar ());
       temp_eff = ((Ident.mk_fresh_tvar (), Formula.mk_true ()), (Ident.mk_fresh_tvar (), Formula.mk_true ()));
       cont_eff = Rtype.EVar (Ident.mk_fresh_evar ()) }
   }
@@ -490,8 +519,8 @@ comp_ty:
     let x2 = Ident.Tvar $8 in
     { op_sig = ALMap.empty(*temporary*), None;
       val_type = $2 env;
-      temp_eff = ((x1, $6 (Map.Poly.set env ~key:x1 ~data:(T_trace.STrace true))),
-                  (x2, $10 (Map.Poly.set env ~key:x2 ~data:(T_trace.STrace false))));
+      temp_eff = ((x1, refinement @@ $6 (Map.Poly.set env ~key:x1 ~data:(T_trace.STrace true))),
+                  (x2, refinement @@ $10 (Map.Poly.set env ~key:x2 ~data:(T_trace.STrace false))));
       cont_eff = Rtype.Pure }
   }
   // (T / S)
@@ -521,8 +550,8 @@ comp_ty:
     { op_sig = $2 env;
       val_type = t;
       temp_eff =
-        ((x1, $8 (Map.Poly.set env ~key:x1 ~data:(T_trace.STrace true))),
-         (x2, $12 (Map.Poly.set env ~key:x1 ~data:(T_trace.STrace false))));
+        ((x1, refinement @@ $8 (Map.Poly.set env ~key:x1 ~data:(T_trace.STrace true))),
+         (x2, refinement @@ $12 (Map.Poly.set env ~key:x2 ~data:(T_trace.STrace false))));
       cont_eff = $14 env (Rtype.sort_of_val t) }
   }
 
@@ -556,7 +585,7 @@ space_constrs:
 // Logical Constraints
 
 constraints:
-  | prop SEMICOLON constraints { $1 Map.Poly.empty :: $3 }
+  | prop SEMICOLON constraints { refinement ($1 Map.Poly.empty) :: $3 }
   | EOF { [] }
 
 // Refinement Type and Temporal Effect Inference

@@ -50,56 +50,58 @@ module Make (Config : Config.ConfigType) : SolverType = struct
   module Cgen = Cgen.Make (Config)
 
   let solve_from_file ?(print_sol = true) filename =
-    match snd (Filename.split_extension filename) with
-    | Some "ml" -> (
-        let open Or_error.Monad_infix in
-        solver >>= fun (module HOMCSolver : HOMCSolver.Solver.SolverType) ->
-        let unknown reason =
-          if print_sol then print_endline "unknown";
-          Or_error.error_string reason
-        in
-        let problems =
-          try
-            match config.cps_scheme with
-            | Legacy -> Cgen.from_ml_file filename
-            | Selective_atp ->
-                CPS.Pipeline.from_ml_file ~verbose:config.verbose
-                  ~mbcsol:config.mbcsol CPS.Pipeline.Selective_atp filename
-          with exn_ when not (Common.Timer.is_async exn_) -> (
-            match exn_ with
-            | Common.Refusal.Refused msg -> Or_error.error_string msg
-            | _ ->
-                Or_error.error_string
-                  ("EffCaml translation failed: " ^ Exn.to_string exn_))
-        in
-        match problems with
-        | Error err -> unknown (Error.to_string_hum err)
-        | Ok problems ->
-            let failures =
-              List.filter_map problems ~f:(fun (desc, prb) ->
-                  Debug.print @@ lazy (sprintf "begin checking %s" desc);
-                  let res =
-                    match
-                      try HOMCSolver.solve ~print_sol prb
-                      with exn_ when not (Common.Timer.is_async exn_) ->
-                        Or_error.error_string
-                          ("checker failed: " ^ Exn.to_string exn_)
-                    with
-                    | Ok _ -> None
-                    | Error err ->
-                        (* the run still goes on to the next problem *)
-                        if print_sol then print_endline "unknown";
-                        Some (sprintf "%s: %s" desc (Error.to_string_hum err))
-                  in
-                  Debug.print @@ lazy (sprintf "end checking %s" desc);
-                  res)
+    RCaml.FrontendGate.protect (fun () ->
+        match snd (Filename.split_extension filename) with
+        | Some "ml" -> (
+            let open Or_error.Monad_infix in
+            solver >>= fun (module HOMCSolver : HOMCSolver.Solver.SolverType) ->
+            let unknown reason =
+              if print_sol then print_endline "unknown";
+              Or_error.error_string reason
             in
-            if List.is_empty failures then Ok ()
-            else
-              Or_error.error_string
-                ("the model checker gave no verdict for "
-                ^ String.concat ~sep:"; " failures))
-    | _ -> Or_error.unimplemented "solve_from_file"
+            let problems =
+              try
+                match config.cps_scheme with
+                | Legacy -> Cgen.from_ml_file filename
+                | Selective_atp ->
+                    CPS.Pipeline.from_ml_file ~verbose:config.verbose
+                      ~mbcsol:config.mbcsol CPS.Pipeline.Selective_atp filename
+              with exn_ when not (Common.Timer.is_async exn_) -> (
+                match exn_ with
+                | Common.Refusal.Refused msg -> Or_error.error_string msg
+                | _ ->
+                    Or_error.error_string
+                      ("EffCaml translation failed: " ^ Exn.to_string exn_))
+            in
+            match problems with
+            | Error err -> unknown (Error.to_string_hum err)
+            | Ok problems ->
+                let failures =
+                  List.filter_map problems ~f:(fun (desc, prb) ->
+                      Debug.print @@ lazy (sprintf "begin checking %s" desc);
+                      let res =
+                        match
+                          try HOMCSolver.solve ~print_sol prb
+                          with exn_ when not (Common.Timer.is_async exn_) ->
+                            Or_error.error_string
+                              ("checker failed: " ^ Exn.to_string exn_)
+                        with
+                        | Ok _ -> None
+                        | Error err ->
+                            (* the run still goes on to the next problem *)
+                            if print_sol then print_endline "unknown";
+                            Some
+                              (sprintf "%s: %s" desc (Error.to_string_hum err))
+                      in
+                      Debug.print @@ lazy (sprintf "end checking %s" desc);
+                      res)
+                in
+                if List.is_empty failures then Ok ()
+                else
+                  Or_error.error_string
+                    ("the model checker gave no verdict for "
+                    ^ String.concat ~sep:"; " failures))
+        | _ -> Or_error.unimplemented "solve_from_file")
 
   let solve_homc ?(print_sol = true) homc =
     let open Or_error.Monad_infix in

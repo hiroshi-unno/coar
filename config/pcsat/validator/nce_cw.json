@@ -1,0 +1,11 @@
+{
+  "examples": {
+    "record": {
+      "cell_witnesses": true
+    }
+  },
+  "cex_strategy": [
+    "AllExamples"
+  ],
+  "check_part_sol_with_lbs": false
+}

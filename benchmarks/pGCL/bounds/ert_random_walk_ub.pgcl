@@ -1,0 +1,13 @@
+# Source: Kura, Unno and Tsukada, PLDI 2026, https://doi.org/10.1145/3808348, Example 2.15, program (5). Written from
+# the .qhes, not from the paper's text: the paper's guard is x > 0; the .qhes,
+# QFL/bounds/pldi2026/ert_random_walk_ub.qhes, tests x >= 1 (equal on the integers the walk visits from 1). Value 3.
+real x;
+
+x := 1.0;
+
+while (1.0 <= x) {
+	tick(1.0);
+	{ x := x - 1.0; }[2/3]{ x := x + 1.0; }
+}
+
+?Ert [0] <= 3

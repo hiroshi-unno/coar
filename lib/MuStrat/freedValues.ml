@@ -35,10 +35,15 @@ open Ast
 
 (* The names of every tag drawn in this process, so that the reading of a
    derivation can recognise a tag node: the names are fresh, so a name here is
-   never a predicate of a problem.  Written only while a check is built, which
-   happens on the main domain. *)
+   never a predicate of a problem.  The registry is monotone and shared by
+   solver domains; protect the non-concurrent [Hash_set] on both reads and
+   writes. *)
 let tags : string Hash_set.t = Hash_set.create (module String)
-let is_tag name = Hash_set.mem tags name
+let tags_lock = Stdlib.Mutex.create ()
+let is_tag name = Stdlib.Mutex.protect tags_lock (fun () -> Hash_set.mem tags name)
+
+let record_tag name =
+  Stdlib.Mutex.protect tags_lock (fun () -> Hash_set.add tags name)
 
 (* A census line on stderr for each check built with tags and each region read
    with a value freed, only when the environment variable
@@ -228,7 +233,7 @@ let tag_with_translation ?(query_keys = false) ~dedup ~taken ~is_pred formulas
                       ~taken:(fun v -> taken v || Map.Poly.mem senv v)
                       ()
                   in
-                  Hash_set.add tags (Ident.name_of_tvar name);
+                  record_tag (Ident.name_of_tvar name);
                   shared := ((sorts, canon), name) :: !shared;
                   let def =
                     ( Map.Poly.of_alist_exn canon_params,

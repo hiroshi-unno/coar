@@ -1,0 +1,18 @@
+# Source: Wang, Fu, Goharshady, Chatterjee, Qin and Shi, PLDI 2019, https://doi.org/10.1145/3314221.3314581, Fig. 3
+# (Bitcoin mining). Written from the .qhes, not from the paper's text: the .qhes, the input of the PLDI 2026 paper's
+# Table 5, keeps only the electricity (positive) part, one tick per round, with inner weights 0.9/0.1 where the paper
+# writes p' = 0.99 (both arms are equal here, so the value 100 is the paper's); its guard is x > 0 where the paper
+# writes x >= alpha = 1 (equal on the integers from 100). Renders QFL/bounds/pldi2026/wang19_fig3_pos_{lb,ub}.qhes.
+real x;
+
+x := 100.0;
+
+while (0.0 < x){
+	tick(1.0);
+	{
+		{ x := x - 1.0 }[0.9]{ x := x - 1.0 }
+	}[0.0005]{ x := x - 1.0 }
+}
+
+?Ert [0] >= 100
+?Ert [0] <= 101

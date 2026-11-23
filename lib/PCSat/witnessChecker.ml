@@ -415,6 +415,367 @@ let valid_by_stronger_routes ~id phi =
   | _ -> by_cvc5 ()
   | exception e when not (Common.Timer.is_interrupt e) -> by_cvc5 ()
 
+(* Two more attempts at a constraint still undecided, used only to PASS it:
+   the routes the Houdini pre-pass's final check proves a clause by, so that a
+   solution that check accepted can be confirmed here.  First the
+   sequence-axiom form of the whole constraint
+   ([Z3interface.with_seq_axiom_fallback], under its process-wide budget and
+   [timeout]; nothing when that budget is off or the constraint mentions no
+   sequence), then cvc5 with [--arrays-exp] for [retry_budget_ms].  Each reads
+   only a proof of validity, so a constraint is passed only when it holds:
+   checker-only, it changes no answer, only how many constraints of a [sat]
+   answer the report confirms.  Then, when neither proves it, its pieces
+   (below), each piece -- or the constraint itself when it has one piece --
+   also at its sequence witnesses ([by_witnesses]).  Why: on Rust iterator
+   inputs the pre-pass's
+   fixed point passed its final check through the axiom form and cvc5, and the
+   checker, which asked neither, left one or two constraints undecided at
+   120 s each *)
+let valid_by_final_check_routes ?(spent = fun () -> false) ~timeout ~id phi =
+  let fenv = get_fenv () in
+  let proved phi =
+    (match
+       Z3Smt.Z3interface.with_seq_axiom_fallback ~caller_timeout:timeout ~id
+         fenv phi (`Unknown "the checker's own question was undecided")
+     with
+    | `Valid -> true
+    | _ -> false
+    | exception e when not (Common.Timer.is_interrupt e) -> false)
+    ||
+    try
+      Cvc5Proof.valid_within ~site:"checker" ~extra_options:[ "--arrays-exp" ]
+        ~ms:retry_budget_ms ~id fenv phi
+    with e when not (Common.Timer.is_interrupt e) -> false
+  in
+  (* the constraint by its head's pieces: with [phi] in negation normal form a
+     disjunction [D \/ (c1 /\ ... /\ cn)] (the disjunct with the most
+     conjuncts, n > 1) is valid exactly when every [D \/ ci] is, so each piece
+     is asked -- of Z3 under [timeout], then by the two routes above -- and the
+     constraint passes only when every piece is proved.  Why: the pre-pass
+     proves a clause one atom of its head's conjunction at a time, and the
+     whole conjunction asked at once stayed undecided where its pieces are
+     proved *)
+  let pieces () =
+    let ds = Formula.disjuncts_list_of (Formula.nnf_of phi) in
+    let indexed =
+      List.mapi ds ~f:(fun i d -> (i, Formula.conjuncts_list_of d))
+    in
+    match
+      List.max_elt indexed ~compare:(fun (_, a) (_, b) ->
+          Int.compare (List.length a) (List.length b))
+    with
+    | Some (k, cs) when List.length cs > 1 ->
+        let rest = List.filteri ds ~f:(fun i _ -> i <> k) in
+        Some (List.map cs ~f:(fun c -> Formula.or_of (c :: rest)))
+    | _ -> None
+  in
+  let z3_proves ~timeout p =
+    match
+      Z3Smt.Z3interface.check_sat ~timeout ~id fenv
+        [ split_seq_reads @@ Formula.negate p ]
+    with
+    | `Unsat -> true
+    | _ -> false
+    | exception e when not (Common.Timer.is_interrupt e) -> false
+  in
+  (* a piece (or the whole constraint) at its sequence witnesses: the
+     equations defining a variable substituted first
+     ([Evaluator.subst_var_definitions], exact for validity), then each
+     existential over a sequence in the head replaced by a term the clause
+     names ([SeqHeadInstances.of_clause], the instances the pre-pass's final
+     check asks; each implies the piece), and the first instance proved -- of
+     Z3 under [instance_timeout], then by the two routes above -- proves the
+     piece.  Why the substitution: a constraint of the original problem
+     states its arguments' identities as equations a preprocessor would have
+     removed, and the witnesses are built from the clause's free sequences
+     and elements, so without it every member of a class of equal variables
+     is a candidate and the right one falls past the bound on instances.
+     Why the instances: a head atom [exists s. R(a, s, b) /\ forall i < len s.
+     P(s[i])] of a loop step is proved by the history of the premise
+     extended by the step's element, [t ++ [e]], which the solver's own
+     instantiation does not offer; such a piece was left undecided at 120 s
+     while its instance at that witness is decided at once *)
+  let subst_defs p =
+    try Evaluator.subst_var_definitions p
+    with e when not (Common.Timer.is_interrupt e) -> p
+  in
+  let by_witnesses p =
+    let p = subst_defs p in
+    List.exists (SeqHeadInstances.of_clause p) ~f:(fun inst ->
+        (not (spent ()))
+        && (z3_proves ~timeout:instance_timeout inst || proved inst))
+  in
+  (* Z3's answer on an instance's negation: [`Proved], [`Refuted] (a model:
+     the instance is not valid, so no other route can prove it) or
+     [`Undecided] *)
+  let z3_instance ~timeout p =
+    match
+      Z3Smt.Z3interface.check_sat ~timeout ~id fenv
+        [ split_seq_reads @@ Formula.negate p ]
+    with
+    | `Unsat -> `Proved
+    | `Sat _ -> `Refuted
+    | _ -> `Undecided
+    | exception e when not (Common.Timer.is_interrupt e) -> `Undecided
+  in
+  (* A piece case by case, each case at its own witnesses.  [p] is put in
+     negation normal form with its binders renamed apart, and every universal
+     not under an existential is made free: through a disjunction as
+     [by_witnesses] does, and through a conjunction too, since
+     [(forall x. A) /\ B] is [forall x. (A /\ B)] when [x] is not free in [B],
+     and a validity question reads free variables universally (exact).  The
+     opened piece is split by [ClausePieces.of_clause] (exact: the piece is
+     the conjunction of its sub-pieces in every model), and each sub-piece has
+     the equations defining a variable substituted ([subst_defs], exact) and
+     is then proved by Z3 or at its own sequence-head instances, asked in the
+     order [SeqHeadInstances.of_clause ~rank_by_context] gives (the histories
+     read under the relations the head reads its sequence under first), at
+     most [casewise_instances];
+     an instance Z3 refutes is not asked of the other routes.  The piece is
+     proved when every sub-piece is.  Only proofs are read.
+     Why: a premise that is a case split of a called function's summary,
+     [exists x. (C1 \/ C2)] with each case binding its own history and naming
+     its state through equations, is a conjunction of universals in the
+     validity question, so [by_witnesses] neither reaches the cases'
+     histories nor substitutes their equations; the head [exists s, m.
+     produces(cur, s, fin) /\ (a filter's contract over the index map m)] of
+     a filter's [next()] is proved at the found case's history extended by
+     the element it returned, with [m] the constant map at that position,
+     while every witness [by_witnesses] offers was refuted or undecided *)
+  let casewise_instances = 32 in
+  let by_cases p =
+    let rec open_ phi =
+      match phi with
+      | Formula.Bind (Formula.Forall, _, body, _) -> open_ body
+      | Formula.BinaryOp (Formula.Or, a, b, _) ->
+          let a = open_ a in
+          Formula.mk_or a (open_ b)
+      | Formula.BinaryOp (Formula.And, a, b, _) ->
+          let a = open_ a in
+          Formula.mk_and a (open_ b)
+      | _ -> phi
+    in
+    match
+      try Some (open_ (Formula.nnf_of (Formula.aconv_tvar p)))
+      with e when not (Common.Timer.is_interrupt e) -> None
+    with
+    | None -> false
+    | Some q ->
+        let sub_proved q =
+          let q = subst_defs q in
+          (not (spent ()))
+          && (z3_proves ~timeout:instance_timeout q
+             || List.exists
+                  (SeqHeadInstances.of_clause ~limit:casewise_instances
+                     ~rank_by_context:true q)
+                  ~f:(fun inst ->
+                    (not (spent ()))
+                    &&
+                    match z3_instance ~timeout:instance_timeout inst with
+                    | `Proved -> true
+                    | `Refuted -> false
+                    | `Undecided -> proved inst))
+        in
+        List.for_all (ClausePieces.of_clause q) ~f:sub_proved
+  in
+  let piece_proved p =
+    (not (spent ()))
+    && (z3_proves ~timeout p || by_witnesses p || proved p || by_cases p)
+  in
+  proved phi
+  || match pieces () with
+     | Some ps -> List.for_all ps ~f:piece_proved
+     | None -> by_witnesses phi || by_cases phi
+
+(* A further attempt at a constraint the solver left undecided, used only to
+   PASS it: the negated constraint's universal quantifiers over Boolean arrays
+   are instantiated at witnesses the constraint itself spells, and the
+   weakened negation is asked again.
+
+   The shape it serves: a clause whose solution is read at an explicit
+   instantiation of a dependent unknown carries, in its negation, a block
+   [forall x1 ... xn. D1 \/ ... \/ Dm] over arrays, where a disjunct
+   [exists i. x[i] xor e(i)] says "x differs from e somewhere" and
+   [exists i. x[i]] says "x is not empty".  Z3's array theory answers
+   "incomplete" on such a block in milliseconds, so a longer budget does not
+   help (observed: 8 ms, and still unknown at 60 s), while the block is false
+   at [x := lam i. e(i)] and [x := lam i. false], terms the block spells.
+
+   The witness for [x] is read off a disjunct [exists ī. B] in which [x]
+   occurs only as the read [x[ī]] at exactly the bound indices: it is
+   [lam ī. not B[x[ī] := true]], which makes the disjunct false whenever [B]
+   is [x[ī] xor e(ī)], [x[ī]] or [not x[ī]].  Any other choice would be as
+   sound, only less useful.
+
+   Why it is sound (for PASS only).  The formula asked is the negation in
+   negation normal form, where every universal is at a positive place, and
+   [forall x. F(x)] implies [F(w)] for every array [w] of the full function
+   space, which is how a universal over relations is read.  Replacing the
+   block by its instance therefore weakens the negation, and an unsatisfiable
+   weakening makes the negation unsatisfiable and the constraint valid.  A
+   satisfiable or undecided weakening says nothing (the instance is a guess),
+   so it leaves the constraint unchecked, never failed.  The instance is
+   formed by replacing every read [x[t̄]] by [w(t̄)], so [x] must occur only as
+   such reads (otherwise it is kept bound); and a witness is used only when no
+   binder inside the block rebinds [x], an index, or a free name of the
+   witness, so the replacement captures nothing. *)
+
+(* the index sorts of an array sort whose innermost element is Bool *)
+let rec bool_array_indices = function
+  | T_array.SArray (si, T_bool.SBool) -> Some [ si ]
+  | T_array.SArray (si, (T_array.SArray _ as se)) ->
+      Option.map (bool_array_indices se) ~f:(fun l -> si :: l)
+  | _ -> None
+
+(* [select (... (select x k1) ...) kn] as [x] and [k1 ... kn]; an
+   application [x(k1, .., kn)] of [x] as a function variable is the same read
+   (it is how a universal over relations reaches here from the clause, and
+   Z3 receives it as that chain of reads) *)
+let rec select_chain = function
+  | Term.FunApp (FVar (x, _, _), ks, _) when not (List.is_empty ks) -> Some (x, ks)
+  | Term.FunApp (T_array.ASelect _, [ Term.Var (x, _, _); k ], _) -> Some (x, [ k ])
+  | Term.FunApp (T_array.ASelect _, [ a; k ], _) ->
+      Option.map (select_chain a) ~f:(fun (x, ks) -> (x, ks @ [ k ]))
+  | _ -> None
+
+(* every name a binder inside [phi] introduces; where a binder is not walked
+   (a [letrec], a fixpoint predicate) every name spelled there counts *)
+let bound_names phi =
+  let acc = ref Set.Poly.empty in
+  let add xs = acc := Set.union !acc (Set.Poly.of_list xs) in
+  let rec term = function
+    | Term.Var _ -> ()
+    | Term.FunApp (sym, args, _) ->
+        (match sym with
+        | T_bool.Formula phi -> formula phi
+        | T_array.ALambda ((x, _), _) -> add [ x ]
+        | _ -> ());
+        List.iter args ~f:term
+    | Term.LetTerm (x, _, def, body, _) ->
+        add [ x ];
+        term def;
+        term body
+  and formula phi =
+    match phi with
+    | Formula.Atom (Atom.App ((Predicate.Var _ | Predicate.Psym _), args, _), _)
+      ->
+        List.iter args ~f:term
+    | Formula.Atom ((Atom.True _ | Atom.False _), _) -> ()
+    | Formula.UnaryOp (_, p, _) -> formula p
+    | Formula.BinaryOp (_, p, q, _) ->
+        formula p;
+        formula q
+    | Formula.Bind (_, ps, p, _) ->
+        add (List.map ps ~f:fst);
+        formula p
+    | Formula.LetFormula (x, _, def, p, _) ->
+        add [ x ];
+        term def;
+        formula p
+    | _ -> acc := Set.union !acc (Formula.names_spelled_in phi)
+  in
+  formula phi;
+  !acc
+
+(* [body] with the array [x] (bound by the enclosing universal) instantiated
+   at a witness read off one of its disjuncts, when one fits *)
+let instantiate_array_at_witness x sort body =
+  match bool_array_indices (T_array.of_arrow sort) with
+  | None -> None
+  | Some isorts ->
+      let n = List.length isorts in
+      let full_chain t =
+        match select_chain t with
+        | Some (y, ks) when Ident.tvar_equal x y && List.length ks = n -> Some ks
+        | _ -> None
+      in
+      let bound = bound_names body in
+      let witness = function
+        | Formula.Bind (Formula.Exists, idx, b, _) when List.length idx = n ->
+            let names = List.map idx ~f:fst in
+            let inner = bound_names b in
+            (* a disjunct that does not read [x] is no evidence about it *)
+            if not (Set.mem (Formula.tvs_of b) x) then None
+            else if List.exists names ~f:(Set.mem inner) then None
+            else
+              let at_idx ks =
+                List.for_all2_exn ks names ~f:(fun k i ->
+                    match k with
+                    | Term.Var (v, _, _) -> Ident.tvar_equal v i
+                    | _ -> false)
+              in
+              let b_true =
+                Formula.map_term b ~f:(fun t ->
+                    match full_chain t with
+                    | Some ks when at_idx ks -> T_bool.mk_true ()
+                    | _ -> t)
+              in
+              if Set.mem (Formula.tvs_of b_true) x then None
+              else Some (names, Formula.mk_neg b_true)
+        | _ -> None
+      in
+      if Set.mem bound x then None
+      else
+        List.find_map (Formula.disjuncts_list_of body) ~f:(fun d ->
+            Option.bind (witness d) ~f:(fun (names, w) ->
+                let free_w =
+                  Set.diff (Formula.tvs_of w) (Set.Poly.of_list names)
+                in
+                if not (Set.are_disjoint free_w bound) then None
+                else
+                  let body' =
+                    Formula.map_term body ~f:(fun t ->
+                        match full_chain t with
+                        | Some ks ->
+                            T_bool.of_formula
+                              (Formula.subst
+                                 (Map.Poly.of_alist_exn (List.zip_exn names ks))
+                                 w)
+                        | None -> t)
+                  in
+                  if Set.mem (Formula.tvs_of body') x then None else Some body'))
+
+(* [phi], in negation normal form, with every universal block over Boolean
+   arrays instantiated where a witness fits; [None] when none does *)
+let instantiate_array_universals phi =
+  let changed = ref false in
+  let rec go = function
+    | Formula.BinaryOp (((Formula.And | Formula.Or) as op), p, q, info) ->
+        Formula.mk_binop ~info op (go p) (go q)
+    | Formula.Bind (Formula.Exists, senv, body, info) ->
+        Formula.mk_exists ~info senv (go body)
+    | Formula.Bind (Formula.Forall, senv, body, info) ->
+        let kept, body =
+          List.fold senv ~init:([], go body) ~f:(fun (kept, body) (x, sort) ->
+              match instantiate_array_at_witness x sort body with
+              | Some body' ->
+                  changed := true;
+                  (kept, body')
+              | None -> (kept @ [ (x, sort) ], body))
+        in
+        Formula.mk_forall_if_bounded ~info kept body
+    | phi -> phi
+  in
+  let phi' = go phi in
+  if !changed then Some phi' else None
+
+let valid_by_array_witnesses ~timeout ~id phi =
+  let fenv = get_fenv () in
+  try
+    match
+      instantiate_array_universals
+        (Formula.nnf_of (split_seq_reads (Formula.negate phi)))
+    with
+    | None -> false
+    | Some neg -> (
+        match
+          Z3Smt.Z3interface.check_sat ~timeout ~id fenv
+            [ Evaluator.simplify neg ]
+        with
+        | `Unsat -> true
+        | _ -> false)
+  with e when not (Common.Timer.is_async e) -> false
+
 (* The kind constraints of [pcsp]'s predicates, checked on the solution [sol]
    and added to the report [r].  [certs] holds the kind certificates the
    template recorded for the accepted candidate; a WF/DWF/NWF/Parity predicate
@@ -1029,7 +1390,8 @@ let check_kind_constraints ~id ?(certs = Map.Poly.empty) ?(only = fun _ -> true)
    reported unchecked with the reason "checker budget spent", and a
    constraint whose first query is undecided is not asked again; nothing is
    passed or failed on that account.  The kind constraints are still checked
-   afterwards.  The number is a choice. *)
+   afterwards.  The number is a choice, and the default of the solver
+   configuration's [budget_s_check_solution], which a labelling run raises. *)
 let sat_check_budget_s = 240.
 
 (* The size, counted as a tree, past which a constraint is not substituted
@@ -1084,9 +1446,50 @@ let substituted_size_up_to cap (sizes : (Ident.tvar, int) Map.Poly.t) phi =
    translation's fragment (no [seq.extract]) and its reads range-guarded ([Z3interface.check_sat_seq_as_array], an
    equisatisfiable translation, so a pass or a failure means what it means
    untranslated); off, the questions are asked as they are. *)
+(* An [FN] predicate whose output sort has exactly one value (a datatype
+   with one constructor and no selectors, such as [unit]) has exactly one
+   interpretation: the graph of the unique total function into that sort,
+   the relation that holds everywhere.  A solution may lack it (an
+   occurrence [FN(xs, ())] is [true] under that reading and is simplified
+   away before solving, so nothing records a definition), and the checker
+   would then leave every constraint mentioning it unchecked.  Adding
+   [fun xs y -> true] for each such missing predicate gives the only
+   possible definition, so a constraint that passes with it holds of the
+   solution as the problem means it; functionality and totality are still
+   checked like any other [FN] definition. *)
+let complete_singleton_fn pcsp (sol : Logic.term_subst_map) =
+  let singleton = function
+    | T_dt.SDT dt -> (
+        try
+          match Datatype.conses_of dt with
+          | [ c ] -> List.is_empty (Datatype.sels_of_cons c)
+          | _ -> false
+        with exn_ when not (Common.Timer.is_async exn_) -> false)
+    | _ -> false
+  in
+  Map.Poly.fold (PCSP.Problem.senv_of pcsp) ~init:sol
+    ~f:(fun ~key:pv ~data:sort sol ->
+      if Map.Poly.mem sol pv then sol
+      else
+        match PCSP.Problem.kind_of pcsp pv with
+        | Kind.FN -> (
+            match List.rev (Logic.Sort.args_of sort) with
+            | out :: _ when singleton (Logic.ExtTerm.to_old_sort out) ->
+                let params =
+                  List.map (Logic.Sort.args_of sort) ~f:(fun s ->
+                      (Ident.mk_fresh_tvar (), s))
+                in
+                Map.Poly.set sol ~key:pv
+                  ~data:
+                    (Logic.Term.mk_lambda params (Logic.BoolTerm.mk_bool true))
+            | _ -> sol)
+        | _ -> sol)
+
 let check_sat_solution ?(seq_as_array = false) ?(retry = false) ?matched
     ?ladder ?(budget_s = sat_check_budget_s) ?(max_nodes = sat_check_max_nodes) ~id
-    ?(certs = Map.Poly.empty) pcsp (sol : Logic.term_subst_map) =
+    ?(certs = Map.Poly.empty) ?(singleton_fn = false) ?(clause_timeout = timeout)
+    pcsp (sol : Logic.term_subst_map) =
+  let sol = if singleton_fn then complete_singleton_fn pcsp sol else sol in
   let senv = PCSP.Problem.senv_of pcsp in
   let fenv = get_fenv () in
   let deadline = Common.Clock.now_s () +. budget_s in
@@ -1119,6 +1522,18 @@ let check_sat_solution ?(seq_as_array = false) ?(retry = false) ?matched
           (Set.filter (Logic.Term.fvs_of data) ~f:(fun x ->
                not (Map.Poly.mem senv x))))
   in
+  (* The constraints whose first query was undecided, in the order met.  The
+     further routes for them (instances, array witnesses, and with [retry] the
+     stronger and the final-check routes) are taken only after every
+     constraint has had its first query: those routes cost up to several
+     times the clause timeout each, and taken constraint by constraint they
+     spent the whole budget on the first undecided ones -- on a Rust-derived
+     solution of 70 constraints, ten undecided ones took 3,000 s and the
+     other sixty were reported unchecked without being asked once.  Each
+     constraint is still asked exactly the questions it was asked before, so
+     a constraint passes or fails as it did; only which ones the budget
+     reaches changes. *)
+  let undecided = ref [] in
   let r =
     Set.fold (PCSP.Problem.formulas_of pcsp) ~init:empty
       ~f:(fun r (uni_senv, phi) ->
@@ -1164,7 +1579,7 @@ let check_sat_solution ?(seq_as_array = false) ?(retry = false) ?matched
                       ((if seq_as_array then
                           Z3Smt.Z3interface.check_sat_seq_as_array
                         else Z3Smt.Z3interface.check_sat)
-                         ~timeout ~id fenv
+                         ~timeout:clause_timeout ~id fenv
                          [ split_seq_reads @@ Formula.negate phi ])
                   with e when not (Common.Timer.is_interrupt e) -> Error (Exn.to_string e)
                 with
@@ -1187,14 +1602,14 @@ let check_sat_solution ?(seq_as_array = false) ?(retry = false) ?matched
                                    (match Map.Poly.find sol pv with
                                    | Some t -> Logic.ExtTerm.str_of t
                                    | None -> "<none>")))))
-                | Ok _ when spent () -> add r (Unchecked "Z3 undecided")
-                | Ok _ when valid_by_instances ~seq_as_array ?matched ?ladder ~id phi ->
-                    add r Passed
-                | Ok _
-                  when retry && (not (spent ()))
-                       && valid_by_stronger_routes ~id phi ->
-                    add r Passed
-                | Ok _ -> add r (Unchecked "Z3 undecided")
+                | Ok _ when spent () ->
+                    add r
+                      (Unchecked
+                         "Z3 undecided, checker budget spent before the \
+                          further routes")
+                | Ok _ ->
+                    undecided := phi :: !undecided;
+                    r
                 | Error msg ->
                     (* a checker must not crash the run; the formula is
                        printed so that the cause can be found *)
@@ -1203,6 +1618,58 @@ let check_sat_solution ?(seq_as_array = false) ?(retry = false) ?matched
                          (sprintf
                             "Z3 failed on the substituted constraint (%s): %s"
                             msg (Formula.str_of phi)))))
+  in
+  (* The further routes, cheapest first, taken route by route: every queued
+     constraint is offered a route before any is offered the next one.  The
+     instance route asks questions of the instance timeout and usually
+     decides within it, while the final-check routes ask up to several dozen
+     instances each, which on Rust-derived solutions all ran to their
+     timeout: taken constraint by constraint, the final-check routes of the
+     first fourteen undecided constraints of a 70-constraint solution spent
+     the budget and the other fifty-six were never offered the instance
+     route.  Each route is a function of its constraint alone, so a
+     constraint is asked exactly the questions it was asked before, up to the
+     budget, and passes only on a route's proof. *)
+  let routes =
+    [ (fun phi -> valid_by_instances ~seq_as_array ?matched ?ladder ~id phi);
+      (fun phi -> valid_by_array_witnesses ~timeout:clause_timeout ~id phi) ]
+    @
+    if retry then
+      [ (fun phi -> valid_by_stronger_routes ~id phi);
+        (fun phi ->
+          valid_by_final_check_routes ~spent ~timeout:clause_timeout ~id phi)
+      ]
+    else []
+  in
+  (* [(phi, n)]: a constraint not passed yet, and how many routes were
+     taken for it in full; a route the budget cut short is not counted, and
+     the constraint is not offered another *)
+  let r, left =
+    List.fold routes
+      ~init:(r, List.rev_map !undecided ~f:(fun phi -> (phi, 0)))
+      ~f:(fun (r, left) route ->
+        List.fold left ~init:(r, []) ~f:(fun (r, left) (phi, n) ->
+            if spent () then (r, (phi, n) :: left)
+            else if route phi then (add r Passed, left)
+            else (r, (phi, if spent () then n else n + 1) :: left))
+        |> fun (r, left) -> (r, List.rev left))
+  in
+  (* a constraint the budget cut is told apart from one every route left
+     undecided, so that a report shows how much the budget cost: "before"
+     when no further route was completed for it, "during" when some but not
+     all were *)
+  let all_routes = List.length routes in
+  let r =
+    List.fold left ~init:r ~f:(fun r (_, n) ->
+        if n >= all_routes then add r (Unchecked "Z3 undecided")
+        else if n > 0 then
+          add r
+            (Unchecked
+               "Z3 undecided, checker budget spent during the further routes")
+        else
+          add r
+            (Unchecked
+               "Z3 undecided, checker budget spent before the further routes"))
   in
   check_kind_constraints ~id ~certs pcsp sol r
 
@@ -1434,15 +1901,25 @@ let check_instance ?(context = []) ~id ~wfpvs senv (e : UnsatWitness.example) =
   (* the clause instance [via][subst], as the validator would have
      produced it *)
   let instances_of via sub =
-    List.filter_map via ~f:(fun c ->
-        let uni_senv, term = Clause.to_senv_formula c in
+    List.fold via ~init:([], []) ~f:(fun (instances, failures) c ->
         try
-          Some
-            (ExClauseSet.of_subst ~discharge senv
-               (Logic.ExtTerm.to_old_fml senv uni_senv term)
-               sub
-            |> Set.Poly.map ~f:(ExClause.simplify_wfpvs wfpvs))
-        with exn_ when not (Common.Timer.is_async exn_) -> None)
+          let uni_senv, term = Clause.to_senv_formula c in
+          let derived =
+            ExClauseSet.of_subst ~discharge senv
+              (Logic.ExtTerm.to_old_fml senv uni_senv term)
+              sub
+            |> Set.Poly.map ~f:(ExClause.simplify_wfpvs wfpvs)
+          in
+          (derived :: instances, failures)
+        with exn_ when not (Common.Timer.is_async exn_) ->
+          (instances, Exn.to_string exn_ :: failures))
+  in
+  let account_for_rederivation_failures failures = function
+    | Failed _ when not (List.is_empty failures) ->
+        Unchecked
+          (sprintf "could not re-derive a source clause: %s"
+             (String.concat ~sep:"; " (List.rev failures)))
+    | outcome -> outcome
   in
   let same ex =
     ExClause.equal ex e.clause
@@ -1563,8 +2040,11 @@ let check_instance ?(context = []) ~id ~wfpvs senv (e : UnsatWitness.example) =
       in
       if List.is_empty clauses then Unchecked "instance without a source clause"
       else
-        let rederived = instances_of clauses sub in
-        match covered_by (Set.Poly.union_list rederived) with
+        let rederived, failures = instances_of clauses sub in
+        match
+          account_for_rederivation_failures failures
+            (covered_by (Set.Poly.union_list rederived))
+        with
         | Failed _ ->
             Failed
               (sprintf
@@ -1578,8 +2058,10 @@ let check_instance ?(context = []) ~id ~wfpvs senv (e : UnsatWitness.example) =
   | Some ("resolution", sub, via) -> (
       match (via, sub) with
       | Some c, Some sub ->
-          derived_from ~what:"resolution"
-            (Set.to_list @@ Set.Poly.union_list @@ instances_of [ c ] sub)
+          let rederived, failures = instances_of [ c ] sub in
+          account_for_rederivation_failures failures
+            (derived_from ~what:"resolution"
+               (Set.to_list @@ Set.Poly.union_list rederived))
       | None, _ ->
           (* acquired from an undecided example: the parents carry it *)
           derived_from ~what:"resolution" []
@@ -1759,13 +2241,27 @@ let check_family_lemma pcsp atoms =
                          accepting least priority"
                     else Failed "Parity lemma contains no cycle")))
 
+(* A fact [P(ts, bot)] for an admissible unknown [P] at the least element
+   [bot] of its domain, every argument in [ts] one such a fact may name, see
+   [AdmBottom]: it holds in every solution.  A lemma that is not such a fact
+   is left unchecked, not failed: it may be a sound lemma of a kind not
+   checked here. *)
+let check_adm_bottom_lemma pcsp (atm : ExAtom.t) =
+  if AdmBottom.is_fact (PCSP.Problem.kind_map_of pcsp) atm then Passed
+  else
+    Unchecked
+      "positive lemma that is not an admissible unknown at its least element"
+
 (* a WF lemma names the atoms of a cycle, a DWF lemma one self-loop (a longer
    cycle can lie in a finite union of well-founded relations); an FN lemma two
    outputs for one input; an NWF or Parity lemma a cycle over a family, see
-   [check_family_lemma] *)
+   [check_family_lemma]; an admissible lemma is one positive fact, see
+   [check_adm_bottom_lemma] *)
 let check_lemma pcsp (lemma : ExClause.t) =
   if not (Set.is_empty lemma.positive) then
-    Unchecked "lemma with a positive literal"
+    if Set.is_empty lemma.negative && Set.length lemma.positive = 1 then
+      check_adm_bottom_lemma pcsp (Set.choose_exn lemma.positive)
+    else Unchecked "lemma with a positive literal"
   else
     let atoms =
       List.filter_map (Set.to_list lemma.negative) ~f:(fun a ->
@@ -2125,7 +2621,11 @@ let rec check_unsat_witness ~id pcsp (w : UnsatWitness.t) =
                 incr vacuous;
                 None)
               else Some (prop_of_exclause ~bool_var_of cl))
-        @ List.map lemmas ~f:(prop_of_exclause ~bool_var_of)
+        (* instantiated as the undecided clauses are, so that a parametric
+           fact meets the atom its example instantiates to; a lemma over
+           ground atoms is its own instance *)
+        @ List.map lemmas
+            ~f:(ExClause.instantiate >> prop_of_exclause ~bool_var_of)
       in
       add r
         (match Z3Smt.Z3interface.check_sat ~timeout ~id fenv phis with
@@ -2202,6 +2702,22 @@ and clauses_used (w : UnsatWitness.t) : Clause.t list =
         of_examples positives @ of_examples negatives @ of_examples undecided
     | UnsatWitness.FalseConstraint (uni_senv, term) ->
         [ Clause.canon (uni_senv, Set.Poly.empty, Set.Poly.empty, term) ]
+    | UnsatWitness.Countermodel { formula; _ }
+      when Option.exists w.problem ~f:(fun p ->
+               Option.exists (PCSP.Problem.params_of p).PCSP.Params.refuted_leaf
+                 ~f:(fun (leaf, _) -> phys_equal leaf formula)) ->
+        (* the countermodel of the formula a preprocessing step refuted
+           before leaving the constraint [false] (the coordinator's witness
+           for that [false]): what the refutation rests on in the preprocessed
+           problem is that [false], as for a bare false constraint *)
+        Set.to_list
+        @@ Set.Poly.filter_map
+             (PCSP.Problem.formulas_of (Option.value_exn w.problem))
+             ~f:(fun (uni_senv, term) ->
+               if Logic.BoolTerm.is_false term then
+                 Some
+                   (Clause.canon (uni_senv, Set.Poly.empty, Set.Poly.empty, term))
+               else None)
     | UnsatWitness.Countermodel _ | UnsatWitness.External _ -> []
     | UnsatWitness.FiniteInstance { source; _ } ->
         (* what the refutation rests on at this level is the problem the
@@ -3100,14 +3616,16 @@ and check_finite_instance ~id orig (fi : UnsatWitness.finite_instance) =
   | None -> unchecked "the global environments are held elsewhere"
   | Some result -> result
 
-let check ?(seq_as_array = false) ?(retry = false) ?matched ?ladder ~id pcsp
+let check ?(seq_as_array = false) ?(retry = false) ?matched ?ladder
+    ?(singleton_fn = false) ?clause_timeout ?budget_s ~id pcsp
     (solution, (info : State.info)) =
   match solution with
   | PCSP.Problem.Sat sol ->
       Some
         (str_of_report "sat"
-           (check_sat_solution ~seq_as_array ~retry ?matched ?ladder ~id
-              ~certs:info.kind_certificates pcsp sol))
+           (check_sat_solution ~seq_as_array ~retry ?matched ?ladder ?budget_s
+              ~id ~certs:info.kind_certificates ~singleton_fn ?clause_timeout
+              pcsp sol))
   | PCSP.Problem.Unsat _ -> (
       match info.unsat_witness with
       | Some w ->

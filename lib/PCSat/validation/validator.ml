@@ -31,12 +31,34 @@ module type ValidatorType = sig
       forms above then give [None] *)
 
   val houdini_parallel_prepass : State.u -> State.u option
+
+  val houdini_parallel_prepass_in_process : State.u -> State.u option
+  (** [houdini_parallel_prepass] run in the process when its copy was not
+      started: under [houdini.in_process_budget_ms] when that is set *)
+
+  val houdini_restricted_race : bool
+  (** whether the coordinator also races the restricted run of
+      [houdini.goal_witnesses_race] in a copy of its own *)
+
+  val houdini_restricted_prepass : State.u -> State.u option
+  (** that copy's computation: [Some (Sat sol)] only for a restricted fixed
+      point shown to be a solution, [None] otherwise *)
   (** the pre-pass as the forked copy of [houdini.schedule = Parallel _] runs it, under
       [houdini.schedule.budget] (else [houdini.budget_ms]): [Some (Sat
       sol)] for a fixed point that passed the final check at any time, the
       state with its counterexamples added for one that did not when that
       came within [houdini.budget_ms] (and [houdini.feedback_counterexamples]
       is on), [None] otherwise *)
+
+  val houdini_restricted_raced_prepass : (State.u -> State.u option) option
+  (** [houdini.clause_conjuncts_raced]: the restricted clause-conjunct run the
+      coordinator races in a copy of its own; [None] when not configured *)
+
+  val houdini_restricted_only : bool
+  (** with [houdini_restricted_raced_prepass] configured: whether
+      [houdini.clause_conjuncts_restricted_only] leaves that copy the only
+      place the clause-conjunct family is searched, so that a copy that
+      raised leaves the family unsearched *)
 
   val houdini_seq_instantiation : bool
   (** the configuration's [houdini.questions.seq_instantiation]: whether the pre-pass
@@ -53,24 +75,37 @@ module Config = ValidatorConfig
 module HoudiniCandidates = Houdini.Candidates
 module HoudiniByModel = Houdini.ByModel
 
-module Make
+module Make_with_state
     (RLCfg : RLConfig.ConfigType)
     (Cfg : Config.ConfigType)
+    (WfRegionState : sig
+      val state : PCSatCommon.WfRegion.t
+    end)
+    (CellWitnessState : sig
+      val state : PCSatCommon.CellQual.WitnessState.t
+    end)
+    (GoalReadsState : sig
+      val state : PCSatCommon.GoalReads.t
+    end)
     (APCSP : PCSP.Problem.ProblemType) = struct
   let config = Cfg.config
   let id = PCSP.Problem.id_of APCSP.problem
+  let arm_rotation = PCSatCommon.ArmRotation.create ()
+  let scalar_diversity = PCSatCommon.ScalarDiversity.create ()
 
   (* a counterexample found by [weaken_and_model_check] carries the dropped
      law in the guard of the examples derived from it, and a truth-table cell
      over that guard is a validity question of the same refused shape, so the
      weakening leaves such cells undecided unless
      [questions.weaken.keep_cells] asks for them to be asked *)
-  let () =
-    if
-      PCSatCommon.WeakenedQuery.leaves_cells_undecided
-        ~weaken:(ValidatorConfig.QuestionsSwitch.weaken_unreturnable_queries config)
-        ~keep_cells:(ValidatorConfig.QuestionsSwitch.weaken_unreturnable_keep_cells config)
-    then PCSatCommon.TruthTable.leave_unreturnable_cells_undecided := true
+  let leave_unreturnable_cells =
+    PCSatCommon.WeakenedQuery.leaves_cells_undecided
+      ~weaken:(ValidatorConfig.QuestionsSwitch.weaken_unreturnable_queries config)
+      ~keep_cells:(ValidatorConfig.QuestionsSwitch.weaken_unreturnable_keep_cells config)
+
+  let with_cell_policy f =
+    PCSatCommon.TruthTable.with_leave_unreturnable_cells
+      leave_unreturnable_cells f
 
   module Debug =
     Debug.Make ((val Debug.Config.(if config.verbose then enable else disable)))
@@ -92,6 +127,11 @@ module Make
        |> List.filter_map ~f:(fun cl ->
            Option.map (PCSatCommon.FactExample.of_clause exi_senv cl)
              ~f:(fun ex -> (snd (Clause.to_senv_formula cl), ex))))
+
+  (* [examples.diversify.stored_values]: the names of the variables the
+     problem's clauses store into an array *)
+  let stored_value_names =
+    lazy (PCSatCommon.StoredValueDiversity.stored_names_of_problem APCSP.problem)
 
   let fact_example_of clause =
     List.Assoc.find (Lazy.force fact_examples) clause ~equal:Stdlib.( = )
@@ -197,6 +237,84 @@ module Make
         | `Unsat -> `Sat
         | _ -> `Unknown)
     | _ -> `Unknown
+
+  (* [config.examples.rewrite_guards]: [rewrite_guard fenv g] is a guard
+     equivalent to [g] in every model over its free variables (the example's
+     parameters), with the binders a value pins down removed
+     ([WeakenedQuery.shape_rewrite]) and each closed conjunct that binds a
+     universal replaced by [true] when its negation is unsatisfiable in a
+     forked copy within 1 s ([WeakenedQuery.discharge_in_copy]: a [`Sat] is
+     validity in every model of the theory, so the replacement is exact).  A
+     closed conjunct not shown valid stays as it is.  Contract: never weaker
+     or stronger than [g]; [g] itself when a rewrite raises.  Why: a guard
+     that binds a universal makes every truth-table cell over it a question
+     over quantifiers, which the solver may not decide within a cell's
+     budget; the conjuncts it keeps are the ones no exact rewrite removes.
+     [closed_valid] remembers each closed conjunct's answer, since the same
+     law (an iterator adapter's invariant at the model's values) recurs in
+     every example of one counterexample and across rounds.  With the
+     phase-time report on, each rewritten guard is counted as
+     [examples/guard-rewrite/qf] or [examples/guard-rewrite/universal-left]
+     (a universal still bound), so a run says whether the cells over its
+     guards are free of universals. *)
+  let closed_valid : (Formula.t, bool) Hashtbl.t =
+    Common.Ext.Hashtbl.PolyDeep.create ()
+
+  (* the validator may be asked from more than one domain *)
+  let closed_valid_lock = Stdlib.Mutex.create ()
+
+  let rewrite_guard fenv g =
+    if Formula.is_quantifier_free g then g
+    else
+      match
+        Common.PhaseTime.with_phase "guard-rewrite" (fun () ->
+            WeakenedQuery.shape_rewrite g)
+      with
+      | exception exn when not (Common.Timer.is_async exn) -> g
+      | g' ->
+          let settle c =
+            if
+              Set.is_empty (Formula.tvs_of c)
+              && WeakenedQuery.has_universal (Formula.nnf_of c)
+            then
+              let valid =
+                match
+                  Stdlib.Mutex.protect closed_valid_lock (fun () ->
+                      Hashtbl.find closed_valid c)
+                with
+                | Some v -> v
+                | None ->
+                    let v =
+                      Common.PhaseTime.with_phase "guard-closed-valid"
+                        (fun () ->
+                          match
+                            WeakenedQuery.discharge_in_copy ~id ~ms:1000 fenv
+                              c
+                          with
+                          | `Sat -> true
+                          | `Unsat | `Unknown -> false)
+                    in
+                    Stdlib.Mutex.protect closed_valid_lock (fun () ->
+                        Hashtbl.set closed_valid ~key:c ~data:v);
+                    v
+              in
+              if valid then Formula.mk_true () else c
+            else c
+          in
+          let g'' =
+            Evaluator.simplify
+              (Formula.and_of (List.map (Formula.conjuncts_list_of g') ~f:settle))
+          in
+          let left = WeakenedQuery.has_universal (Formula.nnf_of g'') in
+          Common.PhaseTime.event
+            (if left then "examples/guard-rewrite/universal-left"
+             else "examples/guard-rewrite/qf");
+          (* [COAR_WEAKENED_TRACE] set (instrument only): a guard that still
+             binds a universal, on stderr *)
+          if left && Option.is_some (Sys.getenv "COAR_WEAKENED_TRACE") then
+            eprintf "[guard-rewrite] universal left: %s\n%!"
+              (Formula.str_of g'');
+          g''
 
   (* The names [skolemize_positive_existentials] introduced for a query when
      [examples.record.head_witnesses] is on, so that the model a counterexample is built
@@ -343,6 +461,34 @@ module Make
      [houdini.final_check.seq_axiom_first] *)
   let houdini_in_final = houdini_window.in_final
 
+  (* [houdini.clause_conjuncts_question_ms]: a question of the fixed point of
+     the clause-conjunct run that keeps undecided atoms is being asked
+     ([Houdini.Window.refutation_only]) -- an atom's own question or the
+     conjunction question of a (clause, head) pair.  There a proof and an
+     undecided answer are read alike (the atom, or every atom of the
+     conjunction, is kept), so only a refutation, with its model, changes the
+     fixed point *)
+  let houdini_refutation_only () =
+    !(houdini_window.refutation_only)
+    && (!(houdini_window.in_atom_question)
+       || !(houdini_window.in_conjunction_question))
+
+  (* [houdini_refutation_only ()], counted as the event
+     [houdini-cc-proof-route-skipped/<route>] when it holds: the caller then
+     does not take [route], which can only prove the question *)
+  let houdini_refutation_only_skip route =
+    (* where the run reaches such a route under the cap, by kind of question
+       (event [houdini-cc-route-reached/<route>/<kind>]) *)
+    if !(houdini_window.refutation_only) then
+      Common.PhaseTime.event_here
+        (sprintf "houdini-cc-route-reached/%s/%s" route
+           (if !(houdini_window.in_atom_question) then "atom"
+            else if !(houdini_window.in_conjunction_question) then "conjunction"
+            else "other"));
+    houdini_refutation_only ()
+    && (Common.PhaseTime.event_here ("houdini-cc-proof-route-skipped/" ^ route);
+        true)
+
   (* the milliseconds left before the deadline, [None] when none is set *)
   let houdini_remaining_ms () = Houdini.Window.remaining_ms houdini_window
   let houdini_budget_spent () = Houdini.Window.budget_spent houdini_window
@@ -365,10 +511,38 @@ module Make
     Time_float.Span.to_sec (Time_float.diff (Common.Clock.now_float ()) started)
 
   (* [PCSatCommon.WeakenedQuery.decide], traced *)
+  (* the number of existential binders of [phi] inside the body of a
+     universal (at any depth below it), the quantifier alternation a
+     question Z3 can stay in without returning had *)
+  let exists_under_forall phi =
+    let rec go under phi =
+      match phi with
+      | Formula.Bind (Formula.Forall, _, body, _) -> go true body
+      | Formula.Bind (Formula.Exists, bs, body, _) ->
+          (if under then List.length bs else 0) + go under body
+      | Formula.Bind (_, _, body, _) -> go under body
+      | Formula.UnaryOp (_, phi, _) -> go under phi
+      | Formula.BinaryOp (_, p1, p2, _) -> go under p1 + go under p2
+      | Formula.LetFormula (_, _, _, phi, _) -> go under phi
+      | _ -> 0
+    in
+    go false phi
+
   let weaken_and_model_check ~timeout fenv neg_phi =
     let started = Common.Clock.now_float () in
     let res, outcome =
-      PCSatCommon.WeakenedQuery.decide ~id ~timeout fenv neg_phi
+      PCSatCommon.WeakenedQuery.decide
+        ~one_budget:
+          (config.houdini.questions.weakened_shared_budget
+          && Option.is_some !houdini_deadline)
+        ~seq_binders_only:
+          (ValidatorConfig.QuestionsSwitch.weaken_seq_binders_only config)
+        ~rest_copy_ask:
+          (match ValidatorConfig.QuestionsSwitch.weaken_rest_copy_ask config with
+          | ValidatorConfig.Pooled_unscoped -> `Pooled_unscoped
+          | ValidatorConfig.Fresh_context -> `Fresh_context
+          | ValidatorConfig.Pooled_scoped -> `Pooled_scoped)
+        ~id ~timeout fenv neg_phi
     in
     Debug.print
     @@ lazy
@@ -397,8 +571,27 @@ module Make
   let forked_sat_reasks = ref 0
 
   (* how many counterexample queries were asked in this process in a context
-     of their own ([questions.fresh_context_quantified]); read by the tests *)
+     of their own ([questions.fresh_context_quantified],
+     [questions.fresh_context_nonlinear]); read by the tests *)
   let fresh_context_asked = ref 0
+
+  (* Whether [phi] has an integer term outside linear arithmetic: a product
+     of two non-numerals, or a quotient or remainder by a non-numeral.  Only
+     the shape is read; it selects where a question is asked, never how its
+     answer is read. *)
+  let has_nonlinear_int_term phi =
+    let is_numeral = function
+      | Term.FunApp (T_int.Int _, [], _) -> true
+      | _ -> false
+    in
+    not
+      (Set.is_empty
+         (Formula.filtered_terms_of phi ~f:(function
+           | Term.FunApp (T_int.Mul, [ t1; t2 ], _) ->
+               (not (is_numeral t1)) && not (is_numeral t2)
+           | Term.FunApp (T_int.(Div _ | Rem _), [ _; t2 ], _) ->
+               not (is_numeral t2)
+           | _ -> false)))
 
   (* The in-process counterexample query [neg_phi] of a clause.  Contract:
      the answer of [Z3interface.check_sat] on [neg_phi] with [timeout]; with
@@ -407,13 +600,19 @@ module Make
      ([Z3interface.check_sat_fresh]: a context of its own, the negation normal
      form of [neg_phi], which is equivalent to it, and the definitions it
      reaches), so a model is a model of [neg_phi] and [`Unsat] means [neg_phi]
-     has none; a shape that check refuses ([may_not_return]) and everything
-     quantifier-free are asked in the pooled context as before. *)
+     has none.  With [questions.fresh_context_nonlinear], a quantifier-free
+     [neg_phi] with a nonlinear integer term ([has_nonlinear_int_term]) is
+     asked the same way, for the same reading of its answer.  A shape that
+     check refuses ([may_not_return]) and every other question are asked in
+     the pooled context as before. *)
   let ask_counterexample_query ~timeout fenv neg_phi =
     match
       if
-        config.questions.fresh_context_quantified
-        && not (Formula.is_quantifier_free neg_phi)
+        (config.questions.fresh_context_quantified
+        && not (Formula.is_quantifier_free neg_phi))
+        || config.questions.fresh_context_nonlinear
+           && Formula.is_quantifier_free neg_phi
+           && has_nonlinear_int_term neg_phi
       then (
         let r =
           Z3Smt.Z3interface.check_sat_fresh ~timeout ~id fenv [ neg_phi ]
@@ -429,7 +628,10 @@ module Make
      preceded by the scoped ask of [Z3interface.check_sat_scoped_first]; the
      scoped ask's answer and time are counted under
      [validation-q/scoped-first/<answer>] with the phase-time report on *)
+  (* [z3.runaway_fork_scopes]' "validation": a clause question with a
+     quantifier that reads a sequence in a killed copy *)
   let ask_in_process ~timeout fenv neg_phi =
+    Z3Smt.Z3interface.with_runaway_scope "validation" @@ fun () ->
     let t0 = Common.PhaseTime.now () in
     let on_scoped r =
       let tag =
@@ -487,11 +689,59 @@ module Make
      copy's [`Sat] is returned with an empty model instead of being asked
      again here; it is ignored when the model is needed for a witness
      ([examples.record.cell_witnesses]) *)
+  (* [examples.declined_models]: [f]'s answer, except that an undecided one
+     left by a native [sat] the known-function certificate declined is read as
+     that model's [`Sat] (its values instantiate the clause, see the field) *)
+  let read_declined_model ~enabled f =
+    if not enabled then f ()
+    else (
+      ignore (Z3Smt.Z3interface.take_declined_sat_model ());
+      match f () with
+      | `Unknown _ as r -> (
+          match Z3Smt.Z3interface.take_declined_sat_model () with
+          | Some m ->
+              Common.PhaseTime.event "validation-declined-model-read";
+              Debug.print
+              @@ lazy "[clause check] a declined native model read as values";
+              `Sat m
+          | None -> r)
+      | r -> r)
+
+  (* [questions.clause_check.rejoin_binders_retry]: the rewritten questions
+     (with their budget, up to bound names) that a retry left undecided.  A
+     key is the whole question, its free variables included, so a hit is the
+     same question under the same budget; skipping it only leaves an answer
+     undecided, as the retry did, and never decides one. *)
+  (* whether [phi] mentions a sort variable: in a binder's or a free
+     variable's sort, at any depth of it ([Seq a], [Array a b], ...).  The
+     gate of [questions.clause_check.finite_universe_sizes]; a sort variable
+     reached only through a term's own sort (a bound variable of a sequence
+     sort over [a], say) can be missed, which only leaves a question unasked. *)
+  let mentions_sort_variable phi =
+    (not (Set.is_empty (Formula.svs_of phi)))
+    || Set.exists (Formula.term_sort_env_of phi) ~f:(fun (_, s) ->
+           not (Set.is_empty (Term.svs_of_sort s)))
+
+  let rejoin_undecided : string Hash_set.t = Hash_set.create (module String) (* global-ok: a key is a whole question with its budget; a hit elsewhere only skips a retry *)
+
+  (* [questions.clause_check.seed_retry]: the questions (up to bound names,
+     with the seed list's budget) every seed left undecided; a hit only skips
+     a retry that would ask the same question under the same budget again *)
+  let seed_undecided : string Hash_set.t = Hash_set.create (module String) (* global-ok: a key is a whole question with its budget; a hit elsewhere only skips a retry *)
+  let polarity_pin_scopes = ref 0 (* global-ok: a counter naming replay scopes; any value only names them apart *)
+  let polarity_pin_undecided : string Hash_set.t = Hash_set.create (module String) (* global-ok: a key is a whole question with its budget; a hit elsewhere only skips a retry *)
+  let inductive_facts_scopes = ref 0 (* global-ok: a counter naming replay scopes; any value only names them apart *)
+  let inductive_facts_undecided : string Hash_set.t = Hash_set.create (module String) (* global-ok: a key is a whole question with its budget; a hit elsewhere only skips a retry *)
+
   let check_clause_nonparam_smt ?(timeout = None) ?(verdict_only = false) fenv
       phi =
     let timeout = cap_timeout timeout in
     let neg_phi =
       Common.PhaseTime.with_phase "negate" (fun () -> negation_asked phi)
+    in
+    let declined_enabled =
+      config.examples.declined_models && (not verdict_only)
+      && Option.is_none !houdini_deadline
     in
     let neg_phi, witness_vars =
       if config.examples.record.cell_witnesses || config.examples.record.head_witnesses then
@@ -512,11 +762,22 @@ module Make
        always asked in a killed copy: its budget is the remainder, and the
        solver's own budget does not hold over it (a final check of the
        pre-pass ran past 50 s and out of memory under a 28 s one) *)
+    (* [houdini.questions.fork_on_ignore_timeout]: also a question Z3 may
+       ignore its own timer on (a quantifier and a sequence read), which in
+       this process can outlast its budget without bound *)
     let houdini_fork =
       Option.is_some !houdini_deadline
       && Common.PhaseTime.with_phase "may-not-return" (fun () ->
-             Z3Smt.Z3interface.may_not_return neg_phi)
+             Z3Smt.Z3interface.may_not_return neg_phi
+             || config.houdini.questions.fork_on_ignore_timeout
+                && Z3Smt.Z3interface.may_ignore_timeout neg_phi
+                && (config.houdini.questions.fork_forall_exists_min <= 0
+                   || exists_under_forall neg_phi
+                      >= config.houdini.questions.fork_forall_exists_min))
     in
+    if houdini_fork && Option.is_some !houdini_deadline then
+      Common.PhaseTime.event_here "houdini-question-forked";
+    let question_started = Common.Clock.now_float () in
     (* [houdini.questions.weaken_unreturnable]: the weakened question before the killed
        copy; [None] from it leaves the question to the copy as before *)
     let skip_weakened = !houdini_skip_weakened_once in
@@ -564,10 +825,115 @@ module Make
       | _ -> ());
       res
     in
-    let res =
-      if axiom_proved then `Unsat
+    (* the bit-precise checker's race: a question with a floating-point
+       symbol is also given to cvc5, started now and running while Z3 is
+       asked below; an undecided native answer then waits for cvc5's proof,
+       a decided one cancels it ([PCSatCommon.Cvc5Proof.start_valid]) *)
+    let has_fp =
+      Set.exists (Formula.funsyms_of phi) ~f:T_fp.is_fp_fsym
+      || Set.exists (Formula.predsyms_of phi) ~f:T_fp.is_fp_psym
+    in
+    (* the floating-point checker's first level: the rounding-error
+       relaxation, which can only prove the clause valid; a question it does
+       not prove goes on to the bit-precise level (the race below) as
+       before *)
+    if has_fp && (axiom_proved || Option.is_some weakened) then
+      Common.PhaseTime.event "fp-relaxation/not-asked";
+    let relax_proved =
+      (not axiom_proved) && Option.is_none weakened && has_fp
+      &&
+      match config.questions.clause_check.fp_relaxation_ms with
+      | Some ms when ms > 0 ->
+          let t0 = Common.PhaseTime.now () in
+          let outcome =
+            PCSatCommon.FpRelaxProof.valid ~ms:(cap_ms ms) ~id fenv phi
+          in
+          Debug.print
+          @@ lazy
+               (sprintf "[clause check] floating-point relaxation: %s"
+                  (PCSatCommon.FpRelaxProof.str_of_outcome outcome));
+          let proved =
+            match outcome with PCSatCommon.FpRelaxProof.Proved -> true | _ -> false
+          in
+          (* the outcome and its reason as a traced event, so that a run cut
+             before its account is printed still says what the relaxation did *)
+          Common.PhaseTime.event
+            ("fp-relaxation/"
+            ^ String.map
+                (PCSatCommon.FpRelaxProof.str_of_outcome outcome)
+                ~f:(fun c -> if Char.is_whitespace c then '_' else c));
+          if !Common.PhaseTime.on then
+            Common.PhaseTime.add
+              ("validation-q/fp-relaxation/"
+              ^
+              match outcome with
+              | PCSatCommon.FpRelaxProof.Proved -> "proved"
+              | Declined _ -> "declined"
+              | Not_proved _ -> "not-proved")
+              (Common.PhaseTime.now () -. t0);
+          proved
+      | _ -> false
+    in
+    let fp_race =
+      if
+        config.questions.clause_check.fp_cvc5_race && (not axiom_proved)
+        && (not relax_proved) && has_fp
+      then (
+        let p =
+          PCSatCommon.Cvc5Proof.start_valid
+            ~ms:(cap_ms (Option.value timeout ~default:10000))
+            ~id fenv phi
+        in
+        Common.PhaseTime.event
+          (if Option.is_some p then "fp-race/started" else "fp-race/not-started");
+        p)
+      else None
+    in
+    (* [questions.seq_as_array]: [Some] decided answer of the query with its
+       positive existentials skolemised and its sequences as arrays and
+       lengths (both equisatisfiable; the skolem constants are left out of
+       the model); [None] when the switch is off, the question is not a
+       quantified sequence question, is outside the translation's fragment,
+       or is left undecided by it *)
+    let seq_as_array_try () =
+      if
+        not
+          (config.questions.seq_as_array && (not houdini_fork)
+          && (not (Formula.is_quantifier_free neg_phi))
+          && Ast.SeqAsArray.mentions_seq neg_phi)
+      then None
+      else
+        let sk, sk_vars = skolemize_positive_existentials neg_phi in
+        let exception Not_decided in
+        match
+          Common.PhaseTime.with_phase "seq-as-array" (fun () ->
+              Z3Smt.Z3interface.check_sat_seq_as_array_with
+                ~untranslated:(fun () -> raise_notrace Not_decided)
+                ~timeout ~fresh_solver:false ~id fenv [ sk ])
+        with
+        | `Unsat ->
+            Common.PhaseTime.event "seq-as-array/unsat";
+            Some `Unsat
+        | `Sat m ->
+            Common.PhaseTime.event "seq-as-array/sat";
+            Some
+              (`Sat
+                (List.filter m ~f:(fun ((x, _), _) ->
+                     not
+                       (List.exists sk_vars ~f:(fun (y, _) ->
+                            Ident.tvar_equal x y)))))
+        | _ -> None
+        | exception Not_decided ->
+            Common.PhaseTime.event "seq-as-array/not-decided";
+            None
+    in
+    let compute_res () =
+      if axiom_proved || relax_proved then `Unsat
       else
       match weakened with
+      | Some res -> in_process_judged res
+      | None ->
+      match seq_as_array_try () with
       | Some res -> in_process_judged res
       | None ->
       (* a query that may not return keeps its forked, killed copy: asking it
@@ -651,7 +1017,19 @@ module Make
         (* no Z3 timer in the copy: the kill is the budget, and the thread
            that serves a Z3 timer does not exist in a forked process *)
         let ms =
-          if houdini_fork then Option.value timeout ~default:10000
+          if houdini_fork then
+            let ms = Option.value timeout ~default:10000 in
+            (* [houdini.questions.fallback_remainder]: what the weakened
+               route left *)
+            if
+              config.houdini.questions.fallback_remainder
+              || houdini_refutation_only ()
+            then
+              Int.max 1
+                (ms
+                - Float.to_int
+                    (elapsed_since question_started *. 1000.))
+            else ms
           else
             PCSatCommon.ForkedQuery.kill_ms
               ~kill_ms:(ValidatorConfig.QuestionsSwitch.fork_unreturnable_kill_ms config) ~timeout
@@ -688,6 +1066,17 @@ module Make
               in_process_judged
                 (ask_counterexample_query ~timeout fenv neg_phi)
           | Some `U -> `Unsat
+          | Some (`K r)
+            when declined_enabled && Z3Smt.Z3interface.is_declined_sat_reason r
+            -> (
+              (* the copy's model is not sent back; asked again here, as a
+                 satisfiable question is above, for the declined values *)
+              match
+                read_declined_model ~enabled:true (fun () ->
+                    ask_counterexample_query ~timeout fenv neg_phi)
+              with
+              | `Sat _ as r -> in_process_judged r
+              | r -> r)
           | Some `K r -> `Unknown r
           | Some `T | None -> `Timeout
         in
@@ -713,7 +1102,31 @@ module Make
                 (elapsed_since started) ms);
         res)
       else
-        in_process_judged (ask_in_process ~timeout fenv neg_phi)
+        in_process_judged
+          (read_declined_model ~enabled:declined_enabled (fun () ->
+               ask_in_process ~timeout fenv neg_phi))
+    in
+    let res =
+      match fp_race with
+      | None -> compute_res ()
+      | Some p -> (
+          match compute_res () with
+          | exception e ->
+              PCSatCommon.Cvc5Proof.cancel p;
+              raise e
+          | (`Timeout | `Unknown _) as res ->
+              let proved = PCSatCommon.Cvc5Proof.finish p in
+              Common.PhaseTime.event
+                (if proved then "fp-race/cvc5-proved" else "fp-race/cvc5-not-proved");
+              if proved then (
+                Debug.print @@ lazy "[clause check] undecided natively; proved valid by cvc5 (race)";
+                if !Common.PhaseTime.on then
+                  Common.PhaseTime.add "validation-q/fp-race/cvc5-proved" 0.;
+                `Unsat)
+              else res
+          | res ->
+              PCSatCommon.Cvc5Proof.cancel p;
+              res)
     in
     (* [questions.clause_check.seq_axiom_fallback]: an undecided question is asked once
        more as the validity of [phi] in the axiom form; only a proof is read,
@@ -724,12 +1137,29 @@ module Make
       | (`Timeout | `Unknown _)
         when Config.clause_axiom_fallback_on config.questions.clause_check.seq_axiom_fallback
              && (not axiom_first)
-             && not !suppress_clause_axiom_fallback -> (
+             && (not !suppress_clause_axiom_fallback)
+             && not (houdini_refutation_only_skip "seq-axiom") -> (
+          (* [houdini.questions.fallback_remainder]: inside the pre-pass's window,
+             what is left of the question's budget; nothing left, not asked *)
+          let caller_timeout =
+            if
+              config.houdini.questions.fallback_remainder
+              && Option.is_some !houdini_deadline
+            then
+              Option.map timeout ~f:(fun ms ->
+                  ms
+                  - Float.to_int
+                      (elapsed_since question_started *. 1000.))
+            else timeout
+          in
           match
+            match caller_timeout with
+            | Some ms when ms <= 0 -> `Timeout
+            | _ ->
             Int.incr clause_check_seq_axiom_asked;
             Common.PhaseTime.with_phase "seq-axiom" (fun () ->
                 Z3Smt.Z3interface.with_seq_axiom_fallback
-                  ~caller_timeout:timeout ~id fenv phi `Timeout)
+                  ~caller_timeout ~id fenv phi `Timeout)
           with
           | `Valid ->
               Debug.print @@ lazy "[clause check] undecided; proved valid by the sequence axioms";
@@ -741,7 +1171,16 @@ module Make
        the validity of [phi]; only its [unsat] is read *)
     let res =
       match (res, config.questions.clause_check.cvc5_retry_ms) with
-      | (`Timeout | `Unknown _), Some ms when ms > 0 ->
+      | (`Timeout | `Unknown _), Some ms
+        when ms > 0
+             && not
+                  ((* [houdini.clause_conjuncts_question_ms]: the retry can only
+                      prove, which there changes nothing, and under the cap
+                      its budget is often what the native routes left, a few
+                      milliseconds that only produce a failed call *)
+                   Option.is_some config.houdini.clause_conjuncts_question_ms
+                   && (houdini_refutation_only_skip "cvc5-retry"
+                      || cap_ms ms < 100)) ->
           incr cvc5_retry_asked;
           let t0 = Common.PhaseTime.now () in
           let proved =
@@ -764,6 +1203,649 @@ module Make
             Debug.print @@ lazy "[clause check] undecided; proved valid by cvc5";
             `Unsat)
           else res
+      | _ -> res
+    in
+    (* [questions.clause_check.rejoin_binders_retry]: an undecided question
+       asked again with its single-constructor binders rejoined and its
+       scopes narrowed, an equivalent question with the same free variables,
+       so a proof is a proof and a model is a countermodel of [neg_phi] *)
+    let res =
+      match res with
+      | (`Timeout | `Unknown _)
+        when config.questions.clause_check.rejoin_binders_retry
+             && Option.is_none !houdini_deadline -> (
+          let neg_phi', changed =
+            Common.PhaseTime.with_phase "rejoin-rewrite" (fun () ->
+                Evaluator.rejoin_single_cons_binders neg_phi)
+          in
+          (* the rewritten question up to bound names: one left undecided
+             under this budget is not asked again (the loop repeats the same
+             questions round after round while their candidate parts stay) *)
+          let key =
+            if changed = 0 then ""
+            else
+              let n = ref 0 in
+              let taken = Formula.names_spelled_in neg_phi' in
+              let rec next () =
+                incr n;
+                let x = Ident.Tvar (sprintf "#vrejoin%d" !n) in
+                if Set.mem taken x then next () else x
+              in
+              sprintf "%s|%s"
+                (Option.value_map timeout ~default:"-" ~f:string_of_int)
+                (Formula.str_of (Formula.aconv_tvar_norm next neg_phi'))
+          in
+          if changed = 0 then res
+          else if Hash_set.mem rejoin_undecided key then (
+            Common.PhaseTime.event "validation-q/rejoin-retry/repeat-skipped";
+            res)
+          else
+            let ms =
+              PCSatCommon.ForkedQuery.kill_ms
+                ~kill_ms:
+                  (ValidatorConfig.QuestionsSwitch.fork_unreturnable_kill_ms
+                     config)
+                ~timeout
+            in
+            let t0 = Common.PhaseTime.now () in
+            let answer =
+              Common.PhaseTime.with_phase "rejoin-retry" @@ fun () ->
+              PCSatCommon.ForkedQuery.run ~ms (fun () ->
+                  match
+                    Z3Smt.Z3interface.check_sat ~id ~timeout:None fenv
+                      [ neg_phi' ]
+                  with
+                  | `Sat _ -> `S
+                  | `Unsat -> `U
+                  | `Timeout -> `T
+                  | `Unknown r -> `K r)
+            in
+            let res' =
+              match answer with
+              | Some `U -> `Unsat
+              | Some `S when verdict_only && List.is_empty witness_vars ->
+                  `Sat []
+              | Some `S -> (
+                  match ask_counterexample_query ~timeout fenv neg_phi' with
+                  | `Sat _ as r -> in_process_judged r
+                  | _ -> res)
+              | Some (`K r)
+                when declined_enabled
+                     && Z3Smt.Z3interface.is_declined_sat_reason r -> (
+                  (* [examples.declined_models], as for the question as
+                     built: the declined values, read again here *)
+                  match
+                    read_declined_model ~enabled:true (fun () ->
+                        ask_counterexample_query ~timeout fenv neg_phi')
+                  with
+                  | `Sat _ as r -> in_process_judged r
+                  | _ -> res)
+              | _ -> res
+            in
+            let outcome =
+              match res' with
+              | `Unsat -> "unsat"
+              | `Sat _ -> "sat"
+              | _ ->
+                  Hash_set.add rejoin_undecided key;
+                  "undecided"
+            in
+            if !Common.PhaseTime.on then
+              Common.PhaseTime.add
+                ("validation-q/rejoin-retry/" ^ outcome)
+                (Common.PhaseTime.now () -. t0);
+            Debug.print
+            @@ lazy
+                 (sprintf
+                    "[clause check] undecided; asked again with %d binder \
+                     groups rejoined or scopes narrowed: %s"
+                    changed outcome);
+            res')
+      | _ -> res
+    in
+    (* [questions.clause_check.finite_universe_sizes]: an undecided question
+       that mentions a sort variable asked again, per listed size [k], in a
+       killed copy and a context of its own, with every sort variable an
+       enumeration of [k] elements.  Only [sat] is read: a model in which a
+       sort variable has [k] elements is a model of the theory (an
+       uninterpreted sort may have any non-empty domain), so it is a
+       countermodel of the clause; it is asked again in this process for its
+       model, under the same encoding, and judged like every answer found
+       here.  An [unsat] there is not a proof (larger domains are not looked
+       at) and leaves the answer undecided. *)
+    let res =
+      match res with
+      | (`Timeout | `Unknown _)
+        when (not
+                (List.is_empty
+                   config.questions.clause_check.finite_universe_sizes))
+             && Option.is_none !houdini_deadline
+             && mentions_sort_variable neg_phi ->
+          let ms =
+            PCSatCommon.ForkedQuery.kill_ms
+              ~kill_ms:
+                (ValidatorConfig.QuestionsSwitch.fork_unreturnable_kill_ms
+                   config)
+              ~timeout
+          in
+          let ask k ~timeout =
+            Z3Smt.Z3interface.with_finite_sort_variables k (fun () ->
+                Z3Smt.Z3interface.check_sat ~id ~timeout ~fresh_solver:true
+                  fenv [ neg_phi ])
+          in
+          let rec try_sizes = function
+            | [] -> res
+            | k :: ks -> (
+                let t0 = Common.PhaseTime.now () in
+                let answer =
+                  Common.PhaseTime.with_phase "finite-universe" @@ fun () ->
+                  PCSatCommon.ForkedQuery.run ~ms (fun () ->
+                      match ask k ~timeout:None with
+                      | `Sat _ -> `S
+                      | `Unsat -> `U
+                      | _ -> `N)
+                in
+                let res' =
+                  match answer with
+                  | Some `S -> (
+                      match
+                        Common.PhaseTime.with_phase "finite-universe-model"
+                        @@ fun () -> ask k ~timeout
+                      with
+                      | `Sat _ as r -> Some (in_process_judged r)
+                      | _ -> None)
+                  | _ -> None
+                in
+                let outcome =
+                  match (answer, res') with
+                  | _, Some (`Sat _) -> "sat"
+                  | Some `S, _ -> "sat-not-reread"
+                  | Some `U, _ -> "unsat-at-size"
+                  | _ -> "undecided"
+                in
+                if !Common.PhaseTime.on then
+                  Common.PhaseTime.add
+                    (sprintf "validation-q/finite-universe/%d/%s" k outcome)
+                    (Common.PhaseTime.now () -. t0);
+                Debug.print
+                @@ lazy
+                     (sprintf
+                        "[clause check] undecided; asked again with every \
+                         sort variable of %d elements: %s"
+                        k outcome);
+                match res' with Some (`Sat _ as r) -> r | _ -> try_sizes ks)
+          in
+          try_sizes config.questions.clause_check.finite_universe_sizes
+      | _ -> res
+    in
+    (* [questions.clause_check.seed_retry]: an undecided question asked
+       again under each listed Z3 seed, in a killed copy and a fresh context
+       under the seed budget.  Assumes: [neg_phi] is the clause's
+       counterexample question.  Guarantees: [`Unsat] only when a seeded ask
+       answered [`Unsat] (certified as every native answer: the seed changes
+       the search order, not the question); [`Sat m] only for a model found in
+       this process by the same seeded ask and judged as every model here, or
+       a declined model read through [examples.declined_models]; [res]
+       otherwise.  Each seed's outcome is counted under
+       [validation-q/seed-retry/<answer>]. *)
+    let res =
+      match res with
+      | (`Timeout | `Unknown _)
+        when (not (List.is_empty config.questions.clause_check.seed_retry))
+             && Option.is_none !houdini_deadline -> (
+          let ms = config.questions.clause_check.seed_retry_ms in
+          let key =
+            let n = ref 0 in
+            let taken = Formula.names_spelled_in neg_phi in
+            let rec next () =
+              incr n;
+              let x = Ident.Tvar (sprintf "#vseed%d" !n) in
+              if Set.mem taken x then next () else x
+            in
+            sprintf "%d|%s" ms
+              (Formula.str_of (Formula.aconv_tvar_norm next neg_phi))
+          in
+          if Hash_set.mem seed_undecided key then (
+            Common.PhaseTime.event "validation-q/seed-retry/repeat-skipped";
+            res)
+          else
+            let ask seed =
+              Z3Smt.Z3interface.with_random_seed (Some seed) (fun () ->
+                  Z3Smt.Z3interface.check_sat ~id ~timeout:(Some ms)
+                    ~fresh_solver:true fenv [ neg_phi ])
+            in
+            let rec try_seeds = function
+              | [] ->
+                  Hash_set.add seed_undecided key;
+                  res
+              | seed :: seeds -> (
+                  let t0 = Common.PhaseTime.now () in
+                  let answer =
+                    Common.PhaseTime.with_phase "seed-retry" @@ fun () ->
+                    PCSatCommon.ForkedQuery.run ~ms:(ms + 1000) (fun () ->
+                        match ask seed with
+                        | `Sat _ -> `S
+                        | `Unsat -> `U
+                        | `Timeout -> `T
+                        | `Unknown r -> `K r)
+                  in
+                  let res' =
+                    match answer with
+                    | Some `U -> Some `Unsat
+                    | Some `S when verdict_only && List.is_empty witness_vars
+                      ->
+                        Some (`Sat [])
+                    | Some `S -> (
+                        match ask seed with
+                        | `Sat _ as r -> Some (in_process_judged r)
+                        | _ -> None)
+                    | Some (`K r)
+                      when declined_enabled
+                           && Z3Smt.Z3interface.is_declined_sat_reason r -> (
+                        match
+                          read_declined_model ~enabled:true (fun () ->
+                              ask seed)
+                        with
+                        | `Sat _ as r -> Some (in_process_judged r)
+                        | _ -> None)
+                    | _ -> None
+                  in
+                  let outcome =
+                    match (answer, res') with
+                    | _, Some `Unsat -> "unsat"
+                    | _, Some (`Sat _) -> "sat"
+                    | Some `S, None -> "sat-not-reread"
+                    | Some (`K r), None
+                      when Z3Smt.Z3interface.is_declined_sat_reason r ->
+                        "sat-declined"
+                    | Some (`K _), None -> "unknown"
+                    | _ -> "undecided"
+                  in
+                  if !Common.PhaseTime.on then
+                    Common.PhaseTime.add
+                      ("validation-q/seed-retry/" ^ outcome)
+                      (Common.PhaseTime.now () -. t0);
+                  Debug.print
+                  @@ lazy
+                       (sprintf "[clause check] undecided; seed %d retry: %s"
+                          seed outcome);
+                  match res' with Some r -> r | None -> try_seeds seeds)
+            in
+            try_seeds config.questions.clause_check.seed_retry)
+      | _ -> res
+    in
+    (* [questions.clause_check.affine_array_slopes]: an undecided question
+       with a free [Array Int Int] variable asked again, per listed slope
+       [s], with every such variable [a] replaced by [affine_array s d_a]
+       (below) for a fresh integer [d_a].
+
+       Contract: returns [res] unless some restricted question is answered
+       [sat]; then it returns [`Sat m] where [m] is the restricted question's
+       model with each [d_a] removed and each [a] bound to [affine_array s v]
+       at [d_a]'s value [v] (0 when the model leaves [d_a] unassigned, which
+       Z3 does only for a variable the question no longer constrains).
+       Soundness: [neg_phi[a := A]] holding in a model [M] means [neg_phi]
+       holds in [M] extended by [a := A] -- substitution is capture-avoiding
+       ([A]'s only free variable is the fresh [d_a]; the lambda's binder is
+       fresh too) and [select (lambda j. e) t] is [e[j := t]] in the theory
+       of arrays with lambdas -- so [m] is a countermodel of the clause as
+       built.  An [unsat] of a restricted question excludes only the
+       arrays of that shape and is never read.
+
+       Why: a candidate whose premise holds a universal like [forall j. j
+       < 0 \/ a[j] > j] has only models whose array is infinite and not
+       constant, Z3 5.1.0 answers [unknown] on them (its model search
+       builds arrays from finitely many entries and one default), and
+       replacing [a] by [lambda j. j + d] leaves a question in quantified
+       linear integer arithmetic, which it decides. *)
+    let res =
+      let slopes = config.questions.clause_check.affine_array_slopes in
+      match res with
+      | (`Timeout | `Unknown _)
+        when (not (List.is_empty slopes)) && Option.is_none !houdini_deadline
+        -> (
+          let int_arrays =
+            Set.to_list (Formula.term_sort_env_of neg_phi)
+            |> List.filter ~f:(fun (_, s) ->
+                   match s with
+                   | T_array.SArray (T_int.SInt, T_int.SInt) -> true
+                   | _ -> false)
+          in
+          if List.is_empty int_arrays then res
+          else
+            let ms =
+              PCSatCommon.ForkedQuery.kill_ms
+                ~kill_ms:
+                  (ValidatorConfig.QuestionsSwitch.fork_unreturnable_kill_ms
+                     config)
+                ~timeout
+            in
+            let affine_array s d =
+              let d = Term.mk_var d T_int.SInt in
+              if s = 0 then T_array.mk_const_array T_int.SInt T_int.SInt d
+              else
+                let j = Ident.mk_fresh_tvar () in
+                let jt = Term.mk_var j T_int.SInt in
+                let sj =
+                  if s = 1 then jt else T_int.mk_mul (T_int.mk_int (Z.of_int s)) jt
+                in
+                T_array.mk_lambda (j, T_int.SInt) T_int.SInt (T_int.mk_add sj d)
+            in
+            let try_slope s =
+              let ds =
+                List.map int_arrays ~f:(fun (a, sort) ->
+                    (a, sort, Ident.mk_fresh_tvar ()))
+              in
+              let phi' =
+                Formula.subst
+                  (Map.Poly.of_alist_exn
+                     (List.map ds ~f:(fun (a, _, d) -> (a, affine_array s d))))
+                  neg_phi
+              in
+              let ask ~timeout =
+                Z3Smt.Z3interface.check_sat ~id ~timeout ~fresh_solver:true fenv
+                  [ phi' ]
+              in
+              let t0 = Common.PhaseTime.now () in
+              let answer =
+                Common.PhaseTime.with_phase "affine-arrays" @@ fun () ->
+                PCSatCommon.ForkedQuery.run ~ms (fun () ->
+                    match ask ~timeout:None with
+                    | `Sat _ -> `S
+                    | `Unsat -> `U
+                    | _ -> `N)
+              in
+              let res' =
+                match answer with
+                | Some `S -> (
+                    match
+                      Common.PhaseTime.with_phase "affine-arrays-model"
+                      @@ fun () -> ask ~timeout
+                    with
+                    | `Sat m ->
+                        let is_d x =
+                          List.exists ds ~f:(fun (_, _, d) -> Ident.tvar_equal x d)
+                        in
+                        let value_of d =
+                          List.find_map m ~f:(fun ((x, _), v) ->
+                              if Ident.tvar_equal x d then v else None)
+                          |> Option.value ~default:(T_int.zero ())
+                        in
+                        let m =
+                          List.filter m ~f:(fun ((x, _), _) -> not (is_d x))
+                          @ List.map ds ~f:(fun (a, sort, d) ->
+                                ( (a, sort),
+                                  Some
+                                    (Term.subst
+                                       (Map.Poly.singleton d (value_of d))
+                                       (affine_array s d)) ))
+                        in
+                        Some (in_process_judged (`Sat m))
+                    | _ -> None)
+                | _ -> None
+              in
+              let outcome =
+                match (answer, res') with
+                | _, Some (`Sat _) -> "sat"
+                | Some `S, _ -> "sat-not-reread"
+                | Some `U, _ -> "unsat-in-shape"
+                | _ -> "undecided"
+              in
+              if !Common.PhaseTime.on then
+                Common.PhaseTime.add
+                  (sprintf "validation-q/affine-arrays/%d/%s" s outcome)
+                  (Common.PhaseTime.now () -. t0);
+              Debug.print
+              @@ lazy
+                   (sprintf
+                      "[clause check] undecided; asked again with %d integer \
+                       array(s) of slope %d: %s"
+                      (List.length ds) s outcome);
+              res'
+            in
+            match List.find_map slopes ~f:try_slope with
+            | Some r -> r
+            | None -> res)
+      | _ -> res
+    in
+    (* [questions.clause_check.inductive_facts_retry]: an undecided question
+       asked again with the induction facts of the counted recursive
+       definitions it reaches conjoined ([PCSP.RecFunFacts.of_formula]).
+
+       Contract: returns [res] unless the conjunction is answered [unsat],
+       and then [`Unsat].  Each fact holds in every model of the function
+       environment's definitions (a counted definition has exactly one
+       solution, and the facts are proved by induction on its counter), so
+       [neg_phi /\ facts] has exactly [neg_phi]'s models and its [unsat]
+       is [neg_phi]'s.  A [sat] is never read (its model is one of
+       [neg_phi]'s, but the plain question already had its chance to give
+       one).  The definitions are recognised with the guarded shape on:
+       that shape accepts a body only when it is the same function as its
+       inner counted body, so the facts are theorems either way.  Asked in
+       a killed copy under the question's budget, with fresh names in a
+       replay scope of their own and contexts set aside from the pools, so
+       the questions after it meet the names and pooled contexts they meet
+       without it; a question left undecided is not asked again.  Also asked
+       inside the Houdini pre-pass, bounded by its window: the goal questions
+       that need the facts are asked there, small (two sums of one sequence
+       compared), and time out there without them. *)
+    let res =
+      match res with
+      | (`Timeout | `Unknown _)
+        when config.questions.clause_check.inductive_facts_retry -> (
+          incr inductive_facts_scopes;
+          Ident.with_replayed_fresh_names
+            ~scope:(sprintf "#vindf%dr" !inductive_facts_scopes)
+          @@ fun () ->
+          Z3Smt.Z3interface.with_isolated_pools @@ fun () ->
+          (* asked of the clause with its one-polarity relations pinned
+             ([PolarityPin.pin_clause]) when any can be: the pinned clause
+             is valid exactly when the clause is, so an [unsat] of its
+             negation with the facts still proves the clause, and the pinned
+             question no longer carries applications of relations with no
+             law, which the facts cannot help with *)
+          let neg_phi =
+            match
+              PCSatCommon.PolarityPin.pin_clause (Formula.mk_neg neg_phi)
+            with
+            | Some (c, _) -> Formula.nnf_of (Formula.mk_neg c)
+            | None -> neg_phi
+          in
+          let facts =
+            PCSP.RecFunFacts.of_formula ~guarded_counter:true fenv neg_phi
+          in
+          if List.is_empty facts then res
+          else
+            let key =
+              let n = ref 0 in
+              let taken = Formula.names_spelled_in neg_phi in
+              let rec next () =
+                incr n;
+                let x = Ident.Tvar (sprintf "#vindf%d" !n) in
+                if Set.mem taken x then next () else x
+              in
+              sprintf "%s|%s"
+                (Option.value_map timeout ~default:"-" ~f:string_of_int)
+                (Formula.str_of (Formula.aconv_tvar_norm next neg_phi))
+            in
+            if Hash_set.mem inductive_facts_undecided key then (
+              Common.PhaseTime.event
+                "validation-q/inductive-facts/repeat-skipped";
+              res)
+            else
+              (* inside the Houdini pre-pass's window the copy is also
+                 bounded by what is left of the window ([cap_ms]) *)
+              let ms =
+                cap_ms
+                @@ PCSatCommon.ForkedQuery.kill_ms
+                     ~kill_ms:
+                       (ValidatorConfig.QuestionsSwitch
+                        .fork_unreturnable_kill_ms config)
+                     ~timeout
+              in
+              let t0 = Common.PhaseTime.now () in
+              let answer =
+                Common.PhaseTime.with_phase "inductive-facts" @@ fun () ->
+                PCSatCommon.ForkedQuery.run ~ms (fun () ->
+                    match
+                      Z3Smt.Z3interface.check_sat ~id ~timeout:None
+                        ~fresh_solver:true fenv
+                        [ Formula.and_of (neg_phi :: facts) ]
+                    with
+                    | `Unsat -> `U
+                    | `Sat _ -> `S
+                    | _ -> `N)
+              in
+              let res', outcome =
+                match answer with
+                | Some `U -> (`Unsat, "unsat")
+                | Some `S ->
+                    Hash_set.add inductive_facts_undecided key;
+                    (res, "sat-not-read")
+                | _ ->
+                    Hash_set.add inductive_facts_undecided key;
+                    (res, "undecided")
+              in
+              (* a row in the process, an event line in a copy (the raced
+                 Houdini pre-pass asks the retry in copies that are killed
+                 before they can report) *)
+              Common.PhaseTime.row
+                (sprintf "validation-q/inductive-facts/%d/%s"
+                   (List.length facts) outcome)
+                (Common.PhaseTime.now () -. t0);
+              Debug.print
+              @@ lazy
+                   (sprintf
+                      "[clause check] undecided; asked again with %d induction \
+                       fact(s) of its recursive definitions: %s"
+                      (List.length facts) outcome);
+              res')
+      | _ -> res
+    in
+    (* [questions.clause_check.polarity_pin_retry]: an undecided question
+       asked again as the clause [not neg_phi] with its one-polarity relations
+       pinned ([PolarityPin.pin_clause]), alone and then through the
+       sequence-length pin ([SeqPin.refute]).
+
+       Contract: returns [res] unless a question below decides.  [`Unsat]
+       only when the pinned clause alone is answered [unsat]: it is valid
+       exactly when [not neg_phi] is (monotonicity in each pinned relation),
+       so [neg_phi] has no model.  [`Sat m] only for a model found in this
+       process of the pinned clause's negation or of one of its length-pinned
+       strengthenings: each implies [neg_phi] with every pinned relation at
+       its constant (the disequations in the pinned clause keep the relations
+       in the question, so [m] names their values), so [m] is a countermodel
+       of the clause as built, judged like every model here.  An [unsat] of
+       a length-pinned question excludes only those lengths and is never
+       read.  Every question is first asked in a killed copy under the
+       question's budget, so the retry costs at most a few budgets and cannot
+       outlast one per question. *)
+    let res =
+      match res with
+      | (`Timeout | `Unknown _)
+        when config.questions.clause_check.polarity_pin_retry
+             && Option.is_none !houdini_deadline -> (
+          (* fresh names in a replay scope of their own and contexts set
+             aside from the pools, so that the questions after this retry meet
+             the names and pooled contexts they meet without it *)
+          incr polarity_pin_scopes;
+          Ident.with_replayed_fresh_names
+            ~scope:(sprintf "#vpolpin%dr" !polarity_pin_scopes)
+          @@ fun () ->
+          Z3Smt.Z3interface.with_isolated_pools @@ fun () ->
+          let clause0 = Formula.mk_neg neg_phi in
+          let clause, pinned =
+            match PCSatCommon.PolarityPin.pin_clause clause0 with
+            | Some (c, _) -> (c, true)
+            | None -> (clause0, false)
+          in
+          let seqs = PCSatCommon.SeqPin.free_sequences clause in
+          if (not pinned) && List.is_empty seqs then res
+          else
+            let key =
+              let n = ref 0 in
+              let taken = Formula.names_spelled_in clause in
+              let rec next () =
+                incr n;
+                let x = Ident.Tvar (sprintf "#vpolpin%d" !n) in
+                if Set.mem taken x then next () else x
+              in
+              sprintf "%s|%s"
+                (Option.value_map timeout ~default:"-" ~f:string_of_int)
+                (Formula.str_of (Formula.aconv_tvar_norm next clause))
+            in
+            if Hash_set.mem polarity_pin_undecided key then (
+              Common.PhaseTime.event "validation-q/polarity-pin/repeat-skipped";
+              res)
+            else
+              let ms =
+                PCSatCommon.ForkedQuery.kill_ms
+                  ~kill_ms:
+                    (ValidatorConfig.QuestionsSwitch.fork_unreturnable_kill_ms
+                       config)
+                  ~timeout
+              in
+              let check ~timeout psi =
+                Z3Smt.Z3interface.check_sat ~id ~timeout ~fresh_solver:true fenv
+                  [ psi ]
+              in
+              (* [`Model m] (asked again here for it), [`Unsat], or
+                 [`Undecided] *)
+              let decide psi =
+                match
+                  PCSatCommon.ForkedQuery.run ~ms (fun () ->
+                      match check ~timeout:None psi with
+                      | `Sat _ -> `S
+                      | `Unsat -> `U
+                      | _ -> `N)
+                with
+                | Some `U -> `Unsat
+                | Some `S -> (
+                    match check ~timeout psi with
+                    | `Sat m -> `Model m
+                    | _ -> `Undecided)
+                | _ -> `Undecided
+              in
+              let t0 = Common.PhaseTime.now () in
+              let res', outcome =
+                Common.PhaseTime.with_phase "polarity-pin" @@ fun () ->
+                let alone =
+                  if pinned then decide (Formula.nnf_of (Formula.mk_neg clause))
+                  else `Undecided
+                in
+                match alone with
+                | `Unsat -> (`Unsat, "unsat")
+                | `Model m -> (in_process_judged (`Sat m), "sat")
+                | `Undecided -> (
+                    match
+                      PCSatCommon.SeqPin.refute ~enabled:true
+                        ~guess:(fun psi ->
+                          match check ~timeout psi with
+                          | `Sat m -> Some m
+                          | _ -> None)
+                        ~ask:(fun psi ->
+                          match decide psi with
+                          | `Model m -> Some m
+                          | _ -> None)
+                        [ clause ]
+                    with
+                    | Some m -> (in_process_judged (`Sat m), "sat-lengths")
+                    | None ->
+                        Hash_set.add polarity_pin_undecided key;
+                        (res, "undecided"))
+              in
+              (* a row in the process, an event line in a copy *)
+              Common.PhaseTime.row
+                (sprintf "validation-q/polarity-pin/%s%s" outcome
+                   (if pinned then "" else "/no-relation"))
+                (Common.PhaseTime.now () -. t0);
+              Debug.print
+              @@ lazy
+                   (sprintf
+                      "[clause check] undecided; asked again with its \
+                       one-polarity relations pinned: %s"
+                      outcome);
+              res')
       | _ -> res
     in
     (* A constant array is empty data for a learner that reads what the array
@@ -906,7 +1988,7 @@ module Make
              && not (Z3Smt.Z3interface.may_not_return neg_phi) ->
           Common.PhaseTime.with_phase "diversify-arms" @@ fun () ->
           `Sat
-            (PCSatCommon.ArmRotation.reask
+            (PCSatCommon.ArmRotation.reask arm_rotation
                ~ask:(fun psi ->
                  match Z3Smt.Z3interface.check_sat ~id ~timeout fenv [ psi ] with
                  | `Sat m -> Some m
@@ -928,7 +2010,31 @@ module Make
              && not (Z3Smt.Z3interface.may_not_return neg_phi) ->
           Common.PhaseTime.with_phase "diversify-scalars" @@ fun () ->
           `Sat
-            (PCSatCommon.ScalarDiversity.reask
+            (PCSatCommon.ScalarDiversity.reask scalar_diversity
+               ~reals:config.examples.diversify.scalars_reals
+               ~ask:(fun psi ->
+                 match Z3Smt.Z3interface.check_sat ~id ~timeout fenv [ psi ] with
+                 | `Sat m -> Some m
+                 | _ -> None)
+               neg_phi model)
+      | _ -> res
+    in
+    (* [examples.diversify.stored_values]: a counterexample that writes 0 into
+       an array from a free integer variable is asked again with that
+       variable nonzero; the first model is kept unless the second query
+       answers [Sat], so this only chooses which counterexample is used.  Not
+       asked for a verdict-only caller, nor on a shape [may_not_return]
+       refuses. *)
+    let res =
+      match res with
+      | `Sat model
+        when config.examples.diversify.stored_values && (not verdict_only)
+             && (not (List.is_empty model))
+             && not (Z3Smt.Z3interface.may_not_return neg_phi) ->
+          Common.PhaseTime.with_phase "diversify-stored-values" @@ fun () ->
+          `Sat
+            (PCSatCommon.StoredValueDiversity.reask
+               ~extra:(Lazy.force stored_value_names)
                ~ask:(fun psi ->
                  match Z3Smt.Z3interface.check_sat ~id ~timeout fenv [ psi ] with
                  | `Sat m -> Some m
@@ -964,7 +2070,8 @@ module Make
             | Some t when List.Assoc.mem witness_vars ~equal:Stdlib.( = ) x -> (
                 match Term.value_of (Evaluator.simplify_term t) with
                 | Value.Int z ->
-                    if config.examples.record.cell_witnesses then CellQual.record_witness z
+                    if config.examples.record.cell_witnesses then
+                      CellQual.record_witness CellWitnessState.state z
                 | _ -> ()
                 | exception exn_ when not (Common.Timer.is_async exn_) -> ())
             | _ -> ())
@@ -1206,7 +2313,7 @@ module Make
       else fun () ->
         stop_if_question_spent ();
         let rw =
-          if !SeqInstantiation.onepoint_split_forms then
+          if SeqInstantiation.onepoint_split_forms_enabled () then
             Evaluator.elim_onepoint_and_split_binders
           else Fn.id
         in
@@ -1369,21 +2476,24 @@ module Make
   let houdini_instr_note phi =
     if Option.is_some SeqInstantiation.instr_file then (
       Int.incr houdini_instr_question;
-      SeqInstantiation.instr_tag :=
-        sprintf "p%d\tc%d\tq%d" !houdini_instr_pass !houdini_instr_clause
-          !houdini_instr_question;
+      SeqInstantiation.set_instr_tag
+        (sprintf "p%d\tc%d\tq%d" !houdini_instr_pass !houdini_instr_clause
+           !houdini_instr_question);
       SeqInstantiation.instr_line
         (sprintf "question\tsize=%d\thash=%d" (Formula.ast_size phi)
            (String.hash (Formula.str_of phi)));
       match !houdini_instr_premise with
       | Some premise when houdini_instr_compare ->
-          let tag = !SeqInstantiation.instr_tag in
-          SeqInstantiation.instr_tag := tag ^ "\tcmp-question";
-          let qs, qn, qpool = houdini_instr_instantiate phi in
+          let tag = SeqInstantiation.instr_tag_here () in
+          let qs, qn, qpool =
+            SeqInstantiation.with_instr_tag (tag ^ "\tcmp-question") (fun () ->
+                houdini_instr_instantiate phi)
+          in
           let premise = Evaluator.simplify (Lazy.force premise) in
-          SeqInstantiation.instr_tag := tag ^ "\tcmp-premise";
-          let ps, pn, ppool = houdini_instr_instantiate premise in
-          SeqInstantiation.instr_tag := tag;
+          let ps, pn, ppool =
+            SeqInstantiation.with_instr_tag (tag ^ "\tcmp-premise") (fun () ->
+                houdini_instr_instantiate premise)
+          in
           SeqInstantiation.instr_line
             (sprintf
                "cmp\tq_secs=%.4f\tp_secs=%.4f\tq_pieces=%d\tp_pieces=%d\tq_pool=%d\tp_pool=%d\tnew_in_q=%d\tpremise_hash=%d"
@@ -1564,6 +2674,15 @@ module Make
       match plain with
       | Some r -> r
       | None ->
+          (* with [atom_questions_prove_only] the route builds no refuter,
+             so it can only prove an atom question *)
+          if
+            config.houdini.questions.atom_questions_prove_only
+            && !(houdini_window.in_atom_question)
+            && houdini_refutation_only_skip "witness-instantiation"
+          then
+            `Unknown "proof-only route not taken"
+          else (
           Debug.print
           @@ lazy
                "[houdini] sequence-existential question: witness instantiation";
@@ -1595,7 +2714,7 @@ module Make
                       | Some `Proved -> `Unsat
                       | Some `Not_proved -> `Unknown "not proved by the route"
                       | None -> `Timeout)
-                  | _ -> route ()))
+                  | _ -> route ())))
     else check_clause_nonparam_smt ~timeout ~verdict_only fenv phi
 
   (* [houdini.questions.memo.questions]: the decided answers of the pre-pass's
@@ -1728,7 +2847,11 @@ module Make
         (*Debug.print @@ lazy (sprintf "strategy skelton for %s:\n%s" (player_to_string p) (ssforest_to_string s));*)
         match p with
         | SAT ->
-            `Unsat (*ToDo: show model for parameters of the candidate solution*)
+            (* Strategy synthesis establishes that a valuation exists, but does
+               not expose it.  Recover the valuation through the ordinary SMT
+               path before accepting the group: final candidate construction
+               must instantiate these same parameters, not their dummy values. *)
+            check_clause_param_smt ~timeout fenv params_senv uni_senv phi
         | UNSAT -> (
             let f = PreFormula.neg_formula LIA.neg_atom f in
             let fml, chc, det, params = LIAStrategySynthesis.loseCHC [] s f in
@@ -2062,7 +3185,7 @@ module Make
     (* the budget is the question's as built: a question the rewrite leaves
        quantifier-free keeps the quantified budget it had, rather than the
        quantifier-free one, which is none by default *)
-    let timeout = timeout_for phi in
+    let timeout = SolveDeadline.cap_question_ms (timeout_for phi) in
     let phi =
       if config.questions.rewrites.onepoint
          && not (Formula.is_quantifier_free phi)
@@ -2161,8 +3284,14 @@ module Make
      preparation of the validation questions prints, as it goes, each
      candidate definition's tree and DAG size and, per clause, the sizes
      after substitution, conversion and simplification with the time each
-     step ended at.  It changes nothing it measures. *)
+     step ended at (the lap [to-old-start] is taken after the trace's own
+     size walks, so the conversion's time is [to-old] minus it), and with
+     [COAR_PREPARE_TRACE_DIR] also set writes each call's candidate
+     definitions whole to that directory.  It changes nothing it measures. *)
   let prepare_trace = Option.is_some (Sys.getenv "COAR_PREPARE_TRACE")
+
+  (* an instrument's counter numbering the dump files of the whole process *)
+  let prepare_trace_calls = Atomic.make 0 (* global-ok: instrument only *)
 
   let validation_dump_count = Atomic.make 0
 
@@ -2262,13 +3391,28 @@ module Make
   let find_all_counterexamples ?(record = fun _ _ -> ())
       ?(stop = fun () -> false) ?(retry_undecided = fun _ res -> res) clauses
       fenv ((params_senv, cand) : CandSol.t) =
+    (* a nested solve whose strict deadline is read by its questions
+       ([SolveDeadline.with_question_check]) asks no clause once it has
+       passed, exactly as [stop] does *)
+    let stop () = stop () || SolveDeadline.questions_expired () in
     param_values := Map.Poly.empty;
     let cand_map = CandSol.to_subst (params_senv, cand) in
     let cls_nonparam, cls_param =
       Set.partition_tf ~f:(fst >> Quintuple.trd >> Map.Poly.is_empty)
       @@ Common.PhaseTime.with_phase "prepare"
       @@ fun () ->
-      if prepare_trace then
+      if prepare_trace then (
+        (* with [COAR_PREPARE_TRACE_DIR] also set, each candidate definition
+           is written whole to [dir/cand_<call>_<name>.txt], so that what a
+           large definition consists of can be read *)
+        (match Sys.getenv "COAR_PREPARE_TRACE_DIR" with
+        | None | Some "" -> ()
+        | Some dir ->
+            let n = Atomic.fetch_and_add prepare_trace_calls 1 in
+            Map.Poly.iteri cand_map ~f:(fun ~key ~data ->
+                Out_channel.write_all
+                  (sprintf "%s/cand_%04d_%s.txt" dir n (Ident.name_of_tvar key))
+                  ~data:(Logic.ExtTerm.str_of data)));
         Map.Poly.iteri cand_map ~f:(fun ~key ~data ->
             Printf.eprintf
               "[prepare-trace] cand %s tree=%d dag=%d selected-tree=%d\n%!"
@@ -2276,7 +3420,7 @@ module Make
               (Logic.Term.ast_size_up_to 100_000_000 data)
               (Qelim.dag_size_up_to 100_000_000 data)
               (Logic.Term.ast_size_up_to 100_000_000
-                 (Logic.select_constant_cases data)));
+                 (Logic.select_constant_cases data))));
       Set.Poly.map clauses ~f:(fun cl ->
           let tr_t0 = Common.Clock.now_float () in
           let tr_lap name =
@@ -2325,7 +3469,10 @@ module Make
             tr_lap "subst";
             Printf.eprintf "[prepare-trace]   subst tree=%d dag=%d\n%!"
               (Logic.Term.ast_size_up_to 100_000_000 phi)
-              (Qelim.dag_size_up_to 100_000_000 phi));
+              (Qelim.dag_size_up_to 100_000_000 phi);
+            (* the size walks above are the trace's own cost: the conversion's
+               time is the lap below minus this one *)
+            tr_lap "to-old-start");
           if print_log then
             Debug.print
             @@ lazy
@@ -2535,6 +3682,12 @@ module Make
                         (ExClause.simplify_wfpvs
                            (PCSP.Problem.wfpvs_of APCSP.problem))
                   in
+                  let exs =
+                    if config.examples.rewrite_guards then
+                      Set.Poly.map exs
+                        ~f:(ExClause.map_guards (rewrite_guard fenv))
+                    else exs
+                  in
                   (* the counterexample's region, beside its point, for a clause
                      demanding a well-founded unknown; only for a group of one
                      clause, whose candidate-substituted formula is [phi] *)
@@ -2562,8 +3715,9 @@ module Make
                           (* beside the point, which is recorded as one a
                              region reader must skip (see
                              [WfRegion.note_generalised_point]) *)
-                          Set.iter exs
-                            ~f:PCSatCommon.WfRegion.note_generalised_point;
+                          Set.iter exs ~f:(fun ex ->
+                              PCSatCommon.WfRegion.note_generalised_point
+                                WfRegionState.state ex);
                           Set.add exs ex
                       | Error _ -> exs
                     else exs
@@ -2600,19 +3754,20 @@ module Make
                      clause's refutation reads *)
                   (if config.examples.record.goal_reads then
                      let n =
-                       GoalReads.record_instance ~allow_step:false phi_clause sub
+                       GoalReads.record_instance GoalReadsState.state ~allow_step:false
+                         phi_clause sub
                      in
                      if n > 0 then
                        Debug.print
                        @@ lazy
                             (sprintf "[goal reads] recorded for %d body atom(s) (%d keys)"
-                               n (GoalReads.size ())));
+                               n (GoalReads.size GoalReadsState.state)));
                   (* the head's refuting index, beside each positive example
                      the counterexample produced *)
                   (if config.examples.record.head_witnesses then
                      let ws = head_witness_values model in
                      let n =
-                       GoalReads.record_head_witnesses
+                       GoalReads.record_head_witnesses GoalReadsState.state
                          (List.concat_map (Set.to_list exs) ~f:(fun ex ->
                               Set.to_list ex.ExClause.positive))
                          ws
@@ -2716,7 +3871,8 @@ module Make
               (* note that res never represents true *)
               let ctx = Z3.mk_context [ ("MODEL", "true") ] in
               let dtenv =
-                Z3Smt.Z3interface.z3_dtenv_of_dtenv ctx
+                Z3Smt.Z3interface.z3_dtenv_of_problem_dtenv ctx
+                  ~used:(PCSP.Problem.datatypes_used APCSP.problem)
                   (PCSP.Problem.dtenv_of APCSP.problem)
               in
               Debug.print
@@ -3091,6 +4247,34 @@ module Make
         let binds_sequence_existentially = binds_sequence_existentially
       end)
 
+  let houdini_before_synthesis_raw = houdini_before_synthesis
+  let houdini_before_synthesis state =
+    with_cell_policy (fun () -> houdini_before_synthesis_raw state)
+
+  let houdini_at_round_boundary_raw = houdini_at_round_boundary
+  let houdini_at_round_boundary ~elapsed_s state =
+    with_cell_policy (fun () ->
+        houdini_at_round_boundary_raw ~elapsed_s state)
+
+  let houdini_parallel_prepass_raw = houdini_parallel_prepass
+  let houdini_parallel_prepass state =
+    with_cell_policy (fun () -> houdini_parallel_prepass_raw state)
+
+  let houdini_parallel_prepass_in_process_raw =
+    houdini_parallel_prepass_in_process
+
+  let houdini_parallel_prepass_in_process state =
+    with_cell_policy (fun () ->
+        houdini_parallel_prepass_in_process_raw state)
+
+  let houdini_restricted_prepass_raw = houdini_restricted_prepass
+  let houdini_restricted_prepass state =
+    with_cell_policy (fun () -> houdini_restricted_prepass_raw state)
+
+  let houdini_restricted_raced_prepass =
+    Option.map houdini_restricted_raced_prepass ~f:(fun run state ->
+        with_cell_policy (fun () -> run state))
+
   (* With [COAR_DUMP_CANDIDATES=dir] in the environment, each total
      candidate validation rejects or accepts is recorded: one line of
      [dir/rounds.tsv] (the round, seconds since the first, the number of
@@ -3226,9 +4410,7 @@ module Make
     | `Counterexamples _ | `Not_applicable ->
     (* only this round's own questions count, not the pre-pass's *)
     round_undecided_unknowns := Set.Poly.empty;
-    let res =
-      match config.cex_strategy with
-      | AllExamples ->
+    let all_examples () =
           (* for each (possibly parametric) candidate solution, for each clause,
               generate a (possibly parametric) counterexample *)
           let is_hard =
@@ -3342,7 +4524,19 @@ module Make
                       in
                       iter examples' candidates))
           in
-          iter Set.Poly.empty candidates
+      iter Set.Poly.empty candidates
+    in
+    let res =
+      match config.cex_strategy with
+      | AllExamples -> all_examples ()
+      | ExamplesUpTo _
+        when List.exists candidates ~f:(fun (((params, _), _tag) : CandSol.t * CandSol.tag) ->
+                 not (Map.Poly.is_empty params)) ->
+          (* Common counterexamples quantify each candidate parameter afresh in
+             each clause query.  They therefore cannot decide whether one
+             shared valuation satisfies all clauses.  Use the parametric route,
+             which recovers that valuation and rechecks its instance. *)
+          all_examples ()
       | ExamplesUpTo num_of_examples -> (
           (* for each clause,
               generate up to [num_of_examples] counterexamples that are not satisfied by as much candidates as possible *)
@@ -3494,7 +4688,7 @@ module Make
         Debug.print @@ lazy (CandSol.str_of sol);
         Ok (State.Sat sol)
 
-  let run_phase _iters e =
+  let run_phase_body _iters e =
     if RLCfg.config.enable then (
       if RLCfg.config.show_elapsed_time then (
         RLConfig.lock ();
@@ -3508,15 +4702,45 @@ module Make
         RLConfig.unlock ());
       res)
     else State.Monad_infix.(Ok e >>=? validate)
+
+  let run_phase iters e =
+    with_cell_policy (fun () -> run_phase_body iters e)
 end
 
-let make rl_config config pcsp =
-  (module Make
+module Make
+    (RLCfg : RLConfig.ConfigType)
+    (Cfg : Config.ConfigType)
+    (APCSP : PCSP.Problem.ProblemType) =
+  Make_with_state
+    (RLCfg)
+    (Cfg)
+    (struct
+      let state = PCSatCommon.WfRegion.create ()
+    end)
+    (struct
+      let state = PCSatCommon.CellQual.WitnessState.create ()
+    end)
+    (struct
+      let state = PCSatCommon.GoalReads.create ()
+    end)
+    (APCSP)
+
+let make ~wf_region_state ~cell_witness_state ~goal_reads_state rl_config config pcsp =
+  (module Make_with_state
             (struct
               let config = rl_config
             end)
             (struct
               let config = config
+            end)
+            (struct
+              let state = wf_region_state
+            end)
+            (struct
+              let state = cell_witness_state
+            end)
+            (struct
+              let state = goal_reads_state
             end)
             (struct
               let problem = pcsp

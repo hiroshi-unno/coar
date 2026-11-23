@@ -1,0 +1,19 @@
+/* Abate, Giacobbe and Roy, "Stochastic Omega-Regular Verification and Control with Supermartingales",
+   CAV 2024 (doi:10.1007/978-3-031-65633-0_18), benchmark Temperature1: Eq. (49),
+     x' = x - 0.01 (x - 280) + (a x + b) + 0.1 (2w - 1),  w ~ Bernoulli(0.5),  x0 = xext = 280,
+   property FG(not Hot and not Cold) (arXiv 2405.17304v1, Appendix B.7).  The bounds are those of the
+   authors' artifact, doi:10.5281/zenodo.11354812, linear_farkas_11_temp_fg.py, which produced the paper's
+   table: Hot is x >= 298 and Cold x <= 292 (label_a x < 298, label_b x > 292, so the region to persist in
+   is the open interval (292, 298), as the paper's text says), and -10 < a, b < 10 strictly (the paper
+   writes a, b in [-10, 10]).  The paper's synthesised controller is a = -1/32, b = 4787/512.  The
+   controller is chosen. */
+/* This copy asks the property from every state, with no invariant (the PLDI 2026 paper did not run it:
+   it needs parameter synthesis). */
+exists (a : real) (b : real) s.t. -10.0 < a and a < 10.0 and -10.0 < b and b < 10.0.
+forall (x : real). X x >= 1.0 where
+X1 (x : real) : real =mu
+  (1.0 / 2.0) * X (x - 0.01 * (x - 280.0) + a * x + b - 0.1) + (1.0 / 2.0) * X (x - 0.01 * (x - 280.0) + a * x + b + 0.1);
+X2 (x : real) : real =nu
+  (1.0 / 2.0) * X (x - 0.01 * (x - 280.0) + a * x + b - 0.1) + (1.0 / 2.0) * X (x - 0.01 * (x - 280.0) + a * x + b + 0.1);
+X (x : real) : real =nu
+  if 295.0 - 3.0 < x and x < 295.0 + 3.0 then X2 x else X1 x;

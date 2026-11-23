@@ -1,0 +1,6 @@
+// SAS 2019 problem ctl1 (sas2019_ctl1.hes):
+//   let f x y = if x > 0 then A; f (x - y) y else B; f (x + y) y
+// one location; event A is x > 0 there, B is x <= 0.
+START: 0;
+FROM: 0; assume(x > 0); x := x - y; TO: 0;
+FROM: 0; assume(x <= 0); x := x + y; TO: 0;

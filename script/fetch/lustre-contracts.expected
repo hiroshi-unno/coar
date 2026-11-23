@@ -1,0 +1,182 @@
+# Expected result of each Lustre contract of script/fetch/lustre-contracts.manifest, read by script/gen_lustre_hes.py
+# (it names each output by it: REAL -> _valid.hes, UNREAL -> _invalid.hes, - -> _unknown.hes).
+# Columns: source (below benchmarks/upstream/lustre-contracts/) <TAB> expected <TAB> how known.
+# REAL = realizable (a correct muCLP answer is valid), UNREAL = unrealizable (invalid), - = no label.
+# The paper's 124 are the directories verification/, smaccm/, other/ and fixpoint_only/ at the repository's commit
+# ccf0bc1 (2018-03-13, the last before the arXiv v2 of 2018-03-21), as its experiment.py reads them; 122 of them are
+# among the 174 files here (fixpoint_only/BSCU_MON.lus and QFCS_V2_OSAS_S_110_SYS.lus are *.lus.tmp at the pinned
+# commit).  No result log or expected-verdict file exists in the repository.  Written 2026-11-10.
+aevalbug/cruise_controller_02.lus	-	aevalbug/: no label
+experimental/stepmother.lus	-	experimental/: no label
+fixpoint_only/Dual_FGS_aadl_FCS.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+fixpoint_only/SmaccmPhase2_V3_Flight_Software.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+fixpoint_only/SmaccmPhase2_V3_Mission_Software.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+fixpoint_only/cinderella.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+fixpoint_only/cinderella_1.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+fixpoint_only/cinderella_2.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+fixpoint_only/cinderella_3.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+fixpoint_only/cinderella_4.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+fixpoint_only/mwwex.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+fixpoint_only/program_repair.lus	-	added 2019-05-19 (not in the paper); same program as the POPL 2014 repair-lock game, labelled realizable in benchmarks/muCLP/popl2014_games, encoding not compared
+fixpoint_only/repair-critical.lus	-	added 2020-08-14 (not in the paper); the POPL 2014 game repair-critical is labelled realizable in benchmarks/muCLP/popl2014_games, but this encoding was not compared
+fixpoint_only/synth-sync.lus	-	added 2020-08-14 (not in the paper); the POPL 2014 synth-synchronization game is realizable there, encoding not compared
+nondet/A_Game_of_Chance.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/Dive_Logger.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/Divelogger2.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/Email_System_2.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/Material_Temperature_Simulation.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/Movie_Rental_Service.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/PTaaS.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/Palindrome.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/QuadtreeConways.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/SCUBA_Dive_Logging.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/User_Manager.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/basic_messaging.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/bounded_evasion.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/bounded_evasion_ints.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/bounded_evasion_ints_paper.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/bounded_evasion_paper.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/box.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/diagonal.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/evasion.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/examples/ex1.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/examples/ex2.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/examples/game.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/examples/game2.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/follow.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/limitedbox.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/onedim.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/solitarybox.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+nondet/square.lus	-	nondet/ (2020, benchmarks of Katis et al. ASE 2020, not read): no label
+not_working/BSCU_BSCU.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/BSCU_BSCUrealsonly.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/Display_Control_4_Horsemen.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/Display_Control_FiveGuys.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/Display_Control_Global_Team.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/Display_Control_TheArchitects.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/Display_Control_eTeam.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/Display_Control_phil.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/Display_Control_sfurtney.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/Display_Control_team_Tiem.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/Mode_Control_team_Tiem.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/QFCS_V2_FCC.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/QFCS_V2_ISAS.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/QFCS_V2_OSAS.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/QuasiTest_Formation.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+not_working/bounded_evasion_smooth.lus	-	not_working/: no label (directory says the tool failed, not the verdict)
+other/example.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+other/newexample.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+other/nfmexample.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+other/nfmexample_1.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+other/nfmexample_2.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Alarm.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Autopilot_System.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/BSCU_COM.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/CLAW.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Config.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/FCS.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Fall.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/GPCA_SW.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/HacmsTiming_M1.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/HacmsTiming_M2.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/HacmsTiming_M3.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/HacmsTiming_top_level.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Infusion_Manager.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Integer_Toy_Extended_A.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Integer_Toy_Extended_B.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Integer_Toy_Extended_C.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Integer_Toy_Extended_above_top.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Integer_Toy_Extended_top_level.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Microwave_Display_Control.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Microwave_Mode_Control.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Mode_Control_4_Horsemen.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Mode_Control_FiveGuys.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Mode_Control_Global_Team.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Mode_Control_TheArchitects.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Mode_Control_eTeam.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Mode_Control_phil.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Mode_Control_sfurtney.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/OutputBus.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Pilot_Flying.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/QuasiTest_Squadron.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/QuasiTest_Vehicle.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Real_Toy_A.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Real_Toy_B.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Real_Toy_C.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Real_Toy_top_level.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Rise.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/SmaccmPhase2_V3_can_a15_t.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/SmaccmPhase2_V3_can_px4_t.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/SmaccmPhase2_V3_decrypt_t.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/SmaccmPhase2_V3_encrypt_t.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/SmaccmPhase2_V3_mavlink_t.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/SmaccmPhase2_V3_motmix_t.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/SmaccmPhase2_V3_nav_t.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/SmaccmPhase2_V3_ppm_t.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/SmaccmPhase2_V3_receive_t.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/SmaccmPhase2_V3_transmit_t.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Speed_Control.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/State_Machine.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Steering.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Sub_State_Machine.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/System_Status.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Throttle.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/Top_Level_Mode.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+smaccm/consistency_test_C1.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+unrealizable/SmaccmPhase2_V3_control_law_t.lus	UNREAL	repository directory name unrealizable/ (no result log)
+unrealizable/SmaccmPhase2_V3_control_t.lus	UNREAL	repository directory name unrealizable/ (no result log)
+unrealizable/smaccm/consistency_test_C2.lus	UNREAL	repository directory name unrealizable/ (no result log)
+verification/PRODUCER_CONSUMER_2.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/SYNAPSE_2_e8_1118_e7_1043.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/SYNAPSE_4_e8_420_e8_1525.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_1.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_2.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_3.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_3_e2_695.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_3_e7_626.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_3_e8_33.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_3_e8_33_e2_1010.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_3_e8_33_e7_220.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_4_e3_57_e4_1047.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_4_e3_57_e6_784.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_4_e7_592.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_4_e8_118.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_all_e2_108.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_all_e2_142_e8_194.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_all_e3_1068_e4_275.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_all_e3_1068_e6_790.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/car_all_e8_856.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cd.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cd_e7_621_e8_714.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cruise_controller_06.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cruise_controller_07.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cruise_controller_09.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cruise_controller_11.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cruise_controller_15.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cruise_controller_16.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cruise_controller_17.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cruise_controller_20.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/cruise_controller_23.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/ex3_e7_590.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/ex3_e7_590_e7_590.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/ex3_e7_590_e8_550.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/ex3_e8_120.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/ex3_e8_381_e7_224.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/fast_1_e7_2044_e8_1396.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/fast_1_e8_747.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/fast_1_e8_747_e8_1041.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/fast_2_e7_2526_e8_1145.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/fast_2_e8_460.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/fast_2_e8_460_e8_1920.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/hysteresis_1.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/hysteresis_2.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/hysteresis_3.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/hysteresis_all.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/rtp_1.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/speed_e7_207.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/speed_e7_207_e7_538.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/speed_e7_207_e8_507.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/speed_e8_136.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/speed_e8_649_e7_709.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/tramway_e7_1834.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124
+verification/tramway_e7_1834_e7_2363.lus	REAL	paper: in the 124 (repository at ccf0bc1, 2018-03-13: verification 54 + smaccm 54 + other 5 + fixpoint_only 11 = 124); Table 1 and Sect. 5.1: JSyn-vg synthesized and verified an implementation for all 124

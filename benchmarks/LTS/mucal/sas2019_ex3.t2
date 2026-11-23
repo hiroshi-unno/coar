@@ -1,0 +1,11 @@
+// SAS 2019 problems ex3 and ex3-forall (benchmarks/muCLP/popl2023mod/sas2019_ex3*.hes):
+//   let rec g x = B; if x >= 0 then g (x - 1) else 5
+//   let rec f x = let r = g x in A; f r
+//   let rec main () = let x = * in f x
+// Event B is location B (g's entry), event A location A; g's argument is gx.
+START: M;
+FROM: M; x := nondet(); TO: F;
+FROM: F; gx := x; TO: B;
+FROM: B; assume(gx >= 0); gx := gx - 1; TO: B;
+FROM: B; assume(gx < 0); r := 5; TO: A;
+FROM: A; x := r; TO: F;

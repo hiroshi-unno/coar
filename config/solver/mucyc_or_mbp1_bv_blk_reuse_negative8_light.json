@@ -48,11 +48,16 @@
             "Name_subterms",
             {}
         ],
-        "interpolant_search": [
-            "Spacer_blocking",
-            {
-                "max_rounds": 100
-            }
+        "binary_interpolation_methods": [
+            [
+                "Spacer_blocking",
+                {
+                    "max_rounds": 100
+                }
+            ],
+            [
+                "Leaves"
+            ]
         ]
     }
 ]

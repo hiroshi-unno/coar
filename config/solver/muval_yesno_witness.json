@@ -1,0 +1,19 @@
+[
+    "MuVal",
+    {
+        "pcsp_solver_primal": [
+            "Filename",
+            "./config/solver/pcsat_fixpoint_witness.json"
+        ],
+        "output_iteration": false,
+        "output_yes_no": true,
+        "print_certificates": [
+            "Checked_certificates"
+        ],
+        "violation_sources": [
+            "Refutation_and_ground"
+        ],
+        "certificate_budget_s": 90,
+        "certificate_cpu_deadline_s": 780
+    }
+]

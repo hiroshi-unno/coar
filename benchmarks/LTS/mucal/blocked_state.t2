@@ -1,0 +1,4 @@
+// Location 0 has one transition, enabled only when x > 0: from an initial
+// state with x <= 0 no transition is enabled (a blocked state).
+START: 0;
+FROM: 0; assume(x > 0); x := x - 1; TO: 0;

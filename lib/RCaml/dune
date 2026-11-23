@@ -18,5 +18,5 @@
   CoAR.MuCyc
   CoAR.PCSat.common
   CoAR.Z3Smt)
- (modules solver config problem effectSyntax guardSyntax toplevelHandler
-  MBcgen MBcsol cgen))
+ (modules solver config problem frontendGate effectSyntax exnSyntax guardSyntax toplevelHandler
+  firstOrderFragment mutableState handledRecGuard concreteEval expectationApprox ghostParams ghostInst MBcgen MBcsol cgen))

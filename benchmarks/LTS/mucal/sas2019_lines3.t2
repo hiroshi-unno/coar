@@ -1,0 +1,6 @@
+// SAS 2019 problem lines3 (sas2019_lines3.hes): F and G step (a, b) to (a + 2, b + 1);
+// G also asks F at (b, a), reached here through location 1.
+START: 0;
+FROM: 0; a := a + 2; b := b + 1; TO: 0;
+FROM: 0; t := a; a := b; b := t; TO: 1;
+FROM: 1; TO: 0;

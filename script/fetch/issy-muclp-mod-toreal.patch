@@ -1,0 +1,89 @@
+issy c59b2ac09 (github.com/phheim/issy): print `mod`, `div` and integer terms in a real context
+in the MuCLP (`--encode-muclp`) printer.
+
+Apply after script/fetch/issy-qvar-sort.patch (same file, independent hunks).
+
+1. `FMod` and `FDivInt` stop the printer with "mod not supported yet" / "div not supported yet",
+   after part of the encoding has been written to stdout.  Issy's `mod` and `div` are SMTLib's:
+   they are sent to Z3 as `mod`/`div` (Printers/SMTLib.funcToString) and never folded by Issy
+   itself, so they are the euclidean pair (the remainder is never negative).  The MuCLP format's
+   `mod` and `div` are the euclidean pair too, so printing them as `(a mod b)` and `(a div b)` is
+   exact.  Their arguments are printed in an integer context (sortCheck types both as Int), so an
+   integer constant below them stays an integer even when the whole term stands in a real context.
+
+2. An integer term other than a constant that stands in a real context (a comparison or an
+   arithmetic operation with a real operand, or a real parameter of a predicate) was printed
+   bare, `(min <= x)` with `min : int` and `x : real`.  The MuCLP format has no implicit coercion
+   between int and real, so the output is ill-sorted.  Issy itself reads such a term as its
+   conversion to a real: sortCheck types mixed arithmetic as Real and mixed comparisons as Bool,
+   the constant folding of leqT/ltT/addC/multC converts the integer side (`a % 1`), and the SMTLib
+   queries it gives Z3 carry the mixed term unchanged, which Z3 reads by inserting `to_real` at
+   the point where the sorts meet (`(simplify (<= x (+ m 1)))` gives `(<= x (+ 1.0 (to_real m)))`,
+   and `(+ x (div a 2))` gives `(+ x (to_real (div a 2)))`).  The patch wraps every maximal integer
+   subterm in a real context into `(to_real ...)`, the MuCLP format's explicit conversion, which
+   is what Z3 does; constants are printed as reals in a real context, as before.
+
+An output the unpatched printer wrote completely and that the MuCLP reader accepts is unchanged:
+the patch only changes the printing of `mod`/`div` (which failed before) and of integer
+non-constant terms in a real context (which the reader refused before).
+
+Minimal reproducers (in repro/ beside this patch; outputs of the unpatched and patched builds):
+  mod.issy               state int n; a guard (n mod 2) = 0 / = 1    unpatched: "mod not supported yet", empty output
+  div.llissy             mod.issy compiled with --compile, guards (div n 2) <= 5 / > 5
+                                                                   unpatched: "div not supported yet"
+  int_real_compare.issy  state real x, state int m, guard [x < m]   unpatched: `(m <= x)`, ill-sorted for the reader
+  mod_in_real.issy       guard [x < (n mod 3) - 1]                  patched: `(to_real ((0 - 1) + ((n mod 3))))`
+
+--- a/src/lib/Issy/Printers/MuCLP.hs
++++ b/src/lib/Issy/Printers/MuCLP.hs
+@@ -52,8 +52,25 @@
+   let qpref = FOL.unusedPrefix "qvar" term
+    in encTermF (qpref, 0, const Nothing) False False term
+ 
++-- | Encodes a term. When the context expects a real ('realctx') and the term is an integer
++-- term other than a constant, the term is encoded in an integer context and wrapped into an
++-- explicit "to_real". The MuCLP format has no implicit coercion from integers to reals, while
++-- Issy (like Z3 on the SMTLib queries it is given) reads an integer term in a real context as
++-- its conversion to a real. The maximal integer subterm is converted, as Z3 does, so that
++-- integer operations below it, like "div" and "mod", keep their integer meaning. Constants are
++-- printed as reals in a real context already.
+ encTermF :: (String, Int, Int -> Maybe Sort) -> Bool -> Bool -> Term -> String
+-encTermF (qpref, qdepth, qsorts) funarg realctx =
++encTermF ctx@(_, _, qsorts) funarg realctx term
++  | realctx && intTerm = "(to_real " ++ encTermF' ctx funarg False term ++ ")"
++  | otherwise = encTermF' ctx funarg realctx term
++  where
++    intTerm =
++      case term of
++        Const _ -> False
++        _ -> FOL.sortCheck qsorts term == Right SInt
++
++encTermF' :: (String, Int, Int -> Maybe Sort) -> Bool -> Bool -> Term -> String
++encTermF' (qpref, qdepth, qsorts) funarg realctx =
+   \case
+     Var v s
+       | s == SBool && not funarg -> "(" ++ v ++ " = 1)"
+@@ -84,6 +101,9 @@
+               [a, b] -> "(" ++ recBool a ++ " => " ++ recBool b ++ ")"
+               _ -> error "'=>' so far only supports exactly two arguments"
+         FOL.FAdd -> encOp (recArith args) "+" "0" args
++        -- Issy's "mod" and "div" are SMTLib's (euclidean) ones, and so are the MuCLP format's
++        FOL.FMod -> intOp "mod" args
++        FOL.FDivInt -> intOp "div" args
+         FOL.FMul -> encOp (recArith args) "*" "1" args
+         FOL.FDivReal ->
+           case args of
+@@ -132,6 +152,13 @@
+     recArith args = encTermF (qpref, qdepth, qsorts) funarg (realctx || anyReal args)
+     recComp args = encTermF (qpref, qdepth, qsorts) True (realctx || anyReal args)
+     recNest sort = encTermF (qpref, qdepth + 1, pushSort sort) funarg realctx
++    recInt = encTermF (qpref, qdepth, qsorts) funarg False
++    --
++    intOp :: String -> [Term] -> String
++    intOp op =
++      \case
++        [o1, o2] -> "(" ++ recInt o1 ++ " " ++ op ++ " " ++ recInt o2 ++ ")"
++        _ -> error (op ++ " is a binary operator")
+     --
+     pushSort sort n
+       | n == 0 = Just sort

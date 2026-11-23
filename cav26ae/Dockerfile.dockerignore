@@ -6,7 +6,8 @@
 # image is built without the experiment scripts this package's README tells the
 # reader to run; the build succeeds anyway, which is how that went unnoticed for
 # a year.  Requires BuildKit (the default since Docker 23.0); under the classic
-# builder the root file applies instead and the package is broken again.
+# builder the root file applies instead and the package is broken again.  Verify
+# with `script/check_dockerignore.py cav26ae/Dockerfile.dockerignore cav26ae/run.sh script/run_corpus.sh script/bench_runs.txt script/run_bench.sh`.
 
 .git
 _build
@@ -25,3 +26,5 @@ script
 !script/run_bench.sh
 !script/run_corpus.sh
 !script/bench_runs.txt
+!script/svcomp/benchmarks
+!script/svcomp/helpers

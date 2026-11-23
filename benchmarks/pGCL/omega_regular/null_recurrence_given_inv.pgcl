@@ -1,0 +1,24 @@
+# Source: a null-recurrent variant of Example 3.8 of Kura and Unno, PLDI 2026, https://doi.org/10.1145/3808257; no
+# published program. Written from the .qhes. A rendering of QFL/omega_regular/null_recurrence_given_inv.qhes (a
+# null-recurrent variant of Example 3.8 of Kura and Unno, PLDI 2026; no published source): l0: go to l1 with x := 1;
+# l1: x := 2x or go to l2 (probability 1/2 each); l2: count x down while x >= 1, then back to l0.  Labels b (l0, the
+# source's X0, priority 2), a (l2, X2, priority 3), d (l1, X1, priority 4); the Streett condition GF a -> GF b, asked
+# from every state (l, x not assigned), with the source's hand invariant x >= 0: a state outside it, or an l other
+# than 0, 1, 2, is accepted (the source's Y), a run that emits b for ever.
+int l
+real x
+while (true) {
+  if ((l = 0 || l = 1 || l = 2) & x >= 0.0) {
+    if (l = 0) { event(b) } else { if (l = 2) { event(a) } else { event(d) } }
+  } else {
+    while (true) { event(b) }
+  }
+  if (l = 0) {
+    l := 1; x := 1.0
+  } else { if (l = 1) {
+    { x := 2.0 * x } [1/2] { l := 2 }
+  } else {
+    if (x >= 1.0) { x := x - 1.0 } else { l := 0 }
+  } }
+}
+?Omega["G F a -> G F b"] >= 1

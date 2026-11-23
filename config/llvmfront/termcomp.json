@@ -1,0 +1,17 @@
+{
+  "ub_reading": ["Stop_path"],
+  "int_reading": ["Termcomp"],
+  "external_calls": ["External_no_effect"],
+  "assume_reading": ["Assume_exits"],
+  "global_liveness": true,
+  "merge_occurrences": true,
+  "merge_saving": 0,
+  "merge_min_size": 256,
+  "merge_cfg_exclusive": true,
+  "merge_skip_lifted": true,
+  "passes": {
+    "inline": true,
+    "inline_keep_loops": true,
+    "inline_keep": ["p2a_check"]
+  }
+}

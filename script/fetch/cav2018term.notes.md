@@ -10,4 +10,5 @@ upstream's bytes except the two below.
   which the loop guard (`x > y && y > z` in `term_02.c`, `x > y || y > z` in `term_03.c`) reads, so neither file
   compiles. The patch renames the second declaration to `z`, the evident intent.
 
-The translations of these programs in `benchmarks/LTS/cav2018term/` were made from the patched files.
+Their T2 translations are generated from the patched files by `script/fetch_benchmarks.sh cav2018term-t2`, into
+`benchmarks/LTS/termination/cav2018term_llvm2lts/`.

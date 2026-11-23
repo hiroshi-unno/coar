@@ -1,0 +1,13 @@
+--- a/Swingers_false-termination_true-no-overflow-version-1.c
++++ b/Swingers_false-termination_true-no-overflow-version-1.c
+@@ -6,8 +6,8 @@
+ 
+     while (bob != samantha) {
+         int temp = bob;
+-        bob = max+1;
+-        max = temp+1;
++        bob = samantha+1;
++        samantha = temp+1;
+     }
+   
+   return 0;

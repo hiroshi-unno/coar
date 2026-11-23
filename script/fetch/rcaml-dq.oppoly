@@ -1,0 +1,17 @@
+# Programs script/gen_rcaml_dq.sh also generates under per-operation predicate polymorphism
+# (gen_rcaml_dq_corpus.py --encoding oppoly, `_oppoly` instances), one path per line: the ghost-free counterparts of
+# the POPL 2024 ARM programs whose operation-level ghost per-operation instantiation replaces.
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_sum_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_sum_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_state_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_state_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_all_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_all_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_amb_3_simpl_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_amb_3_simpl_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_max_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_choose_max_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_queue_1_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_queue_1_invalid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_bfs_simpl_valid.ml
+benchmarks/OCaml/safety/pred_poly/ghost_free_bfs_simpl_invalid.ml

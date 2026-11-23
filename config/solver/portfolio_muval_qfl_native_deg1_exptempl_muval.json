@@ -1,0 +1,19 @@
+[
+    "Portfolio",
+    {
+        "stages": [
+            {
+                "solver": [
+                    "Filename",
+                    "./config/solver/muval_qfl_native_deg1_exptempl.json"
+                ]
+            },
+            {
+                "solver": [
+                    "Filename",
+                    "./config/solver/muval.json"
+                ]
+            }
+        ]
+    }
+]

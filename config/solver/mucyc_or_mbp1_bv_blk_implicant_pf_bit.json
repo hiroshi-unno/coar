@@ -67,16 +67,19 @@
             "bit_domain": true,
             "bit_domain_pin": true
         },
-        "simplify_inline_lets_once": true,
-        "simplify_skip_settled_bv_eval": true,
         "bv_reuse_unchanged_prepass": true,
         "bv_normalize_once": true,
         "bv_joint_alias_in_projection": true,
-        "interpolant_search": [
-            "Spacer_blocking",
-            {
-                "max_rounds": 100
-            }
+        "binary_interpolation_methods": [
+            [
+                "Spacer_blocking",
+                {
+                    "max_rounds": 100
+                }
+            ],
+            [
+                "Leaves"
+            ]
         ]
     }
 ]

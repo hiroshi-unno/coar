@@ -17,11 +17,11 @@ An overview of the fixed-point logic solvers MuVal, MuStrat, and MuCyc for $`\mu
 
 * [Installation](#installation)
 * [Usage](#usage): running the tool, [which invocation do I want?](#which-invocation-do-i-want), reading the answer, configuration
-* [Program verification](#program-verification): OCaml programs, tree-processing programs (EHMTT, XML types), C programs (LTL and CTL; safety and termination through LLVM IR), probabilistic programs (pGCL and SGCL)
-* [Transition system verification](#transition-system-verification): labeled transition systems (T2), integer transition systems of the Termination Competition, BTOR2 hardware models
-* [Constraint solving](#constraint-solving): CHC and its extensions, CHC maximization, SyGuS, regular expressions
+* [Program verification](#program-verification): OCaml programs, tree-processing programs (EHMTT, XML types), C programs (LTL and CTL; safety and termination through LLVM IR, [Athena modes](#athena-modes)), probabilistic programs (pGCL and SGCL)
+* [Transition system verification](#transition-system-verification): labeled transition systems (T2; temporal and relational properties), integer transition systems of the Termination Competition, BTOR2 hardware models
+* [Constraint solving](#constraint-solving): CHC and its extensions, CHC maximization, polynomial quantified entailments, SyGuS, regular expressions
 * [Fixpoint logic](#fixpoint-logic): muArith and muCLP, QFL, HFL and QHFL
-* [SMT](#smt): quantified SMT
+* [SMT](#smt): quantified and stochastic SMT
 * [Higher-order model checking and Boolean satisfiability](#higher-order-model-checking-and-boolean-satisfiability): HORS, HOMCSat
 * [Printing a problem instead of solving it](#printing-a-problem-instead-of-solving-it)
 * [Artifacts](#artifacts), [References](#references), [Acknowledgements](#acknowledgements)
@@ -81,32 +81,39 @@ An overview of the fixed-point logic solvers MuVal, MuStrat, and MuCyc for $`\mu
 ### External tools (optional)
 
 Each is needed only by the backends or scripts named beside it. Paths are relative to the
-repository root, from which the tool is run.
+repository root, from which the tool is run. A version in parentheses is the one the tool is tested with.
 
 | tool | used by | where it is looked for | source |
 | --- | --- | --- | --- |
-| `hoice` | the HoIce backend for CHC (`hoice.json`) | `./hoice`, else `PATH` | https://github.com/hopv/hoice |
-| `horsat2` | higher-order model checking with HorSat2 (`horsat2.json`, EffCaml's `effcaml.json`) | `./horsat2` | https://github.com/hopv/horsat2 |
-| `trecs` | higher-order model checking with TRecS (`trecs.json`, EffCaml's `effcaml_trecs.json`) | `./trecs` | |
-| `ltl3ba` | LTL verification of C programs (`-p cltl`) | `./ltl3ba`, else `PATH` | https://sourceforge.net/projects/ltl3ba/ |
-| `polyqent` | the QFL backend PolyQEnt | `./polyqent/PolyQEnt` (the `path` field of its config) | https://github.com/ChatterjeeGroup-ISTA/polyqent |
-| `optimathsat` | bounds on posterior distributions in QFL, when enabled in the config | `./optimathsat.exe` | https://optimathsat.disi.unitn.it/ |
-| `cvc5` | a second opinion only: the `check_solution` certificate check (off by default) runs on Z3 and asks cvc5 again about a constraint Z3 left undecided, and a few optional PCSat proof steps (off by default) ask it; without cvc5 such a constraint is reported unchecked, never failed | `./cvc5`, else `PATH` | https://cvc5.github.io/ |
+| `hoice` (1.10.0) | the HoIce backend for CHC (`hoice.json`) | `./hoice`, else `PATH` | https://github.com/hopv/hoice |
+| `horsat2` (0.95) | higher-order model checking with HorSat2 (`horsat2.json`, EffCaml's `effcaml.json`) | `./horsat2` | https://github.com/hopv/horsat2 |
+| `trecs` (1.22) | higher-order model checking with TRecS (`trecs.json`, EffCaml's `effcaml_trecs.json`) | `./trecs` | |
+| `ltl3ba` (1.1.3) | LTL verification of C programs (`-p cltl`) and of `-p ltsmucal`'s `(ltl ...)` on the default route | `./ltl3ba`, else `PATH` | https://sourceforge.net/projects/ltl3ba/ |
+| `ltl2tgba`, `autfilt` (Spot 2.12.2) | deterministic parity automata of LTL formulas (`?Omega` queries of `-p pgcl`, `muval_ltl_universal.json`) and conversions of `-p ltsmucal`'s HOA automata (`autfilt`) | `./ltl2tgba`, `./autfilt`, else `PATH` | https://spot.lre.epita.fr/ |
+| `polyqent` (0.0.15) | optional: the external PolyQEnt, kept as a baseline against CoAR's own polynomial-entailment encoder and to cross-check its answers (`muval_qfl_polyqent_deg*.json`, `portfolio_muval_qfl_polyqent_deg1_muval.json`); no default configuration uses it | `./polyqent/PolyQEnt` (the `path` field of its config) | https://github.com/ChatterjeeGroup-ISTA/polyqent |
+| `polyqent_z3` | with `polyqent` only: the Z3 executable PolyQEnt runs (PolyQEnt itself runs the first `z3` on `PATH`; the wrapper puts this one first, so every environment runs one solver): the `z3` of the release CoAR links, 5.1.0 (e.g. `~/.opam/<switch>/bin/z3`) | `./polyqent_z3` (the `z3_path` field of its config; `null` leaves PolyQEnt to `PATH`) | https://github.com/Z3Prover/z3 |
+| `optimathsat` (1.7.4) | bounds on posterior distributions in QFL, when enabled in the config | `./optimathsat.exe` | https://optimathsat.disi.unitn.it/ |
+| `cvc5` (1.4.2) | a second opinion only: the `check_solution` certificate check (off by default) runs on Z3 and asks cvc5 again about a constraint Z3 left undecided, and a few optional PCSat proof steps (off by default) ask it; without cvc5 such a constraint is reported unchecked, never failed | `./cvc5`, else `PATH` | https://cvc5.github.io/ |
+| `mathsat` (5.6.19) | optional: the MathSAT interpolation leaves of MuCyc's stochastic Horn solver (`mucyc_stochastic_horn.json`'s third search, the `_mathsat` single leaf); without it that search uses the strongest interpolant. MathSAT's license allows research and evaluation use only, so it is never shipped | `./mathsat`, else `PATH` | https://mathsat.fbk.eu/ |
+| `yices-smt2` (Yices 2.7.0) | optional: the Yices interpolation leaf (`_yices`); without it the strongest interpolant is used | `./yices-smt2`, else `PATH` | https://yices.csl.sri.com/ |
+| `bitwuzla` | optional: the Bitwuzla interpolation leaf of MuCyc over bit-vectors (`mucyc_or_mbp1_bv_bwz.json`), asked through its `get-interpolant` command, every answer checked by Z3; without it the next leaf is used | `./bitwuzla` | https://bitwuzla.github.io/ |
 | `clang`, `llvm2kittel` | scripts that translate C programs to T2 transition systems | as set in each script | https://clang.llvm.org/, https://github.com/addmai/llvm2kittel/tree/svcomp2026 |
-| `clang` 19 | compiling a C program to the LLVM IR that `-p llvm*` and `llvm2lts` read | as set in each script | https://releases.llvm.org/ (19.1.7) |
-| `llvm2lts` | the competition scripts' route from LLVM IR to a T2 transition system (see [C programs and LLVM IR](#c-programs-and-llvm-ir)) | as set in each script | built from `athena/llvm2lts` with `script/llvm2lts/dune.sh` |
+| `clang` 19 | compiling a C program to the LLVM IR that `-p llvm*` and `llvm2lts` read, and Athena's route (`-p cterm`, `csafe`, ...) | as set in each script; Athena: its configuration's `clang` (default `clang-19` on `PATH`) | https://releases.llvm.org/ (19.1.7) |
+| `llvm2lts` | the competition scripts' route from LLVM IR to a T2 transition system (see [C programs and LLVM IR](#c-programs-and-llvm-ir)) | as set in each script | built from `lib/llvm2lts` with `script/llvm2lts/dune.sh` |
 
 The **LLVM 19 OCaml bindings** (opam `llvm` at `19-shared` against an installed LLVM 19, or `19-static`
 against the static libraries of the LLVM 19.1.7 release, as the competition archive is built) are an
 optional dependency. With them, `dune build` includes the LLVM IR frontend behind `-p llvmsafe`,
-`llvmterm`, `llvmsafebv` and `llvmtermbv`; without them everything else builds, and those four problem
-classes refuse every input with that reason. No other problem class needs LLVM.
+`llvmterm` and `llvmconc` and the translations of Athena's route (`-p cterm`, `csafe` and the other C problems of
+[Athena inside CoAR](#athena-inside-coar--p-cterm--p-csafe)), whose rewriting also needs **Frama-C 33** (opam
+`frama-c`); without them everything else builds, and those problem classes refuse every input, naming what is
+missing. No other problem class needs LLVM or Frama-C.
 
 ### Benchmarks from other sources
 
 Benchmark sets that other groups publish are not copied into this repository. Some are git
 submodules under `benchmarks/` (the CHC-COMP, SyGuS-Comp, Termination Competition and SV-COMP
-repositories, `CHC/hopv`, `CHC/ADTRem`, `SGCL/diabolo` and the sources of the C termination sets);
+repositories, `CHC/hopv`, `CHC/ADTRem`, `SGCL/bounds/diabolo` and the sources of the C termination sets);
 fetch one with `git submodule update --init <path>`. The others are downloaded from their
 publishers by `script/fetch_benchmarks.sh`, which checks every file against a pinned checksum
 (`script/fetch/<name>.manifest`) and applies the few local fixes to upstream files as patches
@@ -121,20 +128,52 @@ script/fetch_benchmarks.sh --verify cav2015ltl
 
 Some sets are generated from their sources rather than downloaded, because their publishers ship the
 encoders and not the `.hes` files: `script/gen_issy_hes.py` encodes the infinite-state
-reactive-synthesis benchmarks (the `benchmarks/infinite-state-reactive-synthesis-benchmarks`
+reactive-synthesis benchmarks (the `benchmarks/upstream/infinite-state-reactive-synthesis-benchmarks`
 submodule) with issy, Spot's `ltl2tgba` and `rpgencode` into `benchmarks/muCLP/issy`, and
-`script/gen_sprout_hes.sh` builds SPROUT (the `benchmarks/sprout` submodule) with a small patch
+`script/gen_sprout_hes.sh` builds SPROUT (the `benchmarks/upstream/sprout` submodule) with a small patch
 that writes its muCLP instances instead of solving them. The protocols of Sprout(A) (its PLDI 2026
 artifact) are fetched by `script/fetch_benchmarks.sh sprouta`, and `script/gen_sprouta_hes.sh` writes
 their muCLP instances in the same way. Each script's header says which tools it needs.
 
+Many of the names `script/fetch_benchmarks.sh` lists are such generated sets: the script runs the
+generator and checks every output against a pinned checksum (a manifest, or the generator's own
+`script/fetch/<name>.pinned` list), so a changed tool or upstream is reported rather than measured.
+What each needs beyond `curl`, `git`, `python3` and `sha256sum` (the SMT-LIB and quantified
+SMT-LIB logics also need `zstd`):
+
+- the T2 transition systems of the C termination sets (every name ending in `-t2`, and
+  `termcomp-t2-assumed`, `fse2022-t2-floats-havoc`): Docker, since they are translated by
+  CoAR's own LLVM route inside an image built from this repository (about 8 GB);
+- the muCLP forms written by CoAR's printer (`*-direct-muclp`, `muclp-cav2015ltl`, `hors-aaai2025`,
+  `popl14-games`): `main.exe` built first;
+- `rethfl-aplas2020`: opam, to build the pinned ReTHFL and ml2hfl (`script/gen_rethfl_pcsp.sh --build`);
+- `linarb-regen`: Docker (SeaHorn's published image) and z3; `sat-petite`: Python 2.7 for cnfgen 0.7.1;
+  the PBES sets (`muclp-mcrl2-*`, `muclp-merc-pbes`): mCRL2's command-line tools for some sources;
+- the converted probabilistic sets (`sar-oopsla25-pgcl`, `mrwth-pgcl`, `amber-pgcl`, `absynth-pgcl`,
+  `exist-pgcl`, `koat-prob-pgcl`, `lazylexrsm-qhes`, `acn-popl18-qhes`, `takisaka-toplas21-qhes`,
+  `takisaka-toplas21-requires`, `qvbs-dtmc-qhes`, `astnar-qhfl`, `pric3-cav20-qhes`, `qvbs-mdp-qhes`)
+  and the `-p ltsmucal` specifications of the CAV 2015 LTL set (`cav2015ltl-mucal`): Python 3 only
+  (3.8 or later for `gen_probprog_pgcl.py` and `gen_mrwth_pgcl.py`); each fetches its source set first.
+
+One source cannot be downloaded by a script: `wang21-pldi21`, the PLDI 2021 replication package
+(doi:10.1145/3410310), whose host refuses automated clients and whose 8.6 GB zip may not be
+redistributed. Download the zip by hand from <https://dl.acm.org/do/10.1145/3410310/full/> to
+`~/Downloads/pldi21main-p645-p-artifact-accepted.zip` (or set `WANG21_ZIP` to its path), then run
+`script/fetch_benchmarks.sh wang21-pldi21`, which extracts only the programs it needs. The `.hes` sets of the reactive-synthesis
+games (`script/gen_issy_hes.py`, `gen_sweap_hes.py`, `gen_temos_tslmt.py`, `gen_ltlt_issy.py`,
+`gen_gensys_hes.py`, `gen_lustre_hes.py`) are written by running those scripts after fetching their
+sources, since they need issy built (`script/gen_issy_hes.py --build DIR`).
+
 ### Optional: the MIP libraries
 
-`lib/MIP` and `lib/MIPSolver` need the `lp` and `lp-glpk` opam packages (GLPK, free software), and
-`lib/MIPSolver/gurobi` additionally `lp-gurobi`, which binds the commercial Gurobi solver. They are
-optional dependencies of `CoAR.opam`, so `opam install . --deps-only` does not pull them in, and the
-libraries are declared `(optional)`: without the packages `dune build` skips them and everything else
-builds. Without `lp-gurobi`, `CoAR.MIPSolver` is built with GLPK only.
+`lib/MIP` needs the ocaml-lp modeling library `lp`, and `lib/MIPSolver` needs
+`lp` and its free GLPK binding `lp-glpk`. They are optional dependencies of `CoAR.opam`, which
+`opam install . --deps-only` does not pull in, and the libraries are declared `(optional)`, so without
+them `dune build` simply skips these libraries and everything else builds. Add them with
+`opam install lp lp-glpk` (`lp-glpk` needs the GLPK C library). The commercial Gurobi engine is
+optional on top: `lib/MIPSolver/gurobi` is built only where `lp-gurobi` is installed (it also needs a
+Gurobi installation and license), and otherwise `lib/MIPSolver` builds with an engine that answers a
+Gurobi request with an error.
 
 ### With Docker
 
@@ -148,9 +187,15 @@ or
 sudo docker build -t coar .
 ```
 
-The Dockerfile packages the CoAR executable, configurations, OCaml runtime library and Z3/Apron shared libraries. External backends such as Hoice, PolyQEnt, TRecS, HorSat2, OptiMathSAT and the standalone Z3 executable require separate installation. cvc5 is also omitted by default; add `--build-arg WITH_CVC5=1` to install its static release binary (version `CVC5_VERSION`, default 1.4.1) into `/root/coar`, which is on `PATH`.
+The Dockerfile packages the CoAR executable, configurations, OCaml runtime library and Z3/Apron shared libraries. The license texts of the redistributed third-party code (Z3, Apron, the OCaml library and, when included, cvc5) are in `/root/coar/licenses/`. External backends such as Hoice, PolyQEnt, TRecS, HorSat2, OptiMathSAT and the standalone Z3 executable require separate installation. cvc5 is also omitted by default; add `--build-arg WITH_CVC5=1` to install its static release binary (version `CVC5_VERSION`, default 1.4.2) into `/root/coar`, which is on `PATH`.
 
-This image (the root `Dockerfile`, tagged `coar` above and `coar:latest` by the competition builds) is built without LLVM 19's OCaml bindings, so the direct LLVM frontend is not in it and `-p llvmsafe`, `llvmsafebv`, `llvmterm` and `llvmtermbv` refuse every input. The competition images build CoAR again with the bindings (`llvm.19-static`): use `script/termcomp/Dockerfile` and its scripts (see "The competition scripts" below) for the direct route, or build CoAR yourself with the bindings installed.
+This image (the root `Dockerfile`, tagged `coar` above and `coar:latest` by the competition builds) is built without LLVM 19's OCaml bindings and without Frama-C, so the direct LLVM frontend and Athena's route are not in it: `-p llvmsafe`, `llvmterm` and `llvmconc`, and the C problems of Athena's route (`-p cterm`, `csafe`, `cmemsafe`, `cnooverflow`, `cmemcleanup`, `cnodatarace`, `ctermmemsafe`), refuse every input. The competition images build CoAR again with the bindings (`llvm.19-static`): use `script/svcomp/Dockerfile` or `script/termcomp/Dockerfile` and their scripts (see "The competition scripts" below) for the direct route, or build CoAR yourself with the bindings installed. Both have LLVM 19's bindings, clang 19 and Frama-C, so every `-p` above runs in either; they differ in the competition's own tools. The SV-COMP image adds the witness writers, a stand-alone llvm2lts and cvc5 (choose it for SV-COMP-style C programs, for witnesses, or when unsure); the termCOMP image adds its-conversion (choose it for termCOMP's Integer Transition Systems, `.ari` and `.koat`). Both build on the image above, e.g. the SV-COMP one:
+
+```bash
+sudo docker build -t coar:latest .
+sudo docker build -f script/svcomp/Dockerfile -t coar:svcomp .
+docker run --rm -it -v "$PWD/benchmarks:/inputs:ro" coar:svcomp
+```
 
 The container starts in `/root/coar`, where relative configuration paths resolve. After the local build above, start an interactive shell with your inputs mounted:
 
@@ -185,7 +230,12 @@ given as an absolute path. Temporary files
 unsupported pair is refused up front rather than failing later. The default `-p` is `muclp`; the
 default `-c` depends on the problem class: `./config/solver/portfolio_muval_ppm_mustrat_muval_ppm.json`
 (MuVal with the parity-progress-measure reduction for 10 s, then MuStrat for 60 s, then MuVal with that
-reduction again) for `muclp` and `pltsterm`, the two classes it was measured on, and
+reduction again) for `muclp` and `pltsterm`, the two classes it was measured on,
+`./config/solver/portfolio_muval_qfl_native_deg1_muval.json` (MuVal's QFL solver with CoAR's own
+Farkas/Handelman encoder of the template constraints -- PolyQEnt's certificates, built in CoAR, with Putinar's
+sum-of-squares multipliers as a last stage -- solved by Z3, then MuVal with PCSat when that gave no definite answer; PolyQEnt itself is not needed by the default) for `qfl`,
+`pgcl` and `sgcl`, `./config/solver/pqe.json` (the same encoder on its own) for `pqe`, `./config/solver/pcsat.json`
+(PCSat) for `chc`, `pcsp` (and the other names of that class, such as `dqpcsp`), `sygus` and `ltsrel`, and
 `./config/solver/muval.json` for the others.
 
 ### Which invocation do I want?
@@ -195,35 +245,38 @@ what you have to the `-p` name, the file extension, a typical configuration and 
 
 | you have | `-p` | file | typical `-c` | section |
 | --- | --- | --- | --- | --- |
-| an **OCaml** program with refinement-type annotations | `ml` | `.ml` | `rcaml.json`, or a GSpacer/Spacer variant | [RCaml](#ocaml-programs-with-rcaml) |
-| an **OCaml** program with algebraic effects | `ml` | `.ml` | `effcaml.json` (HorSat2), `effcaml_trecs.json` (TRecS) | [EffCaml](#ocaml-programs-with-effcaml) |
+| an **OCaml** program with refinement-type annotations, including algebraic effects and handlers and delimited control (`shift`/`reset`) | `ml` | `.ml` | `rcaml.json`, or a GSpacer/Spacer variant | [RCaml](#ocaml-programs-with-rcaml) |
+| an **OCaml** program with algebraic effects and a temporal specification as a tree automaton | `ml` | `.ml` | `effcaml.json` (HorSat2), `effcaml_trecs.json` (TRecS) | [EffCaml](#ocaml-programs-with-effcaml) |
 | a **C** program and an LTL property | `cltl` | `.c` | `muval.json` | [C programs](#c-programs) |
 | a **C** program and a CTL property | `cctl` | `.c` | as above | [C programs](#c-programs) |
-| **LLVM IR** compiled from a C program by clang 19, asking unreach-call safety or termination | `llvmsafe`, `llvmterm` (append `bv` for bit-vectors) | `.ll`, `.bc` | `muval_yesno.json` | [C programs and LLVM IR](#c-programs-and-llvm-ir) |
-| a **C** program, asking unreach-call safety, termination or memory safety, read through LLVM IR in one command | `csafe`, `cterm`, `cmemsafe`, `cnooverflow`, `cmemcleanup`, `ctermmemsafe` | `.c`, `.i` | `athena.json` | [Athena inside CoAR](#athena-inside-coar-p-cterm-p-csafe) |
+| **LLVM IR** compiled from a C program by clang 19, asking unreach-call safety or termination | `llvmsafe`, `llvmterm` (bit-vectors: `-c config/solver/muval_yesno_llvmfront_bv.json`, whose `frontend.llvmfront` is `config/llvmfront/bv.json`) | `.ll`, `.bc` | `muval_yesno.json` | [C programs and LLVM IR](#c-programs-and-llvm-ir) |
+| **LLVM IR** of a C program that creates threads, asking global deadlock-freedom and, per thread, termination without fairness | `llvmconc` | `.ll`, `.bc` | `muval_yesno.json` | [The direct route](#the-direct-route) |
+| a **C** program, asking unreach-call safety, termination or memory safety, read through LLVM IR in one command | `csafe`, `cterm`, `cmemsafe`, `cnooverflow`, `cmemcleanup`, `cnodatarace`, `ctermmemsafe` | `.c`, `.i` | `athena.json`, or the mode for the program's reading of C | [Athena inside CoAR](#athena-inside-coar--p-cterm--p-csafe), [Athena modes](#athena-modes) |
 | a **C** program as the software-verification and termination competitions pose it (unreach-call, termination, overflow, memory safety) | a wrapper script, not `-p` | `.c`, `.i` | chosen by the script | [C programs and LLVM IR](#c-programs-and-llvm-ir) |
-| a **T2** transition system, asking termination / non-termination / safety / non-safety, or whether every / some run visits its `BUCHI` locations infinitely often | `ltsterm`, `ltsnterm`, `ltssafe`, `ltsnsafe`, `ltsbuchi`, `ltsexbuchi` (append `bv` for bit-vectors) | `.t2` | as above | [Labeled transition systems](#labeled-transition-systems) |
-| the same, answered interactively | `ltsterminter` | `.t2` | `muval_interactive_*.json` | [Interactive mode](#interactive-conditional-non-termination-verification) |
+| a **T2** transition system, asking termination / non-termination / safety / non-safety, or whether every / some run visits its `BUCHI` locations infinitely often | `ltsterm`, `ltsnterm`, `ltssafe`, `ltsnsafe`, `ltsbuchi`, `ltsexbuchi` (bit-vectors: a configuration with `t2_integers` `Bit_vector`, e.g. `muval_bv.json`) | `.t2` | as above | [Labeled transition systems](#labeled-transition-systems) |
+| the same, answered interactively | `ltsterminter` | `.t2` | `muval_prove.json` | [Interactive mode](#interactive-conditional-non-termination-verification) |
+| a **temporal property** of a T2 transition system (or a C / LLVM IR program): modal mu-calculus, CTL, LTL, `BUCHI` locations, or an omega-automaton in HOA format | `ltsmucal` | `.mucal` | `muval.json` | [Temporal properties of transition systems](#temporal-properties-of-transition-systems) |
+| a **relational property** of copies of T2 transition systems (k-safety, co-termination, generalized non-interference, any forall-exists property of their final states) | `ltsrel` | `.rel` | `pcsat.json` | [Relational verification of transition systems](#relational-verification-of-transition-systems) |
 | an **integer transition system** in the Termination Competition's SMT-LIB2 format, asking termination / non-termination | `pltsterm`, `pltsnterm` | `.smt2` | `muval.json`, `mustrat.json` | [Integer transition systems](#integer-transition-systems-of-the-termination-competition) |
 | a **BTOR2** word-level hardware model, asking whether a bad state is reachable | `btor2` | `.btor2`, `.btor` | `mucyc.json`, `spacer.json`; the answer is the Hardware Model Checking Competition's (`sat` = a bad state is reachable) | [BTOR2](#btor2-hardware-models) |
-| **constrained Horn clauses** or any class of the (D)QpCSP hierarchy | `chc`, `pcsp`, `qchc`, `dqchc`, `qechc`, `dqechc`, `qpcsp`, `dqpcsp`, `pfwcsp`, `pfwncsp` — **one problem class under many names** | `.smt2`, `.clp` | `pcsat.json` | [CHC and its extensions](#chc-and-its-extensions) |
+| **constrained Horn clauses** or any class of the (D)QpCSP hierarchy | `chc`, `pcsp`, `qchc`, `dqchc`, `qechc`, `dqechc`, `qpcsp`, `dqpcsp`, `pfwcsp`, `pfwncsp` — **one problem class under many names** | `.smt2` (also gzipped, `.smt2.gz`), `.clp` | `pcsat.json` | [CHC and its extensions](#chc-and-its-extensions) |
 | the same, but maximizing an objective | `chcmax` | `.smt2` | `optpcsat_*.json` | [CHC maximization](#chc-maximization) |
+| a system of **polynomial quantified entailments** in PolyQEnt's input language | `pqe` | `.smt2` | `pqe.json` | [Polynomial quantified entailments](#polynomial-quantified-entailments) |
 | the same, solved by cyclic-proof search | `chc` | `.smt2` | `mucyc*.json` | [Other backends](#other-backends-mucyc-spacer-and-hoice) |
 | a **SyGuS** synthesis problem (INV, CLIA, or a regular expression) | `sygus` | `.sl` | `pcsat_*.json` | [SyGuS](#syntax-guided-synthesis), [regular expressions](#regular-expression-synthesis) |
 | a **fixpoint logic** formula (muArith, muCLP) | `muclp` | `.hes` | `muval_*.json`, `mucyc*.json`, `mustrat*.json` | [muArith and muCLP](#muarith-and-muclp) |
-| the same, answered interactively | `muclpinter` | `.hes` | `muval_interactive_*.json` | [Interactive mode](#muval-interactive-conditional-mode) |
+| the same, answered interactively | `muclpinter` | `.hes` | `muval_prove.json` | [Interactive mode](#muval-interactive-conditional-mode) |
 | a **quantified SMT** formula | `smt` | `.smt2` | `mucyc*.json`, `mustrat*.json`, `z3_smt.json` | [Quantified SMT](#quantified-smt) |
 | a **probabilistic** fixpoint formula, or a pGCL / SGCL program | `qfl`, `pgcl`, `sgcl` | `.qhes`, `.pgcl`, `.sgcl` | `muval_*.json` | [QFL](#qfl), [pGCL and SGCL](#probabilistic-programs-pgcl-and-sgcl) |
 | a **higher-order fixpoint** formula (HFL), or a quantitative one (QHFL) as an OCaml program in an expectation mode | `hfl`, `qhfl` | `.in`, `.hfl`, `.ml` (`hfl`); `.ml` (`qhfl`) | `muval_hfl.json`, `muval_qhfl.json` | [HFL and QHFL](#hfl-and-qhfl) |
-| a **SAT / QSAT / DQSAT / HOSAT** instance | `sat`, `qsat`, `dqsat`, `hosat` | `.dimacs`, `.qdimacs`, `.dqdimacs`, `.hosat` | `dbg_homcsat.json` | [HOMCSat](#sat-qsat-dqsat-and-hosat-with-homcsat) |
+| a **SAT / QSAT / DQSAT / HOSAT** instance | `sat`, `qsat`, `dqsat`, `hosat` | `.dimacs` or `.cnf`, `.qdimacs`, `.dqdimacs`, `.hosat` (the first three also gzipped, e.g. `.cnf.gz`) | `dbg_homcsat.json` | [HOMCSat](#sat-qsat-dqsat-and-hosat-with-homcsat) |
 | a **higher-order model checking** problem | `homc` | `.hrs`, `.hors` | `trecs.json`, `horsat2.json`, also `effcaml.json` | [Higher-order model checking](#higher-order-model-checking) |
 | a **tree-processing program** written as an (extended) higher-order multi-parameter tree transducer | `homc` | `.hmtt`, `.ehmtt` | `effcaml.json`, `effcaml_trecs.json` | [EffCaml: tree-processing programs](#tree-processing-programs-with-effcaml) |
 | an **XML type** (regular tree expression type definitions), to be **translated** into the tree automaton a `.hors`/`.hmtt` file takes | `xmltype` | `.xt` | `printer.json` (the only backend that accepts it) | [XML types as tree automata](#xml-types-as-tree-automata) |
-| a SAT/QSAT/HOSAT, SMT, CHC or pCSP, SyGuS, fixpoint-logic (muCLP, QFL, pGCL, SGCL, HFL), C, transition-system or BTOR2 input, to be **printed** in the form a backend would receive rather than solved | as above | as above | `printer.json`, `printer_smt2.json` | [Printing](#printing-a-problem-instead-of-solving-it) |
+| a SAT/QSAT/HOSAT, SMT, CHC or pCSP, SyGuS, fixpoint-logic (muCLP, QFL, pGCL, SGCL, HFL), C, transition-system or BTOR2 input, to be **printed** in the form a backend would receive rather than solved | as above | as above | `printer.json`, `printer_smt2.json` (as read), `printer_pp.json`, `printer_smt2_pp.json` (preprocessed) | [Printing](#printing-a-problem-instead-of-solving-it) |
 
 The input is dispatched on its **extension**, so a file with the wrong one is refused rather than
-guessed at. Two classes are accepted by the command line and implemented by no backend
-(`ltsmucal`, `ltsrel`; see [Declared but not implemented](#declared-but-not-implemented)).
+guessed at.
 
 ### Reading the answer
 
@@ -236,9 +289,10 @@ forms differ by backend:
 | verdict, iterations, exchange counts | `valid,5,5\|2` | MuVal running its primal (prove) and dual (disprove) solvers in parallel: valid; 5 CEGIS iterations of **whichever side answered first** (the output does not say which, and a `valid` can come from either, the dual's refutation being flipped); the primal side sent bounds 5 times and the dual side 2 times |
 | a verdict alone | `valid`, `sat` | backends that report no iteration count, such as MuStrat, MuCyc, Spacer and EffCaml |
 | a word | `YES` / `NO` / `MAYBE` | for transition systems (`-p lts*`, `pltsterm`, `pltsnterm`), LLVM IR (`-p llvm*`) and C programs on Athena's route (`-p cterm`, `csafe`, ...) |
+| `UNSAFE`, `UB-DEPENDENT` | | Athena's route only: `-p ctermmemsafe` answers `UNSAFE` when a memory-safety violation is reachable; the three-valued reading of undefined behavior answers `UB-DEPENDENT` when the property holds if every undefined operation traps and fails under some compilation that exploits one ([Athena modes](#athena-modes)) |
 | `unknown`, `timeout` | | **ordinary answers, not errors** — the tool ran and did not decide |
 
-A sequential portfolio configuration (`portfolio_*.json`, the default for `muclp` and `pltsterm`)
+A sequential portfolio configuration (`portfolio_*.json`, the default for `muclp`, `pltsterm`, `qfl`, `pgcl` and `sgcl`)
 runs its stages one after another and prints exactly the line of the stage that answered, in that
 backend's form.
 
@@ -254,10 +308,15 @@ status means the tool itself failed; a run stopped by an external `timeout(1)` g
 
 ### Configuration
 
-**Behaviour is driven by the JSON configuration, not by command-line flags.** `config/solver/` holds
+**Behavior is driven by the JSON configuration, not by command-line flags.** `config/solver/` holds
 the entry points and each references the components it uses — a coordinator, a synthesizer, a
 qualifier generator, a validator, a resolver, templates — so a configuration is a small tree of
 files rather than one file.
+
+How a frontend reads the **integers** of its input is one of these configuration choices, never a
+problem name: a T2 transition system is read over mathematical integers or over bit-vectors as its
+solver configuration's `t2_integers` says, and LLVM IR as the `integers` of the file its `frontend.llvmfront` names says
+(see [Bit-vector reading](#bit-vector-reading)).
 
 A `dbg_` prefix means the same configuration with tracing switched on throughout its tree; the
 `dbg_` PCSat configurations additionally check the solution they produce, re-verifying a model
@@ -266,44 +325,115 @@ against the original constraints and a refutation against its recorded derivatio
 
 ### Command-line flags
 
-The command-line flags beyond `-c`, `-p` and `-v` are six the configuration cannot express,
-because the information is absent from the input rather than chosen, and one that names a second
-configuration file:
+Besides `-c`, `-p` and `-v`, the command line takes two flags, each for information the input
+does not carry and no configuration can choose:
 
-* `--c-bound-wide-nondets` — bound the results of 32- and 64-bit `__VERIFIER_nondet_*` by their
-  width in the C front end. Off by default because the bounds cost solver time and rarely matter, so
-  a property that depends on the upper bound of an `int` needs it.
-* `--bv-default WIDTH[s|u]` (default `32s`) — the width and signedness assumed for a bit-vector
-  whose input states neither.
 * `--btor2-witness stdout|PATH` — with `-p btor2`, write a counterexample in the BTOR2 witness
   format for a `sat` answer, either to standard output (where it replaces the `sat` line, which is
   its own first line) or to the file `PATH` (with `sat` on standard output); `btorsim -c MODEL
-  WITNESS` checks it. Off by default, and then no witness is computed.
-* `--btor2-witness-strict` — with `--btor2-witness`, print no answer rather than a `sat` whose
-  witness cannot be built (an array value to write, a trace longer than 256 steps, a query the solver
-  does not settle). `script/hwmcc/bin/` runs the tool this way as `<script> <model> <certificate>`.
+  WITNESS` checks it. Off by default, and then no witness is computed. Whether a `sat` whose witness cannot be
+  built is still answered is the configuration's `frontend.btor2_unwitnessed` (below).
 * `--c-data-model LP64|ILP32` (default `LP64`) — with the C problems of Athena's route (`-p cterm`,
-  `csafe`, `cmemsafe`, `cmemcleanup`, `cnooverflow`, `ctermmemsafe`), the data model the task states.
-* `--c-signed-overflow wrap|undefined|arbitrary` — with `-p cterm`, `csafe`, `cmemsafe`, `cmemcleanup`
-  or `ctermmemsafe`, what an overflowing signed operation yields, since the task does not state its
-  compiler; it replaces the configuration's `signed_overflow`. `wrap`: the two's-complement value, as
-  gcc and clang define it under `-fwrapv`; **an answer is then about the program built with
-  `-fwrapv`** (an optimising build without it assumes signed overflow away). `undefined`: the
-  execution stops there, SV-COMP's reading, which is also the answer for a build that traps on
-  overflow. `arbitrary`: any value of the type, every choice covered (the direct route only); a `YES`
-  then holds for every build in which an overflowing operation yields some value or ends the
-  program, and a `NO` may rest on the values chosen, which a note on standard error says before solving. A YES for
-  every compiler, optimising ones included, is overflow-freedom (`-p cnooverflow`, which reads no
-  reading of overflow) together with `undefined`. Without the flag the configuration's reading
-  holds (default: undefined). With `Mathematical` integers (the default configuration's), `wrap` reads
-  them as `Wrapping`, since the mathematical reading has no wrap-around, and says so on standard error.
-  Refused up front where it means nothing: with unbounded integers, `wrap` with `Auto` integers (the
-  rewriting's per-program choice excludes wrapping signed arithmetic), `arbitrary` on the llvm2lts route.
-* `--llvm-config PATH` — with `-p llvmsafe`, `llvmterm`, `llvmsafebv` or `llvmtermbv`, the LLVM IR
-  frontend's own JSON configuration: how integers are read (mathematical, modulo 2^N, ...), what
-  undefined behaviour does to an execution, the data model, and which LLVM passes run before the
-  translation. The files are in `config/llvmfront/`; without the flag every field is at its default
-  (`config/llvmfront/llvmfront.json` states them all).
+  `csafe`, `cmemsafe`, `cmemcleanup`, `cnooverflow`, `cnodatarace`, `ctermmemsafe`), the data model the task states.
+
+### Frontend choices in the configuration
+
+How an input is read before it is solved is the **`frontend` member** of the backend configuration
+given with `-c` (MuVal, MuCyc, MuStrat, PCSat, SPACER and Printer hold one; every other
+backend reads the defaults). Every member has a default, the tool's reading when nothing is said,
+and a configuration file states only the members that differ, e.g.
+
+```json
+["MuVal", { "frontend": { "t2_block_reading": ["Simultaneous"] } }]
+```
+
+which is `config/solver/muval_t2_simultaneous.json`. For a portfolio, each stage's configuration
+holds its own `frontend`, since each stage reads the input in its own run.
+
+| member | values (default first) | with |
+| --- | --- | --- |
+| `t2_block_reading` | `Sequential`, `Simultaneous` | every T2 file |
+| `c_wide_nondets` | `Sign_bounded`, `Width_bounded` | C programs (`-p cltl`, `cctl`, C copies of `ltsrel`) |
+| `omega_translation` | `Syntactic`, `Product` | `-p pgcl`, an `?Omega` query |
+| `omega_equations` | `Dep`, `Plain` | `-p pgcl`, an `?Omega` query |
+| `rel_choice` | `With_prophecy`, `Without_prophecy` | `-p ltsrel` |
+| `rel_variables` | `Observable`, `All_variables` | `-p ltsrel` |
+| `btor2_unwitnessed` | `Answered`, `Withheld` | `-p btor2` with `--btor2-witness` |
+| `llvmfront` | none, or a file path | `-p llvmsafe`, `llvmterm`, `llvmconc` |
+
+* `t2_block_reading` — how the assignments of a T2 block (`FROM: ...; ... TO: ...;`) are read.
+  `Sequential` is T2's own reading, each on the state the previous one left, under which
+  `x := y; y := x;` sets both to `y`. `Simultaneous` reads every right-hand side on the state the
+  block is entered in, all taking effect at once, so the same block swaps `x` and `y`; this is how
+  LTL-VerP's transition systems (`ltsbuchi`, `ltsexbuchi`) are written. The format does not say which
+  one a file means, so the configuration is the user's statement; it applies to every T2 file the
+  user names (the input, or the program of a `.mucal` or `.rel` specification) and to no
+  translation CoAR makes itself. A block that assigns a variable twice, or whose `assume` reads a
+  variable an earlier assignment of the block wrote, has no simultaneous meaning and is refused; a
+  `nondet()` is a fresh value in either reading. Blocks where no assignment reads a variable
+  assigned before it read the same either way.
+* `c_wide_nondets` — `Width_bounded` bounds the results of 32- and 64-bit `__VERIFIER_nondet_*` by
+  their width in the C front end; `Sign_bounded` leaves an unsigned one only `x >= 0` and a signed
+  one unbounded. The default is `Sign_bounded` because the bounds cost solver time and rarely
+  matter, so a property that depends on the upper bound of an `int` needs `Width_bounded`.
+* `omega_equations` — with `-p pgcl` and an `?Omega[...]` query, which equations the translation
+  against the parity automaton generates: one per reached (loop, automaton state, least priority
+  seen) (`Dep`), or one per every such triple (`Plain`). Both give the queried function the same
+  value (the extra equations are unreachable from it); `Plain` exists to measure the size of the
+  unrestricted translation. With `-v` the translation prints one line,
+  `omega translation: mode=M equations=N time=T states=Q d=D`, on standard error.
+* `omega_translation` — with `-p pgcl` and an `?Omega` query, how the program and the deterministic
+  parity automaton of the formula become a QFL system: `Syntactic` is the syntactic translation (one
+  equation per loop and automaton index reached), `Product` the product of the program's control
+  graph with the automaton (one equation per reachable pair of node and automaton state). Both
+  systems have the same value; the choice exists to compare their size and the solver's behavior
+  on them. With `-v` the front end prints the size
+  and the translation time of the system it built. `-p pgcl` is solved by MuVal; its default
+  configuration is a portfolio of MuVal stages, so a choice other than the default is stated in
+  each stage.
+* `rel_choice` — with `-p ltsrel`, `Without_prophecy` generates the existential copies' choice
+  functions without the prophecy variables that predict the universal copies' final values, so
+  that a choice sees only its own copy's state. The encoding is then incomplete (a property that
+  holds may be answered `unsat`); it exists to compare with the complete one, `With_prophecy`.
+* `rel_variables` — with `-p ltsrel`, `All_variables` keeps every variable of a copy written in C or
+  LLVM IR in the generated unknowns. By default (`Observable`) such a copy's translation is cut
+  down first: registers the property cannot observe, copies of an input taken on the first step,
+  paths that are never enabled and, in a universal termination-insensitive copy, paths into a
+  location that reaches no final state are removed. The property is the same either way; the choice
+  exists to compare the two.
+* `btor2_unwitnessed` — with `-p btor2` and `--btor2-witness`, `Withheld` prints no answer rather
+  than a `sat` whose witness cannot be built (an array value to write, a trace longer than 256
+  steps, a query the solver does not settle). `script/hwmcc/bin/` runs the tool this way as
+  `<script> <model> <certificate>`, with `config/solver/spacer_btor2_withheld.json` and
+  `mucyc_btor2_withheld.json`.
+* `llvmfront` — with `-p llvmsafe`, `llvmterm` or `llvmconc`, the LLVM IR
+  frontend's own JSON configuration file: how integers are read (mathematical, modulo 2^N, ...),
+  what undefined behavior does to an execution, the data model, and which LLVM passes run before
+  the translation. The files are in `config/llvmfront/`; without the member every field is at its
+  default (the `[@default]`s of `lib/LLVMFront/config.ml`; `config/llvmfront/llvmfront.json` states
+  the main ones). `config/solver/muval_yesno_llvmfront_<file>.json` and the `printer_` and `pcsat_`
+  files named the same way are the combinations the competition wrappers use;
+  `script/solver_config_with.sh BASE '"frontend": {"llvmfront": "FILE"}'` prints such a copy for a measurement.
+  Athena's route names its own LLVM frontend file in the Athena configuration (`llvmfront`).
+
+**Athena's reading of signed overflow** is the Athena configuration's own `signed_overflow`, with
+`-p cterm`, `csafe`, `cmemsafe`, `cmemcleanup` or `ctermmemsafe`: what an overflowing signed operation
+yields, since the task does not state its compiler (default: `Undefined`).
+
+* `["Wraps"]`: the two's-complement value, as gcc and clang define it under `-fwrapv`; **an answer is
+  then about the program built with `-fwrapv`** (an optimizing build without it assumes signed
+  overflow away). With `Mathematical` integers (the default configuration's), `Wraps` reads them as
+  `Wrapping`, since the mathematical reading has no wrap-around, and says so on standard error.
+* `["Undefined"]`: the execution stops there, SV-COMP's reading, which is also the answer for a build
+  that traps on overflow.
+* `["Arbitrary_value"]`: any value of the type, every choice covered (the direct route only); a `YES`
+  then holds for every build in which an overflowing operation yields some value or ends the program,
+  and a `NO` may rest on the values chosen, which a note on standard error says before solving.
+
+A YES for every compiler, optimizing ones included, is overflow-freedom (`-p cnooverflow`, which reads
+no reading of overflow) together with `Undefined`. A reading is refused up front where it means
+nothing: any of them with unbounded integers, `Wraps` with `Auto` integers (the rewriting's
+per-program choice excludes wrapping signed arithmetic), `Arbitrary_value` on the llvm2lts route.
 
 `-v` turns on the **front-end** diagnostics (parsing, loading) and the banner; solver-internal
 tracing is the `verbose` setting inside the configuration, which is what a `dbg_` configuration
@@ -313,22 +443,61 @@ sets. Neither implies the other.
 
 ### OCaml programs with RCaml
 
-RCaml verifies an OCaml program by refinement type inference. Input: a `.ml` file, `-p ml`.
+RCaml verifies an OCaml program by refinement type inference, including programs with algebraic effects and
+deep handlers and with delimited control (the refinement type system of the POPL 2024 paper on answer refinement
+modification, Kawamata, Unno, Sekiyama and Terauchi). Input: a `.ml` file, `-p ml`.
 
-**What its answer means.** `sat` means the annotated refinement types are derivable, so the program
-meets its specification. `unsat` means the refinement-type constraints generated from the program have
-no solution: **no refinement typing exists for the annotation in RCaml's type system**. That is not a
-proof that the program violates its specification, because the type system is incomplete -- for
-example, mutable references are not tracked flow-sensitively, and an invariant that needs an
-existential over a list's elements is out of reach. This is the convention of the POPL 2024 paper
-(Kawamata, Unno, Sekiyama, Terauchi), whose table reports such safe-but-untypable programs as not
-verified; `benchmarks/OCaml/popl24/arm/bfs-SAT.ml` is one, answered `unsat`. Under a configuration that
-assumes functions cannot fail (`cgen_config` fields `never_fail`, `can_fail_only_at_total_apps` or
-`can_cause_temp_eff_only_at_total_apps`: the `rcaml_*no_fail*`, `rcaml_*no_part*` and `rcaml_temp_eff_*`
-configs), an `unsat` is reported as `unknown`: those options look only for typings of a restricted shape
-(every function argument refined by `true`, for instance), and that none exists does not show that no typing
-does -- `benchmarks/OCaml/safety/simple/function_precondition_assert_sat.ml` is typable, but not with its
-function's argument refined by `true`.
+**What its answer means.** RCaml prints one line per assertion, `<verdict>,<iterations>` followed by the
+assertion, and the verdict is about the program:
+
+- `valid`: the annotated refinement types are derivable, so the program meets its specification.
+- `invalid`: the program is shown to violate its specification. RCaml reports it when the refinement-type
+  constraints have no solution **and** that implies a violation, which today means that the constraints are
+  complete for the program (every program meeting the specification would have a solution): a first-order program
+  over `int`, `bool`, `unit`, tuples, `list`, `option` and the variant types it declares (no records, references,
+  exceptions, effects, loops, floats, strings or polymorphism; no function passed, returned, stored in data or
+  partially applied); `+ - * / mod ~-` (a zero divisor counts as a failure, since `Division_by_zero` escapes),
+  comparisons, `&& || not`, `if`, `match`; no annotation other than `[@@@assert]`, `[@@@property]` or `[@@@chc]`, and
+  none mentioning `/` or `mod`; and a safety specification (no temporal effect). For such a program the generated
+  constraints encode its runs without abstraction (argued; a proof over the constraint generator's rules is still
+  owed), so having no solution means some run fails (or, for `[@@@property]`, some
+  tuple of the functions' graphs violates the property). This generalizes the relative completeness of the type
+  system for first-order programs (Unno, Terauchi and Kobayashi, POPL 2013). Integers are read as mathematical
+  integers.
+
+  Outside that fragment (higher-order functions, effect handlers, references, ...) RCaml reports `invalid` only
+  together with a **run of the program that violates the specification**: when the constraints have no solution,
+  it executes the program on small inputs (the asserted function's first-order arguments that satisfy their
+  refinements, integers in a small range, short lists) under a bound on evaluation steps, and a run that fails an
+  `assert`, lets `Division_by_zero`, an exception or an operation the specification does not allow escape, or
+  returns a result outside the asserted result refinement makes the answer `invalid`. With
+  `"report_counterexample": true` in the RCaml configuration the run is printed after the verdict line:
+
+  ```
+  invalid,0   	@assert type_of(main) <: ($x639:int) -> {$v643: int | $v643 = $x639} [#1]
+  counterexample (a run of the program): main 0
+    outcome: the result is outside the asserted result type
+    result: 1
+  ```
+
+  The evaluator follows OCaml 5's call-by-value semantics with deep handlers, except that integers are
+  mathematical and a continuation may be resumed more than once (the calculus RCaml implements; OCaml would raise
+  `Continuation_already_resumed`).
+- `unknown`: neither was shown. This includes every other program whose constraints have no solution and for which no failing run was found: **no
+  refinement typing exists for the annotation in RCaml's type system**, but the type system is incomplete
+  (mutable references are not tracked flow-sensitively, an invariant may need an existential over a list's
+  elements, the refinement of a function-typed parameter is shared by every function passed there), so the program
+  may still be safe, unless a failing run is found (above). `benchmarks/OCaml/safety/popl24/arm/bfs-SAT.ml` is such a program. With `"verbose": true` in the
+  configuration (the `dbg_rcaml*` configs) the reason is printed on stderr (`unsat withheld (...)`). Under a
+  configuration that assumes functions cannot fail (`cgen_config` fields `never_fail`, `can_fail_only_at_total_apps`
+  or `can_cause_temp_eff_only_at_total_apps`: the `rcaml_*no_fail*`, `rcaml_*no_part*` and `rcaml_temp_eff_*`
+  configs) a failed proof is `unknown` too: those options look only for typings of a restricted shape (every
+  function argument refined by `true`, for instance).
+- `timeout`: the configured time limit was reached.
+
+CoAR before version 4.1, and the archived artifacts of the POPL 2024 and POPL 2027 papers built from it, printed
+`sat` for `valid` and `unsat` for "no refinement typing exists" (not `invalid`); the `popl24ae/` and `popl27ae/`
+directories here build the current source and print `valid`/`invalid`. Optimization problems (`[@@@infer]`) print OptPCSat's answers.
 
 #### Safety verification
 
@@ -350,16 +519,32 @@ With Spacer:
 ./_build/default/main.exe -c ./config/solver/dbg_rcaml_wopp_spacer.json -p ml ./benchmarks/OCaml/safety/simple/sum.ml
 ```
 
+Other configurations choose how the constraints are generated or who solves them. A predicate-polymorphic definition
+is checked once per use by default (copying its constraints); `rcaml_ppuniv.json` checks it once, its functional
+parameters' predicates becoming universally quantified functions (a QpCSP), and `rcaml_ppfu.json` extends that to
+the refinements of its first-order arguments. `rcaml_ghost.json` inserts a ghost integer parameter before every
+function-typed parameter, with which the type system is relatively complete (Unno, Terauchi and Kobayashi, POPL 2013).
+`rcaml_adt_inv*.json` give each constructor a refinement template that every construction establishes and every match
+assumes, and `rcaml_pp.json` makes constructors and reference types predicate-polymorphic. `rcaml_hoice.json`
+and `rcaml_mucyc_unwind_interp.json` solve with HoIce and MuCyc, and `rcaml_printer.json` prints the generated constraints, preprocessed,
+as SMT-LIB2 instead of solving them.
+
+```bash
+./_build/default/main.exe -c ./config/solver/rcaml_ppuniv.json -p ml ./benchmarks/OCaml/safety/pred_poly/app_one_instance_valid.ml
+# valid,...
+```
+
 #### Temporal verification
 
 The temporal effects of recursive functions are least and greatest fixpoint predicates. With
 `rcaml_temp_eff_muval.json` the generated constraints become a fixpoint-logic validity problem, which MuVal solves.
-A proof is answered `sat`. A refutation is answered `unknown`, because traces, their concatenation and
-regular-expression membership are uninterpreted for the solver. A problem whose shape the translation cannot
+A proof is answered `valid`. A refutation is answered `unknown`: a termination or temporal specification is
+violated only by an infinite run, which a refutation of the constraints does not exhibit (and traces, their
+concatenation and regular-expression membership are uninterpreted for the solver). A problem whose shape the translation cannot
 take is printed and answered `unknown`, as `rcaml_temp_eff.json` answers every temporal problem.
 
 ```bash
-./_build/default/main.exe -c ./config/solver/rcaml_temp_eff_muval.json -p ml ./benchmarks/OCaml/temporal/simple/recursive_callee_terminates_sat.ml
+./_build/default/main.exe -c ./config/solver/rcaml_temp_eff_muval.json -p ml ./benchmarks/OCaml/temporal/simple/recursive_callee_terminates_valid.ml
 ```
 
 #### Relational verification by induction, with lemmas
@@ -384,7 +569,7 @@ function), is refused: a lemma with a line on stderr, a property by stopping. **
 assumption**: the search first proves it by the same rules, using only the lemmas proved before it, and uses it
 only then; each one's outcome is a line on stderr. A lemma about `f` speaks about `f`'s whole graph: it is
 proved about an instance of `f` that admits every argument and reaches the copies the program uses through the
-proved fact that each is contained in it. A call can be labelled, `(f a1 ... an [@copy lbl])`, and the notation
+proved fact that each is contained in it. A call can be labeled, `(f a1 ... an [@copy lbl])`, and the notation
 then names that call's copy: `f@lbl` is `f` restricted to the arguments of that call and of the recursive calls it
 starts, and `called f@lbl a1 ... an` holds of exactly those argument tuples -- for a loop written as a
 tail-recursive function, its reachable states. `f@def` names the whole graph, as `f` does.
@@ -395,12 +580,12 @@ let mult_c x y = (loop y x y 0 [@copy entry])
 ```
 
 A label no call carries, a label not on a call of a top-level function, a label written on two calls, and `called`
-of an unlabelled function are refused with a line on stderr. An attribute RCaml does not read (`[@@@types]`,
+of an unlabeled function are refused with a line on stderr. An attribute RCaml does not read (`[@@@types]`,
 `[@@@hccs]`, `[@@@option]` of other tools) is named once on stderr and ignored.
 
 A question that needs predicates of its own -- such as a loop given as Horn clauses rather than as a function --
 is stated as a block of Horn clauses over the file's functions, `[@@@chc "..."]`: each clause `p a1 ... an :- body.`
-(or the fact `p a1 ... an.`) defines an auxiliary predicate `p`, and each query `?- body.` is a goal, answered `sat`
+(or the fact `p a1 ... an.`) defines an auxiliary predicate `p`, and each query `?- body.` is a goal, answered `valid`
 when no query body holds of the least predicates the clauses define. A body is a formula of the notation above in
 which an auxiliary predicate applied to its arguments is an atom; every variable of a clause is universal in it,
 and a lemma may speak about the block's predicates. A predicate named like a top-level function, and a file with
@@ -416,8 +601,8 @@ two blocks, are refused.
 ```
 
 ```bash
-./_build/default/main.exe -c ./config/solver/rcaml_mucyc_relational.json -p ml ./benchmarks/OCaml/relational/simple/mult_commutative_with_lemma_true_sat.ml
-# sat,-1  @assert type_of(main) <: int -> int -> unit [#1]
+./_build/default/main.exe -c ./config/solver/rcaml_mucyc_relational.json -p ml ./benchmarks/OCaml/relational/simple/mult_commutative_with_lemma_true_valid.ml
+# valid,-1  @assert type_of(main) <: int -> int -> unit [#1]
 ```
 
 ### OCaml programs with EffCaml
@@ -436,8 +621,8 @@ model checker is the one EffCaml's `solver` field names:
   directory.
 
 ```bash
-./_build/default/main.exe -c ./config/solver/dbg_effcaml.json -p ml ./benchmarks/OCaml/oopsla24/mutable_set_not_b_false_UNSAT.ml
-./_build/default/main.exe -c ./config/solver/effcaml.json -p ml ./benchmarks/OCaml/oopsla24/file_SAT.ml
+./_build/default/main.exe -c ./config/solver/dbg_effcaml.json -p ml ./benchmarks/OCaml/temporal/oopsla24/mutable_set_not_b_false_UNSAT.ml
+./_build/default/main.exe -c ./config/solver/effcaml.json -p ml ./benchmarks/OCaml/temporal/oopsla24/file_SAT.ml
 # sat
 ```
 
@@ -476,7 +661,7 @@ in the EffCaml config, read whichever checker its `solver` names, change what a 
 ```
 
 A `sat` answer holds for every program. The reduction is complete only for a linear program (no input tree
-case-analysed twice, a copy being a case analysis) without coercions and with a deterministic output automaton
+case-analyzed twice, a copy being a case analysis) without coercions and with a deterministic output automaton
 (the POPL 2010 paper's Theorem 4.3), so a refutation is answered `unsat` only when the tool can establish that
 (by a syntactic sufficient condition for linearity). Otherwise the tool runs the program, under the papers'
 call-by-name semantics, on the input trees the input automaton accepts, smallest first and up to fixed bounds: when
@@ -546,7 +731,7 @@ The section is read when the file is (`/* */` and `(* *)` comments both work in 
 comment ends it), and its syntax errors give the `.hmtt` file's own line and column. The automaton checked is what `-p xmltype`
 prints for the definitions, with a state for every type: definitions that refer to one another form one schema,
 each schema is translated separately (as if each were its own `.xt` file), and the schemas' automata are put side by
-side. The model checkers see the state of type `T` as `qT`, since their automaton syntax reads a capitalised name as
+side. The model checkers see the state of type `T` as `qT`, since their automaton syntax reads a capitalized name as
 a non-terminal. A file with both a `%BEGINA` and a `%BEGINX` section, a type name that the section does not define,
 and a type name in a file with a `%BEGINA` section are refused with a message naming the file. Only automata in the
 first-child/next-sibling encoding can be written this way: an input whose symbols are unary (`a*b*e` over `a -> q.`)
@@ -567,26 +752,55 @@ Input: a `.c` file, `-p cltl` (LTL) or `-p cctl` (CTL).
 Build `ltl3ba` and place it in the current directory.
 
 ```bash
-./_build/default/main.exe -c ./config/solver/dbg_muval.json -p cltl ./benchmarks/C/cav2015ltl/coolant/coolant_basis_1_safe_sfty.c
+./_build/default/main.exe -c ./config/solver/dbg_muval.json -p cltl ./benchmarks/C/ltl/cav2015ltl/coolant/coolant_basis_1_safe_sfty.c
 ```
 
 The benchmark set of [Ultimate LTL Automizer](https://github.com/ultimate-pa/ultimate/tree/dev/trunk/examples/LTL)
 (the CAV 2015 evaluation) is not shipped; `script/fetch_benchmarks.sh cav2015ltl` places it under
-`benchmarks/C/cav2015ltl` from a pinned commit of the Ultimate repository.
+`benchmarks/C/ltl/cav2015ltl` from a pinned commit of the Ultimate repository.
 
-`--c-bound-wide-nondets` bounds 32-/64-bit `__VERIFIER_nondet_*` results by their width. By
-default an unsigned draw is only constrained by `x >= 0` and a signed one is unbounded, because the
-width bounds cost solver time and rarely decide anything; a property that depends on the upper
-bound of an `int` or `uint` needs the flag.
+The configuration's `frontend.c_wide_nondets` set to `["Width_bounded"]` bounds 32-/64-bit
+`__VERIFIER_nondet_*` results by their width. By default an unsigned draw is only constrained by
+`x >= 0` and a signed one is unbounded, because the width bounds cost solver time and rarely decide
+anything; a property that depends on the upper bound of an `int` or `uint` needs it.
 
 #### CTL verification
 
 ```bash
-./_build/default/main.exe -c ./config/solver/dbg_muval.json -p cctl ./benchmarks/C/pldi2013ctl/industrial/1-acqrel-AGimpAF-succeed.c
+./_build/default/main.exe -c ./config/solver/dbg_muval.json -p cctl ./benchmarks/C/ctl/pldi2013ctl/industrial/1-acqrel-AGimpAF-succeed.c
 ```
 
 Please obtain and use the benchmark set from the following paper:
 * Byron Cook and Eric Koskinen. Reasoning about nondeterminism in programs. PLDI 2013.
+
+#### Which temporal semantics
+
+Tools that check temporal properties of programs answer differently on the same input, because they read a
+program's runs differently. Each such choice is a field of MuVal's `temporal_semantics` configuration member, read
+with `-p cltl` and `-p cctl` and, where the field applies, with `-p ltsbuchi`, `ltsexbuchi` and `ltsmucal`; a mode that
+cannot state a value refuses it with a message naming the field.
+
+| field | values (default first) | meaning |
+| --- | --- | --- |
+| `names` | `Globals_and_main_outer_locals`, `Globals` | the variables an atom of a C LTL property may name: also a local of `main`'s outermost block, or file-scope variables only |
+| `atom_read` | `Before_step`, `After_step` | a run's i-th letter is the state before its i-th step, or after it (the start state is then never read) |
+| `initial` | `Leading_assignments_folded`, `Main_entry` | a C run starts after `main`'s leading straight-line assignments, draws and assumptions, or at `main`'s entry |
+| `terminating` | `Stutter`, `No_run`, `Final_state_false` | after a final state the state repeats forever; nothing follows and the path is not a run; or the state has no successor and every modality is false there (CTL and mu-calculus only) |
+| `abort_exit` | `As_terminating`, `Abort_no_run` | `abort()`, `__VERIFIER_error()` and `__assert_fail` end the run as a return from `main` does, or cut the path as `assume(0)` does |
+| `blocked` | each mode's own, `No_run`, `Stutter` | after a state whose steps are all disabled: nothing, or the state repeats forever |
+| `initial_quantifier` | `Every_initial_state`, `Some_initial_state` | the property must hold of every initial state, or of one |
+| `initial_location` | `Start`, `Start_targets` | a T2 program's property is first read at its `START` location, or after one step, as T2 places its checks |
+| `rejected_input` | `As_written`, `Error_no_run` | an event-condition-action program (the RERS 2012 convention) continues after an input its `calculate_output` rejects, or that step is an error that cuts the path |
+
+`config/solver/muval_tl_*.json` set one field each, `muval_ultimate_ltl.json` reads C LTL as Ultimate LTL Automizer
+does and `muval_t2_ctl.json` reads T2 CTL as T2 does. The example is `AF (x = 1)` on a program that stops with `x = 0`:
+
+```bash
+./_build/default/main.exe -c ./config/solver/muval.json -p ltsmucal ./benchmarks/LTS/mucal/dead_end_af_stutter_invalid_no_run_valid.mucal
+# invalid
+./_build/default/main.exe -c ./config/solver/muval_tl_terminating_no_run.json -p ltsmucal ./benchmarks/LTS/mucal/dead_end_af_stutter_invalid_no_run_valid.mucal
+# valid
+```
 
 ### C programs and LLVM IR
 
@@ -595,26 +809,27 @@ software-verification (SV-COMP) and termination (termCOMP) competitions pose the
 compiling the program to LLVM IR and turning that into a problem MuVal solves. There are three
 routes from LLVM IR to MuVal, and the C front end of [C programs](#c-programs) is a fourth route
 from C that does not go through LLVM. The whole of the first two, from the C program on, also
-runs inside CoAR as one command ([Athena inside CoAR](#athena-inside-coar-p-cterm-p-csafe)):
+runs inside CoAR as one command ([Athena inside CoAR](#athena-inside-coar--p-cterm--p-csafe)):
 
 | route | entry | from LLVM IR to MuVal | external tools | LLVM 19 bindings in CoAR | status |
 | --- | --- | --- | --- | --- | --- |
-| direct | `-p llvmsafe`, `-p llvmterm` (`llvmsafebv`, `llvmtermbv` for bit-vectors) on a `.ll` or `.bc` file | CoAR reads the IR itself and builds a muCLP problem | clang 19 | **needed** | the termCOMP script's route for its categories `C`, `C_Mod` and `C_BV` |
-| llvm2lts | `script/termcomp/solver_llvm2lts.sh` | the separate program `llvm2lts` writes a T2 transition system, which CoAR reads with `-p ltssafe`, `ltsterm` or `ltstermbv` | clang 19, `llvm2lts` | not needed | the route of `script/termcomp/solver_llvm2lts.sh` |
-| llvm2kittel | the termCOMP script | `llvm2kittel` writes a T2 transition system, read as above | clang and `opt` of LLVM 3.6.2, `llvm2kittel` | not needed | the termCOMP script's `C_assume` and memory-safety categories |
+| direct | `-p llvmsafe`, `-p llvmterm` (for bit-vectors with a `frontend.llvmfront` file whose `integers` is `Bit_vector`, e.g. `config/llvmfront/bv.json`) on a `.ll` or `.bc` file; `--frontend=direct` of the competition scripts | CoAR reads the IR itself and builds a muCLP problem | clang 19 | **needed** | the termCOMP script's route for its categories `C`, `C_Mod` and `C_BV`; in the SV-COMP scripts selected with `--frontend=direct` |
+| llvm2lts | `--frontend=llvm2lts` of the competition scripts | the separate program `llvm2lts` writes a T2 transition system, which CoAR reads with `-p ltssafe` or `ltsterm` (for `bv`, under a configuration whose `t2_integers` is `Bit_vector`) | clang 19, `llvm2lts` | not needed | the SV-COMP script's default for termination and unreach-call in its category `C`; the default of the `solver_llvm2lts.sh` scripts |
+| llvm2kittel | `--frontend=llvm2kittel` of the SV-COMP script | `llvm2kittel` writes a T2 transition system, read as above | clang and `opt` of LLVM 3.6.2, `llvm2kittel` | not needed | the SV-COMP script's default for every other task; the termCOMP script's `C_assume` and memory-safety categories |
 | C front end | `-p cltl`, `-p cctl` on a `.c` file | no LLVM IR: the C program is read directly into muCLP | `ltl3ba` for `cltl` | not needed | LTL and CTL properties only ([C programs](#c-programs)) |
 
-`llvm2lts` is a program of its own for the scripts: its source is in `athena/llvm2lts`,
+`llvm2lts` is a program of its own for the scripts: its source is in `lib/llvm2lts`,
 `script/llvm2lts/dune.sh` builds it, and CoAR sees only the T2 file it writes. A CoAR built with the
 LLVM 19 OCaml bindings also has it inside, for Athena's route below.
-The direct route is the only route that needs CoAR to be built with the
+The **direct route** is the termCOMP script's route for its categories `C`, `C_Mod` and `C_BV`, and the
+SV-COMP script takes it when asked (`--frontend=direct`); it is the only route that needs CoAR to be built with the
 LLVM 19 OCaml bindings (see [External tools](#external-tools-optional)).
 
-Before compiling, the termCOMP scripts rewrite the C program into C whose pointers and heap
-blocks are arrays (Ptr2Arr). There are two such C-to-C steps: the
-original tool (`athena/Ptr2Arr`; for modular integers followed by `athena/SemanticAugmentor`, and on
-the llvm2kittel route for bit-vectors `athena/TypeAnnotator` annotates the T2 file with types), and
-a rewrite built on Frama-C (`athena/Ptr2ArrFC`), used on the llvm2lts and direct
+Before compiling, the competition scripts rewrite the C program into C whose pointers and heap
+blocks are arrays (Ptr2Arr). There are two such C-to-C steps, chosen with `--ptr2arr`: `old`, the
+original tool (`script/llvm2kittel_route/Ptr2Arr`; for modular integers followed by `script/llvm2kittel_route/SemanticAugmentor`, and on
+the llvm2kittel route for bit-vectors `script/llvm2kittel_route/TypeAnnotator` annotates the T2 file with types), and
+`fc`, a rewrite built on Frama-C (`lib/Ptr2ArrFC`), the default of the llvm2lts and direct
 routes.
 
 #### The direct route
@@ -629,32 +844,42 @@ effects is not assumed to terminate:
 
 ```bash
 clang-19 -S -emit-llvm -g -O0 -Xclang -disable-O0-optnone -fno-finite-loops -ffp-contract=off \
-  ./benchmarks/C/termcomp2026/non-guard_partition.c -o /tmp/non-guard_partition.ll
+  ./benchmarks/C/termination/termcomp2026/non-guard_partition.c -o /tmp/non-guard_partition.ll
 ./_build/default/main.exe -c ./config/solver/muval_yesno.json -p llvmterm /tmp/non-guard_partition.ll
 # YES
 ```
 
-Integers are read as mathematical integers by default; `--llvm-config ./config/llvmfront/modulo.json`
-reads them modulo 2^N, `unbounded.json` gives them no range at all, a `__VERIFIER_nondet_*` value
-included (termCOMP's reading of C), and the `bv` problem classes read every value as a bit-vector of its
+Integers are read as mathematical integers by default; a solver configuration whose
+`frontend.llvmfront` is `./config/llvmfront/modulo.json` (`config/solver/muval_yesno_llvmfront_modulo.json`)
+reads them modulo 2^N, `termcomp.json` reads every integer as a member of Z, as termCOMP reads C (no
+conversion into a type's range except of an unsigned constant spelled by its signed pattern, a
+`__VERIFIER_nondet_*` value in its type's range, a declared-only function as changing nothing, and a declared-only
+`__VERIFIER_assume(0)` as `exit(0)`; `termcomp_unconstrained.json` the same with nondeterministic values unbounded),
+and a `frontend.llvmfront` of `./config/llvmfront/bv.json` (the field `integers` at `Bit_vector`) reads every value as a bit-vector of its
 width. A program that uses pointers or the heap should go through a Ptr2Arr step first, as the
 scripts below do.
+
+`-p llvmconc` takes the IR of a program that creates threads and answers one line per obligation, `name: YES|NO|MAYBE`,
+each as soon as it is decided: `deadlock` (no global deadlock is reachable), and for each
+thread (`main`, or `t<k>:<start function>`) `fin[...]` (it does not run forever) and `nodead[...]` (it does not stop
+before its end), then `term[...]` for a thread's termination, the two together. Termination is without fairness, and
+the end of the process ends every thread. A program that creates no thread is answered `MAYBE` (`-p llvmterm` asks
+its termination). `benchmarks/C/concurrency/` has the inputs, and its `obligations.txt` the expected answer of each
+obligation.
 
 #### Athena inside CoAR (`-p cterm`, `-p csafe`)
 
 An Athena configuration (`config/solver/athena*.json`) runs the scripts' route from a C program to a
-verdict in one command: the Frama-C rewriting (`athena/Ptr2ArrFC`), clang 19, llvm2lts or the direct
+verdict in one command: the Frama-C rewriting (`lib/Ptr2ArrFC`), clang 19, llvm2lts or the direct
 translation, then MuVal. `-p cterm` checks termination and `-p csafe` unreach-call safety; the
 answer is `YES`, `NO` or `MAYBE` (with the reason on standard error when a step declines the
 program), and `--c-data-model ILP32` reads a program of the 32-bit data model (default LP64):
 
 ```bash
-./_build/default/main.exe -c ./config/solver/athena.json -p cterm ./benchmarks/C/termcomp2026/non-guard_partition.c
+./_build/default/main.exe -c ./config/solver/athena.json -p cterm ./benchmarks/C/termination/termcomp2026/non-guard_partition.c
 ```
 
-`athena.json` takes the llvm2lts route and reads integers as mathematical integers bounded by their
-type; `athena_mod.json`, `athena_bv.json` and `athena_auto.json` read them modulo 2^N, as bit-vectors,
-or as the rewriting chooses per program, and `athena_direct*.json` take the direct route. A
+Which configuration to give is the subject of [Athena modes](#athena-modes) below. A
 configuration also names clang (`clang`, default `clang-19` on the `PATH`; it also preprocesses a `.c` input
 unless `preprocessor` is `Gcc`, so clang is the only compiler the route runs), the MuVal configuration
 (`solver`) and where to keep the intermediate files (`work_dir`; by default they are removed). The
@@ -664,29 +889,129 @@ rewriting needs CoAR to be built with Frama-C 33 (opam `frama-c`), and the trans
 correct, different answers, since Athena reads C's integers with their width.
 
 Further problem classes use checks of the rewriting. `-p cnooverflow` asks whether a signed
-operation can overflow, and `-p cmemcleanup` whether every allocated block is freed (valid-memcleanup). `-p cmemsafe` asks whether a
+operation can overflow, `-p cmemcleanup` whether every allocated block is freed (valid-memcleanup), and `-p cnodatarace`
+whether two threads can access one location at once, one writing and one access not atomic (no-data-race). `-p cmemsafe` asks whether a
 memory-safety violation (an invalid dereference or free, and a leak as `memtrack` says) is
 reachable. `-p ctermmemsafe` asks termination of a program without such a violation, as termCOMP's
 `C_MemorySafety` category does: termination with every violation ending the execution, and memory
 safety, are solved side by side by two runs of CoAR; the answer is the termination answer, or
-`UNSAFE` when a violation is reachable (llvm2lts route only). Further fields select termCOMP's
-reading of C (`"integers": ["Unbounded"]`: mathematical integers, any value for a nondeterministic
-one), the rewriting's unbounded regions, llvm2lts's hoisting and the assumption of memory safety for
-`-p cterm`; `script/termcomp/solver_llvm2lts.sh` writes
+`UNSAFE` when a violation is reachable (on the direct route the two runs are `-p llvmterm` and `-p llvmsafe`). Further fields select termCOMP's
+reading of C (`"integers": ["Unbounded"]`: mathematical integers, a nondeterministic value in its
+type's range), the rewriting's unbounded regions, llvm2lts's hoisting and the assumption of memory safety for
+`-p cterm`; `script/termcomp/solver_llvm2lts.sh` and `script/svcomp/helpers/solver_llvm2lts.sh` write
 such a configuration for each task.
+
+#### Athena modes
+
+A mode is a configuration file under `config/solver/`, given with `-c`; every mode takes every C problem above
+(`-p cterm`, `csafe`, `cmemsafe`, `cnooverflow`, `cmemcleanup`, `cnodatarace`, `ctermmemsafe`) unless its entry says
+otherwise. The modes differ in two things: how the program's integers (and the other choices C leaves open) are read,
+which decides the correct answer, and which translation of the LLVM IR is taken, which decides only how the answer is
+found. The same program can have different correct answers under two readings, so choose the reading first.
+
+**Readings of C** (the direct translation of the LLVM IR to muCLP, the default route):
+
+| mode | configuration | what it reads | use it when |
+| --- | --- | --- | --- |
+| Default | `athena.json` (the code's defaults) | integers as mathematical integers bounded by their type's range, no wrap-around; a signed overflow ends the execution; a function the program only declares changes nothing and returns a value of its type; `__VERIFIER_assume(0)` loops forever | a C program that belongs to no competition or paper, read as C with its types' ranges |
+| Modulo Arithmetic | `athena_mod.json` | integers reduced modulo 2^N wherever they can leave their type's range, signed arithmetic wrapping as under gcc's `-fwrapv` (`signed_overflow` `Wraps`) | the program's behavior depends on wrap-around and its bit operations have a constant operand; the Modulo Arithmetic mode of the Athena paper (FSE 2026), e.g. on Shi et al.'s FSE 2022 programs |
+| Bit-Vector | `athena_bv.json` | every value as a bit-vector of its width, signed arithmetic wrapping (`Wraps`) | the program uses bit operations on two variables or shifts by a variable amount, which only bit-vectors translate; the Bit-Vector mode of the Athena paper |
+| Auto | `athena_auto.json` | chosen per program by the rewriting: bit-vectors where a bit operation needs them, otherwise mathematical integers with a reduction modulo 2^N wherever Frama-C's value analysis (Eva; `eva_timeout_s`, `eva_precision`) cannot show that a value stays in its type's range; a signed overflow ends the execution (`Wraps` is refused) | a program of unknown origin with machine integers, when neither of the two above is known to fit |
+| termCOMP | `athena_termcomp.json` | termCOMP's reading of C: unbounded mathematical integers (no over- or underflow), a nondeterministic value in its type's range, a declared-only function terminating without side effects, `__VERIFIER_assume(0)` as `exit(0)`; the rewriting's regions unbounded | termCOMP's category "Termination of C" and corpora that assume mathematical integers; the Athena paper's mode None |
+| termCOMP, unconstrained | `athena_termcomp_unconstrained.json` | as termCOMP, with a nondeterministic value any integer whatever its type | comparing with a tool that reads termCOMP's programs so |
+| termCOMP through the LLVM frontend | `athena_direct_unbounded.json` | termCOMP's reading stated in the LLVM frontend's own file (`config/llvmfront/termcomp.json`) rather than in the Athena fields, solved by `muval_yesno_direct.json` | reproducing results taken with it on termination corpora; `athena_termcomp.json` is the reading's entry otherwise |
+| SV-COMP | `athena_svcomp.json` | SV-COMP's reading: machine integers (unsigned arithmetic and narrowing conversions wrap, a signed overflow is undefined and ends the execution), a program with bit operations on variables read again as bit-vectors (`bv_fallback`), a declared-only function declined, `__VERIFIER_assume(0)` looping forever; the rewriting's regions unbounded | SV-COMP tasks run by hand, with `--c-data-model` as the task states; the competition scripts write their own configuration per task |
+| Three-valued undefined behavior | `athena_direct_three_valued.json` | machine integers as SV-COMP reads them, each question solved twice, once with undefined behavior read as anything at all and once as ending the execution, and the two answers combined: `YES` (holds however the program is compiled), `NO` (fails on an execution free of undefined behavior), `UB-DEPENDENT` (holds when every undefined operation traps, fails under some compilation that exploits one) or `MAYBE` | `-p cterm` and `-p csafe` only: asking whether a verdict depends on how a compiler treats undefined behavior |
+| Three-valued, with forward progress | `athena_direct_three_valued_progress.json` | as above, with C11 6.8.5p6 read: a loop with a non-constant condition that diverges with no observable event is undefined behavior (clang runs without `-fno-finite-loops`) | as above, for a compiler that assumes such loops end, as optimizing clang and gcc builds do |
+
+For example, a recursive function negating a nondeterministic `int` terminates when the negation of `INT_MIN` stops
+the execution and recurses for ever when it wraps:
+
+```bash
+./_build/default/main.exe -c ./config/solver/athena_direct_three_valued.json -p cterm ./benchmarks/C/termination/simple/recursive_negation_at_int_min_true-termination.c
+# UB-DEPENDENT
+```
+
+**The llvm2lts route** (`athena_llvm2lts.json`, `athena_llvm2lts_mod.json`, `athena_llvm2lts_bv.json`,
+`athena_llvm2lts_auto.json`): the Default, Modulo Arithmetic, Bit-Vector and Auto readings above, with the LLVM IR
+translated by llvm2lts to a T2 transition system instead. Use it to reproduce the
+competition scripts' llvm2lts route, or for a program the direct translation declines (the reason is on standard
+error). Only this route reads `hoist`, `tail_recursion` and `control_flow`; it does not take `signed_overflow`
+`Arbitrary_value`, `undefined_behaviour` `Is_violation` or the three-valued reading.
+
+**A reading not listed** is a configuration file stating the fields that differ from the defaults, e.g.
+`["Athena", { "integers": ["Bit_vector"], "signed_overflow": ["Undefined"] }]`. The fields of the C reading are the
+table of the next section; the others are those of `lib/Athena/config.ml`, each with its default and its meaning:
+`route` (`Direct`, `Llvm2lts`), `signed_overflow` (below, under [Frontend choices](#frontend-choices-in-the-configuration)),
+`undefined_behaviour` (`Path_stops`, `Is_violation`, `Three_valued`), `progress_rule`, `bv_fallback`, `regions`,
+`allocation_counter`, `floats`, `wrap_form` (the llvm2lts route: how a reduction into a type's range is written, `Wrap_cases`,
+the identity where the value is already in range and a remainder formula elsewhere, or `Wrap_modulo`, the remainder
+formula everywhere; the two mean the same), `memory`, `memtrack` and the memory-safety fields, and `witness` (the direct route:
+after a `YES`, print the invariant of each loop head, for a correctness witness).
+
+#### Which semantics: C as each competition, paper and tool reads it
+
+A C program does not fix its own meaning: whether integers wrap, what range a nondeterministic value has, what a
+function the program declares but does not define does, and what `__VERIFIER_assume(0)` does are choices each
+competition, benchmark collection and tool makes for itself, and one program can have different correct answers
+under two of them. CoAR offers each choice as a configuration field, so a program can be checked under the semantics
+of the source it comes from. The fields:
+
+| field | values (default first) | meaning |
+| --- | --- | --- |
+| `integers` | `Mathematical`, `Unbounded`, `Modulo`, `Bit_vector`, `Wrap_unsigned`, `Wrapping`, `Auto` | mathematical integers bounded by their type (no wrap-around); mathematical integers with no bound (no over- or underflow); integers reduced modulo 2^N; bit-vectors; C's machine integers (unsigned arithmetic wraps, a signed overflow is undefined); machine integers with a signed overflow as `signed_overflow` says; chosen per program by the rewriting (bit-vectors where a bit operation needs them, else mathematical integers reduced modulo 2^N wherever a value may leave its type's range) |
+| `signed_overflow` | `Undefined`, `Wraps`, `Arbitrary_value` | what an overflowing signed operation does: undefined behavior (the execution stops), two's-complement wrap-around (gcc's `-fwrapv`), any value of the type |
+| `nondet_range` | `Type_range`, `Unconstrained` | under `Unbounded` integers: a nondeterministic value (a `__VERIFIER_nondet_T`, a declared-only function's result) is a value of its C type's range, or any integer |
+| `external_calls` | `External_no_effect`, `External_havoc`, `External_refused` | a function the program declares and does not define: it changes nothing and returns a value of its return type; it may also write every global object and every object reachable through a pointer; the program is declined. Each function read so is named on standard error as an assumption |
+| `external_return` | `Returns`, `May_not_return` | such a function returns; or it may also never return, so that termination fails wherever it is called |
+| `assume` | `Assume_loops`, `Assume_exits` | a declared-only `__VERIFIER_assume(c)` with `c` false loops forever (an infinite execution), or ends the execution as `exit(0)` does. A program's own definition of the function is always its meaning |
+
+The semantics of each source, with the configuration that selects it (`-c config/solver/<file>`) and an example run
+on a file of the corpus (`benchmarks/upstream/` holds the competitions' and papers' collections as submodules):
+
+| source | its rules | configuration | the fields it sets | example |
+| --- | --- | --- | --- | --- |
+| termCOMP, category "Termination of C" (rules: https://github.com/TermCOMP/termcomp-reference, `c.tex`) | mathematical integers ("over- or underflows cannot occur"); a declared-only function is "terminating, ha[s] no side effects, and return[s] a non-deterministic value according to the function's return type"; `int` 32 bits, `long` 64 bits (unsigned types are not listed and are taken at the width of the signed ones); a program with undefined behavior has no correct answer but MAYBE; termCOMP's collection defines `__VERIFIER_assume` as `exit(0)` where the assumption fails (TPDB pull request 54) | `athena_termcomp.json` (`script/termcomp/solver.sh` and `solver_llvm2lts.sh` for the competition's categories) | `Unbounded`, `Type_range`, `External_no_effect`, `Returns`, `Assume_exits` | `-p cterm` on `term-comp/C/Ultimate/NonTermination2_false-termination.c`: `YES` (the doubling loop cannot pass `INT_MAX`, so it stops) |
+| termCOMP as some tools read it (nondeterministic values unbounded) | as above, but a nondeterministic value is any integer | `athena_termcomp_unconstrained.json` | as above with `Unconstrained` | the same file: `NO` (the file's name gives this answer) |
+| SV-COMP, termination (rules: https://sv-comp.sosy-lab.org/2026/rules.php) | GNU C with the task's data model (ILP32 or LP64) and machine integers; `__VERIFIER_nondet_X` returns "an arbitrary value of the indicated type"; "all non-standard functions are defined"; `__VERIFIER_assume(0)` "loops forever"; termination is `LTL(F end)`, and a counterexample is an infinite execution | `athena_svcomp.json` (`script/svcomp/helpers/solver.sh` and `solver_llvm2lts.sh` for the competition) | `Wrap_unsigned` (signed overflow undefined), bit operations on variables read as bit-vectors (`bv_fallback`), `External_refused`, `Assume_loops`; `--c-data-model` from the task | `-p cterm` on `sv-comp/c/termination-bwb/and-04-false.c` (bit operations on variables, read as bit-vectors): `NO` |
+| SV-COMP, no-overflow (`LTL(G ! overflow)`) | as above; a signed overflow is the violation | `athena_svcomp.json` with `-p cnooverflow` | as above | `-p cnooverflow` on `benchmarks/C/termination/simple/overflowed_sum_guards_loop_true-termination_false-termination-arbitrary.c`: `NO` (an overflow is reachable) |
+| SV-COMP, unreach-call (`LTL(G ! call(reach_error()))`) | as above | `athena_svcomp.json` with `-p csafe` | as above | -- |
+| Shi et al., FSE 2022 benchmarks (https://github.com/FSE2022benchmarks/-FSE-2022-Termination) | real C programs; a name ending `_NT` marks a program that does not terminate as built, its behavior depending on finite-width arithmetic (signed arithmetic wrapping, as built with gcc) | `athena_mod.json` or `athena_bv.json` | `Modulo` or `Bit_vector` with `Wraps` | `-p cterm` with `athena_bv.json` on `fse2022-termination/benchmark/loop/Unsigned_Wraparound_Error_1_NT.c`: `NO` |
+| Athena, FSE 2026 (Fathi, Unno, Terauchi, Purandare), its three modes | Bit-Vector and Modulo Arithmetic: the program's finite-width arithmetic; None: "mathematical integer semantics, for example, in benchmarks like TermCOMP that assume this semantics" | `athena_bv.json`, `athena_mod.json`; None: `athena_termcomp.json` | as the rows above | None on the FSE 2022 file above: `YES` (without wrap-around the loop ends) |
+| Ultimate Automizer | its CACSL2BoogieTranslator settings choose the semantics (table below) | -- | -- | -- |
+| plain C, no competition | C's integers bounded by their types; a declared-only function terminates, changes nothing and returns a value of its type | `athena.json` (the defaults) | the defaults | `-p cterm` on `benchmarks/C/termination/termcomp2026/non-guard_partition.c`: `YES` |
+
+To compare with Ultimate Automizer, run it under the semantics of the corpus. Its CACSL2BoogieTranslator settings:
+
+| setting | termCOMP C | SV-COMP |
+| --- | --- | --- |
+| "Assume nondeterminstic values are in range" | true | true |
+| "Use bitvectors instead of ints" | false | the shipped SV-COMP settings |
+| "Check absence of signed integer overflows" | IGNORE | the shipped SV-COMP settings |
+| "Behavior of calls to undefined functions" | NON_DETERMINISTIC_RETURN | not needed: every non-standard function is defined |
+
+termCOMP's programs that call `__VERIFIER_assume` define it themselves, so no setting for it is needed there.
 
 #### The competition scripts
 
-`script/termcomp/solver.sh` (termCOMP) runs a whole route from a C file. It expects the layout of the
-competition image (`script/termcomp/Dockerfile`), where every tool above is installed, so it is run
-inside it, for example as
+`script/svcomp/helpers/solver.sh` (SV-COMP) and `script/termcomp/solver.sh` (termCOMP) run a whole
+route from a C file. They expect the layout of the competition image (`script/svcomp/Dockerfile`,
+`script/termcomp/Dockerfile`), where every tool above is installed, so they are run inside it, for
+example as
 
 ```bash
-solver --category=C task.c
+solver --property unreach-call.prp --data-model=ILP32 task.c
+solver --property termination.prp --frontend=direct task.c
 ```
 
-`script/termcomp/solver_llvm2lts.sh` runs the llvm2lts route on its own. `script/termcomp/README.md`
-describes building the image.
+The SV-COMP script reads the property from the `.prp` file, takes `--category=C|C_Mod|C_BV`
+(mathematical, modular or bit-vector integers), `--frontend=llvm2kittel|llvm2lts|direct`,
+`--ptr2arr=old|fc` and `--data-model=ILP32|LP64`, and answers `YES`, `NO` or `MAYBE`.
+`script/svcomp/helpers/solver_llvm2lts.sh` and `script/termcomp/solver_llvm2lts.sh` run the llvm2lts
+route on its own (the SV-COMP one, with `--frontend=direct`, the direct route); the SV-COMP one also covers
+`no-overflow`, `valid-memsafety` and `valid-memcleanup`, and answers in SV-COMP's terms (`TRUE`,
+`FALSE(<property>)`, `UNKNOWN`). `script/svcomp/README.md` and `script/termcomp/README.md` describe
+building the images.
 
 ### Probabilistic programs (pGCL and SGCL)
 
@@ -695,10 +1020,10 @@ so the configurations are those of the [QFL](#qfl) section. Input: a `.pgcl` or 
 `-p sgcl`. The SGCL inputs are the benchmark set of Diabolo (https://github.com/fzaiser/diabolo;
 Zaiser, Murawski and Ong, *Guaranteed Bounds on Posterior Distributions of Discrete Probabilistic
 Programs with Loops*, POPL 2025), included as a submodule:
-`git submodule update --init benchmarks/SGCL/diabolo`.
+`git submodule update --init benchmarks/SGCL/bounds/diabolo`.
 
 ```bash
-./_build/default/main.exe -c ./config/solver/muval_qfl_polyqent_deg1.json -p sgcl ./benchmarks/SGCL/diabolo/benchmarks/geo.sgcl
+./_build/default/main.exe -c ./config/solver/muval_qfl_native_deg1.json -p sgcl ./benchmarks/SGCL/bounds/diabolo/benchmarks/geo.sgcl
 # valid, ...
 ```
 
@@ -708,7 +1033,17 @@ The example asks whether the number of failures before a fair coin first succeed
 at most 1, which is exact:
 
 ```bash
-./_build/default/main.exe -c ./config/solver/muval_qfl_polyqent_deg1.json -p pgcl ./benchmarks/pGCL/simple/geometric_count_bound_valid.pgcl
+./_build/default/main.exe -c ./config/solver/muval_qfl_native_deg1.json -p pgcl ./benchmarks/pGCL/bounds/simple/geometric_count_bound_valid.pgcl
+# valid, ...
+```
+
+A program that pays costs with `tick(c)` (`c` a non-negative expression) can bound its runtime instead:
+`?Ert [f] <= b` bounds the expected total cost plus `f` at termination, and `?Moment [k][f] <= b` the `k`-th
+moment `E[(C + f)^k]` of that total `C + f` (Kura, Urabe and Hasuo, TACAS 2019; `k` a numeral, `k = 1` being
+`?Ert`). The example bounds the third moment of a geometric runtime by its exact value 26:
+
+```bash
+./_build/default/main.exe -c ./config/solver/muval_qfl_native_deg1.json -p pgcl ./benchmarks/pGCL/bounds/simple/moment3_geometric_upper_valid.pgcl
 # valid, ...
 ```
 
@@ -716,7 +1051,7 @@ A program that asks for the expected value of an expression itself (`?Ex [e]`, o
 is reported as an unsupported query rather than silently producing nothing:
 
 ```bash
-./_build/default/main.exe -c ./config/solver/muval_qfl_polyqent_deg1.json -p pgcl ./benchmarks/pGCL/from_qhes/ert_random_walk.pgcl
+./_build/default/main.exe -c ./config/solver/muval_qfl_native_deg1.json -p pgcl ./benchmarks/pGCL/bounds/simple/value_without_bound_refused.pgcl
 # unsupported query: this pGCL program asks for the expected value of an expression,
 # and only a bound query is reduced to a solvable problem
 ```
@@ -726,7 +1061,8 @@ is reported as an unsupported query rather than silently producing nothing:
 ### Labeled transition systems
 
 A T2 transition system is reduced to fixpoint logic validity and checked by MuVal. Input: a `.t2`
-file, `-p ltsterm`, `ltsnterm`, `ltssafe`, `ltsnsafe`, `ltsbuchi`, `ltsexbuchi` (and their `bv` forms) or `ltsterminter`.
+file, `-p ltsterm`, `ltsnterm`, `ltssafe`, `ltsnsafe`, `ltsbuchi`, `ltsexbuchi` or `ltsterminter`, over mathematical
+integers or over bit-vectors as the configuration says ([Bit-vector reading](#bit-vector-reading)).
 In these names `n` marks the negated question (`ltsnsafe` asks whether some run reaches the error location, the
 negation of `ltssafe`; `ltsnterm` whether some run does not terminate), while `ex` in `ltsexbuchi` marks the
 existential question (whether some run visits the Büchi locations infinitely often), which is not the negation of
@@ -735,21 +1071,21 @@ existential question (whether some run visits the Büchi locations infinitely of
 #### Termination verification
 
 ```bash
-./_build/default/main.exe -c ./config/solver/dbg_muval.json -p ltsterm ./benchmarks/LTS/simple/test.t2
+./_build/default/main.exe -c ./config/solver/dbg_muval.json -p ltsterm ./benchmarks/LTS/termination/simple/test.t2
 ```
 
 #### Non-termination verification
 
 ```bash
-./_build/default/main.exe -c ./config/solver/dbg_muval.json -p ltsnterm ./benchmarks/LTS/simple/test.t2
+./_build/default/main.exe -c ./config/solver/dbg_muval.json -p ltsnterm ./benchmarks/LTS/termination/simple/test.t2
 ```
 
 #### Safety and non-safety verification
 
 ```bash
-./_build/default/main.exe -c ./config/solver/muval.json -p ltssafe ./benchmarks/LTS/fse2022/C_BV/Adding_Subtracting_Zero_1_NT_annotated.t2
+./_build/default/main.exe -c ./config/solver/muval.json -p ltssafe ./benchmarks/LTS/safety/simple/sized_nondet_safe.t2
 # YES
-./_build/default/main.exe -c ./config/solver/muval.json -p ltsnsafe ./benchmarks/LTS/fse2022/C_BV/Adding_Subtracting_Zero_1_NT_annotated.t2
+./_build/default/main.exe -c ./config/solver/muval.json -p ltsnsafe ./benchmarks/LTS/safety/simple/sized_nondet_safe.t2
 # NO
 ```
 
@@ -767,32 +1103,64 @@ constant (`b := (1/2) * b` has no successor from an odd `b`), as LTL-VerP reads 
 (T2's integer division) or `["Refuse"]`. A T2 file without a `BUCHI` line always truncates.
 
 ```bash
-./_build/default/main.exe -c ./config/solver/muval.json -p ltsbuchi ./benchmarks/LTS/simple/buchi_branch_univ_no_ex_yes.t2
+./_build/default/main.exe -c ./config/solver/muval.json -p ltsbuchi ./benchmarks/LTS/liveness/simple/buchi_branch_univ_no_ex_yes.t2
 # NO
-./_build/default/main.exe -c ./config/solver/muval.json -p ltsexbuchi ./benchmarks/LTS/simple/buchi_branch_univ_no_ex_yes.t2
+./_build/default/main.exe -c ./config/solver/muval.json -p ltsexbuchi ./benchmarks/LTS/liveness/simple/buchi_branch_univ_no_ex_yes.t2
 # YES
 ```
 
-#### Bit-vector mode
+#### Bit-vector reading
 
-Every class above has a bit-vector counterpart, named by appending `bv`: `ltstermbv`,
-`ltsntermbv`, `ltssafebv`, `ltsnsafebv`, `ltsbuchibv`, `ltsexbuchibv`, `ltsterminterbv`. The variables of a T2 file are then read
-as fixed-width bit-vectors rather than as unbounded integers, so wraparound is modelled and a
-property that holds over the integers may fail. A file that does not state a width is read at the
-width `--bv-default` gives (`32s` unless set), because nothing can infer it.
+The variables of a T2 file are read as mathematical integers or as fixed-width bit-vectors as the
+solver configuration's field **`t2_integers`** says:
+
+| `t2_integers` | reading |
+| --- | --- |
+| `["Mathematical"]` (the default) | every variable an unbounded integer, no wraparound; a `TYPE x: bv(N);` line states no width, and an operation only bit-vectors have (`shl`, `lshr`, `ashr`, `and`, `or`) is refused, naming this field |
+| `["Bit_vector", {}]`, or with `{"default_width": W, "default_signed": B}` | every variable a bit-vector of the width its `TYPE` line states, so wraparound is modeled and a property that holds over the integers may fail; a variable or a value whose width nothing states gets the width `default_width` (32 unless stated) and an operation whose signedness nothing states is signed as `default_signed` says (`true` unless stated) |
+
+The field is read by every backend that takes a transition system (`MuVal`, `MuStrat`, `MuCyc`
+and the printer), for `-p ltsterm`, `ltsnterm`, `ltssafe`, `ltsnsafe`, `ltsbuchi`,
+`ltsexbuchi` and `ltsterminter`; a portfolio's stages must state the same reading. `config/solver/`
+has a bit-vector twin of the configurations the bit-vector corpora use: `muval_bv.json`,
+`muval_ppm_bv.json`, `muval_ppm_popl27_bv.json`, `muval_yesno_bv.json` and
+`printer_bv.json`. Any other configuration reads bit-vectors once `"t2_integers": ["Bit_vector", {}]` is
+added to its object; `"t2_integers": ["Bit_vector", {"default_width": 64, "default_signed": false}]`
+reads a variable whose width the file does not state as an unsigned 64-bit vector:
 
 ```bash
-./_build/default/main.exe -c ./config/solver/muval.json -p ltstermbv ./benchmarks/LTS/fse2022/C_BV/Adding_Subtracting_Zero_1_NT_annotated.t2
-# NO
+./_build/default/main.exe -c ./config/solver/muval_bv.json -p ltsterm ./benchmarks/LTS/termination/simple/bv_byte_counter_wraps_to_target_term.t2
+# YES
 ```
+
+The direct LLVM IR frontend (`-p llvmsafe`, `llvmterm`, `llvmconc`) reads its integers the same way, by
+the field **`integers`** of its own configuration (the file the solver configuration's `frontend.llvmfront` names, `["Mathematical"]` by default or
+`["Bit_vector", {}]`, every value then a bit-vector of its LLVM type's width, which IR always states,
+so `default_width` is not read there); that configuration's
+`int_reading` says how a mathematical integer that leaves its type's range is read, and under
+`Bit_vector` only `Wrap_all` (signed arithmetic wrapping, so `nsw` is not read) matters.
+`config/llvmfront/bv.json` is the defaults with bit-vectors, and `llvmfront_bv.json`, `bv_wrap_all.json`,
+`bv_arbitrary_value.json` and `bv_float_exact.json` are their namesakes with bit-vectors:
+
+```bash
+./_build/default/main.exe -c ./config/solver/muval_yesno_llvmfront_bv.json -p llvmterm ./benchmarks/LLVM/termination/simple/overflowed_sum_guards_loop_true-termination_false-termination-arbitrary.ll
+# YES
+```
+
+The problem names that used to choose this reading (`ltstermbv`, `ltsntermbv`, `ltssafebv`,
+`ltsnsafebv`, `ltsbuchibv`, `ltsexbuchibv`, `ltsterminterbv`, `ltsmucalbv`, `ltsrelbv`, `llvmsafebv`,
+`llvmtermbv`, `llvmconcbv`) are removed; each is refused with a message naming the plain name and
+the field. Temporal (`-p ltsmucal`) and
+relational (`-p ltsrel`) verification read their programs over the integers only, and refuse a
+configuration whose `t2_integers` is `Bit_vector`.
 
 #### Interactive conditional (non-)termination verification
 
 ```bash
-./_build/default/main.exe -c ./config/solver/muval_prove.json -p ltsterminter ./benchmarks/LTS/simple/prog2.t2
+./_build/default/main.exe -c ./config/solver/muval_prove.json -p ltsterminter ./benchmarks/LTS/termination/simple/prog2.t2
 ```
 
-The following interaction example demonstrates conditional termination analysis, which proves that the program [prog2.c](benchmarks/LTS/simple/prog2.c) terminates when the initial value of the variable `x` is 9 or less, and diverges otherwise.
+The following interaction example demonstrates conditional termination analysis, which proves that the program [prog2.c](benchmarks/LTS/termination/simple/prog2.c) terminates when the initial value of the variable `x` is 9 or less, and diverges otherwise.
 
 ```
 timeout in sec: 10
@@ -813,12 +1181,63 @@ maximality is guaranteed
 
 Here, the `primal` (resp. `dual`) action lets MuVal infer a precondition under which the program terminates (resp. diverges), but note that MuVal does not necessarily return the *weakest* precondition. By repeating sets of `primal` and `dual` actions, it is finally proved that the program terminates if and only if the initial value of the variable `x` is 9 or less.
 
-#### Declared but not implemented
+#### Relational verification of transition systems
 
-`-p ltsmucal` and `-p ltsrel` (and their `bv` forms) name problem classes — modal mu-calculus model
-checking and relational verification over labeled transition systems — that the command line
-accepts and no backend implements. They are refused up front with a message rather than failing
-part way through.
+`-p ltsrel` reads a `.rel` specification that names copies of T2 transition systems and the
+relation between their runs, generates the predicate constraint problem of Unno, Terauchi and
+Koskinen (Constraint-based Relational Verification, CAV 2021), generalized from two programs to k
+copies, and solves it with PCSat (`pcsat.json`, the default for this class):
+
+```
+(property tsgni)                       ; or ksafety, coterm, tigni; optional
+(copies (P1 "prog.t2") (P2 "prog.t2")) ; each may also say forall|exists insensitive|sensitive
+(pre  (= low_1 low_2))                 ; SMT-LIB terms; variable v of copy i is v_i
+(post (= x_1 x_2))
+```
+
+The property: for all runs of the universal copies from a `pre` state that reach final states (a
+final state is one at a location no transition leaves), there are runs of the existential copies
+whose final states satisfy `post`; a `sensitive` existential copy's run must terminate, and a
+`sensitive` universal copy must terminate whenever every insensitive universal copy has. The
+universal copies come first. `sat` means the property holds. `printer.json` prints the generated
+problem as a `.clp` file, which `-p pcsp` reads back:
+
+```bash
+./_build/default/main.exe -p ltsrel ./benchmarks/LTS/rel/TI_GNI_hFF_sat.rel
+./_build/default/main.exe -c ./config/solver/printer.json -p ltsrel ./benchmarks/LTS/rel/TI_GNI_hFF_sat.rel
+```
+
+#### Temporal properties of transition systems
+
+`-p ltsmucal` reads a `.mucal` specification naming one program and one temporal property of it. The
+program is `(lts "prog.t2")`, a T2 transition system, or a C or LLVM IR file, translated by `llvm2lts`
+(see [External tools](#external-tools-optional)); an optional `(init ...)` restricts the initial
+states. The property is one of: a modal mu-calculus equation system `(mucal ...)` (Kobayashi,
+Nishikawa, Igarashi and Unno, SAS 2019), CTL `(ctl "...")` in T2's syntax, LTL `(ltl "...")`,
+`(buchi forall|exists (at l ...))` (every / some run visits the named locations infinitely often), or an
+omega-automaton in HOA format `(automaton "prop.hoa" rejects|accepts)` of any acceptance condition
+(Buchi, co-Buchi, generalized Buchi, Rabin, Streett, parity, Emerson-Lei), describing the runs it
+rejects or accepts. The answer is `valid` when the property holds and `invalid` when it does not.
+
+```
+(lts "sas2019_ex4.t2")
+(init (and (= x 0) (= y 0)))
+(mucal
+  (nu X (and (>= (+ x y) 0) (dia Y)))
+  (nu Y (dia X)))
+```
+
+LTL is checked by default through `ltl3ba`'s automaton of the negation; `muval_ltl_universal.json` uses
+Spot's deterministic parity automaton of the formula instead (`ltl2tgba`). An automaton that is not
+already a parity automaton in the form CoAR reads, or a nondeterministic automaton of the accepted runs,
+is converted by Spot's `autfilt` first. How a dead end, a blocked state or the initial state is read is
+configurable (`muval_tl_*.json`, see `config/solver/README.md`).
+
+```bash
+./_build/default/main.exe -c ./config/solver/muval.json -p ltsmucal ./benchmarks/LTS/mucal/sas2019_ex4_valid.mucal
+./_build/default/main.exe -c ./config/solver/muval.json -p ltsmucal ./benchmarks/LTS/mucal/sas2019_ctl1_ctl_valid.mucal
+./_build/default/main.exe -c ./config/solver/muval.json -p ltsmucal ./benchmarks/LTS/mucal/fair_response_dpa_accepts_valid.mucal
+```
 
 ### Integer transition systems of the Termination Competition
 
@@ -826,16 +1245,16 @@ part way through.
 in the SMT-LIB2 format of the Termination Competition's ITS category: the program locations are
 constants of a declared sort `Loc`, and `init_main` and `next_main` define the initial states and
 the transition relation through `cfg_init` and `cfg_trans2`. The answer is `YES` when the property
-is proved and `NO` when its negation is. The competition's inputs are the `benchmarks/term-comp`
+is proved and `NO` when its negation is. The competition's inputs are the `benchmarks/upstream/term-comp`
 submodule.
 
 ```bash
-git submodule update --init benchmarks/term-comp
-./_build/default/main.exe -c ./config/solver/muval.json -p pltsterm ./benchmarks/term-comp/Integer_Transition_Systems/From_T2/florian.t2.smt2
+git submodule update --init benchmarks/upstream/term-comp
+./_build/default/main.exe -c ./config/solver/muval.json -p pltsterm ./benchmarks/upstream/term-comp/Integer_Transition_Systems/From_T2/florian.t2.smt2
 # YES
-./_build/default/main.exe -c ./config/solver/muval.json -p pltsnterm ./benchmarks/term-comp/Integer_Transition_Systems/From_T2/consts1nt.t2.smt2
+./_build/default/main.exe -c ./config/solver/muval.json -p pltsnterm ./benchmarks/upstream/term-comp/Integer_Transition_Systems/From_T2/consts1nt.t2.smt2
 # YES
-./_build/default/main.exe -c ./config/solver/mustrat.json -p pltsterm ./benchmarks/term-comp/Integer_Transition_Systems/From_T2/florian.t2.smt2
+./_build/default/main.exe -c ./config/solver/mustrat.json -p pltsterm ./benchmarks/upstream/term-comp/Integer_Transition_Systems/From_T2/florian.t2.smt2
 # YES
 ```
 
@@ -848,9 +1267,9 @@ unsupported input, and `fair` constraints without one are ignored. `--btor2-witn
 [Command-line flags](#command-line-flags)) also writes a counterexample trace.
 
 ```bash
-./_build/default/main.exe -c ./config/solver/mucyc.json -p btor2 ./benchmarks/BTOR2/simple/counter_unsafe_sat.btor2
+./_build/default/main.exe -c ./config/solver/mucyc.json -p btor2 ./benchmarks/BTOR2/safety/simple/counter_unsafe_sat.btor2
 # sat
-./_build/default/main.exe -c ./config/solver/spacer.json -p btor2 ./benchmarks/BTOR2/simple/counter_safe_unsat.btor2
+./_build/default/main.exe -c ./config/solver/spacer.json -p btor2 ./benchmarks/BTOR2/safety/simple/counter_safe_unsat.btor2
 # unsat
 ```
 
@@ -872,7 +1291,7 @@ documentation, and the front end and solver do not differ.
 #### Quantifiers in clauses
 
 **Existentially quantified CHC** has a term variable quantified existentially in a head,
-`forall x. B => exists y. H`. PCSat skolemises it and represents the witness as a *functional*
+`forall x. B => exists y. H`. PCSat skolemizes it and represents the witness as a *functional*
 predicate (kind FN), which is what pfwCSP adds over pCSP — so the answer to the following command
 reports `(kinds (FN 2))`, the two witnesses:
 
@@ -882,15 +1301,38 @@ reports `(kinds (FN 2))`, the two witnesses:
 
 **Universally quantified CHC** has an unknown in the scope of a `forall` in a *body*. It is the
 same demand at the opposite polarity — `(forall y. phi) => H` is `(exists y. not phi) or H` — and
-is discharged the same way, by skolemising into a functional predicate:
+is discharged the same way, by skolemizing into a functional predicate:
 
 ```bash
 ./_build/default/main.exe -c ./config/solver/dbg_pcsat.json -p pcsp ./benchmarks/DQpfwCSP/pred_poly_unknown_inst_sat.smt2
 ```
 
+MuCyc solves universally quantified CHC directly, without skolemizing: `mucyc_uchc.json` selects a
+property-directed procedure that unfolds the system to growing depth and keeps over- and under-approximations of
+each predicate's levels, refined by model-based term selection and model-based projection, so that every query is
+quantifier-free except the test that a level is closed, which MuCyc's QSAT solver decides. It answers `sat` when a
+level is closed and `unsat` on a refutation at the goal, and is incomplete both ways (the same configuration also
+answers `-p ltsterm`):
+
+```bash
+./_build/default/main.exe -c ./config/solver/mucyc_uchc.json -p pcsp ./benchmarks/UCHC/nonterm_countdown_or_diverge_sat.smt2
+# sat
+```
+
+When every universal in a body ranges over finitely many values that equations of its guard define (the bounded
+fragment of Faella and Parlato, AAAI 2023), `mucyc_uchc_unfold_spacer.json` unfolds each universal premise into its
+instances and hands the resulting plain Horn clauses to Spacer; outside that fragment it answers `unknown` with the
+reason. MuVal (`muval.json`) also takes such an input, solving the assertions as written as a fixpoint-logic validity
+problem, and `printer_uchc_muclp.json` prints that problem.
+
+```bash
+./_build/default/main.exe -c ./config/solver/mucyc_uchc_unfold_spacer.json -p pcsp ./benchmarks/UCHC/bounded_unfolding/countdown_by_one_or_two_terminates_unsat.smt2
+# unsat
+```
+
 A quantifier inside a clause whose scope holds only universal symbols and theory atoms is
 neither of these: it is an ordinary quantified *constraint*, and it is passed to the SMT
-solver as it stands rather than skolemised. The second command below is a quantified /
+solver as it stands rather than skolemized. The second command below is a quantified /
 dependently quantified pCSP:
 
 ```bash
@@ -937,7 +1379,7 @@ premise, which a one-element sort refutes; and a universal function with a law, 
 
 The corpora are divided by class: `benchmarks/DQpCSP/handcrafted/` (universal sorts, functions
 and dependency sets), `benchmarks/DQpfwCSP/` (a term variable quantified existentially in a head,
-which leaves the (D)QpCSP class and is skolemised into functional predicates), `benchmarks/ECHC/`
+which leaves the (D)QpCSP class and is skolemized into functional predicates), `benchmarks/ECHC/`
 and `benchmarks/UCHC/` (the existential-in-head and universal-in-body cases shown above). All of
 them run under `-p pcsp` or any of its other names.
 
@@ -957,7 +1399,7 @@ are written as for `declare-fun`; positions are 0-based.
 | `(declare-uniqp j prov P (S1 … Sn) Bool)` | single-valued in position `j` (possibly partial); `prov` says why: `declared` (part of the problem), `entailed` (the clauses imply it in every solution), `least-model` (the clauses make the predicate single-valued in their least model) |
 | `(declare-admp P …)`, `(declare-admcp P …)`, `(declare-integp P …)` | admissible (without and with conditioning) and integrable: the kinds RCaml's verification of higher-order probabilistic programs generates (ICFP 2024, in the References) |
 
-Under `HORN`, a `declare-fun` with an `Int` or `Real` result is a function to synthesise, and a
+Under `HORN`, a `declare-fun` with an `Int` or `Real` result is a function to synthesize, and a
 nullary one of sort `RegLan` a regular expression (see [Regular expression
 synthesis](#regular-expression-synthesis)).
 
@@ -1031,6 +1473,13 @@ place it in the current directory for the second):
 # sat
 ```
 
+MuVal and MuStrat take the same inputs (`muval.json`, `mustrat.json`), reducing the clauses to a fixpoint-logic
+validity problem; that problem has no place for a predicate kind, so an input that declares a kind other than the
+ordinary one is refused. `polyqent_templ.json` (`-p pcsp` only) instantiates each unknown with one fixed template with
+real parameters, the shapes of the admissible predicates RCaml's verification of probabilistic programs generates,
+and hands the resulting polynomial quantified entailments to the external PolyQEnt; it answers `unknown` for an
+unknown its templates do not cover.
+
 ### CHC maximization
 
 OptPCSat solves CHC while maximizing an objective. Input: a `.smt2` file, `-p chcmax`.
@@ -1039,18 +1488,49 @@ OptPCSat solves CHC while maximizing an objective. Input: a `.smt2` file, `-p ch
 ./_build/default/main.exe -c ./config/solver/dbg_optpcsat_nc_pcsat_improver.json -p chcmax ./benchmarks/CHC/popl2023opt/test2.smt2
 ```
 
+The configuration's `side_conditions` restricts which solutions count: `NoSideCond` (the `optpcsat_nc*.json` files and
+the default), `NonTrivial` (`optpcsat_nt*.json`: every optimized predicate is non-empty) and `NonVacuous`
+(`optpcsat_nv*.json`: also, every clause with a head predicate whose body predicates are all optimized is satisfied
+non-vacuously, some values making its whole body, constraint included, true; a clause with one body predicate
+and a constant constraint is exempt).
+
+### Polynomial quantified entailments
+
+A system of polynomial quantified entailments (PQE) asks for values of some unknowns under which every assertion
+holds, each assertion a polynomial constraint over the unknowns or an entailment `forall x. phi => psi` between
+polynomial constraints. Input: a `.smt2` file in the input language of PolyQEnt (Chatterjee et al., ATVA 2025),
+`-p pqe`. The default configuration, `pqe.json`, encodes each entailment by positivity certificates
+(Farkas/Motzkin and Handelman of degree 1, and, only where those give no checked answer, Putinar's sum-of-squares
+multipliers of degree 2; the encoder the QFL default uses) and decides them with Z3; the external
+PolyQEnt is not needed. The answer has PolyQEnt's shape: `sat`, `unsat` or `unknown` on the first line and, after
+`sat`, the line `Model:` and one line `name: value` per unknown. `unsat` is answered only where the certificates are
+complete (an entailment affine in its universals); elsewhere a system with no certificate is `unknown`, and a line
+on standard error says so.
+
+```bash
+./_build/default/main.exe -p pqe ./benchmarks/PQE/simple/handelman_square_below_one_sat.smt2
+# sat
+# Model:
+# c: 1.0
+./_build/default/main.exe -p pqe ./benchmarks/PQE/simple/scaled_point_at_origin_unsat.smt2
+# unsat
+```
+
+`pqe_native_deg2.json` and `pqe_native_deg3.json` raise the Handelman degree, and `polyqent_deg1.json` runs the
+external PolyQEnt on the same input (see [External tools](#external-tools-optional)).
+
 ### Syntax-guided synthesis
 
 PCSat solves SyGuS problems of the INV and CLIA tracks. Input: a `.sl` file, `-p sygus`.
 
 ```bash
-git submodule update --init benchmarks/sygus-comp/
-./_build/default/main.exe -c ./config/solver/dbg_pcsat.json -p sygus ./benchmarks/sygus-comp/comp/2017/CLIA_Track/fg_max2.sl
+git submodule update --init benchmarks/upstream/sygus-comp/
+./_build/default/main.exe -c ./config/solver/dbg_pcsat.json -p sygus ./benchmarks/upstream/sygus-comp/comp/2017/CLIA_Track/fg_max2.sl
 ```
 
 ### Regular expression synthesis
 
-PCSat synthesises a regular expression declared as a nullary unknown of sort `RegLan`.
+PCSat synthesizes a regular expression declared as a nullary unknown of sort `RegLan`.
 
 ```bash
 ./_build/default/main.exe -c ./config/solver/dbg_pcsat.json -p pcsp ./benchmarks/SyGuS/regex/ex1.smt2
@@ -1072,6 +1552,44 @@ constructor `C` unless a predicate of that name is defined. Parametric datatypes
 declarations back, so a printed problem reads back. Independently of datatypes, a quantifier stands only at the
 start of a formula or inside parentheses: `n >= 0 => (exists (l: L). Len l n)` reads, and the same
 without the parentheses is a syntax error.
+
+Integer and real terms are never mixed implicitly: an `int` term meets a `real` one only through the
+explicit conversion `to_real t` (SMT-LIB's `to_real`; also spelled `int_to_real`, which is what the printer
+writes), an application whose argument is atomic, as in `x >=. to_real (m + 1)`
+(`benchmarks/muCLP/simple/to_real_int_bound_nu_valid.hes`). Real arithmetic and comparisons may be written
+with a dot (`+.`, `>=.`, `real(1)`), as the printer writes them, or bare (`+`, `>=`, `1.0`).
+
+Arrays: `D ->> E` is the sort of arrays from `D` to `E` (SMT-LIB's `(Array D E)`; right-associative, so
+`int ->> int ->> bool` is an array of arrays, and an array-sorted index is parenthesized, `(int ->> int) ->> real`),
+`a[i]` reads, `store a i v` writes and `const v` is the constant array (its index sort comes from where it stands).
+These are the term printer's spellings, so a printed problem reads back. A read of an array of Booleans stands as a
+formula (`s[x]` is `s[x] = tt`), so a set over `D` is a `D ->> bool`. An array is the exact encoding of a total
+function `D -> E`, since equality of arrays is extensional; there is no `lambda`. An uninterpreted function or
+predicate is declared before the query, `declare-forall-fun (f: int ->> int) (p: int ->> bool);`, and read as a
+variable universally quantified over the whole problem: every predicate takes the declared variables as its first
+parameters and passes them on unchanged, and the query is closed by `forall` over them, which is exact since no
+equation changes them (`benchmarks/muCLP/simple/array_*.hes`, `uninterpreted_*.hes`).
+
+Bit-vectors, in the term printer's spellings, so that a printed bit-vector problem (the direct route's `C_BV`
+reading, an LTS printed in bit-vector mode) reads back. Every operator names its width, and a signed or unsigned one
+its signedness (`s`, `u`), and SMT-LIB's operator of that width and signedness is meant:
+
+| written | meaning (SMT-LIB) |
+| --- | --- |
+| `bv8` | the sort `(_ BitVec 8)`; `bv8` is still a variable name where a variable stands |
+| `0b00000101` | the literal 5 of width 8: its width is its number of digits |
+| `x add8 y`, `x sub8 y` | `bvadd`, `bvsub` (at the level of `+`) |
+| `x mul8 y`, `x sdiv8 y`, `x udiv8 y`, `x srem8 y`, `x urem8 y`, `x smod8 y` | `bvmul`, `bvsdiv`, `bvudiv`, `bvsrem`, `bvurem`, `bvsmod` (at the level of `*`) |
+| `not8 x`, `neg8 x` | `bvnot`, `bvneg` |
+| `and8 x y`, `or8`, `xor8`, `nand8`, `nor8`, `xnor8`, `shl8`, `lshr8`, `ashr8` | `bvand`, ..., `bvshl`, `bvlshr`, `bvashr` (operands atomic, as for any application) |
+| `extract16[7:0] x`, `sext8+8 x`, `zext8+8 x`, `concat8,8 x y` | `(_ extract 7 0)`, `(_ sign_extend 8)`, `(_ zero_extend 8)`, `concat` (the width is the operand's) |
+| `int_to_bv8 n`, `bv_to_sint8 x`, `bv_to_uint8 x` | `(_ int2bv 8)`, and `x` read as a signed or unsigned integer |
+| `x sle8 y`, `sge8`, `slt8`, `sgt8`, `ule8`, `uge8`, `ult8`, `ugt8` | `bvsle`, ..., `bvugt` |
+
+A width or signedness the term does not carry is printed and read as `?` (`bv?`, `add?`, `?le?`, `?0b0101`), and
+taken as 32 bits and signed. A literal or operator of another width than its operands is refused. The spellings with a
+width were identifiers before (`and8`, `sle8`); the bare words (`and`, `not`, `rem`) keep their meaning
+(`benchmarks/muCLP/simple/bitvector_*.hes`).
 
 #### MuVal
 
@@ -1138,26 +1656,67 @@ Here, the `dual` action lets MuVal infer a precondition under which the query do
 
 ### QFL
 
-MuVal<sup>QFL</sup> checks QFL formulas. Input: a `.qhes` file, `-p qfl`. Build
-`PolyQEnt` and place it to run as `./polyqent/PolyQEnt`.
+MuVal<sup>QFL</sup> checks QFL formulas. Input: a `.qhes` file, `-p qfl`. The default configuration solves the
+template constraints with CoAR's own encoder of polynomial quantified entailments (Farkas' lemma and Handelman's
+representation, then Putinar's sum-of-squares multipliers, solved by Z3, every certificate checked), then with PCSat; PolyQEnt is optional. To run the
+configurations that name it (`*_polyqent_*`), which serve as a baseline and to cross-check answers, build `PolyQEnt`
+and place it to run as `./polyqent/PolyQEnt`.
 
 #### Validity checking
 
 ```bash
-./_build/default/main.exe -c ./config/solver/dbg_muval_qfl_polyqent_deg3.json -p qfl ./benchmarks/QFL/ert_random_walk_2nd_lb.qhes
+./_build/default/main.exe -c ./config/solver/dbg_muval_qfl_polyqent_deg3.json -p qfl ./benchmarks/QFL/bounds/pldi2026/ert_random_walk_2nd_lb.qhes
 ```
 
-#### Almost-sure satisfiability checking of &omega;-regular properties
+#### Almost-sure satisfaction and bounds of &omega;-regular properties
 
 ```bash
-./_build/default/main.exe -c ./config/solver/dbg_muval_qfl_polyqent_deg1.json -p qfl ./benchmarks/QFL/omega_regular/ex3_9.qhes
+./_build/default/main.exe -c ./config/solver/dbg_muval_qfl_native_deg1.json -p qfl ./benchmarks/QFL/omega_regular/pldi2026/ex3_9_given_inv.qhes
 ```
+
+An &omega;-regular property is a system `E` with greatest (`=nu`) and least (`=mu`) fixpoint equations whose
+values lie in [0, 1]; its questions are bound queries like any other. Almost-sure satisfaction from the call
+`F e` is the lower bound `F e >= 1.0 where E`; `F e >= 0.5`, `F e <= 0.1` ask quantitative bounds. The
+query's variables are universal: `forall (x : real). x >= 0.0 => F x >= 1.0 where E` asks it from every
+state satisfying the precondition, and `forall (x : real). F x >= 1.0 where E` from every state.
+Parameters the solver is to choose are existential and come first:
+`exists (p1 : real) ... (pn : real) s.t. phi. Q where E`, with `Q` a bound query as above, asks whether
+some values of `p1 ... pn` satisfying `phi` make `Q` hold (`s.t. phi` is omitted when they are
+unconstrained; see `./benchmarks/QFL/omega_regular/Temperature1.qhes`). The answer is `valid`, `invalid`
+(the bound's negation was proved) or `unknown`.
 
 #### Upper bound checking of posterior distributions
 
 ```bash
-./_build/default/main.exe -c ./config/solver/muval_qfl_polyqent_deg1.json -p qfl ./benchmarks/QFL/distribution_bounds/threedim_deg2.qhes
+./_build/default/main.exe -c ./config/solver/muval_qfl_native_deg1.json -p qfl ./benchmarks/QFL/bounds/distribution_bounds/threedim_deg2.qhes
 ```
+
+#### Stochastic Horn clauses with MuCyc
+
+MuCyc decides a bound on the least solution of a system of stochastic Horn clauses: recursive real-valued
+functions in `[0, 1]` whose bodies are built from constants, `if`, sums, the supremum over an adversarial
+choice and the expectation over a random draw. Two binders extend `.qhes` for it:
+`sup w. F` is the supremum of `F` over all reals `w` (write a domain as `if D then F else 0.0`), and
+`rnd z in [a, b] ~ p. F` is the expectation of `F` for `z` drawn with density `p` (a polynomial in `z`) on
+`[a, b]`; `rnd z in [a, b]. F` is the uniform draw. The query `P e <= c` asks whether the least solution
+stays below `c` at `e`. The solver is a property-directed search over exact upper bounds, computed with
+CoAR's own cylindrical algebraic decomposition, and refutes a bound with a witness. It answers `valid`
+(the bound holds), `invalid` (it fails) or `unknown`; MuVal refuses the two binders.
+
+```bash
+./_build/default/main.exe -c ./config/solver/mucyc_stochastic_horn.json -p qfl ./benchmarks/QFL/stochastic_horn/quarter_shifts_below_sixteenth_invalid.qhes
+# invalid
+./_build/default/main.exe -c ./config/solver/mucyc_stochastic_horn.json -p qfl ./benchmarks/QFL/stochastic_horn/polynomial_density_three_quarters_valid.qhes
+# valid
+```
+
+`benchmarks/QFL/stochastic_horn/` has the examples, each with its exact value derived in its header and the
+expected answer in its name. The interpolation used to generalize bounds is chosen by
+`stochastic_horn_interpolant`. The default, `mucyc_stochastic_horn.json`, alternates three searches -- the strongest
+interpolant, the weakest, and MathSAT's -- and takes the first answer; MathSAT is an external program (`./mathsat` or
+`mathsat` on the PATH), and without it the third search uses the strongest interpolant. Single leaves:
+`mucyc_stochastic_horn_strongest.json`, `_weakest`, `_dropped`, `_portfolio` (strongest and weakest only), `_cvc5`,
+`_yices` and `_mathsat` (the last three call the external solver, which must be installed). `mucyc_qfl_bounded_eval.json` only refutes, by unrolling the clauses to a bounded depth.
 
 ### HFL and QHFL
 
@@ -1175,6 +1734,9 @@ iteration count. A system that mixes greatest and least fixpoints is refused.
 ./_build/default/main.exe -c ./config/solver/muval_hfl.json -p hfl ./benchmarks/HFL/simple/sum_valid.in
 ```
 
+A system of order 1 is a muCLP problem, and a MuVal configuration (`-c ./config/solver/muval.json -p hfl`) solves it
+as one; a system of higher order is refused under MuVal.
+
 `-p qhfl` reads a quantitative HFL problem, which has no text syntax of its own: an OCaml program in
 one of RCaml's expectation modes (`[@@@mode "hfl_prop_as_expectation"]`, for instance) whose
 `[@@@assert]`s bound its top-level names. Each assertion is answered on a line of its own, `valid`
@@ -1182,7 +1744,7 @@ when the typing proves the bound and `unknown` otherwise; a file without an expe
 refused. The benchmarks of the ICFP 2024 paper are such programs:
 
 ```bash
-./_build/default/main.exe -c ./config/solver/muval_qhfl.json -p qhfl ./benchmarks/OCaml/quantitative/icfp24/coin_flip_unif.ml
+./_build/default/main.exe -c ./config/solver/muval_qhfl.json -p qhfl ./benchmarks/QHFL/icfp24/coin_flip_unif.ml
 ```
 
 ## SMT
@@ -1196,7 +1758,7 @@ with each other.
 #### MuCyc
 
 ```bash
-./_build/default/main.exe -c ./config/solver/mucyc_qsat_deepest_own_projected_repeatedly.json -p smt ./benchmarks/QSMT/max.smt2
+./_build/default/main.exe -c ./config/solver/mucyc_qsat_deepest_own_projected_repeatedly_reset.json -p smt ./benchmarks/QSMT/max.smt2
 ```
 
 #### MuStrat
@@ -1219,6 +1781,35 @@ with each other.
 ```bash
 ./_build/default/main.exe -c ./config/solver/mucyc.json -p smt ./benchmarks/QSMT/BV/bv_add_inverse_sat.smt2
 ```
+
+### Stochastic SMT with MuCyc
+
+```bash
+./_build/default/main.exe -c ./config/solver/mucyc.json -p smt ./benchmarks/SSMT/LRA/simple/constant_three_fifths_sat.smt2
+# sat
+```
+
+A stochastic SMT problem is a formula with `(random …)` quantifiers, and the question is whether its probability
+exceeds a threshold, one half unless the file states another with `(set-info :threshold q)`, `q` a rational in [0, 1]
+written `3/10`, `0.3` or `(/ 3 10)` (anything else is refused). MuCyc answers it by the exact elimination of the
+SAT 2026 stochastic-SMT paper (innermost quantifier first, by cylindrical algebraic decomposition; any prefix of real
+quantifiers, polynomial arithmetic, uniform draws whose bounds may depend on earlier variables): `sat` only when the
+probability is strictly greater than the threshold, `unsat` when it is at most the threshold, and `unknown`, with the
+reason on stderr, where the elimination declines or the problem draws an integer. Only MuCyc reads the threshold.
+`mucyc_ssmt_cad.json` selects the same engine explicitly; `mucyc_ssmt_cad_value.json` prints the exact probability
+instead of a verdict, as a rational or as an algebraic number (its minimal polynomial and an isolating interval):
+
+```bash
+./_build/default/main.exe -c ./config/solver/mucyc_ssmt_cad.json -p smt ./benchmarks/SSMT/LRA/simple/lsju26_example8_threshold_0_66_sat.smt2
+# sat
+./_build/default/main.exe -c ./config/solver/mucyc_ssmt_cad_value.json -p smt ./benchmarks/SSMT/LRA/simple/lsju26_example8_threshold_0_66_sat.smt2
+# value,2/3
+./_build/default/main.exe -c ./config/solver/mucyc.json -p smt ./benchmarks/SSMT/LRA/simple/threshold_below_two_fifths_sat.smt2
+# sat
+```
+
+The benchmarks of the SAT 2026 stochastic-SMT paper are listed in `benchmarks/SSMT/SAT2026.tsv`;
+`script/run_corpus.sh ssmt sat2026_mucyc_300` runs exactly that set.
 
 ## Higher-order model checking and Boolean satisfiability
 
@@ -1245,7 +1836,7 @@ Build `trecs` or `horsat2` and place it in the current directory.
 An alternating automaton (`%BEGINR` + `%BEGINATA`), with HorSat2:
 
 ```bash
-./_build/default/main.exe -c ./config/solver/horsat2.json -p homc ./benchmarks/HORS/AAAI2025/Schroder-Bernstein-theorem_ord2.hrs
+./_build/default/main.exe -c ./config/solver/horsat2.json -p homc ./benchmarks/HORS/simple/loop_br_ata_sat.hors
 ```
 
 A trivial one (`%BEGINA`), with TRecS (or with HorSat2, after the translation):
@@ -1254,6 +1845,8 @@ A trivial one (`%BEGINA`), with TRecS (or with HorSat2, after the translation):
 ./_build/default/main.exe -c ./config/solver/trecs.json -p homc ./benchmarks/HORS/simple/loop_br_sat.hors
 # sat
 ```
+
+`horsat2_ce.json` has HorSat2 print its counterexample (its `-noce` flag off).
 
 ### SAT, QSAT, DQSAT and HOSAT with HOMCSat
 
@@ -1284,19 +1877,30 @@ For plain SAT the Z3 and MiniSat backends are wrapped as well:
 
 ## Printing a problem instead of solving it
 
-The `Printer` backend reads an input as any other backend would, applies the preprocessing its
-configuration names, and prints the resulting problem instead of solving it, which shows what a
-solver is actually given. `printer_smt2.json` prints constraint problems as SMT-LIB2 (CHC with the
-extensions above), `printer.json` in the tool's own notation; a transition system is printed as
-the fixpoint-logic formula it is reduced to, a pGCL or SGCL program as the QFL problem it is
+The `Printer` backend reads an input as any other backend would and prints the problem instead of
+solving it. `printer_smt2.json` prints constraint problems as SMT-LIB2 (CHC with the extensions
+above), `printer.json` in the tool's own notation, both as read, with no preprocessing;
+`printer_smt2_pp.json` and `printer_pp.json` first apply the constraint solver's default
+preprocessing, which shows what a solver is actually given; a transition system is printed as
+the fixpoint-logic formula it is reduced to (the Printer's `lts_format` at its default, `MuCLP`; at
+`QFL`, a transition system with a `BUCHI` condition is printed as the probabilistic QFL problem of visiting its
+`BUCHI` locations infinitely often with probability 1, under the noise `printer_lts_qfl_plain.json`, `_loop` and
+`_assign` name), a pGCL or SGCL program as the QFL problem it is
 reduced to (in the `.qhes` syntax of `-p qfl`), and a SAT instance as the higher-order model checking
 problem HOMCSat solves. An HFL input (`-p hfl`) is printed as an HES (`printer.json`,
 `printer_hfl_rethfl.json`), as its OCaml representation (`printer_hfl_ocaml.json`) or, at order 1,
 as a muCLP (`printer_hfl_muclp.json`).
+A muCLP query (`-p muclp`) is printed as itself by default; the Printer's `muclp_format` prints instead
+the predicate constraint problem MuVal's reduction gives its primal or dual side (`PfwCSP_primal`,
+`PfwCSP_dual`, with the MuVal configuration `muval_config` names), or, for a query of one fixpoint kind, an
+ECHC or a UCHC system (`ECHC`, `UCHC`), whose first line says which verdict of the query its `sat` stands for
+(a query outside those formats' syntax is refused with the reason). With the Printer's `pcsp_format` at `Uchc_as_muclp`
+(`printer_uchc_muclp.json`), a universally quantified Horn system read from SMT-LIB is printed as the muCLP problem
+whose query is valid exactly when the system is satisfiable.
 
 ```bash
 ./_build/default/main.exe -c ./config/solver/printer_smt2.json -p chc ./benchmarks/CHC/simple/sum.smt2
-./_build/default/main.exe -c ./config/solver/printer.json -p ltsterm ./benchmarks/LTS/simple/test.t2
+./_build/default/main.exe -c ./config/solver/printer.json -p ltsterm ./benchmarks/LTS/termination/simple/test.t2
 ```
 
 ## Artifacts
@@ -1369,7 +1973,7 @@ from the archived artifact named in each README:
 
 ### MuVal
 
-1. Satoshi Kura and Hiroshi Unno. Solving First-Order Fixed-Point Logics via a Least-to-Greatest Transformation Based on Game Semantics. POPL 2027. arXiv: [2607.10650](https://arxiv.org/abs/2607.10650)
+1. Satoshi Kura and Hiroshi Unno. Solving First-Order Fixed-Point Logics via a Least-to-Greatest Transformation Based on Game Semantics. POPL 2027. DOI: [10.1145/3871771](https://doi.org/10.1145/3871771)
 
 1. Hiroshi Unno, Tachio Terauchi, Yu Gu, and Eric Koskinen. Modular Primal-Dual Fixpoint Logic Solving for Temporal Verification. POPL 2023. DOI: [10.1145/3571265](https://doi.org/10.1145/3571265)
 
@@ -1390,6 +1994,8 @@ from the archived artifact named in each README:
 1. Satoshi Kura and Hiroshi Unno. Automated Verification of Higher-Order Probabilistic Programs via a Dependent Refinement Type System. ICFP 2024. DOI: [10.1145/3674662](https://doi.org/10.1145/3674662)
 
 ### MuCyc
+
+1. Jung-Cheng Lin, Chia-Hsuan Su, Jie-Hong R. Jiang, and Hiroshi Unno. Exact Symbolic Reasoning for Nonlinear Stochastic SMT via Cylindrical Algebraic Decomposition. SAT 2026. DOI: [10.4230/LIPIcs.SAT.2026.24](https://doi.org/10.4230/LIPIcs.SAT.2026.24)
 
 1. Ivana Bocevska, Takeshi Tsukada, Hiroshi Unno, Oded Padon, and Sharon Shoham. Lagrangian-Based Duality for Quantified SMT Algorithms. CAV 2026. DOI: [10.1007/978-3-032-32526-6_4](https://doi.org/10.1007/978-3-032-32526-6_4)
 

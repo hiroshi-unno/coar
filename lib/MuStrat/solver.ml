@@ -2796,6 +2796,7 @@ module Make (Cfg : Config.ConfigType) = struct
             verbose = config.verbose;
             elimination = SkolemPred;
             share_witnesses = No_witness_sharing;
+            bool_witness = false;
           }
     end :
       MuCLP.Qelim.Config.ConfigType)
@@ -2848,6 +2849,63 @@ module Make (Cfg : Config.ConfigType) = struct
   let chc_timeout_dual = ref config.chc_initial_timeout
   let chc_timeout_backup_primal = ref config.chc_initial_timeout
   let chc_timeout_backup_dual = ref config.chc_initial_timeout
+
+  (* [carry_lemmas_across_rungs]: the lemmas of the last in-process check
+     ask that ended undecided, with that check's printed problem; [None]
+     otherwise.  [ask_with_rung_carry ~budget chc ask] seeds [ask] with them
+     only when [chc] prints as that same problem, consumes them either way,
+     and keeps the lemmas of [ask] only when it too ends undecided.  Pre:
+     [ask] is one solve of [chc] (that value) by the CHC solver of this
+     process.
+     Post: the answer is [ask]'s; a seed is applied to at most one solve, and
+     only to a solve of the system it was learned on, where each lemma
+     over-approximates the derivable facts within its level, so it prunes
+     the search and excludes no derivation.  The capture flag is restored
+     whatever [ask] does, and when no ask has ended undecided since the
+     last decided one the call does exactly what [ask ()] does. *)
+  let rung_carry : (string * SPACER.Solver.Carry.t) option ref =
+    ref None (* global-ok: per run, as the budgets above; checks are asked one at a time *)
+
+  let ask_with_rung_carry ~budget chc ask =
+    (* Printing a problem draws fresh names, which moves every later name
+       and with it the run's trajectory (names decide draws in the backends),
+       so the problem is printed only when lemmas are held or have just been
+       captured: a run in which no ask ends undecided is the run without the
+       field. *)
+    let key = lazy (PCSP.Problem.str_of chc) in
+    let module C = SPACER.Solver.Carry in
+    let seed =
+      match !rung_carry with
+      | Some (k, c) when String.equal k (Lazy.force key) -> Some c
+      | _ -> None
+    in
+    rung_carry := None;
+    let undecided0 = !C.capture_undecided in
+    C.capture_undecided := true;
+    C.seed_next seed;
+    let t0 = Common.PhaseTime.now () in
+    let r =
+      Common.Timer.protect
+        ~finally:(fun () ->
+          (* a seed left unconsumed (a solver other than Spacer) must not
+             reach a later solve of another system *)
+          C.seed_next None;
+          C.capture_undecided := undecided0)
+        ask
+    in
+    let captured = C.take_for chc in
+    (match (r, captured) with
+    | Ok ((PCSP.Problem.Timeout | PCSP.Problem.Unknown), _), Some c ->
+        rung_carry := Some (Lazy.force key, c)
+    | _ -> ());
+    if LoopPhase.timeline then
+      eprintf
+        "mustrat-rung-carry: budget=%d seeded=%d secs=%.2f kept=%d capture=%.2f\n%!"
+        budget !C.last_seeded
+        (Common.PhaseTime.now () -. t0)
+        (Option.value_map !rung_carry ~default:0 ~f:(fun (_, c) -> C.size c))
+        !C.last_capture_secs;
+    r
 
   (* Per side (index 0 primal, 1 dual), the number of tagged re-asks
      ([chain_pair_regions_free_opponent_values]) in a row that returned no
@@ -2902,6 +2960,29 @@ module Make (Cfg : Config.ConfigType) = struct
         (module Make (struct
           let config = cfg
         end) : SolverType))
+
+  (* [with_z3_context_policy f] runs [f] under the Z3 context rules (the
+     forced collection before a new context, and the context pool) of the
+     constraint solver configuration [pcsp_solver] names, when that is PCSat's,
+     and under the library's defaults otherwise.
+
+     Why: MuStrat asks most of its questions in fresh Z3 contexts of its own
+     (its strategy checks, its ranking and refinement questions, and the copy
+     it forks to ask a check again), not through PCSat.  PCSat installs its
+     rules only around its own entry points and only in the calling domain, so
+     without this those contexts read the library's default, a full major
+     collection before every new context.  A full collection walks the whole
+     live heap, and a MuStrat run over a large heap that makes over a thousand
+     contexts spent nearly two thirds of a 300 s budget in them and lost its
+     answer; under PCSat's default (one collection per 8 contexts) it answers.
+     The questions asked are the same; only the collector's timing changes.
+     The domain-local setting is inherited by domains spawned and copies
+     forked inside [f]. *)
+  let with_z3_context_policy f =
+    match ExtFile.unwrap config.pcsp_solver with
+    | Ok (PCSPSolver.Config.PCSat cfg) ->
+        PCSat.Solver.with_z3_context_policy cfg f
+    | Ok _ | Error _ -> f ()
 
   let optimizer_cfg = ExtFile.unwrap config.optimizer
   let verbose = true
@@ -3088,6 +3169,50 @@ module Make (Cfg : Config.ConfigType) = struct
                (sprintf "### The %s is not validated (answering unknown): %s"
                   what reason);
           Ok Unknown
+
+  (* [check_reads_open_term chc]: whether a formula of the check [chc] reads a
+     value the background theory leaves open -- a division or remainder whose
+     divisor is not a non-zero literal, a selector of a datatype with several
+     constructors not guarded by its own tester, a sequence read, an
+     exponentiation, a floating-point operation the standard leaves
+     underspecified -- so that the formula can be true in one model of the
+     theory and false in another.
+     Contract: [false] means every formula of [chc] has, at each valuation of
+     its variables and unknowns, one truth value in every model, so a
+     refutation of [chc] -- an unsatisfiable answer, with or without a
+     derivation -- holds in every model.  [true] promises nothing; it
+     over-approximates: every formula counts, not only those a counter-play
+     uses, a selector guarded only by an [ite] on its tester counts, and a
+     formula that cannot be converted counts.  Applications of the check's
+     defined functions are not counted: in a strategy check they are the
+     generated size functions of datatypes, total and fixed by the
+     constructor equations of their definition.
+     Why it is asked: a solver's [unsat] says only that no interpretation of
+     the unknowns satisfies the check in every model at once, which is weaker
+     than "in every model there is none" once a value is open (each model may
+     have its own); see the dual side's (C2) arms below. *)
+  let check_reads_open_term chc =
+    let open LogicOld in
+    let open_at_root = function
+      | Term.FunApp ((T_int.Div _ | T_int.Rem _ | T_real.RDiv), [ _; b ], _) ->
+          not (ClauseOld.nonzero_literal b)
+      (* an embedded formula's own terms are visited by the traversal *)
+      | Term.FunApp ((FVar _ | T_bool.Formula _), _, _) -> false
+      | Term.FunApp (sym, _, _) -> ClauseOld.theory_open_symbol sym
+      | _ -> false
+    in
+    let exi_senv = PCSP.Problem.senv_of chc in
+    Set.exists (PCSP.Problem.formulas_of chc) ~f:(fun (uni_senv, phi) ->
+        try
+          let phi =
+            ClauseOld.settle_guarded_selector_reads
+              (Logic.ExtTerm.to_old_fml exi_senv uni_senv phi)
+          in
+          let found = ref false in
+          Formula.iter_term phi ~f:(fun t ->
+              if (not !found) && open_at_root t then found := true);
+          !found
+        with exn when not (Common.Timer.is_async exn) -> true)
 
   (* For the opponent's ranking key [WF_P_], the pairs of ground states its
      ranking must contain for the checked side's derivation to be a play the
@@ -3567,8 +3692,8 @@ module Make (Cfg : Config.ConfigType) = struct
            is the same up to the smaller budget), and an undecided split with
            no cut explored as far as any budget would. *)
         let large = config.split_ground_alternative_budget in
-        let cuts0 = !GroundGoals.smallest_cuts in
-        let escapes0 = !GroundGoals.smallest_escapes in
+        let cuts0 = GroundGoals.smallest_cuts_count () in
+        let escapes0 = GroundGoals.smallest_escapes_count () in
         (* [split_ground_large_pass_literal_box]: the first pass records the
            explorations that leave the clauses' literal box, the second is not
            asked after one did and stops each exploration at its first atom
@@ -3582,9 +3707,9 @@ module Make (Cfg : Config.ConfigType) = struct
         in
         (match r with
         | `Nothing
-          when !GroundGoals.smallest_cuts > cuts0
+          when GroundGoals.smallest_cuts_count () > cuts0
                && (not !split_cut_seen) && large > small ->
-            if box && !GroundGoals.smallest_escapes > escapes0 then (
+            if box && GroundGoals.smallest_escapes_count () > escapes0 then (
               if split_census then
                 eprintf "mustrat-alt-split: large-pass-skipped escaped\n%!";
               Debug.print
@@ -3593,13 +3718,14 @@ module Make (Cfg : Config.ConfigType) = struct
                     atom left the literal box)";
               `Nothing)
             else
-              let cuts1 = !GroundGoals.smallest_cuts in
+              let cuts1 = GroundGoals.smallest_cuts_count () in
               let r' =
                 split_ground_goals_once ?prove ~budget_after_cut:small
                   ?literal_box:(if box then Some `Stop else None)
                   ~budget:large chc
               in
-              if !GroundGoals.smallest_cuts > cuts1 then split_cut_seen := true;
+              if GroundGoals.smallest_cuts_count () > cuts1 then
+                split_cut_seen := true;
               r'
         | r -> r)
 
@@ -3612,14 +3738,14 @@ module Make (Cfg : Config.ConfigType) = struct
       GroundGoals.bounded_ask ?max:config.split_ground_alternative_max_asks
         GroundGoals.ask_z3
     in
-    let escapes0 = !GroundGoals.smallest_escapes in
+    let escapes0 = GroundGoals.smallest_escapes_count () in
     let census outcome =
       let outcome =
         match literal_box with
         | None -> sprintf "%s budget=%d" outcome budget
         | Some _ ->
             sprintf "%s budget=%d escaped=%d" outcome budget
-              (!GroundGoals.smallest_escapes - escapes0)
+              (GroundGoals.smallest_escapes_count () - escapes0)
       in
       let msg =
         sprintf "%s asks=%d secs=%.2f" outcome !asks
@@ -3665,7 +3791,9 @@ module Make (Cfg : Config.ConfigType) = struct
               (sprintf "undecided leaves=%d derived=%d tried=%d%s" leaves
                  derived tried
                  (if split_first_on () then
-                    let atoms, unknown, cut = !GroundGoals.last_smallest_stats in
+                    let atoms, unknown, cut =
+                      GroundGoals.last_smallest_stats_value ()
+                    in
                     sprintf " last-explored=%d unknown-tries=%d cut=%b" atoms
                       unknown cut
                   else ""));
@@ -3783,27 +3911,32 @@ module Make (Cfg : Config.ConfigType) = struct
         continue_census "dropped";
         PCSatCommon.ParallelRace.finish t
 
-  (* Under [strategy_free_race_solver]: per side ([true] the primal), the race
-     of the copy that asks the side's strategy-free check of the raced solver.
+  (* Under [strategy_free_race_solver] and [strategy_free_race_direct_solver]:
+     per side ([true] the primal) and per form ([true] the check itself,
+     [false] its complement), the race of the copy that asks the side's
+     strategy-free check of the raced solver.
      Invariant: a side has an entry only while its race has not been
      finished by this process; a race inherited at a fork (its [owner] is another process, the
      copy that now runs being a sibling of its copy) is not this process's and
      is forgotten, never finished, so that the sibling is left alone and the
      run's present process may start a race of its own.  Reset at each
      [solve]. *)
-  let strategy_free_races : (bool, PCSatCommon.ParallelRace.t) Hashtbl.t =
+  let strategy_free_races :
+      (bool * bool, PCSatCommon.ParallelRace.t) Hashtbl.t =
     Hashtbl.Poly.create ()
 
-  (* [strategy_free_race_running turn]: whether this process has a race of
-     [turn]'s strategy-free check running; forgets an inherited one *)
-  let strategy_free_race_running turn =
-    match Hashtbl.find strategy_free_races turn with
+  (* [strategy_free_race_running key]: whether this process has a race of
+     [key]'s strategy-free check running ([key] is the side and whether the
+     race asks the check itself rather than its complement); forgets an
+     inherited one *)
+  let strategy_free_race_running key =
+    match Hashtbl.find strategy_free_races key with
     | None -> false
     | Some t ->
         if Pid.equal t.PCSatCommon.ParallelRace.owner (Core_unix.getpid ())
         then true
         else (
-          Hashtbl.remove strategy_free_races turn;
+          Hashtbl.remove strategy_free_races key;
           false)
 
   (* Stop every strategy-free race of this process: kill and reap its copy.
@@ -4181,6 +4314,24 @@ module Make (Cfg : Config.ConfigType) = struct
   let wf_by_construction : (string, Logic.term) Hashtbl.t =
     Hashtbl.create (module String)
 
+  (* Under [wf_resynthesis_shape_floor]: per ranking key (by name), the shape
+     [(nl, np)] -- lexicographic components, pieces -- of the kind certificate
+     of the ranking last installed for the key by re-synthesis, which the
+     key's next re-synthesis starts its template from.  A ranking installed
+     without a certificate (a presolved candidate) leaves the entry as it
+     was, and so does a refinement later undone.  Only a search-order hint:
+     no entry changes which rankings a refinement admits.  Reset at each
+     [solve]. *)
+  let wf_shape_of_key : (string, int * int) Hashtbl.t =
+    Hashtbl.create (module String)
+
+  (* Under [wf_resynthesis_shape_floor = Next_shape_once]: the ranking keys
+     (by name) whose stored shape has already been stepped beyond a fitted
+     one; such a key's later shapes are stored as fitted.  Reset at each
+     [solve]. *)
+  let wf_stepped_keys : string Hash_set.t =
+    Hash_set.create (module String) (* global-ok: reset at each solve *)
+
   (* Under [generalise_chain_pairs]: per ranking key (by name), the regions
      (see [chain_regions_of]) of the refinements whose generalised problem
      was the one solved, each as its variables (the two states, in the key's
@@ -4264,28 +4415,115 @@ module Make (Cfg : Config.ConfigType) = struct
   let multiphase_candidate = RankCandidates.multiphase_candidate
   let lex_candidate = RankCandidates.lex_candidate
 
+  (* Per-run counts of [ranking_contains]'s outcomes, in this order: pairs
+     asked; decided true by simplification; decided false by
+     simplification; left undecided by simplification; refused (a ranking
+     of another arity, or a failed conversion); and, of the undecided ones
+     under [ranking_contains_exact], decided contained, decided not
+     contained, and left unknown by the validity check.  Reset at each
+     [solve]; they decide nothing. *)
+  let contains_counts = Array.init 8 ~f:(fun _ -> Stdlib.Atomic.make 0)
+  let contains_count i = Stdlib.Atomic.incr contains_counts.(i)
+  let contains_printer_registered = Stdlib.Atomic.make false
+
+  (* Registers, once per process, the printer of [contains_counts]: one
+     stderr line at the process's exit, or at the phase-time account's
+     report, which a termination signal or a run handed to a forked copy
+     makes when [at_exit] does not run; printed once, whichever comes first.
+     A copy that took over the run prints the run's counts (it inherited
+     the process's counts at the fork); the process it took over from may
+     print its own as of the fork first, so the last such line of a run is
+     the run's. *)
+  let register_contains_printer () =
+    if not (Stdlib.Atomic.exchange contains_printer_registered true) then (
+      let printed = Stdlib.Atomic.make false in
+      let report () =
+        if not (Stdlib.Atomic.exchange printed true) then
+          let g i = Stdlib.Atomic.get contains_counts.(i) in
+          Stdlib.Printf.eprintf
+            "mustrat-ranking-contains: exact=%b asked=%d true=%d false=%d \
+             undecided=%d refused=%d exact_contained=%d \
+             exact_not_contained=%d exact_unknown=%d pid=%d\n%!"
+            config.ranking_contains_exact (g 0) (g 1) (g 2) (g 3) (g 4) (g 5)
+            (g 6) (g 7)
+            (Pid.to_int (Core_unix.getpid ()))
+      in
+      Stdlib.at_exit report;
+      Common.PhaseTime.at_report report)
+
   (* [ranking_contains ranking (a, b)]: whether the ranking [ranking] (a
-     lambda over the two states' positions) holds at the ground pair [(a, b)],
-     decided by substituting the pair and simplifying.  True only when the
-     simplified formula is [true]; a ranking of another arity, a formula the
-     simplifier leaves undecided, or a failed conversion answers false, the
-     answer that lets the caller change the ranking. *)
+     lambda over the two states' positions) holds at the ground pair [(a, b)].
+     Assumes [a] and [b] are ground terms (values of a play).  Guarantees:
+     [true] only when the instance is true -- its simplification is [true],
+     or, under [ranking_contains_exact], the validity check proved the
+     closed instance valid.  [false] when the simplification is [false] or
+     the check proved the instance invalid (a decided "not contained"), and
+     also, undecided, for a ranking of another arity, a failed conversion,
+     an instance the simplifier leaves open without [ranking_contains_exact],
+     and one the check does not decide; [false] is the answer that lets the
+     caller change the ranking.
+     Why the exact branch: keeping a ranking only when it contains every
+     asked pair ensures a key's rankings never repeat only if "not
+     contained" is decided; a ranking that does contain a pair the
+     simplifier cannot evaluate would otherwise be re-synthesised on pairs it
+     already covers, which is the cycle the rule exists to exclude.  The
+     instance is closed and ground, so its validity is its truth. *)
   let ranking_contains ranking (a, b) =
+    contains_count 0;
     let args, body = Logic.Term.let_lam ranking in
     let pair = a @ b in
-    if List.length args <> List.length pair then false
+    if List.length args <> List.length pair then (
+      contains_count 4;
+      false)
     else
-      try
-        let sub =
-          Map.Poly.of_alist_exn
-            (List.map2_exn args pair ~f:(fun (x, _) t ->
-                 (x, Logic.ExtTerm.of_old_term t)))
-        in
-        LogicOld.Formula.is_true @@ Evaluator.simplify
-        @@ Logic.ExtTerm.to_old_fml Map.Poly.empty
-             (Map.Poly.of_alist_exn args)
-             (Logic.ExtTerm.subst sub body)
-      with exn when not (Common.Timer.is_async exn) -> false
+      match
+        try
+          let sub =
+            Map.Poly.of_alist_exn
+              (List.map2_exn args pair ~f:(fun (x, _) t ->
+                   (x, Logic.ExtTerm.of_old_term t)))
+          in
+          Some
+            (Evaluator.simplify
+            @@ Logic.ExtTerm.to_old_fml Map.Poly.empty
+                 (Map.Poly.of_alist_exn args)
+                 (Logic.ExtTerm.subst sub body))
+        with exn when not (Common.Timer.is_async exn) -> None
+      with
+      | None ->
+          contains_count 4;
+          false
+      | Some phi when LogicOld.Formula.is_true phi ->
+          contains_count 1;
+          true
+      | Some phi when LogicOld.Formula.is_false phi ->
+          contains_count 2;
+          false
+      | Some phi ->
+          contains_count 3;
+          if not config.ranking_contains_exact then false
+          else if
+            (not (Set.is_empty (LogicOld.Formula.tvs_of phi)))
+            || Z3Smt.Z3interface.may_not_return phi
+          then (
+            contains_count 7;
+            false)
+          else (
+            match
+              Z3Smt.Z3interface.check_valid ~id:None (LogicOld.get_fenv ()) phi
+            with
+            | `Valid ->
+                contains_count 5;
+                true
+            | `Invalid _ ->
+                contains_count 6;
+                false
+            | _ ->
+                contains_count 7;
+                false
+            | exception exn when not (Common.Timer.is_async exn) ->
+                contains_count 7;
+                false)
 
   (* Whether the directed graph of the ground pairs [pairs] has a cycle.  A
      relation containing a cycle is not well-founded, and a finite acyclic set
@@ -4483,16 +4721,33 @@ module Make (Cfg : Config.ConfigType) = struct
 
   let use_solspace = false
 
+  let str_of_strat key args phi' =
+    sprintf "%s(%s) := %s" (Ident.name_of_tvar key)
+      (String.concat_map_list ~sep:"," args ~f:(fst >> Ident.name_of_tvar))
+      (LogicOld.Formula.str_of @@ Evaluator.simplify
+      @@ Logic.ExtTerm.to_old_fml Map.Poly.empty (Map.Poly.of_alist_exn args)
+           phi')
+
   let print_strat key args phi' =
-    Debug.print
-    @@ lazy
-         (sprintf "%s(%s) := %s" (Ident.name_of_tvar key)
-            (String.concat_map_list ~sep:"," args
-               ~f:(fst >> Ident.name_of_tvar))
-            (LogicOld.Formula.str_of @@ Evaluator.simplify
-            @@ Logic.ExtTerm.to_old_fml Map.Poly.empty
-                 (Map.Poly.of_alist_exn args)
-                 phi'))
+    Debug.print @@ lazy (str_of_strat key args phi')
+
+  (* The instrument of [rank_demand] and of the wf read-back: see there. *)
+  let play_dump = Option.is_some (Sys.getenv "COAR_MUSTRAT_PLAY_DUMP")
+
+  (* With the play dump, COAR_MUSTRAT_PLAY_DUMP_STOP=KEY:N ends the process
+     (exit status 0) once the play read after the N-th installed ranking of
+     KEY has been printed: a run then replays its prefix and one ranking
+     question and reports the play that answer leads to.  The count of
+     rankings installed per key is the instrument's own state. *)
+  let play_dump_stop =
+    if not play_dump then None
+    else
+      Option.bind (Sys.getenv "COAR_MUSTRAT_PLAY_DUMP_STOP") ~f:(fun s ->
+          match String.rsplit2 s ~on:':' with
+          | Some (k, n) -> Option.map (Int.of_string_opt n) ~f:(fun n -> (k, n))
+          | None -> None)
+
+  let play_dump_ranks : (string, int) Hashtbl.t = Hashtbl.create (module String) (* global-ok: an env-gated per-process instrument *)
 
   let z3_solve =
     let module Z3interface =
@@ -4764,8 +5019,8 @@ module Make (Cfg : Config.ConfigType) = struct
      a [Sat] answer as well; it is used in place of [solve] only under
      [check_refinement_kinds], to re-check an accepted refinement's rankings.
      The answer it gives is the one [solve] gives. *)
-  let refine_strat ?(extra_plays = []) ?check ?solve_certs ?solve_wf solve
-      cex (dual_strat_wf, dual_strat_fn, dual_nu_wfs) =
+  let refine_strat ?(extra_plays = []) ?check ?solve_certs ?solve_wf
+      ?solve_wf_certs solve cex (dual_strat_wf, dual_strat_fn, dual_nu_wfs) =
     let open Ast.LogicOld in
     (* Under [chain_pair_regions_with_passed_choices] (read only with
        [generalise_chain_pairs] or [chain_pair_regions_by_mbp]): the losing conditions of the alternatives
@@ -4878,6 +5133,17 @@ module Make (Cfg : Config.ConfigType) = struct
        in these two references for the read-back. *)
     let last_asked = ref [] in
     let last_wf_copies = ref Set.Poly.empty in
+    (* Under [wf_resynthesis_shape_floor]: the starting template shape the
+       last build gave each copy it declared [WF] whose key has a recorded
+       shape ([wf_shape_of_key]); passed to the constraint solver as
+       [PCSP.Params.template_shapes].  Empty with the field off. *)
+    let last_shape_floor = ref Map.Poly.empty in
+    let shape_floor_on =
+      match config.wf_resynthesis_shape_floor with
+      | Configured_shape -> false
+      | Last_shape | Next_shape | Next_shape_once | Next_shape_past_coeff _ ->
+          true
+    in
     (* Under [~generalise] (only with [generalise_chain_pairs]): the regions
        the last build read off the plays, per key whose copy it declared [WF],
        and how many region clauses (stored and new) it added in all. *)
@@ -4939,6 +5205,32 @@ module Make (Cfg : Config.ConfigType) = struct
               ~wf_key:key ~arity:(List.length args))
         |> ChainPairs.dedup_and_sort
       in
+      (* A measurement instrument, only with COAR_MUSTRAT_PLAY_DUMP set: one
+         stderr line per play and ranking key with the play's adjacent chain
+         pairs (the visits of the ranked predicate, nearest first), which
+         is what a run's refinements are asked; it builds no solver object,
+         so it leaves the run's questions as they are. *)
+      if play_dump then
+        List.iteri trees ~f:(fun i tree ->
+            let adj =
+              chain_pairs_of ~nearest_only:true tree ~wf_key:key
+                ~arity:(List.length args)
+            in
+            eprintf "playdump pairs key=%s play=%d/%d n=%d: %s\n%!"
+              (Ident.name_of_tvar key) (i + 1) (List.length trees)
+              (List.length adj)
+              (String.concat_map_list ~sep:"; " adj ~f:(fun (a, b) ->
+                   sprintf "(%s)->(%s)"
+                     (String.concat_map_list ~sep:"," ~f:LogicOld.Term.str_of a)
+                     (String.concat_map_list ~sep:"," ~f:LogicOld.Term.str_of b))));
+      (match play_dump_stop with
+       | Some (k, n)
+         when String.equal k (Ident.name_of_tvar key)
+              && Option.value ~default:0 (Hashtbl.find play_dump_ranks k) >= n
+         ->
+           eprintf "playdump stop key=%s after rank %d\n%!" k n;
+           Common.ProcessExit.exit 0
+       | _ -> ());
       if not (List.is_empty extra_plays) then
         Debug.print
         @@ lazy
@@ -4992,6 +5284,22 @@ module Make (Cfg : Config.ConfigType) = struct
               pairs)
             else (
               last_wf_copies := Set.add !last_wf_copies copy;
+              (if shape_floor_on then
+                 match
+                   Hashtbl.find wf_shape_of_key (Ident.name_of_tvar key)
+                 with
+                 | Some ((nl, np) as shape) ->
+                     last_shape_floor :=
+                       Map.Poly.set !last_shape_floor ~key:copy ~data:shape;
+                     (* one stderr line per floor given, for a census of
+                        where the field acts; nothing without the variable *)
+                     if
+                       Option.is_some
+                         (Sys.getenv "COAR_MUSTRAT_SHAPE_FLOOR_CENSUS")
+                     then
+                       eprintf "mustrat-shape-floor: asked key=%s nl=%d np=%d\n%!"
+                         (Ident.name_of_tvar key) nl np
+                 | None -> ());
               Debug.print
               @@ lazy
                    (sprintf
@@ -5266,6 +5574,7 @@ module Make (Cfg : Config.ConfigType) = struct
       in
       last_asked := [];
       last_wf_copies := Set.Poly.empty;
+      last_shape_floor := Map.Poly.empty;
       last_regions := [];
       last_region_clauses := 0;
       presolved := [];
@@ -5365,10 +5674,26 @@ module Make (Cfg : Config.ConfigType) = struct
                           (Kind.add_kinds (Map.key_set fsenv) Kind.FN
                              Map.Poly.empty))))
           in
-          PCSP.Params.make ~kind_map
+          PCSP.Params.make ~kind_map ~template_shapes:!last_shape_floor
             (Map.force_merge_list [ senv_build; fsenv; pair_senv ])
         in
-        PCSP.Problem.normalize @@ PCSP.Problem.of_formulas ~params cs
+        (* The refinement problem carries the datatypes it is over
+           ([with_used_datatypes]: those its constraints and unknowns
+           mention, and those of the size functions in the global function
+           environment): a consumer that declares only
+           [PCSP.Problem.dtenv_of] -- a solver context, a printer, a CHC
+           backend -- otherwise sees no datatype, while the global function
+           environment it also declares holds each datatype's size function,
+           whose body applies that datatype's testers.  An empty environment
+           here made a game with an array over a datatype raise when PCSat
+           set up its solver context.  Not the whole global datatype
+           environment: it holds datatypes seeded into every process, and
+           declaring those to an integer game's solver contexts changed the
+           search and lost answers.  Only declarations are added: the
+           constraints, the unknowns and their kinds are those built above,
+           so the problem asked is the same. *)
+        PCSP.Problem.normalize @@ PCSP.Problem.with_used_datatypes
+        @@ PCSP.Problem.of_formulas ~params cs
       in
       if use_solspace then
         PCSP.Problem.set_params_sol_space pfwcsp
@@ -5381,6 +5706,11 @@ module Make (Cfg : Config.ConfigType) = struct
        check of an accepted refinement; empty when the answer did not come
        from a call that records them *)
     let last_certs = ref Map.Poly.empty in
+    (* Under [wf_resynthesis_shape_floor]: the kind certificates the bounded
+       re-synthesis attempt last returned, read only for the shapes of the
+       rankings installed from it ([wf_shape_of_key]); kept apart from
+       [last_certs] so that no check reads them.  Reset with [last_certs]. *)
+    let last_shape_certs = ref Map.Poly.empty in
     let solve_unbounded =
       match solve_certs with
       | Some solve_certs when config.check_refinement_kinds ->
@@ -5399,6 +5729,15 @@ module Make (Cfg : Config.ConfigType) = struct
        solver's [Timeout], raised below as [RefinementBudgetExpired]. *)
     let solve pfwcsp =
       match solve_wf with
+      | Some _ when shape_floor_on
+                    && Option.is_some solve_wf_certs
+                    && not (Set.is_empty !last_wf_copies) ->
+          (* the same call and budget as [solve_wf], keeping the kind
+             certificates its answer comes with *)
+          let solve_wf_certs = Option.value_exn solve_wf_certs in
+          Or_error.map (solve_wf_certs pfwcsp) ~f:(fun (sol, n, certs) ->
+              last_shape_certs := certs;
+              (sol, n))
       | Some solve_wf when not (Set.is_empty !last_wf_copies) ->
           solve_wf pfwcsp
       | Some solve_wf when bound_last_refinement () -> solve_wf pfwcsp
@@ -6213,6 +6552,7 @@ module Make (Cfg : Config.ConfigType) = struct
        returned. *)
     let solve_refinement_unpresolved pfwcsp =
     last_certs := Map.Poly.empty;
+    last_shape_certs := Map.Poly.empty;
     (*if verbose then*)
     Debug.print
     @@ lazy
@@ -6328,6 +6668,7 @@ module Make (Cfg : Config.ConfigType) = struct
           in
           if Set.is_empty (PCSP.Problem.formulas_of pfwcsp) then (
             last_certs := Map.Poly.empty;
+            last_shape_certs := Map.Poly.empty;
             Result.Ok (PCSP.Problem.Sat (set Map.Poly.empty), 0))
           else
             match solve_refinement_unpresolved pfwcsp with
@@ -6918,11 +7259,93 @@ module Make (Cfg : Config.ConfigType) = struct
                   in
                   Debug.print @@ lazy "## Refined the wf strategy of the side whose counter-play won the check:";
                   print_strat data args term';
+                  if play_dump then
+                    (eprintf "playdump rank replaces=%b %s\n%!" replaces
+                       (str_of_strat data args term');
+                     Hashtbl.update play_dump_ranks (Ident.name_of_tvar data)
+                       ~f:(fun n -> 1 + Option.value ~default:0 n));
                   let lam = Logic.Term.mk_lambda args term' in
                   if replaces then
                     Hashtbl.set wf_by_construction
                       ~key:(Ident.name_of_tvar data) ~data:lam
                   else Hashtbl.remove wf_by_construction (Ident.name_of_tvar data);
+                  (* [wf_resynthesis_shape_floor]: the replacing ranking's
+                     shape, read off its certificate (one ranking of one
+                     level for a [WF] copy: its pieces, and the components
+                     of each piece's tuple) *)
+                  (if shape_floor_on && replaces then
+                     match Map.Poly.find !last_shape_certs key with
+                     | Some [ { PCSatCommon.KindCert.levels = [ (px, _) ]; _ } ]
+                       when not (List.is_empty px) ->
+                         let np = List.length px in
+                         let nl =
+                           List.fold px ~init:1 ~f:(fun m (_, rs) ->
+                               max m (List.length rs))
+                         in
+                         (* the largest coefficient mass of a component:
+                            the sum of the absolute values of the
+                            coefficients of its non-constant monomials (0
+                            for a component that is not an integer
+                            polynomial) *)
+                         let mass =
+                           List.fold px ~init:0 ~f:(fun m (_, rs) ->
+                               List.fold rs ~init:m ~f:(fun m r ->
+                                   let c =
+                                     try
+                                       Map.Poly.fold
+                                         (Normalizer.int_monomials_of
+                                            (Value.Int Z.one) r)
+                                         ~init:Z.zero
+                                         ~f:(fun ~key:mono ~data:c acc ->
+                                           if Map.Poly.is_empty mono then acc
+                                           else
+                                             Z.(acc + abs (Value.int_of c)))
+                                     with exn_
+                                     when not (Common.Timer.is_async exn_) ->
+                                       Z.zero
+                                   in
+                                   if Z.fits_int c then max m (Z.to_int c)
+                                   else Int.max_value))
+                         in
+                         let shape = (nl, np) in
+                         let nl, np =
+                           (* the template grew past the shape this
+                              re-synthesis started from (one component and
+                              one piece without a floor) *)
+                           let fl, fp =
+                             Option.value ~default:(1, 1)
+                               (Map.Poly.find !last_shape_floor key)
+                           in
+                           match config.wf_resynthesis_shape_floor with
+                           | Next_shape when nl > fl || np > fp ->
+                               Template.WFPredicate.ShapeGrowth
+                               .diagonal_next (nl, np)
+                           | Next_shape_once
+                             when (nl > fl || np > fp)
+                                  && not
+                                       (Hash_set.mem wf_stepped_keys
+                                          (Ident.name_of_tvar data)) ->
+                               Hash_set.add wf_stepped_keys
+                                 (Ident.name_of_tvar data);
+                               Template.WFPredicate.ShapeGrowth
+                               .diagonal_next (nl, np)
+                           | Next_shape_past_coeff n when mass >= n ->
+                               Template.WFPredicate.ShapeGrowth
+                               .diagonal_next (nl, np)
+                           | _ -> (nl, np)
+                         in
+                         Hashtbl.set wf_shape_of_key
+                           ~key:(Ident.name_of_tvar data) ~data:(nl, np);
+                         if
+                           Option.is_some
+                             (Sys.getenv "COAR_MUSTRAT_SHAPE_FLOOR_CENSUS")
+                         then
+                           eprintf
+                             "mustrat-shape-floor: stored key=%s nl=%d np=%d \
+                              fitted=%dx%d mass=%d\n%!"
+                             (Ident.name_of_tvar data) nl np (fst shape)
+                             (snd shape) mass
+                     | _ -> ());
                   SteerAudit.install ~key:(Ident.name_of_tvar data)
                     ~contains:(ranking_contains lam)
                     ~demand:
@@ -8871,6 +9294,10 @@ module Make (Cfg : Config.ConfigType) = struct
                   (PCSPSolver.solve
                      ~timeout:(Some !(chc_budget ~backup:false turn))
                      ~bpvs:Set.Poly.empty)
+                ~solve_wf_certs:
+                  (PCSPSolver.solve_with_kind_certificates
+                     ~timeout:(Some !(chc_budget ~backup:false turn))
+                     ~bpvs:Set.Poly.empty)
                 ~solve_certs:
                   (PCSPSolver.solve_with_kind_certificates ~timeout:None
                      ~bpvs:Set.Poly.empty)
@@ -9363,6 +9790,51 @@ module Make (Cfg : Config.ConfigType) = struct
               VerdictValidation.solution_validates
                 ~timeout_ms:config.validate_verdicts_timeout_ms chc sol)
             Valid
+      | PCSP.Problem.Unsat _, _
+        when (not turn)
+             && Map.Poly.is_empty primal_strat_wf
+             && Map.Poly.is_empty primal_strat_fn
+             && (check_reads_open_term chc
+                || ((not (phys_equal !played_chc chc))
+                   && check_reads_open_term !played_chc)) ->
+          (* The two arms below answer outright when the checked side has no
+             ranking key and no Skolem key and its check is unsatisfiable;
+             the caller flips the dual side's [Invalid] into [valid].  That
+             reading needs the refutation in EVERY model of the theory: the
+             input is valid only if it holds in every model, so its dual must
+             fail in every model.  A solver's [unsat] says less once the
+             check reads a value the theory leaves open: only that no
+             interpretation of the unknowns works in all models at once, or
+             -- a derivation found at the open value one model fixes -- that
+             the dual fails in that model.  With
+             [P l n =mu (n = 0 /\ hd l = 1) \/ (n > 0 /\ P l (n - 1))] and the
+             query [P nil 2], a constraint solver refutes the dual check
+             (it fails where [hd nil = 1]) and the run printed [valid],
+             although the query is false where [hd nil] is not 1.  The
+             primal side's arms need the refutation in SOME model only,
+             which every backend's [unsat] gives, so they are not guarded.
+             Contract: this arm adds no answer.  It passes the turn, and
+             after the stall rule's count it answers [unknown]; it does not
+             touch a refinement or a win, so every answer the run can still
+             give is one it could give before.  It costs the dual's keyless
+             refutation on checks that read an open value, and
+             [check_reads_open_term] over-approximates those, so it may also
+             cost such a refutation whose derivation never reads the value
+             (a derivation of the ground-goal split, whose every step
+             evaluates to [true], is one). *)
+          eprintf "mustrat-open-term-refutation: declined (dual)\n%!";
+          Debug.print
+          @@ lazy
+               "### The dual check is unsatisfiable, but it reads a value the \
+                theory leaves open, so the refutation need not hold in every \
+                model; not an answer";
+          incr stalls;
+          if gives_up_on_stalls !stalls then Ok Unknown
+          else
+            solve_primal_dual (not turn)
+              ((dual_strat_wf, dual_strat_fn, dual_nu_wfs), dual)
+              ((primal_strat_wf, primal_strat_fn, primal_nu_wfs), primal)
+            >>= fun s -> Ok (Verdict.flip s)
       | Unsat (Some (Formula cex)), _ ->
           if
             Map.Poly.is_empty primal_strat_wf
@@ -9386,7 +9858,10 @@ module Make (Cfg : Config.ConfigType) = struct
                composed from derivations of the goals' ground atoms -- means
                the side's input is invalid, provided the solver's
                unsatisfiability is sound.  The caller flips a dual side's
-               verdict, which needs the dual system to be the negation.
+               verdict, which needs the dual system to be the negation and
+               the refutation to hold in every model of the theory; the arm
+               above declines a dual check that reads an open value, where
+               the solver's word does not give that.
                Without the shortcut the run refines only the opponent and
                can end only by synthesising the opponent's whole winning
                strategy. *)
@@ -9487,6 +9962,10 @@ module Make (Cfg : Config.ConfigType) = struct
                 refine_strat ~extra_plays ~check:!played_chc
                   ~solve_wf:
                     (PCSPSolver.solve
+                       ~timeout:(Some !(chc_budget ~backup:false turn))
+                       ~bpvs:Set.Poly.empty)
+                  ~solve_wf_certs:
+                    (PCSPSolver.solve_with_kind_certificates
                        ~timeout:(Some !(chc_budget ~backup:false turn))
                        ~bpvs:Set.Poly.empty)
                   ~solve_certs:(PCSPSolver.solve_with_kind_certificates
@@ -9599,7 +10078,10 @@ module Make (Cfg : Config.ConfigType) = struct
                composed from derivations of the goals' ground atoms -- means
                the side's input is invalid, provided the solver's
                unsatisfiability is sound.  The caller flips a dual side's
-               verdict, which needs the dual system to be the negation.
+               verdict, which needs the dual system to be the negation and
+               the refutation to hold in every model of the theory; the arm
+               above declines a dual check that reads an open value, where
+               the solver's word does not give that.
                Without the shortcut the run refines only the opponent and
                can end only by synthesising the opponent's whole winning
                strategy. *)
@@ -10158,7 +10640,8 @@ module Make (Cfg : Config.ConfigType) = struct
              ~growth:(Common.ForkGuard.peak_excess_bytes ())
              ()
       then
-        PCSatCommon.ParallelRace.start ~reads:`None (fun () ->
+        PCSatCommon.ParallelRace.start ~reads:`None ~site:"mustrat-race-plain"
+          (fun () ->
             let started = Common.PhaseTime.now () in
             let res =
               ReaskInline.answer (fun () ->
@@ -10223,62 +10706,105 @@ module Make (Cfg : Config.ConfigType) = struct
        reading any counterexample).  So every answer read is an answer of the
        very check the process asks, by a solver sound for satisfiability and
        unsatisfiability; only which solver decides it, and when, changes. *)
+    (* [strategy_free_race_direct_solver]: a second race of the same kind,
+       whose copy asks [chc] itself, not its complement, of the configured
+       solver (a verdict-only Spacer with Z3's rule transformations on).
+
+       Exactness: the copy decides the very CHC the process asks.  A [Sat] is
+       read as [chc]'s win with the solver's map, which for a verdict-only
+       solver is empty and so no certificate: the win arms of [f] read a
+       strategy-free side's win without its solution (an empty ranking map is
+       transitive; the refuted-certificate test claims nothing of an empty
+       map; [validate_verdicts] refuses an empty map, turning the win into
+       [unknown]).  An [Unsat] is read as [chc]'s refutation without a
+       derivation, as for the complement race.  So, as there, only which
+       solver decides the check, and when, changes; the transformations keep
+       whether the query is derivable, and nothing is read through them but
+       that bit. *)
+    let strategy_free_race ~direct sf_file =
+      let key = (turn, direct) in
+      if
+        (not use_copy_blind) && Option.is_none for_refinement
+        && Map.Poly.is_empty primal_strat_wf
+        && Map.Poly.is_empty primal_strat_fn
+        && not (strategy_free_race_running key)
+      then
+        match strategy_free_race_solver sf_file with
+        | Error _ -> None
+        | Ok (module SF : CheckSolverType) -> (
+            let asked = if direct then chc else PCSP.Problem.cochc_to_chc chc in
+            let read_sol = if direct then Fn.id else complement_solution in
+            let label = if direct then "direct " else "" in
+            let started = Common.PhaseTime.now () in
+            match
+              PCSatCommon.ParallelRace.start ~reads:`None
+                ~site:
+                  (if direct then "mustrat-strategy-free-direct"
+                   else "mustrat-strategy-free")
+                (fun () ->
+                  match SF.solve ~timeout:None asked with
+                  | Ok (PCSP.Problem.Sat sol, _) ->
+                      Some (PCSP.Problem.Sat (read_sol sol), -1)
+                  | Ok (PCSP.Problem.Unsat _, _) ->
+                      Some (PCSP.Problem.Unsat None, -1)
+                  | Ok _ | Error _ -> None
+                  | exception exn when not (Common.Timer.is_async exn) -> None)
+            with
+            | `Won res' ->
+                (* in the copy, which now is the run: the races it inherited
+                   are its siblings', forgotten here, never stopped *)
+                continuation := None;
+                Hashtbl.clear strategy_free_races;
+                if LoopPhase.timeline then
+                  eprintf "mustrat-strategy-free-race: %s%s %s after %.1fs\n%!"
+                    label
+                    (if turn then "primal" else "dual")
+                    (match res' with
+                    | PCSP.Problem.Sat _, _ -> "win"
+                    | _ -> "refutation")
+                    (Common.PhaseTime.now () -. started);
+                Debug.print
+                @@ lazy
+                     (sprintf
+                        "### The raced %ssolver decided the %s side's \
+                         strategy-free check after %.1f sec.; the copy \
+                         continues the run"
+                        label
+                        (if turn then "primal" else "dual")
+                        (Common.PhaseTime.now () -. started));
+                Some (f false res')
+            | `Not_started -> None
+            | `Racing t ->
+                if LoopPhase.timeline then
+                  eprintf "mustrat-strategy-free-race: %s%s started\n%!" label
+                    (if turn then "primal" else "dual");
+                Hashtbl.set strategy_free_races ~key ~data:t;
+                None)
+      else None
+    in
     let strategy_free_won =
-      match config.strategy_free_race_solver with
-      | Some sf_file
-        when (not use_copy_blind) && Option.is_none for_refinement
-             && Map.Poly.is_empty primal_strat_wf
-             && Map.Poly.is_empty primal_strat_fn
-             && not (strategy_free_race_running turn) -> (
-          match strategy_free_race_solver sf_file with
-          | Error _ -> None
-          | Ok (module SF : CheckSolverType) -> (
-              let co = PCSP.Problem.cochc_to_chc chc in
-              let started = Common.PhaseTime.now () in
-              match
-                PCSatCommon.ParallelRace.start ~reads:`None (fun () ->
-                    match SF.solve ~timeout:None co with
-                    | Ok (PCSP.Problem.Sat sol, _) ->
-                        Some (PCSP.Problem.Sat (complement_solution sol), -1)
-                    | Ok (PCSP.Problem.Unsat _, _) ->
-                        Some (PCSP.Problem.Unsat None, -1)
-                    | Ok _ | Error _ -> None
-                    | exception exn when not (Common.Timer.is_async exn) -> None)
-              with
-              | `Won res' ->
-                  (* in the copy, which now is the run: the races it inherited
-                     are its siblings', forgotten here, never stopped *)
-                  continuation := None;
-                  Hashtbl.clear strategy_free_races;
-                  if LoopPhase.timeline then
-                    eprintf "mustrat-strategy-free-race: %s %s after %.1fs\n%!"
-                      (if turn then "primal" else "dual")
-                      (match res' with
-                      | PCSP.Problem.Sat _, _ -> "win"
-                      | _ -> "refutation")
-                      (Common.PhaseTime.now () -. started);
-                  Debug.print
-                  @@ lazy
-                       (sprintf
-                          "### The raced solver decided the %s side's \
-                           strategy-free check after %.1f sec.; the copy \
-                           continues the run"
-                          (if turn then "primal" else "dual")
-                          (Common.PhaseTime.now () -. started));
-                  Some (f false res')
-              | `Not_started -> None
-              | `Racing t ->
-                  if LoopPhase.timeline then
-                    eprintf "mustrat-strategy-free-race: %s started\n%!"
-                      (if turn then "primal" else "dual");
-                  Hashtbl.set strategy_free_races ~key:turn ~data:t;
-                  None))
-      | _ -> None
+      match
+        Option.bind config.strategy_free_race_solver
+          ~f:(strategy_free_race ~direct:false)
+      with
+      | Some won -> Some won
+      | None ->
+          Option.bind config.strategy_free_race_direct_solver
+            ~f:(strategy_free_race ~direct:true)
+    in
+    (* the check asked in this process at this rung's budget; under
+       [carry_lemmas_across_rungs] seeded with, and keeping, the lemmas of the
+       previous undecided in-process ask of the same check *)
+    let solve_here () =
+      if config.carry_lemmas_across_rungs then
+        ask_with_rung_carry ~budget chc (fun () ->
+            MainSolver.solve ~timeout:(Some budget) chc)
+      else MainSolver.solve ~timeout:(Some budget) chc
     in
     let ask_here () =
       LoopPhase.phase
         (if use_copy_blind then "mustrat-check-copy-blind" else "mustrat-check")
-        (fun () -> MainSolver.solve ~timeout:(Some budget) chc)
+        solve_here
       >>= fun res -> f false (freed_reask res)
     in
     let continue_field =
@@ -10301,7 +10827,11 @@ module Make (Cfg : Config.ConfigType) = struct
       else
         let started = Common.PhaseTime.now () in
         match
-          PCSatCommon.ParallelRace.start ~reads:`None (fun () ->
+          (* [skips] under [check_in_copy_only]: the process then asks
+             nothing itself, and a copy that ended without an answer, a
+             raised one included, is asked here (below) *)
+          PCSatCommon.ParallelRace.start ~reads:`None ~site:"mustrat-continued"
+            ~skips:config.check_in_copy_only (fun () ->
               match
                 ReaskInline.answer (fun () ->
                     if config.continued_check_flat_and_or then
@@ -10386,8 +10916,7 @@ module Make (Cfg : Config.ConfigType) = struct
         | `Racing t -> (
             let res =
               match
-                LoopPhase.phase "mustrat-check" (fun () ->
-                    MainSolver.solve ~timeout:(Some budget) chc)
+                LoopPhase.phase "mustrat-check" solve_here
               with
               | res -> res
               | exception exn ->
@@ -10444,7 +10973,10 @@ module Make (Cfg : Config.ConfigType) = struct
       then ask_here ()
       else
         match
-          PCSatCommon.ParallelRace.start ~reads:`None (fun () ->
+          (* [skips]: the process waits and reads a copy without an answer,
+             a raised one included, as the re-check's timeout *)
+          PCSatCommon.ParallelRace.start ~reads:`None
+            ~site:"mustrat-copy-blind-aside" ~skips:true (fun () ->
               match MainSolver.solve ~timeout:(Some budget) chc with
               | Ok ((PCSP.Problem.Sat _, _) as r) when copy_blind_established
                 ->
@@ -10495,7 +11027,26 @@ module Make (Cfg : Config.ConfigType) = struct
                   (Core_unix.getpid ())) ->
           cb_continuation := None
       | _ -> ());
+      (* a copy whose computation raised has not asked the re-check to its
+         end, so asking it again could decide more: forgotten, and the
+         re-check asked here at the rung's budget, as without the field *)
+      let raised =
+        match !cb_continuation with
+        | Some ((_, _, _, _, _, _, t) as c)
+          when same_cb_continued c
+               && (match PCSatCommon.ParallelRace.copy_failure t with
+                  | Some (PCSatCommon.ParallelRace.Raised _) -> true
+                  | Some (PCSatCommon.ParallelRace.Timed_out _) | None -> false)
+          ->
+            cb_continuation := None;
+            PCSatCommon.ParallelRace.finish t;
+            continue_census
+              (sprintf "cb-continued raised; asking here budget=%d" budget);
+            true
+        | _ -> false
+      in
       match !cb_continuation with
+      | _ when raised -> ask_here ()
       | Some c when same_cb_continued c ->
           let (_, _, _, _, _, _, t) = c in
           continue_census
@@ -10507,7 +11058,8 @@ module Make (Cfg : Config.ConfigType) = struct
       | _ -> (
           let started = Common.PhaseTime.now () in
           match
-            PCSatCommon.ParallelRace.start ~reads:`None (fun () ->
+            PCSatCommon.ParallelRace.start ~reads:`None
+              ~site:"mustrat-copy-blind-continued" ~skips:true (fun () ->
                 match MainSolver.solve ~timeout:None chc with
                 | Ok ((PCSP.Problem.Sat _, _) as r) when copy_blind_established
                   ->
@@ -10572,13 +11124,13 @@ module Make (Cfg : Config.ConfigType) = struct
             (* [continued_check_flat_and_or]: the copy asks the check in the
                other shape, so the process does not only wait for it: it asks
                the written shape again here at this rung's budget, from
-               nothing, while the copy goes on.  Decided here: the copy is
+               nothing (under [carry_lemmas_across_rungs], from the lemmas of
+               the previous rung's ask here), while the copy goes on.  Decided here: the copy is
                stopped (or, had it claimed the run, this never returns) and
                the process goes on with its own answer.  Timed out here: the
                rung's timeout, the copy still going on, as when the copy is
                waited for. *)
-            LoopPhase.phase "mustrat-check" (fun () ->
-                MainSolver.solve ~timeout:(Some budget) chc)
+            LoopPhase.phase "mustrat-check" solve_here
             >>= fun res ->
             match res with
             | PCSP.Problem.Timeout, _ ->
@@ -10648,7 +11200,7 @@ module Make (Cfg : Config.ConfigType) = struct
             ~finally:(fun () -> PCSatCommon.ParallelRace.finish t)
             ~f:(fun () ->
               LoopPhase.phase "mustrat-check" @@ fun () ->
-              let res = MainSolver.solve ~timeout:(Some budget) chc in
+              let res = solve_here () in
               (match res with
               | Ok (PCSP.Problem.Timeout, _) ->
                   (* the copy, started a moment later with the same budget,
@@ -10763,7 +11315,11 @@ module Make (Cfg : Config.ConfigType) = struct
     Hashtbl.clear joint_refinements;
     joint_refinement_id := 0;
     rc_reset ();
+    Array.iter contains_counts ~f:(fun c -> Stdlib.Atomic.set c 0);
+    register_contains_printer ();
     Hashtbl.clear wf_by_construction;
+    Hashtbl.clear wf_shape_of_key;
+    Hash_set.clear wf_stepped_keys;
     Hashtbl.clear wf_rank_regions;
     Hashtbl.clear wf_region_vars;
     upstream_rewrites := [];
@@ -10854,14 +11410,34 @@ module Make (Cfg : Config.ConfigType) = struct
       else f ()
     in
     (* [clausal_reductions]: both reductions in negation and conjunctive
-       normal form, an equivalent shape; off, as built *)
-    let clausal =
+       normal form, an equivalent shape; off, as built.  Under
+       [validate_verdicts] the conversion is one more recorded rewrite: the
+       conjunction of the problem's formulas before it, each closed over its
+       own universals, against the same conjunction after it, so a verdict
+       that passes trusts no conversion either *)
+    let closed_conjunction pcsp =
+      let exi_senv = PCSP.Problem.senv_of pcsp in
+      LogicOld.Formula.and_of
+      @@ List.map (Set.to_list (PCSP.Problem.formulas_of pcsp))
+           ~f:(fun (uni_senv, phi) ->
+             LogicOld.Formula.mk_forall_if_bounded
+               (Map.Poly.to_alist (Logic.to_old_sort_env_map uni_senv))
+               (Logic.ExtTerm.to_old_fml exi_senv uni_senv phi))
+    in
+    let clausal what =
       if config.clausal_reductions then
-        Tuple2.map_fst ~f:(PCSP.Problem.to_nnf >> PCSP.Problem.to_cnf)
+        Tuple2.map_fst ~f:(fun before ->
+            let after = PCSP.Problem.to_cnf (PCSP.Problem.to_nnf before) in
+            if config.validate_verdicts then
+              upstream_rewrites :=
+                ( what ^ " clausal form",
+                  [ (closed_conjunction before, closed_conjunction after) ] )
+                :: !upstream_rewrites;
+            after)
       else Fn.id
     in
     let primal, primal_nu_wfs =
-      clausal
+      clausal "primal"
       @@ recording "primal reduction" (fun () ->
              to_pfwcsp ~layout:copy_layout_primal muclp)
     in
@@ -10869,7 +11445,7 @@ module Make (Cfg : Config.ConfigType) = struct
     @@ lazy (sprintf "\n### Primal Problem:\n%s\n" @@ PCSP.Problem.str_of primal);
     Debug.print @@ lazy "### Generating Dual Problem\n";
     let dual, dual_nu_wfs =
-      clausal
+      clausal "dual"
       @@
       let dual_muclp, negations = MuCLP.Util.get_dual_with_pairs muclp in
       if config.validate_verdicts then
@@ -10922,6 +11498,11 @@ module Make (Cfg : Config.ConfigType) = struct
                 None
             | Error r -> Some (what, r))
     in
+    (* the muCLP optimizer ([optimizer], run in preprocessing after the
+       recorded simplification) eliminates predicates and arguments, which no
+       pairwise equivalence question states; it is trusted, and said so *)
+    if config.validate_verdicts && Option.is_none upstream_refusal then
+      eprintf "mustrat-validate: muCLP optimizer not validated (trusted)\n%!";
     (match upstream_refusal with
     | Some (what, reason) ->
         eprintf "mustrat-validate: %s refused\n%!" what;
@@ -10968,6 +11549,30 @@ module Make (Cfg : Config.ConfigType) = struct
        cannot refuse the pairing and the check has to happen here.  Naming the
        one kind that IS supported cannot go stale the way a list of kinds to
        refuse did: the kinds nobody thought of were accepted by such a list. *)
+    (* a universally quantified Horn system read from SMT-LIB: the reader has
+       named each universal premise by a functional predicate, which the
+       refusal below would reject, so the assertions as written are solved as
+       the fixpoint problem of [MuCLP.OfUchc] instead (valid iff satisfiable) *)
+    match MuCLP.OfUchc.of_kept_pcsp pcsp with
+    | Some muclp ->
+        let open Or_error.Monad_infix in
+        solve ~print_sol:false muclp >>= fun (sol, _, _) ->
+        let sol =
+          match sol with
+          | Valid -> PCSP.Problem.Sat Map.Poly.empty
+          | Invalid -> PCSP.Problem.Unsat None
+          | Unknown -> PCSP.Problem.Unknown
+          | Timeout -> PCSP.Problem.Timeout
+        in
+        if print_sol then print_endline (PCSP.Problem.str_of_solution sol);
+        Or_error.return
+          ( sol,
+            {
+              PCSatCommon.State.num_cegis_iters = -1;
+              unsat_witness = None;
+              kind_certificates = Map.Poly.empty;
+            } )
+    | None ->
     PCSP.Problem.refuse_non_ord_kinds ~backend:"MuStrat" pcsp;
     let (module Preprocessor : Preprocessor.PreprocessorType) =
       Preprocessor.(make @@ Config.make true config.verbose 4 4 true)
@@ -11016,7 +11621,12 @@ module Make (Cfg : Config.ConfigType) = struct
       :: chc
     in
     let params = PCSP.Params.make @@ Map.Poly.of_alist_exn params in
-    let problem = PCSP.Problem.of_formulas ~params (Set.Poly.of_list chc) in
+    (* with the datatypes it is over, for the reason given at the refinement
+       problem's build: declarations only *)
+    let problem =
+      PCSP.Problem.with_used_datatypes
+      @@ PCSP.Problem.of_formulas ~params (Set.Poly.of_list chc)
+    in
     Debug.print @@ lazy "recursion-free CHC problem for determinization:";
     Debug.print @@ lazy (PCSP.Problem.str_of problem);
     Debug.print @@ lazy "";
@@ -11320,6 +11930,18 @@ module Make (Cfg : Config.ConfigType) = struct
               enumerated)"
              (Z.to_string n)
              (Z.to_string StratSynth.LIA.max_residue_cases))
+
+  (* The fixpoint and constraint entry points, under the Z3 context rules of
+     [with_z3_context_policy].  [solve_smt] is left under the library's
+     defaults: its strategy game asks Z3 directly and never consults
+     [pcsp_solver], and on that route the collector's timing is part of which
+     model Z3 returns to a question of a fresh context, so moving it would
+     exchange one trajectory per input for another rather than save work. *)
+  let solve ?print_sol muclp =
+    with_z3_context_policy (fun () -> solve ?print_sol muclp)
+
+  let solve_pcsp ?print_sol pcsp =
+    with_z3_context_policy (fun () -> solve_pcsp ?print_sol pcsp)
 end
 
 (*

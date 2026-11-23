@@ -1,24 +1,33 @@
+(* The grammar is a functor over the integer reading of the file
+   ([R.bit_vector]: whether the integer variables and the arithmetic are read
+   as bit-vectors, [Ast.IntegerReading.Bit_vector], or as mathematical
+   integers), so that the reading is a value of the parser instance the
+   caller picks and never state shared between two reads: [LTS.Parser]
+   instantiates it once per reading. *)
+%parameter<R : sig val bit_vector : bool end>
+
 %{
   open Core
   open Ast
   open Ast.LogicOld
 
 (* the sort of a sized nondet (these were T_int.SInt
-   regardless of the mode, so under -p ltstermbv a nondet_int() assigned to a
-   bv(32) variable failed with "unification failure: bv32 = int") *)
+   regardless of the mode, so under the bit-vector reading a nondet_int()
+   assigned to a bv(32) variable failed with "unification failure: bv32 =
+   int") *)
 let nondet_sort _bits =
   (* in BV mode the sort is a fresh variable, as for the unsized [nondet ()]:
      it unifies with the width of the variable the value is assigned to
      (a [nondet_char ()] stored in a [bv(32)] is a 32-bit value in
      [-128, 127]); the width range itself is added by
      [LTS.Problem.range_of_nondet] in bit-vector terms *)
-  if !Problem.bv_mode then Sort.mk_fresh_svar () else T_int.SInt
+  if R.bit_vector then Sort.mk_fresh_svar () else T_int.SInt
 
 (* [shl], [lshr], [ashr], [or] and [and] are read only in bit-vector mode.
-   In integer mode the file asks about a program whose arithmetic the
-   integer reading cannot express, so it is refused as input (the same
-   [Problem.Malformed] refusal as an ill-sorted file), naming the operation
-   and the bit-vector problems that do read it.  The disabled integer
+   In integer mode (the mathematical reading) the file asks about a
+   program whose arithmetic the integer reading cannot express, so it is
+   refused as input (the same [Problem.Malformed] refusal as an ill-sorted
+   file), naming the operation and how to choose the bit-vector reading.  The disabled integer
    readings kept beside the shifts are not equivalent to them on negative
    operands: [ashr] rounds towards minus infinity where truncated division
    rounds towards zero, and [lshr] of a negative value is a large positive
@@ -28,31 +37,13 @@ let bitwise_in_integer_mode op =
     (Problem.Malformed
        (sprintf
           "the bitwise operation '%s' is read only over bit-vectors, and \
-           this problem reads the file over the integers; read it with a \
-           bit-vector LTS problem (-p ltstermbv or -p ltsntermbv)"
+           this run reads the file over the integers; read it over \
+           bit-vectors with a solver configuration whose t2_integers is \
+           Bit_vector (as config/solver/muval_bv.json)"
           op))
 %}
 
-%token START TYPE ERROR CUTPOINT FROM TO AT SHADOW BUCHI PRE LBRACE RBRACE
-%token COLON SEMICOLON COMMA
-%token SKIP ASSUME SUBST
-%token SBV_TO_REAL UBV_TO_REAL INT_TO_REAL REAL_TO_INT
-%token NONDET NONDET_CHAR NONDET_SHORT NONDET_INT NONDET_LONG NONDET_UCHAR NONDET_USHORT NONDET_UINT NONDET_ULONG
-
-%token CONST_ARRAY SELECT_ARRAY STORE_ARRAY SELECT_TUPLE CONSTR_TUPLE
-%token LPAREN RPAREN
-%token <string> VAR
-%token <string> INT
-%token <char> CHAR
-%token <Q.t> FLOAT
-%token STRING
-%token PLUS MINUS
-%token TIMES DIV REM SDIV UDIV SREM UREM
-%token EQ NEQ GEQ GT LEQ LT SGT UGT SLT ULT SGE UGE SLE ULE
-%token AND OR NOT
-%token BV
-%token EXTRACT SEXT ZEXT SHL LSHR ASHR BITOR BITAND
-%token EOF
+(* the tokens are declared in T2Tokens.mly *)
 
 %left OR
 %left AND
@@ -61,7 +52,9 @@ let bitwise_in_integer_mode op =
 %left TIMES DIV REM SDIV UDIV SREM UREM
 %nonassoc UMINUS
 
-%type <Problem.lts> main
+(* [main] returns the system as a function of how a block's commands are read
+   ([Problem.block_reading]), so that the reading is the caller's argument *)
+%type <Problem.block_reading -> Problem.lts> main
 %start main
 
 %%
@@ -76,8 +69,31 @@ let bitwise_in_integer_mode op =
    [c /\ ...] in the existential modes). *)
 main:
   | start_opt type_opt error_opt buchi_opt cutpoint_opt pre_opt list(transition) EOF
-    { let senv = Map.Poly.of_alist_exn $2 in
+    { fun blocks ->
+      let senv = Map.Poly.of_alist_exn $2 in
       let trans = List.filter_map ~f:(fun f -> f senv) $7 in
+      (* A block's commands are read in sequence, as T2 reads them, unless
+         the caller asks for the simultaneous reading ([blocks];
+         [Problem.simultaneous_block] defines it and the shapes it refuses).
+         It comes before the division rewriting below, which adds commands
+         of its own to a block.
+         On a block where no assignment reads a variable an earlier one
+         wrote, both readings build the same command. *)
+      let trans =
+        let blocks =
+          match blocks with
+          | Problem.Sequential -> trans
+          | Problem.Simultaneous ->
+            let reserved =
+              Set.union
+                (Set.Poly.of_list (List.map ~f:fst $2))
+                (Option.value_map $6 ~default:Set.Poly.empty
+                   ~f:(fun pre -> Formula.tvs_of (pre senv)))
+            in
+            Problem.simultaneous_blocks ~reserved trans
+        in
+        List.map blocks ~f:(fun (f, cmds, t) -> (f, Problem.seq cmds, t))
+      in
       (* In LTL-VerP's dialect [/] divides exactly by a constant (a rational
          coefficient: its reader multiplies by the inverse), where T2's [/]
          read here is truncated integer division, under which
@@ -100,7 +116,7 @@ main:
             (Problem.Malformed
                "division is not supported in a file with a BUCHI line: \
                 LTL-VerP's '/' divides exactly by a constant, T2's truncates")
-        | Problem.Exact when !Problem.bv_mode ->
+        | Problem.Exact when R.bit_vector ->
           raise
             (Problem.Malformed
                "exact division in a file with a BUCHI line is defined over \
@@ -169,7 +185,7 @@ start_opt:
 type_opt:
     { [] }
   | TYPE VAR COLON BV LPAREN INT RPAREN SEMICOLON type_opt {
-      (Ident.Tvar $2, if !Problem.bv_mode then T_bv.SBV (Some (int_of_string $6)) else T_int.SInt) :: $9
+      (Ident.Tvar $2, if R.bit_vector then T_bv.SBV (Some (int_of_string $6)) else T_int.SInt) :: $9
     }
 
 error_opt:
@@ -185,7 +201,7 @@ cutpoint_opt:
 
 transition:
   | from list(command) to_ { fun senv ->
-    Some ($1, Problem.seq (List.map $2 ~f:(fun f -> f senv)), $3) }
+    Some ($1, List.map $2 ~f:(fun f -> f senv), $3) }
   | SHADOW LPAREN VAR COMMA VAR RPAREN SEMICOLON { fun _senv -> None }
 
 from:
@@ -209,6 +225,18 @@ command_body:
     let e = $3 senv in
     Problem.Subst ((Ident.Tvar $1, Term.sort_of e), e) }
   | ASSUME LPAREN cond RPAREN SEMICOLON { fun senv -> Problem.Assume ($3 senv) }
+  (* A term as a guard, read as T2 reads it (T2's src/absparse.fsy, rule
+     [ASSUME LPAREN term RPAREN]): [assume(t)] is [assume(t != 0)].  T2 test
+     files use [assume(nondet());] as a nondeterministic branch: the nondet is
+     a fresh value at this command, so the guard holds for some value from
+     every state and the transition is unconstrained, as in T2 (which reads
+     any guard term containing a nondet as [nondet() != 0]; [t != 0] with a
+     fresh unconstrained summand is satisfiable alike).  A cond is never an
+     expr, so this rule adds no ambiguity: the token after the expr, [)] or a
+     comparison, decides. *)
+  | ASSUME LPAREN expr RPAREN SEMICOLON { fun senv ->
+    Problem.Assume
+      (Formula.mk_atom (T_bool.mk_neq ($3 senv) (T_num.mk_value "0"))) }
   | SKIP SEMICOLON { fun _senv -> Problem.Skip }
 
 expr:
@@ -237,7 +265,7 @@ expr:
     let e2 = $3 senv in
     T_num.mk_ndiv Value.Truncated e1 e2 }
   | expr UDIV expr { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $1 senv in
       let e2 = $3 senv in
       let size =
@@ -262,7 +290,7 @@ expr:
     let e2 = $3 senv in
     T_num.mk_nrem Value.Truncated e1 e2 }
   | expr UREM expr { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $1 senv in
       let e2 = $3 senv in
       let size =
@@ -279,7 +307,7 @@ expr:
       let e2 = $3 senv in
       T_num.mk_nrem Value.Truncated e1 e2 }
   | EXTRACT LPAREN INT COMMA INT COMMA expr RPAREN { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e = $7 senv in
       let size =
         match Term.sort_of e with
@@ -289,17 +317,17 @@ expr:
       T_bv.mk_bvextract ~size (int_of_string $3) (int_of_string $5) e
     else $7 senv }
   | SEXT LPAREN INT COMMA INT COMMA expr RPAREN { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e = $7 senv in
       T_bv.mk_bvsext ~size:(Some (int_of_string $3)) (int_of_string $5 - int_of_string $3) e
     else $7 senv }
   | ZEXT LPAREN INT COMMA INT COMMA expr RPAREN { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e = $7 senv in
       T_bv.mk_bvzext ~size:(Some (int_of_string $3)) (int_of_string $5 - int_of_string $3) e
     else $7 senv }
   | SHL LPAREN expr COMMA expr RPAREN { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $3 senv in
       let e2 = $5 senv in
       let size =
@@ -314,7 +342,7 @@ expr:
     else if true then bitwise_in_integer_mode "shl"
     else T_num.mk_nmul ($3 senv) (T_num.mk_npower (T_num.mk_value "2") ($5 senv)) }
   | LSHR LPAREN expr COMMA expr RPAREN { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $3 senv in
       let e2 = $5 senv in
       let size =
@@ -329,7 +357,7 @@ expr:
     else if true then bitwise_in_integer_mode "lshr"
     else T_num.mk_nmul ($3 senv) (T_num.mk_npower (T_num.mk_value "2") ($5 senv)) }
   | ASHR LPAREN expr COMMA expr RPAREN { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $3 senv in
       let e2 = $5 senv in
       let size =
@@ -344,7 +372,7 @@ expr:
     else if true then bitwise_in_integer_mode "ashr"
     else T_num.mk_ndiv Value.Truncated ($3 senv) (T_num.mk_npower (T_num.mk_value "2") ($5 senv)) }
   | BITOR LPAREN expr COMMA expr RPAREN { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $3 senv in
       let e2 = $5 senv in
       let size =
@@ -358,7 +386,7 @@ expr:
       T_bv.mk_bvor ~size e1 e2
     else bitwise_in_integer_mode "or" }
   | BITAND LPAREN expr COMMA expr RPAREN { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $3 senv in
       let e2 = $5 senv in
       let size =
@@ -372,11 +400,11 @@ expr:
       T_bv.mk_bvand ~size e1 e2
     else bitwise_in_integer_mode "and" }
   | SBV_TO_REAL LPAREN INT COMMA expr RPAREN { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       T_irb.mk_int_to_real (T_irb.mk_bv_to_int ~size:(Some (int_of_string $3)) ~signed:(Some true) ($5 senv))
     else T_irb.mk_int_to_real ($5 senv) }
   | UBV_TO_REAL LPAREN INT COMMA expr RPAREN { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       T_irb.mk_int_to_real (T_irb.mk_bv_to_int ~size:(Some (int_of_string $3)) ~signed:(Some false) ($5 senv))
     else T_irb.mk_int_to_real ($5 senv) }
   | INT_TO_REAL LPAREN expr RPAREN { fun senv -> T_irb.mk_int_to_real ($3 senv) }
@@ -446,7 +474,7 @@ atom:
   | expr GEQ expr { fun senv -> T_num.mk_ngeq ($1 senv) ($3 senv) }
   | expr SGE expr { fun senv -> T_num.mk_ngeq ($1 senv) ($3 senv) }
   | expr UGE expr { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $1 senv in
       let e2 = $3 senv in
       let size =
@@ -462,7 +490,7 @@ atom:
   | expr GT expr { fun senv -> T_num.mk_ngt ($1 senv) ($3 senv) }
   | expr SGT expr { fun senv -> T_num.mk_ngt ($1 senv) ($3 senv) }
   | expr UGT expr { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $1 senv in
       let e2 = $3 senv in
       let size =
@@ -478,7 +506,7 @@ atom:
   | expr LEQ expr { fun senv -> T_num.mk_nleq ($1 senv) ($3 senv) }
   | expr SLE expr { fun senv -> T_num.mk_nleq ($1 senv) ($3 senv) }
   | expr ULE expr { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $1 senv in
       let e2 = $3 senv in
       let size =
@@ -494,7 +522,7 @@ atom:
   | expr LT expr { fun senv -> T_num.mk_nlt ($1 senv) ($3 senv) }
   | expr SLT expr { fun senv -> T_num.mk_nlt ($1 senv) ($3 senv) }
   | expr ULT expr { fun senv ->
-    if !Problem.bv_mode then
+    if R.bit_vector then
       let e1 = $1 senv in
       let e2 = $3 senv in
       let size =

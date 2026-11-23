@@ -1,0 +1,8 @@
+[
+    "Graph",
+    {
+        "verbose": true,
+        "only_diff": true,
+        "problem_clause_resolvents_parametric_only": true
+    }
+]

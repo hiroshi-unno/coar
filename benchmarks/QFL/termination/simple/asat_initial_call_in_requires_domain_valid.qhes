@@ -1,0 +1,15 @@
+/* The system of asat_every_state_of_requires_domain_valid.qhes (Example 3.8 of Kura and Unno, PLDI 2026,
+   over the reals, every function declaring `requires x >= 0.0`) asked from the initial call X0 0.0,
+   which is in X0's domain; the invariant templates are then asked inside the domains, and the domains
+   must be closed under the transitions from the invariant's states.  Expected: valid. */
+X0 0.0 >= 1.0 s.t.
+X0_2 (x : real) : real requires x >= 0.0 =nu
+  if x >= 1.0 then X0 (x - 1.0) else X1 2.0;
+X1_2 (x : real) : real requires x >= 0.0 =nu
+  (1.0/2.0) * X1 (2.0 * x) + (1.0/2.0) * X0 x;
+X0_3 (x : real) : real requires x >= 0.0 =mu
+  if x >= 1.0 then X0 (x - 1.0) else X1 2.0;
+X0 (x : real) : real requires x >= 0.0 =nu
+  if x >= 1.0 then X0_3 x else X0_2 x;
+X1 (x : real) : real requires x >= 0.0 =nu
+  X1_2 x;

@@ -83,6 +83,80 @@ let predicted_cnf_clauses unknowns phi =
   in
   snd (go phi)
 
+(* [predicted_cnf_clauses_memo unknowns] is a function that returns
+   [predicted_cnf_clauses unknowns phi] for every [phi], remembering the
+   answer of every conjunction and disjunction node it has read, by physical
+   identity, for as long as the function is kept.  The count of a node is a
+   function of the node (with [unknowns] fixed), so a remembered answer is the
+   one a new reading would give.  Why: [ExclusiveGuards] asks the count of the
+   rest of every guarded disjunct at every level of a nested disjunction, and
+   the rests of the inner levels are parts of the outer rests, so the plain
+   count read the inner parts once per enclosing level; on SV-COMP's
+   memory-model 4SB those counts were about 80 % of the dual probe's
+   [exclusive-guards] phase, open over 400 s at the cap. *)
+let predicted_cnf_clauses_memo unknowns =
+  let cap = 1 lsl 40 in
+  let mentions phi =
+    Set.exists (Formula.pvs_of phi) ~f:(fun pvar ->
+        Set.mem unknowns (Ident.pvar_to_tvar pvar))
+    || not (Set.are_disjoint (Formula.tvs_of phi) unknowns)
+  in
+  let add a b = Int.min cap (a + b) in
+  let mul a b =
+    if a = 0 || b = 0 then 0 else if a > cap / b then cap else a * b
+  in
+  let tbl =
+    Hashtbl.create
+      (module struct
+        type t = Formula.t
+
+        let hash = Common.Ext.Hashtbl.phys_hash
+        let compare a b = if phys_equal a b then 0 else 1
+        let sexp_of_t _ = Sexp.Atom "<formula>"
+      end)
+  in
+  let rec go phi =
+    match phi with
+    | Formula.BinaryOp ((And | Or) as op, a, b, _) -> (
+        match Hashtbl.find tbl phi with
+        | Some r -> r
+        | None ->
+            let ma, ca = go a and mb, cb = go b in
+            let r =
+              if ma || mb then
+                (true, match op with And -> add ca cb | _ -> mul ca cb)
+              else (false, 1)
+            in
+            Hashtbl.set tbl ~key:phi ~data:r;
+            r)
+    | Formula.BinaryOp (Imply, a, b, _) ->
+        go
+          (Formula.mk_or
+             (Formula.nnf_of @@ Formula.mk_neg a)
+             (Formula.nnf_of b))
+    | Formula.BinaryOp (Iff, a, b, _) ->
+        go
+          (Formula.mk_and
+             (Formula.mk_or
+                (Formula.nnf_of @@ Formula.mk_neg a)
+                (Formula.nnf_of b))
+             (Formula.mk_or
+                (Formula.nnf_of a)
+                (Formula.nnf_of @@ Formula.mk_neg b)))
+    | Formula.BinaryOp (Xor, a, b, _) ->
+        go
+          (Formula.mk_and
+             (Formula.mk_or (Formula.nnf_of a) (Formula.nnf_of b))
+             (Formula.mk_or
+                (Formula.nnf_of @@ Formula.mk_neg a)
+                (Formula.nnf_of @@ Formula.mk_neg b)))
+    | Formula.LetFormula (_, _, _, body, _) ->
+        let m, c = go body in
+        (m || mentions phi, c)
+    | _ -> (mentions phi, 1)
+  in
+  fun phi -> snd (go phi)
+
 (* [gains p c]: naming one disjunct of [c] clauses in a disjunction whose other
    disjuncts multiply to [p] clauses turns [p * c] clauses into [p + c] (the
    other disjuncts with the fresh atom, [p] clauses; the definition, [c]); it

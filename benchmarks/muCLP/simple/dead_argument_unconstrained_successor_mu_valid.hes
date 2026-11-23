@@ -1,0 +1,12 @@
+/* A reachability game whose second state variable d is never read: every
+   move leaves its successor d2 unconstrained, so the system's existential
+   over d2 stands above the unknown under the environment's universal over
+   i.  The argument d of Run is dead (Run's body only passes it on to Run),
+   so the least solution is constant in it; instantiating it by 0 at every
+   application leaves d2 unread and its binder is dropped, which brings the
+   query into the UCHC printer's syntax (muclp_format UCHC; printed
+   directly, satisfiable iff the query is invalid).
+   Verdict: VALID (x grows by at least 1 per round until x >= 10). */
+forall (x: int). forall (d: int). Run x d
+s.t.
+Run (x: int) (d: int): bool =mu x >= 10 \/ (forall (i: int). i < 0 \/ (exists (x2: int). exists (d2: int). x2 = x + 1 + i /\ Run x2 d2));

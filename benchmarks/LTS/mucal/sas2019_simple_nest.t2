@@ -1,0 +1,7 @@
+// SAS 2019 problems simple-nest and simple-nest-inv: p1 steps x to x + 1 and p2 steps
+// y to y - 1 (benchmarks/muCLP/popl2023mod/sas2019_simple-nest*.hes); here location U
+// steps x up, D steps it down, and U may move to D keeping x.
+START: U;
+FROM: U; x := x + 1; TO: U;
+FROM: U; TO: D;
+FROM: D; x := x - 1; TO: D;

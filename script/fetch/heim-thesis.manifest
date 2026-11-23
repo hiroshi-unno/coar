@@ -1,0 +1,19 @@
+# benchmarks/upstream/heim-thesis, the twelve thesis-heim-*.issy games of the artifact of P. Heim's Ph.D. thesis, Symbolic
+# Synthesis of Infinite-State Reactive Systems through Logical Reasoning (Zenodo record 21706885,
+# artifact-heim-thesis.zip, 5,362,350 bytes, md5 4e599342661997dd8ef429bbe38fc128; the artifact's LICENSE: a
+# subfolder's own licence, otherwise the Unlicense, and benchmarks/ has none).  These are the only sources of the
+# artifact's benchmarks/ that are .issy and absent from the benchmark repository the submodule
+# infinite-state-reactive-synthesis-benchmarks pins; script/gen_issy_hes.py --src benchmarks/upstream/heim-thesis makes their
+# .hes files.  source <TAB> destination <TAB> sha256; each placed file is upstream's bytes.
+benchmarks/thesis-heim-parity-zeno-trap-real.issy	benchmarks/upstream/heim-thesis/thesis-heim-parity-zeno-trap-real.issy	f65a35a759144dcd4f0cfb4d0f346f74b9a4b99f620e6d5cae546f5e0370db63
+benchmarks/thesis-heim-parity-zeno-trap.issy	benchmarks/upstream/heim-thesis/thesis-heim-parity-zeno-trap.issy	9c5268fb64a5322fb4edd90179a1fd5596336d1ca18b66139b83dd537cbf8c73
+benchmarks/thesis-heim-scheduler-asymmetric-unreal.issy	benchmarks/upstream/heim-thesis/thesis-heim-scheduler-asymmetric-unreal.issy	8e082125646047626a89235ab80f86ecb34329d2d6aa012c66b5c3466bf900dd
+benchmarks/thesis-heim-scheduler-asymmetric.issy	benchmarks/upstream/heim-thesis/thesis-heim-scheduler-asymmetric.issy	1b7ae0f02478f6bc22cd89d96c5425ca9963940b181729ae7846428c9656cd5e
+benchmarks/thesis-heim-scheduler-symmetric-unreal.issy	benchmarks/upstream/heim-thesis/thesis-heim-scheduler-symmetric-unreal.issy	9775f8d9a8894699d0130ac2c741f1310bfdae325789fb4f112bee56eebdedd1
+benchmarks/thesis-heim-scheduler-symmetric.issy	benchmarks/upstream/heim-thesis/thesis-heim-scheduler-symmetric.issy	65a26e05bfabc23a35d57c01b9646540d84ea0dec41d553c386bd49ddf196b4b
+benchmarks/thesis-heim-simple-symbolic-reasoning-1.issy	benchmarks/upstream/heim-thesis/thesis-heim-simple-symbolic-reasoning-1.issy	7a945b87b7a3e0d5f75c2255647a727d27d5fc8d05b34b26f8a64147a052edb6
+benchmarks/thesis-heim-simple-symbolic-reasoning-2.issy	benchmarks/upstream/heim-thesis/thesis-heim-simple-symbolic-reasoning-2.issy	31a1719db82b959e53f324116114ec94fcbb805c6dcddf95df3ae17508ea19c5
+benchmarks/thesis-heim-simple-symbolic-reasoning-3.issy	benchmarks/upstream/heim-thesis/thesis-heim-simple-symbolic-reasoning-3.issy	d48f97b4d3753ddf2908b35bc17e2bcb3b859a1693810174e3e90f04920370f2
+benchmarks/thesis-heim-simple-symbolic-reasoning-4.issy	benchmarks/upstream/heim-thesis/thesis-heim-simple-symbolic-reasoning-4.issy	4056cdf996cb6056ab0ef58b10814c1ea1ed076f1a80c48cd3aced721ee6e484
+benchmarks/thesis-heim-simple-symbolic-reasoning-5.issy	benchmarks/upstream/heim-thesis/thesis-heim-simple-symbolic-reasoning-5.issy	9cc703f61201e123db6fe9202803cb14b242b0a196c37dcec47fbb8757409dfa
+benchmarks/thesis-heim-simple-symbolic-reasoning-6.issy	benchmarks/upstream/heim-thesis/thesis-heim-simple-symbolic-reasoning-6.issy	e4c9220e94f5f0e79f751a54fcf5264a2c7709f5781f6f5ba358819b3ee489f4

@@ -1,6 +1,8 @@
 (* Meaning-preserving simplification of a muCLP problem before it is solved.
    [f] runs, in order: optionally, the one-point rule on quantified integer
-   variables ([OnePoint]); removal of redundant quantifiers and of lets; inlining of
+   variables ([OnePoint]; with [one_point_split], on by default, also real
+   ones, after reading strict-order pairs as disequations and distributing a
+   quantifier over the moves of a game); removal of redundant quantifiers and of lets; inlining of
    a predicate called exactly once, from a predicate defined before it;
    optionally, removal of argument positions whose parameters are only passed
    on to such positions; optionally, elimination of quantifiers over variables that are adjustable
@@ -195,6 +197,36 @@ module Config = struct
             written; a head carrying a nondeterministic choice stays a predicate of its
             own, since moving the choice's quantifier into the loop it closes cost
             answers that the split form gives *)
+    passthrough_size_cap : float option; [@default None]
+        (** [Some c]: in each inlining step, the size the problem would have with the
+            pass-through inlining ([inline_cycle_passthrough]) is estimated without
+            building it, against its size with only the predicates called once inlined;
+            above [c] times that, no pass-through predicate is inlined in that step.
+            The pass-through inlining copies a join predicate into each predecessor, so
+            a chain of [k] branches it reaches grows as [2^k]: on the 828 TPDB C tasks
+            (direct route with [passes.inline]) the ratios run up to 443 and then jump
+            to 4.4e4 and beyond, and [Some 1000.] keeps the ones below the gap.  Exact:
+            withholding an inlining never changes a fixpoint.  It is decided before
+            [passthrough_growth_bound], which has nothing left to bound in a step the cap
+            withheld.  [None] (default): no cap *)
+    passthrough_growth_bound : float option; [@default None]
+        (** [Some b]: in each inlining step that has a pass-through candidate,
+            a predicate (a pass-through one, inlined by [inline_cycle_passthrough]
+            although it is called more than once, or one called once) is inlined
+            only while the problem, measured by [Formula.ast_size], stays within
+            [b] times its size at the start of the step; the predicates are
+            decided from the last to the first, each by its body with its own
+            inlinings done and with the argument terms of its occurrences
+            substituted, and one that would go over the bound stays a predicate,
+            its occurrences calls to one shared body.  Why: the pass-through
+            inlining copies a join predicate into each predecessor, so along a
+            chain of [k] branches the problem grows as [2^k] (a SystemC state
+            machine of SV-COMP spent its 60 s in the optimizer), and substituting
+            a large argument term for a parameter used many times grows it
+            again; under the bound one step grows the problem by at most the
+            factor [b], whatever the chain.  Exact: withholding an inlining never
+            changes a fixpoint.
+            [None] (default): no bound *)
     one_point_quantifiers : bool; [@default false]
         (** first of all steps, remove each quantified integer variable a body fixes by
             the one-point rule: [forall x. x <> e \/ phi] becomes [phi[e/x]] and
@@ -206,6 +238,67 @@ module Config = struct
             quantifier, which a strategy-based solver otherwise reads as an opponent's
             decision it must Skolemise and refine.  Off by default since it changes the
             questions every later step and solver is asked *)
+    one_point_split : bool; [@default true]
+        (** with [one_point_quantifiers], the rule also over the reals (for a literal
+            equation [x = e]), and more exact rewrites before it: a pair of
+            disjuncts [a < b] and [b < a] of a universal's body is read as the
+            disequation [a <> b]; a universal is distributed over a conjunct (an
+            existential over a disjunct) of its body whose every operand fixes one of
+            its variables, the parts free of them kept outside; and in a predicate's
+            body the part each copy would repeat, when it applies a predicate, becomes
+            one fresh predicate of the same fixpoint kind placed right after it
+            (Bekic).  Each is an equivalence wherever [<] is a strict total order,
+            so exact for every fixpoint.  A game generator writes an opponent's choice
+            among k moves as [forall y. (y <> m1 /\ .. /\ y <> mk) \/ psi y] with each
+            [<>] spelled by two strict orders, and a player's move as
+            [exists z. (D1 \/ .. \/ Dk) /\ A z]; without this the one-point rule reads
+            none of it and a strategy-based solver Skolemises every coordinate.  On by
+            default because it is exact; it acts only where [one_point_quantifiers] is
+            on *)
+    one_point_split_factor : bool; [@default true]
+        (** with [one_point_split], before a quantifier is distributed over a
+            conjunct (disjunct) of its body, the parts every operand of that
+            conjunct shares are taken out of it when one of them fixes a
+            bound variable, and the block is rewritten again without the
+            distribution ([OnePoint]'s (S5)); and when it does distribute, the
+            operands that share the parts fixing a variable are grouped into
+            one operand first, so it copies once per group ((S6)).  Exact
+            (distributivity).  A transition system's guards reach the step in
+            conjunctive normal form, one clause per combination of guard
+            literals, with the same next-state update repeated in many
+            clauses; each met the distribution's guard, and the continuation
+            was copied once per clause.  Both run only where some copy the
+            distribution would make keeps a bound variable ((S7)): copies
+            left closed are clauses of a conjunctive normal form, which a
+            strategy reads clause by clause and factoring would collapse.  On
+            by default because it is exact and, on the inputs where the split
+            acts, it only gained answers *)
+    one_point_linear_real : bool; [@default true]
+        (** with [one_point_quantifiers] and [one_point_split], a real variable is also
+            removed by an equation in which it has coefficient 1 or -1 (it occurs
+            once, under [+], [-] and unary [-]), not only by a literal [x = e]:
+            [0 = y - x] fixes [y] at [x].  Exact (solved without division, so the
+            result is [y = x] in every model).  The SMT-LIB reader writes every
+            equation between two variables in that form, so a game read as
+            universally quantified Horn clauses ([MuCLP.OfUchc]) keeps each move
+            [y_j = x_j] out of the literal rule's reach and every coordinate of a
+            move stays a choice a strategy-based solver Skolemises.  On by
+            default, together with [one_point_linear_real_atomic]: alone it also
+            removes a variable a sum constraint fixes on inputs the literal rule
+            already serves, which changes the questions asked there *)
+    one_point_linear_real_atomic : bool; [@default true]
+        (** with [one_point_linear_real], such an equation is read only when its
+            solution is one variable (coefficient 1, no constant) or a constant:
+            the moves [0 = y - x] are still read, and a sum constraint
+            [x1 + .. + xn = 1] is kept instead of putting [1 - x2 - .. - xn]
+            into every predicate argument [x1] stood in.  A strategy-based solver's
+            check over a predicate applied to such a compound argument was seen
+            undecided at every retry where the same check with the constraint
+            kept was decided in seconds.  Exact (a restriction of an exact
+            rule); no effect without [one_point_linear_real].  On by default:
+            with it the reading decides the universally quantified Horn form of
+            reachability games the literal rule leaves undecided, and keeps the
+            answers the unrestricted reading lost *)
     verbose : bool; [@default false]
   }
   [@@deriving yojson]
@@ -316,19 +409,34 @@ module Make (Config : Config.ConfigType) = struct
      [k] of [P1] has every caller before it, [P1] included, so it is processed
      first).  The body grows by one copy per occurrence, so the size of the
      result is the product of the occurrence counts along a chain of such
-     predicates. *)
+     predicates, unless [~growth_bound] withholds the pass-through
+     predicates that would take the problem past that factor of its size. *)
+  (* [Formula.map_atom ~f] with each node mapped once by physical identity, a
+     table per call ([Formula.map_atom_shared], whose contract it has) *)
+  let map_atom_shared ~f phi = Formula.map_atom_shared ~f phi
+
   module InlineExtension : sig
     (* [~quantified]: under [Fix_passthrough_unquantified], the predicates whose
        inlining is withheld because a quantifier sits over an occurrence of them
        (default: [quantified_occurrences], read off the input syntactically).
        Any set is exact: withholding an inlining never changes a fixpoint. *)
+    (* [~growth_bound]: see [Config.passthrough_growth_bound];
+       [~passthrough_cap]: see [Config.passthrough_size_cap] (applied first:
+       when it withholds the pass-through predicates, [~growth_bound] has no
+       candidate left to bound) *)
     val optimize :
       ?cycle_passthrough:Opt.cycle_passthrough ->
       ?quantified:(Problem.t -> Ident.pvar Set.Poly.t) ->
+      ?growth_bound:float ->
+      ?passthrough_cap:float ->
       Problem.t ->
       Problem.t
 
     val quantified_occurrences : Problem.t -> Ident.pvar Set.Poly.t
+
+    (* false only under COAR_INLINE_SHARE=off (measurement): no maximal
+       sharing of the inlining's input nor of the erasure's output *)
+    val share_inline : bool
   end = struct
     (* let update_called_counts_in_fml called_counts fml =
        if Formula.is_atom fml then
@@ -433,8 +541,56 @@ module Make (Config : Config.ConfigType) = struct
            :: List.map muclp.Problem.preds ~f:(fun p -> p.Pred.body))
            ~f:quantified_pvs
 
+    (* the switch of the shared inlining below, for measurement only: the
+       results are the same either way, only their sharing differs *)
+    let share_inline =
+      not (Option.equal String.equal (Sys.getenv "COAR_INLINE_SHARE") (Some "off"))
+
+    let share_trace = Option.is_some (Sys.getenv "COAR_INLINE_SHARE_TRACE")
+
+    (* With COAR_ACONV_CHECK set (a check, for measurement only), each renaming
+       of the shared inlining is also computed by [Formula.aconv_tvar] from the
+       same state of the fresh-name counters, and the two results and the
+       counters after them are compared; [aconv_differ] on the trace line
+       counts the occurrences where they differ (0 is the claim).  Skipped
+       while fresh names are replayed. *)
+    let aconv_check = Option.is_some (Sys.getenv "COAR_ACONV_CHECK")
+
+    let n_checked = ref 0
+    let n_differ = ref 0
+
+    let aconv_checked phi =
+      if (not aconv_check) || Ident.replaying_fresh_names () then
+        Formula.aconv_tvar_shared phi
+      else
+        let counters =
+          Ident.
+            [ tvar_count; dontcare_count; dummy_tvar_count; svar_count;
+              evar_count; rvar_count; pvar_count; parameter_cout;
+              head_arg_count ]
+        in
+        let before = List.map counters ~f:Atomic.get in
+        let r_old = Formula.aconv_tvar phi in
+        let after_old = List.map counters ~f:Atomic.get in
+        List.iter2_exn counters before ~f:Atomic.set;
+        let r_new = Formula.aconv_tvar_shared phi in
+        let after_new = List.map counters ~f:Atomic.get in
+        incr n_checked;
+        let same =
+          List.equal Int.equal after_old after_new
+          && (try Stdlib.compare r_old r_new = 0 with Invalid_argument _ -> false)
+        in
+        if not same then incr n_differ;
+        r_new
+
     let optimize ?(cycle_passthrough = Opt.No_passthrough)
-        ?(quantified = quantified_occurrences) muclp =
+        ?(quantified = quantified_occurrences) ?growth_bound ?passthrough_cap
+        muclp =
+      (* shared: every two equal subformulas of the input one block
+         ([Common.DagShare.share], which returns an equal value), so that two
+         occurrences of a callee with equal arguments have the same argument
+         blocks and are inlined once below *)
+      let muclp = if share_inline then Common.DagShare.share muclp else muclp in
       let n = List.length muclp.Problem.preds in
       (* pvar -> depth *)
       let pvar_to_id = Hashtbl.Poly.find_exn @@ Problem.get_depth_ht muclp in
@@ -483,16 +639,120 @@ module Make (Config : Config.ConfigType) = struct
                 if Set.mem quantified p.Pred.name then fix.(i) <- false);
             fix
       in
+      (* [passthrough_cap]: the sizes, estimated by inlining the sizes of the
+         predicates bottom-up (a later predicate is inlined into an earlier
+         one), with and without the pass-through predicates *)
+      (match passthrough_cap with
+      | Some cap when Array.exists passthrough ~f:Fn.id ->
+          let parr = Array.of_list muclp.Problem.preds in
+          let own = Array.map parr ~f:(fun p -> Float.of_int (Formula.ast_size p.Pred.body)) in
+          let occ =
+            Array.map parr ~f:(fun p ->
+                let tbl = Hashtbl.Poly.create () in
+                Formula.iter_atom p.Pred.body ~f:(function
+                  | Atom.App (Predicate.Var (pvar, _), _, _) ->
+                      Hashtbl.update tbl (pvar_to_id pvar) ~f:(function None -> 1 | Some c -> c + 1)
+                  | _ -> ());
+                tbl)
+          in
+          let estimate inl =
+            let size = Array.copy own and gone = Array.init n ~f:(fun _ -> false) in
+            for i = n - 1 downto 0 do
+              Hashtbl.iteri occ.(i) ~f:(fun ~key:j ~data:c ->
+                  if inl j && j > i then (
+                    gone.(j) <- true;
+                    size.(i) <- size.(i) +. (Float.of_int c *. (size.(j) -. 1.))))
+            done;
+            let total = ref (Float.of_int (Formula.ast_size muclp.Problem.query)) in
+            Array.iteri size ~f:(fun i z -> if not gone.(i) then total := !total +. z);
+            !total
+          in
+          let once = estimate (fun j -> called_counts.(j) = 1) in
+          let pt = estimate (fun j -> called_counts.(j) = 1 || passthrough.(j)) in
+          if Float.(pt > cap * once) then (
+            Debug.print
+            @@ lazy
+                 (sprintf "pass-through inlining withheld: estimated size %.3g > %g x %.3g" pt
+                    cap once);
+            Array.fill passthrough ~pos:0 ~len:n false)
+      | _ -> ());
       let expanded = Array.init n ~f:(fun _ -> false) in
       let preds = Array.of_list muclp.Problem.preds in
+      (* With [growth_bound = Some b]: [budget] is [b] times the problem's size;
+         [total] estimates the size of the problem being built.  Inlining
+         predicate [j] replaces each occurrence [j(args)] in a body listed
+         before it by [body_j[args/params]], whose size is
+         [|body_j| + sum_x n_x * (|arg_x| - 1)] with [n_x] the occurrences of
+         parameter [x] in [body_j] (bound occurrences included, so this is an
+         upper bound); and drops [j]'s own equation.  So the step adds at most
+         the sum over the occurrences of that size, minus [|body_j|].  Counting
+         the copies alone ([(k - 1) * |body_j|] for [k] occurrences) misses the
+         argument terms: a frontend that passes a large term to a parameter used
+         many times grows the problem through the substitution, by a factor 5 on
+         an SV-COMP input where the copies alone stayed within 1.2.  Under the
+         bound a predicate whose inlining would take [total] past [budget] is
+         not inlined (it is [kept]), a pass-through or a called-once predicate
+         alike; withholding an inlining is exact.  Decided at the predicate's
+         own turn, after its body is final and before any caller of it (every
+         caller lies before it) reads [kept]. *)
+      let budget, total =
+        match growth_bound with
+        | Some b when Array.exists passthrough ~f:Fn.id ->
+            let size =
+              List.fold muclp.Problem.preds
+                ~init:(Formula.ast_size muclp.Problem.query) ~f:(fun acc p ->
+                  acc + Formula.ast_size p.Pred.body)
+            in
+            (Some (b *. Float.of_int size), ref (Float.of_int size))
+        | _ -> (None, ref 0.)
+      in
+      let kept = Array.init n ~f:(fun _ -> false) in
+      (* with a bound: for each predicate, the argument lists of its occurrences
+         in the bodies listed before it, the only occurrences inlining replaces *)
+      let occ_args =
+        let res = Array.init n ~f:(fun _ -> []) in
+        if Option.is_some budget then
+          List.iteri muclp.Problem.preds ~f:(fun i p ->
+              Formula.iter_atom p.Pred.body ~f:(function
+                | Atom.App (Predicate.Var (pvar, _), args, _) ->
+                    let j = pvar_to_id pvar in
+                    if j > i then res.(j) <- args :: res.(j)
+                | _ -> ()));
+        res
+      in
+      (* the size of [body] with [args] substituted for [params], from above *)
+      let subst_size params body body_size =
+        let counts =
+          List.map params ~f:(fun (x, _) ->
+              try Formula.occur_times x body
+              with Failure _ -> Formula.ast_size body)
+        in
+        fun args ->
+          List.fold2_exn counts args ~init:body_size ~f:(fun acc c arg ->
+              acc + (c * (Term.ast_size arg - 1)))
+      in
+      let n_occ = ref 0 and n_args = ref 0 and n_id_args = ref 0 in
+      (* the images of the occurrences inlined so far, by callee and argument
+         blocks (compared by identity) *)
+      let images : (int, (Term.t list * Formula.t) list) Stdlib.Hashtbl.t =
+        Stdlib.Hashtbl.create 1024
+      in
       List.iteri (List.rev muclp.Problem.preds) ~f:(fun i pred ->
           let pred_id = n - i - 1 in
           let body =
-            Formula.map_atom pred.Pred.body ~f:(function
+            (* each node of the body once (a body the earlier steps left
+               shared was walked as its tree); [f]'s image of an atom is the
+               same each time within the body: the callee's body and the
+               counts it reads are fixed until the body is done, and an image
+               that drew names is not remembered, by the images table nor by
+               the memo, so it is drawn again as before *)
+            (if share_inline then map_atom_shared else Formula.map_atom)
+              pred.Pred.body ~f:(function
               | Atom.App (Predicate.Var (pvar, _), args, _) as atm ->
                   let pred_id' = pvar_to_id pvar in
                   if
                     (called_counts.(pred_id') = 1 || passthrough.(pred_id'))
+                    && (not kept.(pred_id'))
                     && pred_id' > pred_id
                   then (
                     expanded.(pred_id') <- true;
@@ -503,19 +763,101 @@ module Make (Config : Config.ConfigType) = struct
                            (List.map ~f:fst preds.(pred_id').args)
                            args
                     in
-                    Formula.subst tsub
-                    @@
-                    (* avoid variable capture *)
-                    Formula.aconv_tvar preds.(pred_id').body)
+                    let callee = preds.(pred_id').body in
+                    incr n_occ;
+                    if share_trace then
+                      List.iter2_exn preds.(pred_id').args args
+                        ~f:(fun (x, _) arg ->
+                          incr n_args;
+                          match arg with
+                          | Term.Var (y, _, _) when Ident.tvar_equal x y ->
+                              incr n_id_args
+                          | _ -> ());
+                    if not share_inline then
+                      Formula.subst tsub
+                      @@
+                      (* avoid variable capture *)
+                      Formula.aconv_tvar callee
+                    else
+                      (* the same value with the same draws as the branch
+                         above, shared: the renaming keeps the binder-free
+                         parts of the body ([Formula.aconv_tvar_shared]),
+                         and the substitution
+                         rebuilds each node of it once ([with_shared_subst])
+                         instead of once per path, so the parts of the
+                         callee's body its parameters do not reach stay one
+                         copy, and an argument placed at every occurrence of a
+                         parameter is substituted into once *)
+                      let key =
+                        List.fold args ~init:pred_id' ~f:(fun h a ->
+                            ((h * 1_000_003) lxor Common.Ext.Hashtbl.phys_hash a)
+                            land Int.max_value)
+                      in
+                      let same (args', _) =
+                        List.length args' = List.length args
+                        && List.for_all2_exn args' args ~f:phys_equal
+                      in
+                      let entries =
+                        Option.value ~default:[]
+                          (Stdlib.Hashtbl.find_opt images key)
+                      in
+                      match List.find entries ~f:same with
+                      | Some (_, image) -> image
+                      | None ->
+                          let stamp = Ident.fresh_stamp () in
+                          let image =
+                            with_shared_subst (fun () ->
+                                Formula.subst tsub (aconv_checked callee))
+                          in
+                          (* an image is reused only when computing it drew
+                             no fresh name: it is then a function of the
+                             callee's body, final since its own turn, and of
+                             the argument blocks *)
+                          if Ident.fresh_stamp () = stamp then
+                            Stdlib.Hashtbl.replace images key
+                              ((args, image) :: entries);
+                          image)
                   else Formula.mk_atom atm
               | atm -> Formula.mk_atom atm)
           in
+          (match budget with
+          | Some budget
+            when (passthrough.(pred_id) || called_counts.(pred_id) = 1)
+                 && not (List.is_empty occ_args.(pred_id)) ->
+              let body_size = Formula.ast_size body in
+              let size_at = subst_size pred.Pred.args body body_size in
+              let growth =
+                Float.of_int
+                  (List.sum (module Int) occ_args.(pred_id) ~f:size_at
+                  - body_size)
+              in
+              if Float.(!total +. growth > budget) then (
+                kept.(pred_id) <- true;
+                Debug.print
+                @@ lazy
+                     (sprintf "inline: %s withheld (size %.0f + %.0f > %.0f)"
+                        (Ident.name_of_pvar pred.Pred.name)
+                        !total growth budget))
+              else total := !total +. growth
+          | _ -> ());
           preds.(pred_id) <- { pred with body });
+      if share_trace then
+        Out_channel.eprintf
+          "[inline-share] share=%b occurrences=%d args=%d identity_args=%d aconv_checked=%d aconv_differ=%d\n%!"
+          share_inline !n_occ !n_args !n_id_args !n_checked !n_differ;
       let preds =
         List.filter (Array.to_list preds) ~f:(fun pred ->
             not expanded.(pvar_to_id pred.Pred.name))
       in
-      Problem.make preds muclp.Problem.query
+      let res = Problem.make preds muclp.Problem.query in
+      if share_trace && share_inline then (
+        let census label m =
+          let phys, distinct = Common.DagCensus.count m in
+          Out_channel.eprintf "[inline-share] %s phys=%d distinct=%d\n%!" label phys distinct
+        in
+        census "input" muclp;
+        census "output" res);
+      res
   end
 
   module EraseQuantifiers : sig
@@ -577,6 +919,14 @@ module Make (Config : Config.ConfigType) = struct
       Problem.t * report
   end = struct
     let seed = 1007
+
+    (* a table keyed by a node's physical identity *)
+    module PhysKey = Stdlib.Hashtbl.Make (struct
+      type t = Stdlib.Obj.t
+
+      let equal = phys_equal
+      let hash = Common.Ext.Hashtbl.phys_hash
+    end)
 
     type made_record = {
       name : Ident.pvar;
@@ -911,38 +1261,81 @@ module Make (Config : Config.ConfigType) = struct
     let is_from_if fml =
       match let_if_opt fml with Some _ -> true | None -> false
 
+    (* the call graph of [preds]: an edge P -> Q when Q occurs in P's body; a name defined
+       twice has the union of its bodies' callees *)
+    let callees_of_preds (preds : Pred.t list) =
+      Map.Poly.of_alist_reduce ~f:Set.union
+      @@ List.map preds ~f:(fun (p : Pred.t) -> (p.name, Formula.pvs_of p.body))
+
+    (* [scc_ids_of_callees callees] numbers the strongly connected components of the graph
+       whose edges are [p -> q] for [q] in [callees p] (Tarjan's algorithm: R. E. Tarjan,
+       "Depth-first search and linear graph algorithms", SIAM J. Comput. 1(2), 1972).  The
+       result maps every vertex -- every key of [callees] and every name in one of its values
+       -- to its component's number, so two vertices have one number iff they are equal or
+       each reaches the other by one or more edges.  One depth-first walk, linear in the
+       vertices and edges up to the table and map lookups.  It replaced a transitive closure
+       per predicate, whose set unions grew with the square of the number of predicates: about
+       80 % of the CPU of a run on a 4,533-predicate translation, where this pass never
+       finished. *)
+    let scc_ids_of_callees (callees : (Ident.pvar, Ident.pvar Set.Poly.t) Map.Poly.t) =
+      let index = Hashtbl.Poly.create () and low = Hashtbl.Poly.create () in
+      let on_stack = Hashtbl.Poly.create () and comp = Hashtbl.Poly.create () in
+      let stack = ref [] and next_index = ref 0 and next_comp = ref 0 in
+      let succs v =
+        Set.to_list (Option.value ~default:Set.Poly.empty (Map.Poly.find callees v))
+      in
+      (* the recursive walk of Tarjan's algorithm; its depth is at most the number of
+         vertices, which OCaml 5's growable stack holds *)
+      let rec strongconnect v =
+        let i = !next_index in
+        incr next_index;
+        Hashtbl.set index ~key:v ~data:i;
+        Hashtbl.set low ~key:v ~data:i;
+        stack := v :: !stack;
+        Hashtbl.set on_stack ~key:v ~data:();
+        List.iter (succs v) ~f:(fun w ->
+            match Hashtbl.find index w with
+            | None ->
+                strongconnect w;
+                Hashtbl.set low ~key:v
+                  ~data:(Int.min (Hashtbl.find_exn low v) (Hashtbl.find_exn low w))
+            | Some iw ->
+                if Hashtbl.mem on_stack w then
+                  Hashtbl.set low ~key:v ~data:(Int.min (Hashtbl.find_exn low v) iw));
+        if Hashtbl.find_exn low v = i then (
+          let c = !next_comp in
+          incr next_comp;
+          let rec pop () =
+            match !stack with
+            | [] -> assert false (* [v] itself is on the stack *)
+            | w :: rest ->
+                stack := rest;
+                Hashtbl.remove on_stack w;
+                Hashtbl.set comp ~key:w ~data:c;
+                if not (Stdlib.( = ) w v) then pop ()
+          in
+          pop ())
+      in
+      Map.Poly.iter_keys callees ~f:(fun v ->
+          if not (Hashtbl.mem index v) then strongconnect v);
+      comp
+
     (* [scc_of_preds preds a b]: whether [a] and [b] are in one strongly connected component of
        the call graph of [preds] (an edge P -> Q when Q occurs in P's body), that is [a = b] or
        each reaches the other by one or more calls.  A name that is not in [preds] reaches
        nothing.  [a = b] is only asked of an application of [a] inside [a]'s own body, which is
        a cycle, so counting every predicate as in its own component costs nothing. *)
     let scc_of_preds (preds : Pred.t list) =
-      let callees =
-        Map.Poly.of_alist_reduce ~f:Set.union
-        @@ List.map preds ~f:(fun (p : Pred.t) -> (p.name, Formula.pvs_of p.body))
-      in
-      let reach_of p =
-        (* every predicate reachable from [p] by one or more calls *)
-        let rec go seen = function
-          | [] -> seen
-          | q :: rest ->
-              let next =
-                Set.diff
-                  (Option.value ~default:Set.Poly.empty (Map.Poly.find callees q))
-                  seen
-              in
-              go (Set.union seen next) (Set.to_list next @ rest)
-        in
-        go Set.Poly.empty [ p ]
-      in
-      let reach =
-        Map.Poly.of_alist_reduce ~f:(fun a _ -> a)
-        @@ List.map preds ~f:(fun (p : Pred.t) -> (p.name, reach_of p.name))
-      in
-      let reaches a b =
-        match Map.Poly.find reach a with Some r -> Set.mem r b | None -> false
-      in
-      fun a b -> Stdlib.(a = b) || (reaches a b && reaches b a)
+      let comp = scc_ids_of_callees (callees_of_preds preds) in
+      (* two distinct names share a number iff each reaches the other by one or more calls;
+         a name not in [preds] has no callee, so it shares its number with no other name,
+         and a name in neither [preds] nor a body has none *)
+      fun a b ->
+        Stdlib.(a = b)
+        ||
+        match (Hashtbl.find comp a, Hashtbl.find comp b) with
+        | Some ca, Some cb -> ca = cb
+        | _ -> false
 
     (* Optional rules that decline an erasure ([keep_query_binder] and the [same_scc_calls]
        choice of [Config.Erase]).  A declined application keeps its quantifier, exactly as this
@@ -1232,7 +1625,45 @@ module Make (Config : Config.ConfigType) = struct
       (* erase quantifiers in [binder] [bounds]. [fml] *)
       (* [keep] holds while [binder] [bounds] is the query's outermost quantifier block under
          [keep_query_binder]: an application under it keeps its quantifier. *)
+      (* The erasure of one body remembers, for every node it erases again
+         (physically the same, in the same context: [top], or [keep], the
+         binder and the bounds, compared structurally), the result of the
+         first time, stored only when computing it drew no fresh name (it
+         made no predicate).  Exact: within one body the owner is fixed, a
+         result depends on the node, the context and the predicates made so
+         far, and a computation that made none only looked up predicates that
+         a recomputation finds again; what a hit skips is the fold record of
+         the repeated occurrence, which the made predicates' difference sets
+         read as a set (deduplicated), and the census lines (an instrument).
+         Why: a body whose parts the inlining shared was erased once per path
+         to each part (49 million nodes from 30 thousand on an SV-COMP
+         pthread input).  The table is per body ([erase_quantifiers]). *)
+      let erase_memo : (int * sort_env_list * SimpleFormula.t) list PhysKey.t ref =
+        ref (PhysKey.create 16)
+      in
+      let erase_memoised node ctx bounds compute =
+        let key = Stdlib.Obj.repr node in
+        let entries = Option.value ~default:[] (PhysKey.find_opt !erase_memo key) in
+        match
+          List.find entries ~f:(fun (c, b, _) ->
+              c = ctx && (phys_equal b bounds || Stdlib.(compare b bounds = 0)))
+        with
+        | Some (_, _, r) -> r
+        | None ->
+            let stamp = Ident.fresh_stamp () in
+            let r = compute () in
+            if Ident.fresh_stamp () = stamp then
+              PhysKey.replace !erase_memo key ((ctx, bounds, r) :: entries);
+            r
+      in
       let rec erase_quantifiers_rep_bind ?(keep = false) binder bounds fml =
+        let ctx =
+          (if keep then 4 else 0)
+          + match binder with Formula.Forall -> 1 | Exists -> 2 | _ -> 3
+        in
+        erase_memoised fml ctx bounds (fun () ->
+            erase_quantifiers_rep_bind_node ~keep binder bounds fml)
+      and erase_quantifiers_rep_bind_node ~keep binder bounds fml =
         let erase_quantifiers_rep_bind' = erase_quantifiers_rep_bind ~keep in
         let ftv = SimpleFormula.get_ftv fml in
         let bounds = List.filter ~f:(fst >> Set.mem ftv) bounds in
@@ -1377,6 +1808,9 @@ module Make (Config : Config.ConfigType) = struct
         else assert false
       (* [top] holds on the query's root and on what it reaches through conjunctions only *)
       and erase_quantifiers_rep ?(top = false) fml =
+        erase_memoised fml (if top then 9 else 8) [] (fun () ->
+            erase_quantifiers_rep_node ~top fml)
+      and erase_quantifiers_rep_node ~top fml =
         if SimpleFormula.is_and fml then
           SimpleFormula.let_and fml
           |> List.map ~f:(erase_quantifiers_rep ~top)
@@ -1402,12 +1836,22 @@ module Make (Config : Config.ConfigType) = struct
         try
           Debug.print
           @@ lazy (sprintf "erase_quantifiers before: " ^ Formula.str_of fml);
-          let fml = SimpleFormula.of_formula @@ Formula.nnf_of fml in
+          erase_memo := PhysKey.create 1024;
+          let fml =
+            LogicOld.share_checked "erase-normalise"
+              ~plain:(fun () -> SimpleFormula.of_formula @@ Formula.nnf_of fml)
+              ~shared:(fun () ->
+                SimpleFormula.of_formula_shared @@ Formula.nnf_of_shared fml)
+          in
           Debug.print
           @@ lazy
                (sprintf "erase_quantifiers normalized: "
                ^ SimpleFormula.string_of fml);
-          SimpleFormula.formula_of @@ erase_quantifiers_rep ~top fml
+          let erased = erase_quantifiers_rep ~top fml in
+          erase_memo := PhysKey.create 16;
+          LogicOld.share_checked "erase-back"
+            ~plain:(fun () -> SimpleFormula.formula_of erased)
+            ~shared:(fun () -> SimpleFormula.formula_of_shared erased)
         with exn_ when not (Common.Timer.is_async exn_) -> fml
       in
       if Option.is_some (Sys.getenv "COAR_ERASURE_CENSUS") then (
@@ -1510,13 +1954,18 @@ module Make (Config : Config.ConfigType) = struct
        [erased] maps into one original component; two representatives of one original in a
        component are therefore exactly a component larger than the original's image. *)
     let grown_sccs ?(splits = false) ~original ~erased ~origin () =
-      let same_scc_orig = scc_of_preds original.Problem.preds in
-      let same_scc_er = scc_of_preds erased.Problem.preds in
-      let callees =
-        Map.Poly.of_alist_reduce ~f:Set.union
-        @@ List.map erased.Problem.preds ~f:(fun (p : Pred.t) ->
-            (p.name, Formula.pvs_of p.body))
+      (* Each question below is asked of component numbers ([scc_ids_of_callees]) rather
+         than pair by pair: [same_scc_er a b] for [a <> b] holds iff [a] and [b] have one
+         number in [comp_er], and [same_scc_orig x y] iff [x] and [y] have one class
+         [class_orig] (the number, or the name itself for a name in no call graph), so the
+         two quadratic loops over pairs of members are one pass each that groups the members
+         by number.  The sets returned are the ones the pairwise definitions give. *)
+      let comp_orig = scc_ids_of_callees (callees_of_preds original.Problem.preds) in
+      let class_orig x =
+        match Hashtbl.find comp_orig x with Some c -> Either.First c | None -> Either.Second x
       in
+      let callees = callees_of_preds erased.Problem.preds in
+      let comp_er = scc_ids_of_callees callees in
       let reached =
         let rec go seen = function
           | [] -> seen
@@ -1535,44 +1984,51 @@ module Make (Config : Config.ConfigType) = struct
         List.filter_map erased.Problem.preds ~f:(fun (p : Pred.t) ->
             if Set.mem reached p.name then Some p.name else None)
       in
+      (* every member has a number: it is a predicate of [erased] *)
+      let num_er a = Hashtbl.find_exn comp_er a in
+      (* the original names with two distinct members of one origin in one component of
+         [erased]: the members grouped by (component, origin), a group of two or more
+         distinct names *)
       let dup_origins =
-        List.fold members ~init:Set.Poly.empty ~f:(fun acc a ->
-            if
-              List.exists members ~f:(fun b ->
-                  Stdlib.(a <> b && origin a = origin b) && same_scc_er a b)
-            then Set.add acc (origin a)
-            else acc)
+        let groups = Hashtbl.Poly.create () in
+        List.iter members ~f:(fun a ->
+            Hashtbl.update groups (num_er a, origin a) ~f:(function
+              | None -> Set.Poly.singleton a
+              | Some s -> Set.add s a));
+        Hashtbl.fold groups ~init:Set.Poly.empty ~f:(fun ~key:(_, o) ~data acc ->
+            if Set.length data >= 2 then Set.add acc o else acc)
       in
       (* [splits]: also the original components with representatives in two distinct
          recursive components of [erased].  A member is recursive when it reaches itself by
-         one or more calls. *)
+         one or more calls: it calls itself, or its component has another vertex. *)
       let dup_origins =
         if not splits then dup_origins
         else
+          let comp_size = Hashtbl.Poly.create () in
+          Hashtbl.iter comp_er ~f:(fun c ->
+              Hashtbl.update comp_size c ~f:(function None -> 1 | Some n -> n + 1));
           let reaches_self a =
-            let rec go seen = function
-              | [] -> false
-              | q :: rest ->
-                  let next =
-                    Set.diff
-                      (Option.value ~default:Set.Poly.empty
-                         (Map.Poly.find callees q))
-                      seen
-                  in
-                  Set.mem next a || go (Set.union seen next) (Set.to_list next @ rest)
-            in
-            go Set.Poly.empty [ a ]
+            Hashtbl.find_exn comp_size (num_er a) >= 2
+            || Set.mem
+                 (Option.value ~default:Set.Poly.empty (Map.Poly.find callees a))
+                 a
           in
           let recursive = List.filter members ~f:reaches_self in
+          (* a recursive [a] counts when another recursive member of [a]'s original class
+             of origins lies in another component of [erased]: when that class's members
+             lie in two or more components *)
+          let comps_of_class = Hashtbl.Poly.create () in
+          List.iter recursive ~f:(fun b ->
+              Hashtbl.update comps_of_class (class_orig (origin b)) ~f:(function
+                | None -> Set.Poly.singleton (num_er b)
+                | Some s -> Set.add s (num_er b)));
           List.fold recursive ~init:dup_origins ~f:(fun acc a ->
-              if
-                List.exists recursive ~f:(fun b ->
-                    (not (same_scc_er a b))
-                    && same_scc_orig (origin a) (origin b))
+              if Set.length (Hashtbl.find_exn comps_of_class (class_orig (origin a))) >= 2
               then Set.add acc (origin a)
               else acc)
       in
-      fun q -> Set.exists dup_origins ~f:(fun d -> same_scc_orig d q)
+      let dup_classes = Set.Poly.map dup_origins ~f:class_orig in
+      fun q -> Set.mem dup_classes (class_orig q)
 
     (* One application of the erasure under [made_bodies], with its report.  Under [Hybrid]
        the run is repeated, each time also projecting the blocks the last run left
@@ -1681,6 +2137,12 @@ module Make (Config : Config.ConfigType) = struct
        The solver is still fresh for every question. *)
     let gen_smt_solver ctx = Z3.Solver.mk_simple_solver ctx
 
+    (* the number of questions [check_always_true] has left undecided (Z3's
+       unknown or an error, its timeout among them), read by the memo of
+       [replace_to_topbot]; only compared before and after a computation on
+       the calling domain *)
+    let undecided = Atomic.make 0
+
     let check_always_true ~id ~ctx fml =
       if Fn.non Set.is_empty @@ Formula.pvs_of fml then false
       else (
@@ -1736,13 +2198,42 @@ module Make (Config : Config.ConfigType) = struct
           @@ lazy
                (sprintf "Z3 on the negation: %s\n"
                   (Z3.Solver.string_of_status z3result));
-          match z3result with Z3.Solver.UNSATISFIABLE -> true | _ -> false
+          match z3result with
+          | Z3.Solver.UNSATISFIABLE -> true
+          | Z3.Solver.SATISFIABLE -> false
+          | Z3.Solver.UNKNOWN ->
+              Atomic.incr undecided;
+              false
         with Z3.Error reason ->
           (* timeout *)
           Debug.print @@ lazy (sprintf "Z3 Error: %s" reason);
+          Atomic.incr undecided;
           false)
 
-    let rec replace_to_topbot ~id ~ctx = function
+    (* each node's result remembered by physical identity for the pass, so
+       that a subformula shared on many paths is rebuilt (and its quantified
+       parts asked of Z3) once, and stays shared.
+       Only a result whose every Z3 question was decided is remembered: a
+       decided answer (unsatisfiable or satisfiable negation) is the same
+       whenever the same question is asked again, so standing in for the
+       recomputation changes nothing; an undecided one (the 1 s timeout, an
+       error) depends on the moment it was asked, and a node whose result rests
+       on one is computed again at its next occurrence, asking Z3 again, as
+       without the memo.  Hence the pass returns, for every timing of Z3's
+       answers, what the pass without the memo can return. *)
+    let rec replace_to_topbot ~tbl ~id ~ctx phi =
+      match PhysMemo.find tbl phi () () with
+      | Some r -> r
+      | None ->
+          let u0 = Atomic.get undecided and stamp = Ident.fresh_stamp () in
+          let r = replace_to_topbot_node ~tbl ~id ~ctx phi in
+          if Atomic.get undecided = u0 && Ident.fresh_stamp () = stamp then
+            PhysMemo.store tbl phi () () r;
+          r
+
+    and replace_to_topbot_node ~tbl ~id ~ctx =
+      let replace_to_topbot = replace_to_topbot ~tbl in
+      function
       | Formula.BinaryOp (op, phi1, phi2, info) ->
           Formula.mk_binop ~info op
             (replace_to_topbot ~id ~ctx phi1)
@@ -1763,7 +2254,8 @@ module Make (Config : Config.ConfigType) = struct
       let ctx =
         Z3.mk_context [ ("timeout", string_of_int timeout_milliseconds) ]
       in
-      Problem.map_formula (replace_to_topbot ~id ~ctx) muclp
+      let tbl = PhysMemo.create () in
+      Problem.map_formula (replace_to_topbot ~tbl ~id ~ctx) muclp
   end
 
   module EraseConstVariables : sig
@@ -1909,8 +2401,28 @@ module Make (Config : Config.ConfigType) = struct
       | ConstBool x -> ConstBool x
       | _ -> assert false
 
-    let rec get_vargraph_rep (tvars_of_pvar : Ident.pvar -> Ident.tvar list)
-        (pvar : Ident.pvar) arg_tvars consts nonconsts graph = function
+    (* a node met again under the same [arg_tvars] (by identity, within one
+       body) adds nothing: its constants, non-constants and edges are those it
+       added the first time, and the propagation below reads them as sets (a
+       repeated constant merges with itself, a repeated edge or non-constant
+       makes the same update) *)
+    let rec get_vargraph_rep ?(seen = PhysMemo.create ())
+        (tvars_of_pvar : Ident.pvar -> Ident.tvar list)
+        (pvar : Ident.pvar) arg_tvars consts nonconsts graph fml =
+      match PhysMemo.find seen fml arg_tvars () with
+      | Some () -> (consts, nonconsts)
+      | None ->
+          let r =
+            get_vargraph_rep_node ~seen tvars_of_pvar pvar arg_tvars consts
+              nonconsts graph fml
+          in
+          PhysMemo.store seen fml arg_tvars () ();
+          r
+
+    and get_vargraph_rep_node ~seen (tvars_of_pvar : Ident.pvar -> Ident.tvar list)
+        (pvar : Ident.pvar) arg_tvars consts nonconsts graph =
+      let get_vargraph_rep = get_vargraph_rep ~seen in
+      function
       | Formula.UnaryOp (_, fml, _) ->
           get_vargraph_rep tvars_of_pvar pvar arg_tvars consts nonconsts graph
             fml
@@ -2037,7 +2549,7 @@ module Make (Config : Config.ConfigType) = struct
       ht_vt
 
     let filter_nonconst_args tvars_of_pvar ht_vt =
-      Formula.map_atom ~f:(function
+      map_atom_shared ~f:(function
         | Atom.App (Predicate.Var (pvar, sorts), args, info) ->
             let ht_vt_of_tvar = Hashtbl.Poly.find_exn ht_vt pvar in
             let args, sorts =
@@ -2096,9 +2608,15 @@ module Make (Config : Config.ConfigType) = struct
                    List.filteri pred.arg_original_names ~f:(fun i _ ->
                        kept (List.nth_exn pred.args i))
                  else pred.arg_original_names);
+              (* the body is a DAG after inlining (one argument term placed at
+                 every occurrence of a parameter), and a substitution walks it
+                 as a tree: rebuilding each shared node once per path filled
+                 15 GB on a body that is small as a DAG.  In the
+                 [with_shared_subst] scope each node is rebuilt once, with the
+                 same value and the same fresh-name draws *)
               body =
                 filter_nonconst_args tvars_of_pvar ht_vt
-                @@ Formula.subst subst pred.body;
+                @@ with_shared_subst (fun () -> Formula.subst subst pred.body);
             })
       in
       Problem.make preds query
@@ -2108,9 +2626,10 @@ module Make (Config : Config.ConfigType) = struct
 
      A set [irr] of argument positions [(P, k)] is irrelevant when, for each of them, the
      formal parameter [x_k] of [P] occurs free in [P]'s body only inside argument terms at
-     positions that are themselves in [irr].  The greatest such set is computed by starting
-     from every position and removing, until nothing changes, each position whose formal
-     occurs free anywhere else (a constraint, a call at a kept position).
+     positions that are themselves in [irr].  The greatest such set is the complement of the
+     positions reachable, along "the formal occurs in an argument at that position", from
+     those whose formal occurs free anywhere else (a constraint, a call of an undefined
+     predicate); [irrelevant] computes it with one traversal and a worklist.
 
      Exactness, for least and greatest fixpoints alike and for any nesting: call an
      interpretation of the predicates invariant when each [P] gives the same truth value to
@@ -2143,28 +2662,18 @@ module Make (Config : Config.ConfigType) = struct
     let dropped irr pvar =
       match Map.Poly.find irr pvar with Some s -> s | None -> Set.Poly.empty
 
-    (* the free variables of [fml] that occur outside the argument terms at positions in
-       [irr] *)
-    let rec relevant irr fml =
+    (* [rewrite tbl irr fml]: [tbl] remembers each node's result by physical
+       identity ([PhysMemo]; [irr] is fixed for a table), so a subformula
+       shared on many paths is rewritten once and its result stays shared;
+       the result of a node is a function of the node and [irr] *)
+    let rec rewrite tbl irr fml =
       match fml with
-      | Formula.Atom (Atom.App (Predicate.Var (pvar, _), args, _), _) ->
-          let drop = dropped irr pvar in
-          List.foldi args ~init:Set.Poly.empty ~f:(fun i acc arg ->
-              if not (Set.is_empty (Term.pvs_of arg)) then raise Unsupported;
-              if Set.mem drop i then acc else Set.union acc (Term.tvs_of arg))
-      | Formula.Atom (Atom.App (Predicate.Fixpoint _, _, _), _) ->
-          raise Unsupported
-      | Formula.Atom (atm, _) ->
-          if not (Set.is_empty (Atom.pvs_of atm)) then raise Unsupported;
-          Atom.tvs_of atm
-      | Formula.UnaryOp (_, f, _) -> relevant irr f
-      | Formula.BinaryOp (_, f1, f2, _) ->
-          Set.union (relevant irr f1) (relevant irr f2)
-      | Formula.Bind ((Formula.Forall | Formula.Exists), bounds, f, _) ->
-          Set.diff (relevant irr f) (Set.Poly.of_list (List.map ~f:fst bounds))
-      | _ -> raise Unsupported
+      | Formula.Atom _ | Formula.UnaryOp _ | Formula.BinaryOp _ | Formula.Bind _ ->
+          PhysMemo.memo tbl fml irr () (fun () -> rewrite_node tbl irr fml)
+      | _ -> rewrite_node tbl irr fml
 
-    let rec rewrite irr fml =
+    and rewrite_node tbl irr fml =
+      let rewrite = rewrite tbl in
       match fml with
       | Formula.Atom (Atom.App (Predicate.Var (pvar, sorts), args, info), _) ->
           let drop = dropped irr pvar in
@@ -2177,52 +2686,171 @@ module Make (Config : Config.ConfigType) = struct
             let sorts, args = List.unzip kept in
             Formula.mk_atom (Atom.mk_pvar_app ~info pvar sorts args)
       | Formula.Atom _ -> fml
-      | Formula.UnaryOp (op, f, info) -> Formula.mk_unop ~info op (rewrite irr f)
+      (* a node whose parts come back unchanged is returned itself, so the
+         rewritten problem shares what the rewrite does not touch *)
+      | Formula.UnaryOp (op, f, info) ->
+          let f' = rewrite irr f in
+          if phys_equal f' f then fml else Formula.mk_unop ~info op f'
       | Formula.BinaryOp (op, f1, f2, info) ->
-          Formula.mk_binop ~info op (rewrite irr f1) (rewrite irr f2)
+          let f1' = rewrite irr f1 and f2' = rewrite irr f2 in
+          if phys_equal f1' f1 && phys_equal f2' f2 then fml
+          else Formula.mk_binop ~info op f1' f2'
       | Formula.Bind (((Formula.Forall | Formula.Exists) as b), bounds, f, info)
         ->
-          let f = rewrite irr f in
-          let fvs = Formula.tvs_of f in
-          let bounds = List.filter bounds ~f:(fun (x, _) -> Set.mem fvs x) in
-          Formula.mk_bind_if_bounded ~info b bounds f
+          let f' = rewrite irr f in
+          let fvs = Formula.tvs_of f' in
+          let bounds' = List.filter bounds ~f:(fun (x, _) -> Set.mem fvs x) in
+          if phys_equal f' f && (not (List.is_empty bounds))
+             && List.length bounds' = List.length bounds then fml
+          else Formula.mk_bind_if_bounded ~info b bounds' f'
       | _ -> raise Unsupported
 
     (* the greatest set of irrelevant positions, as a map from a predicate to its
-       irrelevant indices (0-based) *)
+       irrelevant indices (0-based), every predicate of [muclp] a key.
+
+       Computed as the complement of the least set [R] of relevant positions, a
+       reachability question answered by one traversal and a worklist.  [(P, i)] is in
+       [R] when the formal [x_i] of [P] occurs free in [P]'s body (1) outside every
+       argument term of a call, or in an argument term of a call to a predicate that is not
+       defined in [muclp], or at a position beyond its arity (the seeds), or (2) in the
+       argument term at position [j] of a call to a defined [Q] with [(Q, j)] in [R] (an
+       edge from [(Q, j)] to [(P, i)]).  The least such [R] is the set of positions
+       reachable from the seeds along the edges, and its complement is the greatest [irr]
+       closed under the defining condition, the fixed point that iterating over all
+       predicates until nothing changes reaches from the full set (a monotone operator
+       on a finite lattice has one greatest fixed point).  Each body is traversed once and
+       each edge followed at most once, so the cost is linear in the problem's size; the
+       iteration over all predicates cost a traversal of every body per round, and the
+       number of rounds grows with the length of the longest chain of calls passing a
+       variable on.
+
+       Raises [Unsupported] on the shapes the pass declines (see above), in any body or
+       in the query, whatever the set computed, as the iteration did.  The query's calls
+       make no position relevant: the query is not a predicate body, and its arguments at
+       dropped positions are simply removed. *)
     let irrelevant muclp =
       let preds = muclp.Problem.preds in
-      let init =
+      let arity =
         Map.Poly.of_alist_exn
-        @@ List.map preds ~f:(fun p ->
-            (p.Pred.name, Set.Poly.of_list (List.init (List.length p.args) ~f:Fn.id)))
+        @@ List.map preds ~f:(fun p -> (p.Pred.name, List.length p.args))
       in
-      let rec loop irr =
-        let irr' =
-          List.fold preds ~init:irr ~f:(fun irr p ->
-              let rel = relevant irr p.Pred.body in
-              let drop = dropped irr p.name in
-              let drop' =
-                Set.filter drop ~f:(fun i ->
-                    not (Set.mem rel (fst (List.nth_exn p.args i))))
-              in
-              Map.Poly.set irr ~key:p.name ~data:drop')
+      let relevant_pos : (Ident.pvar * int) Hash_set.t =
+        Hash_set.Poly.create ()
+      in
+      let edges : (Ident.pvar * int, (Ident.pvar * int) list) Hashtbl.t =
+        Hashtbl.Poly.create ()
+      in
+      let work = Queue.create () in
+      let mark pos =
+        if not (Hash_set.mem relevant_pos pos) then (
+          Hash_set.add relevant_pos pos;
+          Queue.enqueue work pos)
+      in
+      (* [on_hard v] for each free variable [v] in a seed occurrence, [on_call q j v] for
+         each free variable [v] of the argument at in-range position [j] of a call to a
+         defined [q]; [bound] holds the variables bound on the path from the root *)
+      (* a node met again under the same bound set (by identity) is not
+         scanned again: its callbacks only mark positions and add edges, and
+         doing so twice changes neither the marks nor the reachable set *)
+      (* [Term.tvs_of] and [Atom.tvs_of], with each term node's set computed
+         once by physical identity: a term is a function of its node, and the
+         operands of an ordinary function symbol bind nothing, so its set is
+         the union of theirs ([Term.tvs_of] on the other nodes, which bind or
+         read the defined function variables).  [Term.tvs_of] walks a term as a
+         tree, and the arguments the inlining placed at every occurrence of a
+         parameter are shared. *)
+      let tvs_tbl = PhysMemo.create () in
+      let rec term_tvs t =
+        match t with
+        | Term.Var (x, _, _) -> Set.Poly.singleton x
+        | Term.FunApp ((T_bool.Formula _ | T_array.ALambda _ | FVar _), _, _)
+        | Term.LetTerm _ ->
+            Term.tvs_of t
+        | Term.FunApp (_, args, _) ->
+            PhysMemo.memo tvs_tbl t () () (fun () ->
+                Set.Poly.union_list (List.map args ~f:term_tvs))
+      in
+      let atom_tvs = function
+        | Atom.App (pred, args, _) ->
+            Set.Poly.union_list (Predicate.tvs_of pred :: List.map args ~f:term_tvs)
+        | atm -> Atom.tvs_of atm
+      in
+      let scan ~on_hard ~on_call bound fml =
+        let seen = PhysMemo.create () in
+        let rec scan ~on_hard ~on_call bound fml =
+          match PhysMemo.find seen fml bound () with
+          | Some () -> ()
+          | None ->
+              scan_node ~on_hard ~on_call bound fml;
+              PhysMemo.store seen fml bound () ()
+        and scan_node ~on_hard ~on_call bound fml =
+        match fml with
+        | Formula.Atom (Atom.App (Predicate.Var (pvar, _), args, _), _) ->
+            let n = Map.Poly.find arity pvar in
+            List.iteri args ~f:(fun j arg ->
+                if not (Set.is_empty (Term.pvs_of arg)) then raise Unsupported;
+                Set.iter (term_tvs arg) ~f:(fun v ->
+                    if not (Set.mem bound v) then
+                      match n with
+                      | Some n when j < n -> on_call pvar j v
+                      | _ -> on_hard v))
+        | Formula.Atom (Atom.App (Predicate.Fixpoint _, _, _), _) ->
+            raise Unsupported
+        | Formula.Atom (atm, _) ->
+            if not (Set.is_empty (Atom.pvs_of atm)) then raise Unsupported;
+            Set.iter (atom_tvs atm) ~f:(fun v ->
+                if not (Set.mem bound v) then on_hard v)
+        | Formula.UnaryOp (_, f, _) -> scan ~on_hard ~on_call bound f
+        | Formula.BinaryOp (_, f1, f2, _) ->
+            scan ~on_hard ~on_call bound f1;
+            scan ~on_hard ~on_call bound f2
+        | Formula.Bind ((Formula.Forall | Formula.Exists), bounds, f, _) ->
+            scan ~on_hard ~on_call
+              (Set.union bound (Set.Poly.of_list (List.map ~f:fst bounds)))
+              f
+        | _ -> raise Unsupported
         in
-        if
-          List.for_all preds ~f:(fun p ->
-              Set.length (dropped irr p.Pred.name)
-              = Set.length (dropped irr' p.name))
-        then irr
-        else loop irr'
+        scan ~on_hard ~on_call bound fml
       in
-      ignore (relevant init muclp.Problem.query : Ident.tvar_set);
-      loop init
+      scan
+        ~on_hard:(fun _ -> ())
+        ~on_call:(fun _ _ _ -> ())
+        Set.Poly.empty muclp.Problem.query;
+      List.iter preds ~f:(fun p ->
+          (* the formal positions of each parameter name (a name given twice names
+             both positions, as the iteration's test by name did) *)
+          let formals =
+            List.foldi p.Pred.args ~init:Map.Poly.empty ~f:(fun i acc (x, _) ->
+                Map.Poly.add_multi acc ~key:x ~data:i)
+          in
+          let positions v =
+            match Map.Poly.find formals v with Some is -> is | None -> []
+          in
+          scan
+            ~on_hard:(fun v ->
+              List.iter (positions v) ~f:(fun i -> mark (p.name, i)))
+            ~on_call:(fun q j v ->
+              List.iter (positions v) ~f:(fun i ->
+                  Hashtbl.add_multi edges ~key:(q, j) ~data:(p.name, i)))
+            Set.Poly.empty p.body);
+      while not (Queue.is_empty work) do
+        let pos = Queue.dequeue_exn work in
+        List.iter (Hashtbl.find_multi edges pos) ~f:mark
+      done;
+      Map.Poly.of_alist_exn
+      @@ List.map preds ~f:(fun p ->
+          ( p.Pred.name,
+            Set.Poly.of_list
+            @@ List.filter
+                 (List.init (List.length p.args) ~f:Fn.id)
+                 ~f:(fun i -> not (Hash_set.mem relevant_pos (p.name, i))) ))
 
     let optimize muclp =
       try
         let irr = irrelevant muclp in
         if Map.Poly.for_all irr ~f:Set.is_empty then muclp
         else
+          let tbl = PhysMemo.create () in
           let preds =
             List.map muclp.Problem.preds ~f:(fun p ->
                 let drop = dropped irr p.Pred.name in
@@ -2234,31 +2862,97 @@ module Make (Config : Config.ConfigType) = struct
                     (if List.length p.arg_original_names = List.length p.args
                      then List.filteri p.arg_original_names ~f:keep
                      else p.arg_original_names);
-                  body = rewrite irr p.body;
+                  body = rewrite tbl irr p.body;
                 })
           in
-          Problem.make preds (rewrite irr muclp.Problem.query)
+          Problem.make preds (rewrite tbl irr muclp.Problem.query)
       with Unsupported -> muclp
   end
 
   let print_log = false
 
   (* With COAR_OPTIMIZER_STEP_TRACE set, every step prints one line to stderr saying
-     whether its output prints differently from its input; set to [dump], a step that
-     changes the problem also prints its input and its output; unset, [step] is the
-     step. *)
+     whether its output prints differently from its input, then the step's wall time
+     and the problem's formula size ([Problem.ast_size_of]) and predicate count before
+     and after it (the third field stays [same] or [changed]); set to [dump], a step
+     that changes the problem also prints its input and its output; unset, [step] is
+     the step. *)
   let step_trace = Option.is_some (Sys.getenv "COAR_OPTIMIZER_STEP_TRACE")
 
   let step_dump =
     Option.exists (Sys.getenv "COAR_OPTIMIZER_STEP_TRACE") ~f:(String.equal "dump")
 
+  (* With COAR_OPTIMIZER_STEP_MEM set, every step also prints one line to
+     stderr: its wall time and the live heap, after a full major collection,
+     before and after it (an instrument: it changes no step's result, and it
+     costs two full collections per step) *)
+  let step_mem = Option.is_some (Sys.getenv "COAR_OPTIMIZER_STEP_MEM")
+
+  (* With COAR_OPTIMIZER_STEP_CENSUS set as well, each such line is followed
+     by the census of the step's result ([Common.DagCensus.count]: physically
+     and structurally distinct blocks), so a step that turns shared parts into
+     copies shows as phys > distinct (an instrument: prints only) *)
+  let step_census = Option.is_some (Sys.getenv "COAR_OPTIMIZER_STEP_CENSUS")
+
+  let live_mb () =
+    Stdlib.Gc.full_major ();
+    (Stdlib.Gc.stat ()).Stdlib.Gc.live_words * 8 / 1_000_000
+
+  (* [clear_shared_tables ()]: empty the memo tables of the sharing scopes the
+     caller may have opened around the optimizer (the simplifier's and the
+     let passes'; MuVal's [optimizer_shared_simplify] opens both around the
+     whole of [f]).  Called before and after every step, so a step's input,
+     which a table holds as a key, dies when the step returns.  Exact: a memo
+     table only stands in for a recomputation of the same value with the same
+     fresh-name draws, so emptying one between two steps changes no step's
+     result, only which results are one block in memory. *)
+  let clear_shared_tables () =
+    Evaluator.clear_shared_simplify_tables ();
+    LogicOld.clear_let_pass_tables ()
+
+  (* [step_cleared name g muclp]: [g muclp] between two [clear_shared_tables];
+     with COAR_SHARE_CHECK set, [g] is also run first without the clearing,
+     from the same fresh-name counters, and the two results are compared
+     ([LogicOld.share_checked], one "[share-check] opt-clear-NAME" line) *)
+  let step_cleared name g muclp =
+    let res =
+      LogicOld.share_checked ("opt-clear-" ^ name) ~show:Problem.str_of
+        ~plain:(fun () -> g muclp)
+        ~shared:(fun () ->
+          clear_shared_tables ();
+          g muclp)
+    in
+    clear_shared_tables ();
+    res
+
   let step name g muclp =
+    let g = step_cleared name g in
+    let g =
+      if step_mem then (fun muclp ->
+        let before = live_mb () in
+        let t0 = Common.Clock.now_s () in
+        let res = g muclp in
+        let secs = Common.Clock.now_s () -. t0 in
+        Out_channel.eprintf "[optimizer-mem] %s %.3fs live_mb=%d->%d\n%!"
+          name secs before (live_mb ());
+        if step_census then (
+          let phys, distinct = Common.DagCensus.count res in
+          Out_channel.eprintf "[optimizer-census] %s phys=%d distinct=%d\n%!"
+            name phys distinct);
+        res)
+      else g
+    in
     if step_trace then (
+      let t0 = Common.Clock.now_s () in
       let res = g muclp in
+      let secs = Common.Clock.now_s () -. t0 in
       let before = Problem.str_of muclp and after = Problem.str_of res in
       let same = String.equal before after in
-      Out_channel.eprintf "[optimizer-step] %s %s\n%!" name
-        (if same then "same" else "changed");
+      Out_channel.eprintf "[optimizer-step] %s %s %.3fs nodes=%d->%d preds=%d->%d\n%!"
+        name
+        (if same then "same" else "changed")
+        secs (Problem.ast_size_of muclp) (Problem.ast_size_of res)
+        (List.length muclp.Problem.preds) (List.length res.Problem.preds);
       if step_dump && not same then
         Out_channel.eprintf "[optimizer-step] %s before:\n%s\n[optimizer-step] %s after:\n%s\n%!"
           name before name after;
@@ -2267,15 +2961,53 @@ module Make (Config : Config.ConfigType) = struct
 
   let f ?(id = None) ?(elim_forall = true) ?(elim_exists = true)
       ?(elim_pvar_args = true) ?erased_constants muclp =
-    let simplify =
-      Problem.map_formula
-        Formula.(elim_redundant_quantifiers >> elim_let (*ToDo*))
+    (* the redundant quantifiers removed with one table for the query and
+       every body ([Formula.elim_redundant_quantifiers_in]: the same values,
+       each shared node rebuilt once); a fresh table per step, so nothing the
+       step was asked about stays alive after it *)
+    let simplify muclp =
+      LogicOld.share_checked "opt-redundant-quantifiers" ~show:Problem.str_of
+        ~plain:(fun () ->
+          Problem.map_formula
+            Formula.(elim_redundant_quantifiers >> elim_let (*ToDo*))
+            muclp)
+        ~shared:(fun () ->
+          let tbl = PhysMemo.create () in
+          Problem.map_formula
+            Formula.(elim_redundant_quantifiers_in tbl >> elim_let (*ToDo*))
+            muclp)
     in
     Debug.set_id id;
     if config.enable then
       muclp
       |> step "one-point"
-           (if config.one_point_quantifiers then OnePoint.problem else Fn.id)
+           (if config.one_point_quantifiers then
+              if config.one_point_split then (fun muclp ->
+                let splits0 = Atomic.get OnePoint.split_count in
+                let factors0 = Atomic.get OnePoint.factor_count in
+                let groups0 = Atomic.get OnePoint.group_count in
+                let res =
+                  OnePoint.problem_split
+                    ~factor:config.one_point_split_factor
+                    ~linear_real:config.one_point_linear_real
+                    ~linear_real_atomic:config.one_point_linear_real_atomic
+                    muclp
+                in
+                (* with the step trace on: the distributions (S2/S3),
+                   factorings (S5) and regroupings (S6) this step made and
+                   the predicates it added, so a census can tell where the
+                   split acts (prints only) *)
+                if step_trace then
+                  Out_channel.eprintf
+                    "[optimizer-step] one-point-split splits=%d factors=%d groups=%d preds_added=%d\n%!"
+                    (Atomic.get OnePoint.split_count - splits0)
+                    (Atomic.get OnePoint.factor_count - factors0)
+                    (Atomic.get OnePoint.group_count - groups0)
+                    (List.length res.Problem.preds
+                    - List.length muclp.Problem.preds);
+                res)
+              else OnePoint.problem
+            else Fn.id)
       |> step "simplify" simplify
       |> (fun muclp ->
       if print_log then
@@ -2284,6 +3016,8 @@ module Make (Config : Config.ConfigType) = struct
       |> step "inline"
            (InlineExtension.optimize
               ~cycle_passthrough:config.inline_cycle_passthrough
+              ?growth_bound:config.passthrough_growth_bound
+              ?passthrough_cap:config.passthrough_size_cap
               ~quantified:(fun m ->
                 (* the predicates the quantifier erasure makes a quantified copy
                    of, in an erasure of the problem the next steps build without
@@ -2336,8 +3070,18 @@ module Make (Config : Config.ConfigType) = struct
             else Fn.id)
       |> step "erase-quantifiers" (match config.quantifier_erasure with
          | Erase { keep_query_binder; same_scc_calls; made_bodies } ->
+             (* the erasure's output maximally shared ([Common.DagShare.share]:
+                an equal value): the erasure rebuilds every body it reads as a
+                tree (on an SV-COMP pthread input, 49 million blocks of which
+                about 26 thousand are distinct, from a shared input of 30
+                thousand), and the steps after it keep the sharing they are
+                given (their memos are keyed by node identity), so they work
+                on the graph rather than on its tree.  COAR_INLINE_SHARE=off
+                turns it off with the inlining's sharing (measurement only). *)
              EraseQuantifiers.optimize ~keep_query_binder ~same_scc_calls
                ~made_bodies ~elim_forall ~elim_exists
+             >> (if InlineExtension.share_inline then Common.DagShare.share
+                 else Fn.id)
          | No_erasure -> Fn.id)
       |> (fun muclp ->
       if print_log then
@@ -2351,7 +3095,9 @@ module Make (Config : Config.ConfigType) = struct
       |> step "simplify-final" Problem.simplify
       |> step "inline-final"
            (InlineExtension.optimize
-              ~cycle_passthrough:config.inline_cycle_passthrough)
+              ~cycle_passthrough:config.inline_cycle_passthrough
+              ?growth_bound:config.passthrough_growth_bound
+              ?passthrough_cap:config.passthrough_size_cap)
     else muclp |> simplify
 end
 

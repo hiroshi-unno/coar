@@ -4,7 +4,7 @@
    alternating tree automaton is first translated by
    [HOMC.AlternatingToTrivial.convert], which preserves the answer on the
    fragment it accepts and raises on any other problem (an [Error] here).
-   The scheme is printed into a per-process scratch directory and TRecS is run
+   The scheme is printed into a per-call scratch directory and TRecS is run
    there; the verdict is read positionally from its output (verified, or
    refuted with a counterexample trace).
 
@@ -106,7 +106,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
              reported as "HORS verification failed" -- intermittently, only
              under concurrency.  Give every run a directory of its own; that
              also keeps two runs from overwriting the same input file. *)
-          sprintf "temp_trecs_p%d" (Pid.to_int @@ Core_unix.getpid ())
+          Filename_unix.temp_dir "coar_trecs" ""
         in
         Debug.print
         @@ lazy
@@ -121,34 +121,23 @@ module Make (Config : Config.ConfigType) : SolverType = struct
              (sprintf "Number of states of output automaton: %d"
              @@ TreeAutomaton.number_of_states trs_out);
         let res =
-          (* the directory is this call's alone (its name carries the process
-             id) and nothing reads it once TRecS has answered, so it is
+          (* the directory is this call's alone and nothing reads it once
+             TRecS has answered, so it is
              removed on every exit, an exception or a timeout included;
              otherwise every run leaves one in the directory it ran from *)
-          Core_unix.mkdir_p dir;
           remove_dir_after dir (fun () ->
-              let filename = Filename.concat dir "input.hors" in
-              (* output generated RSFD *)
-              Out_channel.with_file filename ~f:(fun channel ->
-                  HOMC.Problem.pr (Format.formatter_of_out_channel channel) homc);
-              (* TRecS 1.2.1 and 1.2.2 *)
-              let cmd =
-                (* run TRecS inside that directory, so its fixed-name scratch
-                   files land there too; the executable itself is at the
-                   repository root, which is where the tool must be started
-                   from *)
-                sprintf "cd %s && %s input.hors" (Filename.quote dir)
-                  (Filename.quote (Filename.concat (Core_unix.getcwd ()) "trecs"))
+              let query =
+                Format.asprintf "%a" HOMC.Problem.pr homc
               in
-              let lines, status =
-                (* the whole output is read, not just the lines the verdict
-                   is in: closing the pipe while TRecS still writes kills it
-                   with SIGPIPE, and the exit status would then report our
-                   early close as TRecS's failure, losing an answer already
-                   printed *)
-                Common.Util.Command.read_process cmd ~f:(fun cin ->
-                    In_channel.input_lines cin)
+              (* TRecS creates fixed-name scratch files, so run it in this
+                 call's directory.  The shared process owner reads all output,
+                 reaps on success and kills and reaps on an outer timeout. *)
+              let text, status =
+                ExternalSmt.ExtProcess.run_with_status
+                  ~bin:(Filename.concat (Core_unix.getcwd ()) "trecs") ~args:[]
+                  ~cwd:dir ~suffix:".hors" ~prefix:"coar_trecs_input" query
               in
+              let lines = String.split_lines text in
               answer_of_output ~exited_ok:(Result.is_ok status) lines)
         in
         (match res with

@@ -1,0 +1,9 @@
+# outputs of script/gen_muclp_pbes.sh mcrl2-examples, pinned: name<TAB>sha256 of the .hes
+# translator and generator as committed with this pin; mCRL2 202507.0 (1db00c84f6) built from source on EC2, 2026-11-09
+pbes_inst_tr_1	94c18f2c8a2b090ffe7a5a1dc30c133006a22df1bc5d703248204e4b021cd407
+pbes_inst_tr_2	ee0424e7df38d8d07c8949e481a67b077bff623fea0dbfb73a6b7913c8e8693e
+pbes_inst_tr_3	c62e08e8f5b44d39fd28b06370caf8cdd6e9b14d478132ff8930dce23a3f6f89
+pbes_inst_tr_4	d202df35f16669547c38810518222b41e6292a1bc2d5ab1996c29a38a2fe550d
+pbes_inst_tr_5	6f1c37426ad17284b8edcb2ff92a42ba237d6823a3459d9e8ffe8809f9472fc5
+datatypes	6cc0c7a3dc37e9875eddda34f240901400a5889e8a9b7d45c90fb10810c461a7
+true	999095fa5d01bd949f37f27388f045c4ff063518e4ada0ec7b7eee49fb2dd869

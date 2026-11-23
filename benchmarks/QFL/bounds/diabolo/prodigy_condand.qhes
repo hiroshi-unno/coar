@@ -1,0 +1,5 @@
+Z m 0.0 >= 0.74
+s.t.
+X (m:real) (n:real): real =mu if (0.0 < n /\ 0.0 < m) then 1.0 / 2.0 * X m (n - 1.0) + (1.0 - 1.0 / 2.0) * X (m - 1.0) n else n;
+Y (m:real) (n:real): real =mu (1.0 - 1.0 / 2.0) * Y (m + 1.0) n + (1.0 - (1.0 - 1.0 / 2.0)) * X m n;
+Z (m:real) (n:real): real =mu (1.0 - 1.0 / 2.0) * Z m (n + 1.0) + (1.0 - (1.0 - 1.0 / 2.0)) * Y 0.0 n;

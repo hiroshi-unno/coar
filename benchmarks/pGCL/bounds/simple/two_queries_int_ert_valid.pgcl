@@ -1,0 +1,10 @@
+# Two expected-runtime bounds on one program with an int variable, each
+# multiplying it by a non-integer constant.  Every query of a file is read on
+# its own program: the second must be typed like the first (n converted to a
+# real), not left with the sorts the grammar gives.  The runtime is 1 at every
+# state, so both bounds hold: 1 <= 1 + [n > 0] * 7.5 * n, and
+# 1 >= [n = 1] * 0.5 * n, which is 0.5 at n = 1 and 0 elsewhere.
+int n;
+tick(1);
+?Ert [0] <= 1 + [n > 0] * 7.5 * n
+?Ert [0] >= [n = 1] * 0.5 * n

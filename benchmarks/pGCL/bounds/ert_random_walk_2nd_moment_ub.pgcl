@@ -1,0 +1,16 @@
+# A rendering of QFL/ert_random_walk_2nd_ub.qhes, the second moment of the runtime of the biased random walk
+# (Kura, Unno and Tsukada, PLDI 2026, Example 2.16): the loop is the source's walk state by state (every variable
+# real, the guard as the source writes it), and ?Moment [2] asks for the second moment, which the reduction writes
+# as the source's two equations, X1 the expected runtime and X2 the second moment.  The value at x = 1 is 33
+# (E[T] = 3, Var[T] = 24).  Its lower-bound twin tests x > 0 where this one tests x >= 1
+# (ert_random_walk_2nd_moment_lb.pgcl).
+real x;
+
+x := 1.0;
+
+while (1.0 <= x) {
+	tick(1.0);
+	{ x := x - 1.0; }[2/3]{ x := x + 1.0; }
+}
+
+?Moment [2][0] <= 33

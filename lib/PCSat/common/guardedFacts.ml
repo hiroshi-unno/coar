@@ -133,11 +133,21 @@ let instances ~facts senv guards =
   |> List.dedup_and_sort ~compare:Stdlib.compare
   |> fun subs -> List.take subs max_instances
 
-let questions_asked = ref 0
+(* Process-wide diagnostic total.  Independent solver domains contribute to
+   the same report, so allocation must be linearizable. *)
+let questions_asked = Atomic.make 0 (* global-ok: process-wide diagnostic total *)
+let question_count () = Atomic.get questions_asked
+let reset_question_count () = Atomic.set questions_asked 0
 
 (* the last form [form] returned, with the split question and the facts it
    derived, for the dump of [form_valid_forked] *)
-let last_form : (Formula.t * Formula.t * Formula.t list) option ref = ref None
+let last_form_key :
+    (Formula.t * Formula.t * Formula.t list) option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let set_last_form value = Domain.DLS.set last_form_key value
+
+let get_last_form () = Domain.DLS.get last_form_key
 
 let dump_count = Atomic.make 0
 
@@ -188,7 +198,7 @@ let form ?(trace = fun (_ : string lazy_t) -> ()) ?(theory_facts_only = false)
       (not (List.is_empty fs))
       && !asked < max_questions
       && (incr asked;
-          incr questions_asked;
+          Atomic.incr questions_asked;
           let r = valid (Formula.negate (Formula.and_of (e :: fs))) in
           if !trace_questions then
             trace
@@ -278,7 +288,7 @@ let form ?(trace = fun (_ : string lazy_t) -> ()) ?(theory_facts_only = false)
         let psi =
           Formula.or_of [ Formula.negate (Formula.and_of derived); phi ]
         in
-        last_form := Some (psi, phi, derived);
+        set_last_form (Some (psi, phi, derived));
         `Form psi
 
 (** whether [form] can derive anything from [phi]: a hypothesis with a guard
@@ -332,19 +342,15 @@ let form_valid_forked ?(trace = fun (_ : string lazy_t) -> ()) ~ms psi =
           Z3Smt.Z3interface.with_query_dump (prefix ^ suffix) (fun () ->
               Z3Smt.Z3interface.dump_native_question ~id:None fenv phi)
         in
-        let saved = Atomic.get Z3Smt.Z3interface.int_to_bv_range in
         let q, facts =
-          match !last_form with
+          match get_last_form () with
           | Some (psi', q, facts) when phys_equal psi psi' -> (Some q, facts)
           | _ -> (None, [])
         in
-        Common.Timer.protect
-          ~finally:(fun () -> Z3Smt.Z3interface.set_int_to_bv_range saved)
-          (fun () ->
-            Z3Smt.Z3interface.set_int_to_bv_range false;
+        Z3Smt.Z3interface.with_int_to_bv_range false (fun () ->
             write "_form" psi;
-            Option.iter q ~f:(write "_question_off");
-            Z3Smt.Z3interface.set_int_to_bv_range true;
+            Option.iter q ~f:(write "_question_off"));
+        Z3Smt.Z3interface.with_int_to_bv_range true (fun () ->
             Option.iter q ~f:(write "_question_on"));
         Out_channel.write_all (prefix ^ "_facts.txt")
           ~data:
@@ -359,15 +365,15 @@ let form_valid_forked ?(trace = fun (_ : string lazy_t) -> ()) ~ms psi =
   in
   let r =
     ForkedQuery.run ~ms (fun () ->
-        Z3Smt.Z3interface.set_int_to_bv_range false;
-        match
-          Z3Smt.Z3interface.check_valid ~timeout:(Some ms) ~fresh_solver:true
-            ~id:None
-            (Z3Smt.Z3interface.fenv_reached_by (get_fenv ()) psi)
-            psi
-        with
-        | `Valid -> true
-        | _ -> false)
+        Z3Smt.Z3interface.with_int_to_bv_range false (fun () ->
+            match
+              Z3Smt.Z3interface.check_valid ~timeout:(Some ms)
+                ~fresh_solver:true ~id:None
+                (Z3Smt.Z3interface.fenv_reached_by (get_fenv ()) psi)
+                psi
+            with
+            | `Valid -> true
+            | _ -> false))
   in
   Option.iter dump ~f:(fun (dir, name, started, q, nfacts) ->
       let secs =

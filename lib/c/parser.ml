@@ -22,6 +22,11 @@ open CSyntax
 open Ast
 open Ast.LogicOld
 
+(* The generated parsers read and write [CSyntax.unsigned_seen] and
+   [CSyntax.abort_cuts_path].  Own that small grammar window as one operation;
+   the normalization after it is independent and remains parallel. *)
+let grammar_state_lock = Stdlib.Mutex.create ()
+
 let rec sub_inits_rep subst res = function
   | [] -> List.rev res
   | init :: tail ->
@@ -48,6 +53,12 @@ let rec sub_inits_rep subst res = function
       else assert false
 
 let sub_inits inits = sub_inits_rep Map.Poly.empty [] inits
+
+(* whether [abort()] and its kin cut the path, as [semantics] says *)
+let abort_cuts_path_of semantics =
+  match semantics.LTS.TemporalSemantics.abort_exit with
+  | LTS.TemporalSemantics.Abort_exit.As_terminating -> false
+  | LTS.TemporalSemantics.Abort_exit.Abort_no_run -> true
 
 module ReturnReplacer : sig
   (* val replace_return_int: f:(Term.t -> Statement.t) -> Statement.t -> Statement.t
@@ -806,13 +817,14 @@ let nondet_int_fun name bits signed =
   let r = "#nondet_" ^ name in
   FunDecl.mk_fun_int name []
     (Statement.of_statements
-       [
-         Statement.mk_vardecl r T_int.SInt;
-         Statement.mk_nondet_int_assign r;
-         Statement.mk_assume (nondet_range r bits signed);
-         Statement.mk_return_int
-           (Term.mk_var (Ident.Tvar r) T_int.SInt ~info:Dummy);
-       ])
+       ([ Statement.mk_vardecl r T_int.SInt; Statement.mk_nondet_int_assign r ]
+       @ Option.to_list
+           (Option.map (nondet_range_assume r bits signed)
+              ~f:Statement.mk_assume)
+       @ [
+           Statement.mk_return_int
+             (Term.mk_var (Ident.Tvar r) T_int.SInt ~info:Dummy);
+         ]))
 
 let warn_unsigned ~print =
   if !unsigned_seen then
@@ -928,13 +940,18 @@ let draw_rho_placeholders decls inits body =
   in
   go body
 
-let parse_cctl_from_lexbuf ~print lexbuf =
+let parse_cctl_from_lexbuf ~semantics ~print
+    lexbuf =
   try
-    unsigned_seen := false;
+    LTS.TemporalSemantics.check ~mode:"cctl" semantics;
     let (phi, decls, inits, body), defs, fundecls =
-      CCtlParser.toplevel CCtlLexer.main lexbuf
+      Stdlib.Mutex.protect grammar_state_lock (fun () ->
+          unsigned_seen := false;
+          abort_cuts_path := abort_cuts_path_of semantics;
+          let parsed = CCtlParser.toplevel CCtlLexer.main lexbuf in
+          warn_unsigned ~print;
+          parsed)
     in
-    warn_unsigned ~print;
     (* the draws of [init()] as written: [havoc_cctl_inits] removes a first
        draw, which [draw_rho_placeholders] must still see as an assignment *)
     let written_inits = inits in
@@ -976,7 +993,7 @@ let parse_cctl_from_lexbuf ~print lexbuf =
             (String.concat_map_list ~sep:"\n" inits ~f:Init.string_of));
     print @@ lazy (sprintf "[body]\n%s\n" (Statement.string_of body));
     print @@ lazy "";
-    Ok (HesOf.hes_of_cctl ~print (phi, decls, inits, body))
+    Ok (HesOf.hes_of_cctl ~semantics ~print (phi, decls, inits, body))
   with
   | CSyntax.SemanticError error ->
       Result.fail (Error.of_string (sprintf "semantic error: %s" error))
@@ -999,13 +1016,79 @@ let parse_cctl_from_lexbuf ~print lexbuf =
               error))
   | CCtlLexer.ErrorFormatted error -> Result.fail (Error.of_string error)
 
-let parse_cltl_from_lexbuf ~print lexbuf =
+(* [read_rejected_input semantics fundecls]: under
+   [temporal_semantics.rejected_input = Error_no_run], every [return] of the
+   constant -2 in [calculate_output] -- an event-condition-action engine in
+   the RERS 2012 challenge's convention, which returns -2 on an input no rule
+   accepts -- becomes [assume(false)], so the step that rejects the input cuts
+   the path and no run continues past it; the challenge reads a property over
+   the runs that lead to no error, and an unexpected input is one.  Under
+   [As_written] the declarations are returned unchanged.  Refuses a program
+   without an integer function [calculate_output] under [Error_no_run], since
+   the reading would otherwise change nothing silently. *)
+let read_rejected_input semantics fundecls =
+  match semantics.LTS.TemporalSemantics.rejected_input with
+  | LTS.TemporalSemantics.Rejected_input.As_written -> fundecls
+  | LTS.TemporalSemantics.Rejected_input.Error_no_run ->
+      let engine = "calculate_output" in
+      let is_engine fundecl =
+        FunDecl.is_fun_int fundecl
+        &&
+        let name, _, _ = FunDecl.let_fun_int fundecl in
+        String.equal name engine
+      in
+      if not (List.exists fundecls ~f:is_engine) then
+        Common.Refusal.refuse
+          "temporal_semantics.rejected_input = Error_no_run reads the RERS \
+           convention of an integer function %s returning -2 on a rejected \
+           input, and this program defines no such function"
+          engine;
+      let rejects stmt =
+        Statement.is_return_int stmt
+        &&
+        let t = Evaluator.simplify_term (Statement.let_return_int stmt) in
+        T_int.is_int t && Z.equal (T_int.let_int t) (Z.of_int (-2))
+      in
+      List.map fundecls ~f:(fun fundecl ->
+          if is_engine fundecl then
+            let name, params, body = FunDecl.let_fun_int fundecl in
+            FunDecl.mk_fun_int name params
+              (ReturnReplacer.replace_return
+                 ~f:(fun stmt ->
+                   if rejects stmt then
+                     Statement.mk_assume (Formula.mk_false () ~info:Dummy)
+                   else stmt)
+                 body)
+          else fundecl)
+
+let parse_cltl_from_lexbuf ~semantics ~print
+    lexbuf =
   try
-    unsigned_seen := false;
+    LTS.TemporalSemantics.check ~mode:"cltl" semantics;
     let (ltl, decls, inits, body), property_locals, defs, fundecls =
-      CLtlParser.toplevel CLtlLexer.main lexbuf
+      Stdlib.Mutex.protect grammar_state_lock (fun () ->
+          unsigned_seen := false;
+          abort_cuts_path := abort_cuts_path_of semantics;
+          let parsed = CLtlParser.toplevel CLtlLexer.main lexbuf in
+          warn_unsigned ~print;
+          parsed)
     in
-    warn_unsigned ~print;
+    (* [names = Globals]: a property names file-scope variables only, as it
+       is read at file scope; a name the grammar resolved to a local of
+       main's outermost block is refused *)
+    (match semantics.LTS.TemporalSemantics.names with
+    | LTS.TemporalSemantics.Names.Globals_and_main_outer_locals -> ()
+    | LTS.TemporalSemantics.Names.Globals -> (
+        match property_locals with
+        | [] -> ()
+        | names ->
+            raise
+              (SemanticError
+                 (sprintf
+                    "the property names %s, which is a local of main and not a \
+                     global: with temporal_semantics.names = Globals a \
+                     property names global variables only"
+                    (String.concat ~sep:", " names)))));
     let fundecls =
       [
         FunDecl.mk_fun_int "#dec"
@@ -1056,6 +1139,7 @@ let parse_cltl_from_lexbuf ~print lexbuf =
       ]
       @ fundecls
     in
+    let fundecls = read_rejected_input semantics fundecls in
     let def_subst = Define.subst_of_defines defs in
     (* elim all fun callings *)
     let body = ElimFuncall.elim_funcall fundecls body in
@@ -1101,7 +1185,26 @@ let parse_cltl_from_lexbuf ~print lexbuf =
       |> Set.Poly.of_list
     in
     let inits, body_opt =
-      Init.of_stmt ~declared:(Set.mem outer_locals) inits body
+      match semantics.LTS.TemporalSemantics.initial with
+      | LTS.TemporalSemantics.Initial.Leading_assignments_folded ->
+          Init.of_stmt ~declared:(Set.mem outer_locals) inits body
+      | LTS.TemporalSemantics.Initial.Main_entry ->
+          (* the run starts at main's entry: only the globals' initialisers
+             make the initial state, and main's statements are all steps *)
+          (inits, Some body)
+    in
+    let inits, body_opt =
+      match (semantics.LTS.TemporalSemantics.atom_read, body_opt) with
+      | LTS.TemporalSemantics.Atom_read.Before_step, _ | _, None ->
+          (inits, body_opt)
+      | LTS.TemporalSemantics.Atom_read.After_step, Some body ->
+          (* reading each letter after its step is reading the word of the
+             same run from its second state: the first step is executed
+             before the first observation, folded into the initial state.
+             Only a straight-line first step changes a value; any other (a
+             branch, a label, an exit) leaves the valuation as it was, so
+             the second state shows what the first does. *)
+          Init.peel_first inits body
     in
     let body =
       match body_opt with None -> Statement.mk_exit () | Some body -> body
@@ -1131,7 +1234,7 @@ let parse_cltl_from_lexbuf ~print lexbuf =
             (BuchiAutomaton.string_of ~printer:Formula.str_of ba));
     let hmes = LogicConverter.hmes_of_ba ba in
     print @@ lazy (sprintf "[hmes]\n%s\n" (HMES.string_of hmes));
-    Ok (HesOf.hes_of_chmes ~print (hmes, decls, inits, body))
+    Ok (HesOf.hes_of_chmes ~semantics ~print (hmes, decls, inits, body))
   with
   | CSyntax.SemanticError error ->
       Result.fail (Error.of_string (sprintf "semantic error: %s" error))
@@ -1260,12 +1363,23 @@ end = struct
     program
 end
 
-let parse_cltl ~print program =
+let parse_cltl_with ~semantics ~print program =
   let program = Preprocess.preprocess program in
   (*print @@ lazy "=============== Preprocessed ===============";
     print @@ lazy (program ^ "\n");*)
-  program |> Lexing.from_string |> parse_cltl_from_lexbuf ~print
+  program |> Lexing.from_string |> parse_cltl_from_lexbuf ~semantics ~print
 
-let parse_cctl ~print = Lexing.from_string >> parse_cctl_from_lexbuf ~print
-let from_cltl_file ~print file = parse_cltl ~print @@ read_file file
-let from_cctl_file ~print file = parse_cctl ~print @@ read_file file
+let parse_cctl_with ~semantics ~print =
+  Lexing.from_string >> parse_cctl_from_lexbuf ~semantics ~print
+
+let from_cltl_file_with ~semantics ~print file =
+  parse_cltl_with ~semantics ~print @@ read_file file
+
+let from_cctl_file_with ~semantics ~print file =
+  parse_cctl_with ~semantics ~print @@ read_file file
+
+let semantics = LTS.TemporalSemantics.default
+let parse_cltl ~print = parse_cltl_with ~semantics ~print
+let parse_cctl ~print = parse_cctl_with ~semantics ~print
+let from_cltl_file ~print = from_cltl_file_with ~semantics ~print
+let from_cctl_file ~print = from_cctl_file_with ~semantics ~print

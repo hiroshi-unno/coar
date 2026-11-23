@@ -1,0 +1,6 @@
+; SAS 2019, ctl2b-invalid: for all n, some infinite path from v2 takes the B edge only
+; finitely often (every other edge is an A edge): EFG not b.
+(lts "sas2019_ctl2b.t2")
+(mucal
+  (mu Y (or (dia Y) Z))
+  (nu Z (and (not (at b)) (dia Z))))

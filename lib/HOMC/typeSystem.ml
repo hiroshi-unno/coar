@@ -56,10 +56,12 @@ let assoc_term id env =
   | Some r -> r
   | None -> failwith ("terminal " ^ Ident.name_of_tvar id ^ " not found")
 
-let rterm = ref (EHMTT.Var (Ident.Tvar "", ref (TVar (ref None))))
+let rterm_key : EHMTT.term Domain.DLS.key =
+  Domain.DLS.new_key (fun () ->
+      EHMTT.Var (Ident.Tvar "", ref (TVar (ref None))))
 
 let rec g env t typ =
-  rterm := t;
+  Domain.DLS.set rterm_key t;
   EHMTT.visit
     (object
        method fd _n = unify In (*ToDo*) typ
@@ -152,7 +154,7 @@ let f ?(print = fun (_ : string lazy_t) -> ()) ?start rules =
       with Unify (typ1, typ2) ->
         let msg =
           Format.asprintf "unification error for %a in %s: %a and %a" EHMTT.pr
-            !rterm (Ident.name_of_tvar id) pr typ1 pr typ2
+            (Domain.DLS.get rterm_key) (Ident.name_of_tvar id) pr typ1 pr typ2
         in
         List.iter (List.rev env) ~f:(fun (id, typ) ->
             print
@@ -167,7 +169,7 @@ let f ?(print = fun (_ : string lazy_t) -> ()) ?start rules =
              (Format.asprintf
                 "the main type does not fit the main rule: unification error \
                  for %a in %a: %a and %a"
-                EHMTT.pr !rterm EHMTT.pr t pr typ1 pr typ2)));
+                EHMTT.pr (Domain.DLS.get rterm_key) EHMTT.pr t pr typ1 pr typ2)));
 
   (*xxx*)
   List.iter tenv ~f:(fun (id, typ) ->

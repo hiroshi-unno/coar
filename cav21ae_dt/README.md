@@ -7,6 +7,8 @@ Satoshi Kura, Hiroshi Unno, and Ichiro Hasuo. Decision Tree Learning in CEGIS-Ba
 
 The paper-time configuration and tool are in the Zenodo archive; this directory is kept current: it runs today's strongest version of the paper's own method, MuVal's termination analysis with decision-tree learning in its CEGIS loop (the eager and the lazy strategy, with the paper's `Nu` quantifier elimination and the prove/disprove race), whose PCSat parts under the decision-tree synthesizer are today's, and follows CoAR's current defaults in everything that is not that method.
 
+The reference results in this directory, `term-comp20.csv` and the paper's scatter plots made from it, come from the artifact's own build (the paper-time tool in the Zenodo archive), not from today's version under CoAR's current defaults, so a run of this directory can differ from them.
+
 ## Getting Started
 
 ### Using Dockerfile
@@ -37,7 +39,7 @@ The paper-time configuration and tool are in the Zenodo archive; this directory 
     ```
     The artifact is at `/home/opam/coar`, and TPDB's `C_Integer` category — the
     335 benchmarks this experiment uses — is at
-    `/home/opam/coar/benchmarks/term-comp/C_Integer`, fetched during the build.
+    `/home/opam/coar/benchmarks/upstream/term-comp/C_Integer`, fetched during the build.
     The image is built from the current source rather than from the 2021
     revision the paper used, so the numbers may differ from
     `cav21ae_dt/term-comp20.csv`; that is intended.
@@ -76,7 +78,7 @@ Before proceeding, make sure that the following files and directories are in the
     timeout=300 options='-p ltsterm' \
       prove_config=./config/solver/muval_dt_prove_nu_eager_yesno.json \
       disprove_config=./config/solver/muval_dt_disprove_nu_eager_yesno.json \
-      cav21ae_dt/prove_disprove_bench.sh benchmarks/term-comp/C_Integer/Stroeder_15/A*.c | tee result_eager.csv
+      cav21ae_dt/prove_disprove_bench.sh benchmarks/upstream/term-comp/C_Integer/Stroeder_15/A*.c | tee result_eager.csv
     ```
 
 2. Conduct experiments
@@ -85,7 +87,7 @@ Before proceeding, make sure that the following files and directories are in the
     eager strategy described in the paper, and `cav21ae_dt/run.sh lazy` does the same with the lazy strategy.
     Each is a run of the repository's table of runs, `script/bench_runs.txt` (corpus `cav21ae_dt`, runs
     `dt_eager_300` and `dt_lazy_300`: the strategy's prove and disprove configurations, the 300-second limit, the
-    inputs `benchmarks/term-comp/C_Integer/{Stroeder_15,Ton_Chanh_15}/*.c`), which `script/run_corpus.sh` runs
+    inputs `benchmarks/upstream/term-comp/C_Integer/{Stroeder_15,Ton_Chanh_15}/*.c`), which `script/run_corpus.sh` runs
     through the loop `cav21ae_dt/prove_disprove_bench.sh`; the race of the two configurations on one input is
     `cav21ae_dt/para_muval_prove_disprove.sh`, which first translates the C file with clang and llvm2kittel.
 

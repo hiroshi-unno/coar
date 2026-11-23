@@ -41,6 +41,14 @@ type t = {
   in_atom_question : bool ref;  (** one atom's question is being asked *)
   in_conjunction_question : bool ref;
       (** a conjunction of atoms is being asked (the countermodel route) *)
+  refutation_only : bool ref;
+      (** one question of the clause-conjunct restricted run under
+          [houdini.clause_conjuncts_question_ms] is being asked: there a proved
+          atom and an undecided one are both kept, so only a refutation can
+          change the fixed point, and the routes that can only prove (the
+          sequence-axiom fallback, the witness-instantiation route of an atom
+          question) are not taken, and the killed copy after the weakened
+          route gets only what is left of the question's budget *)
   in_seq_instantiation : bool ref;
       (** a sequence-existential question is asked by witness instantiation *)
   instr_pass : int ref;  (** the pass, for the question instrument *)
@@ -62,6 +70,7 @@ let create () =
     in_fixed_point = ref false;
     in_atom_question = ref false;
     in_conjunction_question = ref false;
+    refutation_only = ref false;
     in_seq_instantiation = ref false;
     instr_pass = ref 0;
     instr_clause = ref 0;

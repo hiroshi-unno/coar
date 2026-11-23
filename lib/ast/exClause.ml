@@ -553,9 +553,19 @@ end
    of every unit that removed a literal. *)
 let simplify_gen unknowns ~match_pos ~match_neg (clause, srcs) =
   let srcs = ref srcs in
+  (* A guarded parametric atom denotes [guard => atom] at either polarity.
+     Thus the positive and negative forms with the same guard are not
+     complements: resolving them also has to retain [not guard].  The example
+     clause language has no literal for that residual here, so leave the
+     opposite-polarity literal in place.  Exact same-polarity matching below
+     remains valid subsumption. *)
+  let guarded_ppapp = function
+    | ExAtom.PPApp ((_, guard), _) -> not (Formula.is_true guard)
+    | _ -> false
+  in
   let cl_pos =
     Set.filter clause.positive ~f:(fun atm ->
-        match match_neg false atm with
+        match if guarded_ppapp atm then None else match_neg false atm with
         | Some (_, src) ->
             srcs := Set.union src !srcs;
             false
@@ -563,7 +573,7 @@ let simplify_gen unknowns ~match_pos ~match_neg (clause, srcs) =
   in
   let cl_neg =
     Set.filter clause.negative ~f:(fun atm ->
-        match match_pos false atm with
+        match if guarded_ppapp atm then None else match_pos false atm with
         | Some (_, src) ->
             srcs := Set.union src !srcs;
             false
@@ -672,6 +682,15 @@ let subst sub clause =
     {
       positive = Set.Poly.map clause.positive ~f:(ExAtom.subst sub);
       negative = Set.Poly.map clause.negative ~f:(ExAtom.subst sub);
+    }
+
+(* [map_guards f clause]: [ExAtom.map_guard f] on every atom; the same
+   example when [f] maps each guard to an equivalent one *)
+let map_guards f clause =
+  canon
+    {
+      positive = Set.Poly.map clause.positive ~f:(ExAtom.map_guard f);
+      negative = Set.Poly.map clause.negative ~f:(ExAtom.map_guard f);
     }
 
 let add_cond phi clause =

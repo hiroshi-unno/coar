@@ -1,0 +1,10 @@
+[
+    "RCaml",
+    {
+        "verbose": false,
+        "ghost_params": true,
+        "ghost_inst_selector": 0,
+        "ghost_inst_selector_constant": true,
+        "ghost_inst_negations": true
+    }
+]

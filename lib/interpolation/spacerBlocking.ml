@@ -1394,11 +1394,7 @@ let blocking_interpolant ?(premises = []) ?(rounds = ref 0) ?(reused = ref 0) ?(
              held := Some (ctx, solver);
              (ctx, Some solver)
          | None ->
-             if
-               Atomic.fetch_and_add new_contexts 1
-               % Atomic.get new_context_full_major_every
-               = 0
-             then Gc.full_major ();
+             before_external_context ();
              gc_secs := secs_since set_up_at;
              ( Z3.mk_context [ ("model", "true"); ("unsat_core", "true") ],
                None )
@@ -1540,7 +1536,7 @@ let blocking_interpolant ?(premises = []) ?(rounds = ref 0) ?(reused = ref 0) ?(
   let exit_check lemmas =
     if
       !exit_off
-      || Atomic.get Z3Smt.Z3interface.int_to_bv_range
+      || (Z3Smt.Z3interface.int_to_bv_policy ()).range
       || not
            (List.for_all (not_phi2 :: lemmas) ~f:Formula.is_quantifier_free)
     then check [ Formula.and_of lemmas; not_phi2 ]

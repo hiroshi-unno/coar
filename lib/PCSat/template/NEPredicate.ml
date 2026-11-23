@@ -155,20 +155,17 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) (U : TotalityType) :
 
   let in_space () = true (* TODO *)
 
-  let adjust_quals_terms (quals, terms) =
+  let adjust_quals_terms qt =
     let params = params_of () in
-    let quals', terms' =
-      Qual.extract_terms_from_quals
-        ~exact_affine_coeff:config.exact_affine_coefficient
-        ~qelim:(Z3Smt.Z3interface.qelim ~id ~fenv:Arg.fenv)
-        params quals
-    in
-    ( quals',
-      Set.union terms' (Templ.terms_over_set terms (List.drop_last_exn params))
-    )
+    Vocabulary.Adjust.affine_extraction
+      ~exact_affine_coeff:config.exact_affine_coefficient
+      ~qelim:(Z3Smt.Z3interface.qelim ~id ~fenv:Arg.fenv)
+      ~params ~term_params:(List.drop_last_exn params) qt
 
   let update_hspace hspace =
-    HypSpace.qualifiers_of ~fenv:Arg.fenv !param.depth hspace
+    Vocabulary.complete ~fenv:Arg.fenv !param.depth hspace
+
+  let reads_generated_qualifiers () = true
 
   let kind_cert_template () = None
 

@@ -17,15 +17,14 @@
    first, the lock is released around the Z3 call alone, and the error check
    and the result follow with the lock held.
 
-   ALL OF THIS FILE'S KNOWLEDGE OF THE BINDINGS' MEMORY LAYOUT IS HERE, in the
-   two typedefs below (z3native_stubs.c.pre: MK_PLUS_OBJ and
-   Z3_context_plus_data; unchanged from Z3 4.8 to 5.1):
+   ALL OF THIS FILE'S KNOWLEDGE OF THE BINDINGS' MEMORY LAYOUT IS the two
+   typedefs of z3_bindings_layout.h, shared with z3Lifetime_stubs.c:
    - every object value (fixedpoint, optimize, tactic, goal, params,
      apply_result, AST, func_decl) is a custom block holding a struct
      { Z3_context_plus cp; T p; };
    - cp points to a struct whose first field is the Z3_context.
-   No other assumption is made: no reference count of the bindings is read
-   or written, and the one object returned (an apply_result) is a block the
+   No other assumption is made here: no reference count of the bindings is
+   read or written, and the one object returned (an apply_result) is a block the
    bindings themselves allocated (n_mk_null_apply_result, holding NULL and
    counted in its context), which is given the result and one Z3 reference
    to it, as the bindings' Z3_apply_result_plus_mk does.  A layout change is
@@ -49,7 +48,8 @@
 
 /* the Z3 C API types and functions used, restated from z3_api.h,
    z3_fixedpoint.h and z3_optimization.h */
-typedef struct _Z3_context *Z3_context;
+#include "z3_bindings_layout.h"
+
 typedef struct _Z3_fixedpoint *Z3_fixedpoint;
 typedef struct _Z3_optimize *Z3_optimize;
 typedef struct _Z3_tactic *Z3_tactic;
@@ -73,16 +73,6 @@ extern Z3_apply_result Z3_tactic_apply_ex(Z3_context c, Z3_tactic t, Z3_goal g,
 extern void Z3_apply_result_inc_ref(Z3_context c, Z3_apply_result r);
 extern Z3_error_code Z3_get_error_code(Z3_context c);
 extern const char *Z3_get_error_msg(Z3_context c, Z3_error_code err);
-
-/* THE LAYOUT (see the header) */
-typedef struct {
-  Z3_context ctx;
-  /* the bindings' reference count follows; not read here */
-} coar_z3_context_plus_data;
-typedef struct {
-  coar_z3_context_plus_data *cp;
-  void *p;
-} coar_z3_plus;
 
 static Z3_context coar_ctx_of(value v)
 {

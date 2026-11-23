@@ -1,0 +1,2 @@
+(thread-step (thread 0) (loc 31 3) (before (30 13)))
+(thread-error (thread 1) (loc 22 15))

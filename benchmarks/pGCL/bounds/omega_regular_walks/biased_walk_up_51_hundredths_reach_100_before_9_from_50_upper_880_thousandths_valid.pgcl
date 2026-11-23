@@ -1,0 +1,31 @@
+# Source: A. Abate, M. Giacobbe, D. Roy, "Quantitative Supermartingale Certificates", CAV 2025
+# (arXiv:2504.05065v1); artifact doi:10.5281/zenodo.15315525, MIT licence, (c) 2024 Diptarko Sur Roy
+# (see README.md in this directory).
+# Chain: Becoming Rich Once (App. I.3, eqs. (161)-(162); Table 1, rows d = 2..5).
+#   x := 50; x := 0 if x = 0, else x := x + 1 w.p. 51/100 and x := x - 1 w.p. 49/100
+# Specification: (x >= 10) U (x >= 100).
+# Reduction: with steps of +-1 from 50 the walk first leaves {x >= 10} at x = 9 and first enters {x >= 100} at
+# x = 100, so the until holds exactly on the runs that reach 100 before 9: the value is
+# the probability of [x >= 100] after while (9 < x < 100) { x := x + 1 [51/100] x := x - 1 }.
+# Exact value (1 - rho^41) / (1 - rho^91), rho = 49/51, ~ 0.8277831 (a ratio of two integers of
+# 155 digits, written out in the query).  On 9 <= x <= 100 the solutions of
+# h(x) = 51/100 h(x+1) + 49/100 h(x-1) are a + b rho^x (characteristic roots 1 and rho = 49/51);
+# h(9) = 0 and h(100) = 1 give h(x) = (1 - rho^(x-9)) / (1 - rho^91).  The loop terminates almost
+# surely (a walk on a bounded interval), so the fixed point is unique.
+# Certificates (derived by hand): the value is affine-exponential, a constant plus a multiple of rho^x;
+# no polynomial and no c * t^x equals it, and a + b t^x with a, b, t unknown does.  The paper's
+# polynomial certificates of degree 2..5 give [0.610, 1.000] .. [0.807, 0.880].
+#
+# This file: start 50, value ~ 0.8277831; asked: the paper's upper 0.880 (Table 1, d = 5) as an upper bound, <= 0.880.
+# Expected: valid.
+int x;
+
+x := 50;
+while ((x > 9) & (x < 100)) {
+	{
+		x := x + 1;
+	}[(51.0 / 100.0)]{
+		x := x - 1;
+	}
+}
+?Ex [[x >= 100]] <= (0.880)

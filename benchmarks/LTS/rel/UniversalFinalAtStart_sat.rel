@@ -1,0 +1,11 @@
+; termination-sensitive GNI whose universal copy is final at the start (the
+; completeness counterexample to Theorem 4 of Unno, Terauchi and Koskinen, CAV
+; 2021, with its Definition 8 as written): copy 1 returns its input y at once,
+; copy 2 counts x up from 0 and must stop with x = y when y >= 0.  The property
+; holds.  With copy 1 finished from the start, every step of copy 2 is ranked,
+; and the ranking must read the prophecy of y (y - x); a well-foundedness relation
+; over copy 2's state alone has none.
+(property tsgni)
+(copies (P1 "FinalAtStart.t2") (P2 "CountFromInput.t2"))
+(pre (= x_2 0))
+(post (=> (>= y_1 0) (= x_2 y_1)))

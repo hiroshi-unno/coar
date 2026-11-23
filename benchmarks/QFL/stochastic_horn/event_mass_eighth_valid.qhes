@@ -1,0 +1,6 @@
+/* Derived from benchmarks/QHFL/icfp24/toplas18_ex4.4.ml (Kura and Unno, ICFP 2024; Olmedo et al., TOPLAS 2018, Ex. 4.4), the first component of f with m relaxed to a real: with probability 3/4 recurse at m + 1, with 1/8 score the event m + 1 = 1. F(m) = 0 for m >= 1, so F(0) = 1/8. The bound 1/8 holds with equality; the sibling event_mass_below_eighth_invalid.qhes asks 1/10. */
+F 0.0 <= 0.125
+s.t.
+F (m : real) : real =mu rnd u in [0.0, 1.0].
+    if u <= 0.75 then F (m + 1.0)
+    else if u <= 0.875 then (if m + 1.0 = 1.0 then 1.0 else 0.0) else 0.0;

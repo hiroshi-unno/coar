@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Runs dune on the llvm2lts package inside the image that holds LLVM 19.1.7
+# Runs dune on llvm2lts (lib/llvm2lts, with the reading it shares, lib/llvmBind) inside the image that holds LLVM 19.1.7
 # and its OCaml bindings (opam llvm.19-static), which the host does not have.
 #
-#   script/llvm2lts/dune.sh            build the package
+#   script/llvm2lts/dune.sh            build the library and the tool
 #   script/llvm2lts/dune.sh runtest    build and run its tests
 #   script/llvm2lts/dune.sh runtest --auto-promote
 #                                      ... and accept the tests' new output
@@ -20,12 +20,12 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 image=${LLVM2LTS_IMAGE:-llvm19-pin:19.1.7}
 
 case "${1:-}" in
-  "") set -- build @athena/llvm2lts/all ;;
-  runtest) shift; set -- runtest athena/llvm2lts "$@" ;;
+  "") set -- build @lib/llvm2lts/all @lib/llvmBind/all ;;
+  runtest) shift; set -- runtest test/llvm2lts "$@" ;;
 esac
 # Only the commands that build take these; `dune promote` refuses them.
 case "$1" in
-  build|runtest|test) set -- "$@" --only-packages llvm2lts -j 2 ;;
+  build|runtest|test) set -- "$@" -j 2 ;;
 esac
 
 exec docker run --rm --cpus=2 --memory=4g \

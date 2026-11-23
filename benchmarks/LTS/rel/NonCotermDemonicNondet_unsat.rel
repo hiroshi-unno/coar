@@ -1,0 +1,6 @@
+; g terminates but f, whose decrement is chosen demonically, need not: the
+; direction of benchmarks/pfwnCSP/cav2021rel/coterm/NonCotermDemonicNondet_unsat.clp
+; (which asks both directions at once) that fails
+(property coterm)
+(copies (g "CotermDec_g.t2") (f "CotermDemonic_f.t2"))
+(pre (= x_1 x_2))

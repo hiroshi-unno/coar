@@ -25,7 +25,7 @@ open Common.Combinator
 open Ast
 open Ast.LogicOld
 
-type theory = QBF | LRA | LIA | BV
+type theory = QBF | LRA | LIA | BV | PLRA | PLIA
 type player = SAT | UNSAT
 
 let decide_theory quantifiers =
@@ -88,10 +88,15 @@ let decide_theory quantifiers =
         LIA
     | t -> t
   in
-  (* a probabilistic (random) quantifier is refused rather than read as an
-     ordinary one, which would answer a different question *)
   if List.exists quantifiers ~f:(fst >> Formula.is_random) then
-    unsupported "probabilistic (random) quantifiers are not supported"
+    match theory with
+    | LRA -> PLRA
+    | LIA -> PLIA
+    (* the probabilistic solvers are instantiated with the Int and Real
+       projections only; there is no bit-vector sampler *)
+    | _ ->
+        unsupported
+          "a probabilistic (random) quantifier needs an Int or Real prefix"
   else theory
 
 let level_exists atom vlevel =
@@ -584,6 +589,38 @@ module QSAT (A : MBP_TYPE) = struct
         ~f:(fun i jformula -> Z.max i (level_j_atom j vlevel jformula))
     in
     let jformula = Formula.and_of @@ Set.to_list jformulas in
+    (* the deepest level of any free variable of the lemma, of either parity; the
+       projection above leaves none deeper than [j - 2], so the level returned to
+       is at most [j - 2] *)
+    let any_variable_level () =
+      let deepest =
+        Set.fold jformulas ~init:Z.zero ~f:(fun l jformula ->
+            Set.fold (Formula.fvs_of jformula) ~init:l ~f:(fun l x ->
+                match Map.Poly.find vlevel x with
+                | Some (l', _) -> Z.max l l'
+                | None -> l))
+      in
+      let lowest = if Z.is_odd j then Z.one else Z.of_int 2 in
+      if Z.Compare.(deepest <= lowest) then lowest
+      else if Z.(is_odd (deepest - j)) then Z.succ deepest
+      else deepest
+    in
+    (* act census (instrument only, nothing computed here is used): under
+       [Deepest_own_variable] (Bjorner and Janota's return), report the
+       first lemma at which another return would act -- the projected variants
+       project again exactly when [index] is below [j - 2], and
+       [Deepest_any_variable] acts when its level differs from [index] *)
+    (if
+       Common.ActCensus.on ()
+       &&
+       match config.Config.backtrack_strategy with
+       | Deepest_own_variable -> true
+       | _ -> false
+     then (
+       if Z.Compare.(index <> Z.(j - Z.of_int 2)) then
+         Common.ActCensus.note "mucyc_qsat.backtrack.projected_repeatedly";
+       if Z.Compare.(any_variable_level () <> index) then
+         Common.ActCensus.note "mucyc_qsat.backtrack.deepest_any_variable"));
     match config.Config.backtrack_strategy with
     | Deepest_own_variable -> (jformula, index)
     | Chronological -> (jformula, Z.(j - Z.of_int 2))
@@ -598,24 +635,7 @@ module QSAT (A : MBP_TYPE) = struct
     | Deepest_own_variable_projected_repeatedly ->
         if Z.Compare.(index = Z.(j - Z.of_int 2)) then (jformula, index)
         else mbp ~print ~config model Z.(index + Z.of_int 2) vlevel jformulas
-    | Deepest_any_variable ->
-        (* the deepest level of any free variable of the lemma, of either parity; the
-           projection above leaves none deeper than [j - 2], so the level returned to
-           is at most [j - 2] *)
-        let deepest =
-          Set.fold jformulas ~init:Z.zero ~f:(fun l jformula ->
-              Set.fold (Formula.fvs_of jformula) ~init:l ~f:(fun l x ->
-                  match Map.Poly.find vlevel x with
-                  | Some (l', _) -> Z.max l l'
-                  | None -> l))
-        in
-        let lowest = if Z.is_odd j then Z.one else Z.of_int 2 in
-        let level =
-          if Z.Compare.(deepest <= lowest) then lowest
-          else if Z.(is_odd (deepest - j)) then Z.succ deepest
-          else deepest
-        in
-        (jformula, level)
+    | Deepest_any_variable -> (jformula, any_variable_level ())
 
   let add_atoms atoms1 atoms2 =
     let neg_atoms1 =
@@ -656,7 +676,18 @@ module QSAT (A : MBP_TYPE) = struct
   (* [pins] fixes variables an outer block has already moved on; they are conjoined to
      every query and never negated.  [on_refute] and [on_subst_lemma] report a refutation
      and a substituted lemma to a caller that drives this search per candidate. *)
-  let solve_qsat ?(pins = []) ?(on_refute = fun _ _ _ -> ())
+  (* [collect]: before each question, [Z3interface.full_major_if_resident_grew]
+     (a full major collection when the native part of the resident set has
+     grown by its threshold since the last one).  Every question below is
+     asked in a context of its own ([Z3interface.check_sat_unsat_core] makes
+     one with [Z3.mk_context]), dropped once answered, and released only when
+     the collector finalises its handles; the OCaml heap of a solve is small,
+     so natural major cycles are rare and the dropped contexts pile up -- the
+     closure queries of the U-CHC refinement took a 9 s game to 1.0-1.7 GB
+     resident with an OCaml heap of under 10 MB, most of the growth after
+     closure questions.  The questions asked are the
+     same; only the collector's timing changes. *)
+  let solve_qsat ?(collect = false) ?(pins = []) ?(on_refute = fun _ _ _ -> ())
       ?(on_subst_lemma = fun _ _ -> ()) ~print ~config quantifiers f =
     print
     @@ lazy
@@ -775,7 +806,15 @@ module QSAT (A : MBP_TYPE) = struct
        at [i - 1], which writes the entry of [i]. *)
     let resume_model entries model j =
       match config.Config.frames.model_after_lemma with
-      | Config.Reset -> Map.Poly.empty
+      | Config.Reset ->
+          (* act census: [Entry_model] would resume with a non-empty model here
+             ([entries] is kept under the census only, and read only here) *)
+          if
+            Common.ActCensus.on ()
+            && Option.exists (Map.Poly.find entries j) ~f:(fun m ->
+                   not (Map.Poly.is_empty m))
+          then Common.ActCensus.note "mucyc_qsat.resume.entry_model";
+          Map.Poly.empty
       | Config.Keep_outer_levels ->
           Map.Poly.filter_keys model ~f:(fun x ->
               match Map.Poly.find vlevel x with
@@ -817,6 +856,7 @@ module QSAT (A : MBP_TYPE) = struct
             let name = sprintf "|#S_%s|" (string_of_int i) in
             (Map.Poly.add_exn map ~key:name ~data:fml, Set.add names name))
       in
+      if collect then Z3Smt.Z3interface.full_major_if_resident_grew ();
       match
         Z3Smt.Z3interface.check_sat_unsat_core ~id:None fenv pvar_clause_map
       with
@@ -923,7 +963,12 @@ module QSAT (A : MBP_TYPE) = struct
           let entries =
             match config.Config.frames.model_after_lemma with
             | Config.Entry_model -> Map.Poly.set entries ~key:(Z.succ j) ~data:model
-            | Config.Reset | Config.Keep_outer_levels -> entries
+            | Config.Reset | Config.Keep_outer_levels ->
+                (* kept under the act census only, for its report in
+                   [resume_model]; never read otherwise *)
+                if Common.ActCensus.on () then
+                  Map.Poly.set entries ~key:(Z.succ j) ~data:model
+                else entries
           in
           loop entries model (Z.succ j) frames atoms names
       | `Unknown reason ->
@@ -942,7 +987,7 @@ module QSAT (A : MBP_TYPE) = struct
      instantiated with it becomes the next instance.  Substituting any term for X2 is
      sound, since the universal implies each of its instances, so the choice of term
      decides only whether the loop terminates. *)
-  let solve_fwd ~print ~config quantifiers f =
+  let solve_fwd ?(collect = false) ~print ~config quantifiers f =
     let vlevel = level_of Z.one quantifiers in
     let at l =
       Map.Poly.filter vlevel ~f:(fun (l', _) -> Z.Compare.(l' = Z.of_int l))
@@ -997,6 +1042,7 @@ module QSAT (A : MBP_TYPE) = struct
     in
     let rec loop insts =
       let main = Formula.and_of insts in
+      if collect then Z3Smt.Z3interface.full_major_if_resident_grew ();
       match
         Z3Smt.Z3interface.check_sat_unsat_core ~id:None Map.Poly.empty
           (Map.Poly.singleton "main" main)
@@ -1024,7 +1070,9 @@ module QSAT (A : MBP_TYPE) = struct
           let on_refute j m core =
             if Z.Compare.(j = Z.of_int 3) then last := Some (m, core)
           in
-          (match solve_qsat ~pins ~on_refute ~print ~config quantifiers f with
+          (match
+             solve_qsat ~collect ~pins ~on_refute ~print ~config quantifiers f
+           with
           | SAT -> SAT
           | UNSAT ->
               let sub =
@@ -1081,7 +1129,7 @@ module QSAT (A : MBP_TYPE) = struct
     in
     loop []
 
-  let solve ~print ~config quantifiers f =
+  let solve ?(collect = false) ~print ~config quantifiers f =
     let vlevel = level_of Z.one quantifiers in
     let levels = Set.Poly.of_list @@ List.map (Map.Poly.data vlevel) ~f:fst in
     if
@@ -1092,6 +1140,6 @@ module QSAT (A : MBP_TYPE) = struct
          generalize, which is what the substituted lemma already does, and with no variable
          at the outermost level there is no candidate to refine, so every round would pin
          nothing and repeat the same game *)
-    then solve_fwd ~print ~config quantifiers f
-    else solve_qsat ~print ~config quantifiers f
+    then solve_fwd ~collect ~print ~config quantifiers f
+    else solve_qsat ~collect ~print ~config quantifiers f
 end

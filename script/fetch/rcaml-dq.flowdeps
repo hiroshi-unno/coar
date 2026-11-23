@@ -1,0 +1,12 @@
+# Programs script/gen_rcaml_dq.sh also generates with a functor body's unknowns given the flow scheme's dependency sets
+# (gen_rcaml_dq_corpus.py --encoding flowdeps, `functor_dependency_sets = Flow`; instance stems ending in _flowdeps),
+# one path per line: the list a regeneration from nothing reads.  The two-parameter functors whose restricted sets are
+# incomparable (one unknown over the first parameter's members, another over the second's).
+benchmarks/OCaml/safety/functors/increasing_climb_bounded_below_sum_invalid.ml
+benchmarks/OCaml/safety/functors/increasing_climb_nonnegative_sum_valid.ml
+benchmarks/OCaml/safety/functors/nonnegative_and_bounded_cost_totals_invalid.ml
+benchmarks/OCaml/safety/functors/nonnegative_and_nonpositive_totals_valid.ml
+benchmarks/OCaml/safety/functors/reflexive_member_no_reflexivity_invalid.ml
+benchmarks/OCaml/safety/functors/reflexive_member_nonnegative_total_valid.ml
+benchmarks/OCaml/safety/functors/two_step_runs_invariant_valid.ml
+benchmarks/OCaml/safety/functors/two_step_runs_no_initial_invalid.ml

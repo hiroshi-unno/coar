@@ -1,0 +1,4 @@
+/* E[z^2] = max(v, 0) for z ~ normal_var(0, v): at most v where v >= 0 */
+forall (v : real). v >= 0.0 => P v <= v
+where
+P (v : real) : real =mu draw z ~ normal_var(0.0, v). z * z;

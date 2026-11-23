@@ -1,0 +1,20 @@
+/* Two real state variables and two draws per step, no adversary.  x advances by 1/2 + u/4 with u drawn
+   from the linear density 2u on [0, 1]; y advances by v drawn uniformly on [0, 1].  The run ends when
+   x >= 1, and fails iff then y >= x.  Start (0, 0).  x after one step lies in [1/2, 3/4], after two in
+   [1, 3/2], so every run ends after exactly two steps and the least fixed point at (0, 0) is the two-step
+   value below.
+   Exact value: with U = u1 + u2 and S = v1 + v2, failure is S >= 1 + U/4.  For c in [1, 2],
+   Pr(S >= c) = (2 - c)^2 / 2 (S is triangular on [0, 2]), so the value is E[(1 - U/4)^2] / 2.  A draw of
+   density 2u has E u = 2/3 and E u^2 = 1/2, hence E U = 4/3 and E U^2 = 2 (1/2 - 4/9) + 16/9 = 17/9, and
+   E[(1 - U/4)^2] = 1 - 2/3 + 17/144 = 65/144.  The value is 65/288 (about 0.225694).
+   The closure assumption is expected to hold: every guard and update is linear, so every integration bound
+   is a root of degree 1 in the drawn variable and every integrand a polynomial in it.
+   Simulation (4 * 10^6 runs, seed 20261110): estimate 0.225677, 99 % interval
+   [0.225138, 0.226215], containing 65/288. */
+/* The bound 22/100 (about 2.5 % below 65/288) fails; the sibling
+   planar_race_linear_density_sixty_five_two_hundred_eighty_eighths_valid.qhes asks 65/288. */
+P 0.0 0.0 <= 0.22
+s.t.
+P (x : real) (y : real) : real =mu
+  if x >= 1.0 then (if y >= x then 1.0 else 0.0)
+  else (rnd u in [0.0, 1.0] ~ (2.0 * u). rnd v in [0.0, 1.0]. P (x + 0.5 + 0.25 * u) (y + v));

@@ -1,0 +1,10 @@
+-- pre x read at the first step without -> reads a pre-initial value, which JKind leaves unconstrained (its base
+-- check quantifies it like an input): the value -1 breaks pre x >= 0, so the contract is UNREALIZABLE although every
+-- input afterwards satisfies the assertion.  Pre-initial values chosen by the system would answer realizable.
+node top(x : int) returns (ok : bool);
+let
+  assert x >= 0;
+  ok = pre x >= 0;
+  --%PROPERTY ok;
+  --%REALIZABLE x;
+tel;

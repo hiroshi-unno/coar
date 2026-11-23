@@ -13,8 +13,9 @@
 # `icfp24ae/Dockerfile.dockerignore` exclude everything below except the one
 # directory their build needs, and nothing here changes.  A per-Dockerfile
 # filter REPLACES this file rather than adding to it, so each copy repeats the
-# rest of these lines.  Docker's rule: patterns apply in order, the last match
-# wins, and a pattern matching a directory excludes everything below it.
+# rest of these lines.  Check any change to either with
+# `script/check_dockerignore.py <file> <path>...`, which applies Docker's rule
+# without running a build.
 
 .git
 _build
@@ -31,3 +32,5 @@ cav26ae
 script/starexec
 learner
 script
+!script/svcomp/benchmarks
+!script/svcomp/helpers

@@ -1,0 +1,6 @@
+; SAS 2019, hofmann1: some run violates "B infinitely often", i.e. EFG not B
+; (the .hes checks the existence of a run accepted by the negation's automaton).
+(lts "sas2019_hofmann1.t2")
+(mucal
+  (mu Y (or (dia Y) Z))
+  (nu Z (and (not (at B)) (dia Z))))

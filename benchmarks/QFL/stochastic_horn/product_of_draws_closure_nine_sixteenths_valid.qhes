@@ -1,0 +1,19 @@
+/* The closure assumption is expected to FAIL here (reported separately in the evaluation).  Two draws, u
+   from the density 2u and v uniform, both on [0, 1], are the state (x, y) of a predicate that fails iff
+   x y >= 1/4.
+   Exact value: for u >= 1/4 the inner draw fails iff v >= 1/(4u), with probability 1 - 1/(4u); for u < 1/4
+   never.  The value is the integral over u in [1/4, 1] of 2u (1 - 1/(4u)) = 2u - 1/2, i.e.
+   (1 - 1/16) - (1/2)(3/4) = 9/16.
+   Why closure fails: the integral over v is the rational function 1 - 1/(4u), with the drawn variable u of the
+   outer quantifier in its denominator, so the outer integrand is not a polynomial in u (the density 2u
+   cancels the denominator only after multiplication, which is why the value is rational; with a uniform u
+   the value would be 3/4 - (ln 2)/2, not algebraic).  A run that integrates the exact inner value must give
+   up with "an integrand not polynomial in the drawn variable"; a run whose bounds stay coarser may not.
+   Simulation (4 * 10^6 runs, seed 20261110): estimate 0.562407, 99 % interval [0.561768, 0.563046],
+   containing 9/16. */
+/* The bound 9/16 holds with equality; the sibling product_of_draws_closure_below_nine_sixteenths_invalid.qhes
+   asks 545/1000. */
+Q <= 0.5625
+s.t.
+Q : real =mu rnd u in [0.0, 1.0] ~ (2.0 * u). rnd v in [0.0, 1.0]. P u v;
+P (x : real) (y : real) : real =mu if x * y >= 0.25 then 1.0 else 0.0;

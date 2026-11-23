@@ -1,0 +1,6 @@
+; if g terminates then f does, from equal inputs: the reference is
+; benchmarks/pfwnCSP/cav2021rel/CotermIntro1_sat.clp (WF_R1 only, there with f as
+; copy 1; here g is copy 1, the premise, and f copy 2)
+(property coterm)
+(copies (g "CotermIntro_g.t2") (f "CotermIntro_f.t2"))
+(pre (and (= x_1 x_2) (= y_1 y_2)))

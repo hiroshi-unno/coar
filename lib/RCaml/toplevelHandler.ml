@@ -117,7 +117,7 @@ let constructors_of name items =
    the program's own, which the handler's clauses do not mention anyway *)
 let body_placeholder = "toplevel_handled_body"
 
-let handler_text ~exn_cds ~eff_cds =
+let handler_text ?(body = body_placeholder) ~exn_cds ~eff_cds () =
   let exnc =
     match exn_cds with
     | None -> "Stdlib.raise"
@@ -143,7 +143,7 @@ let handler_text ~exn_cds ~eff_cds =
   Printf.sprintf
     "match_with (fun () -> %s) () ({ retc = (fun toplevel_v -> toplevel_v); \
      exnc = %s; effc = %s } : (_, _) handler)"
-    body_placeholder exnc effc
+    body exnc effc
 
 (* replace the placeholder identifier by [body] *)
 let plug body (e : expression) =
@@ -186,7 +186,7 @@ let wrap_item ~before si =
           let handled =
             plug vb.pvb_expr
               (Parse.expression
-                 (Lexing.from_string (handler_text ~exn_cds ~eff_cds)))
+                 (Lexing.from_string (handler_text ~exn_cds ~eff_cds ())))
           in
           let handled = { handled with pexp_loc = vb.pvb_expr.pexp_loc } in
           Ok
@@ -416,3 +416,118 @@ let wrap (idxs : int list) (str : structure) : (structure, string) result =
                   else go (i + 1) (si :: before) rest
             in
             go 0 [] str)
+
+(* An assertion [typeof(f) <: T] whose type [T] performs no operation after
+   [n] arguments, of a definition [f] that may raise there, is read as OCaml
+   reads a run of [f] applied to [n] arguments: an exception that escapes it
+   is a failure.  [wrap_assertions] puts, before each such assertion item
+   (found by its location), the item
+
+     let f = fun a1 -> let p1 = f a1 in fun a2 -> let p2 = p1 a2 in
+             ... fun an -> match_with (fun () -> p(n-1) an) () H
+
+   where [H] is the handler of [wrap] whose every clause fails, so that the
+   assertion speaks of the run under that handler.  The first [n - 1]
+   applications run outside [H] and at the argument they belong to, as in
+   [f]: they perform nothing (the caller's [n] is the first arrow at which
+   [f]'s type performs), and a failure among them is [f]'s own failure at
+   that application, whatever the later domains hold.  So the new [f]
+   satisfies [T] exactly when the old one does under the reading that an
+   escaping exception fails.  The new [f] shadows the
+   old one only for the items after it.  Contract: assumes each [(loc, f,
+   n)] names an attribute item of [str] by its location, with [n >= 1];
+   guarantees [Ok str'] where [str'] is [str] with the parameterless
+   constructors of [eff] and [exn] lifted (as [wrap] does) and one such item
+   inserted before each named assertion item, or [Error why] (nothing
+   rewritten) when an item is not found or the program does not declare,
+   before it, the interface the handler is written with. *)
+let wrap_assertions (wraps : (Location.t * string * int) list)
+    (str : structure) : (structure, string) result =
+  if wraps = [] then Ok str
+  else
+    match lift_nullary str with
+    | Error _ as e -> e
+    | Ok str ->
+        let same_loc (a : Location.t) (b : Location.t) =
+          a.loc_start = b.loc_start && a.loc_end = b.loc_end
+        in
+        let wrapper ~before (name, arity) =
+          let missing =
+            List.filter_map
+              (fun (what, ok) -> if ok then None else Some what)
+              [
+                ("a variant type eff", constructors_of "eff" before <> None);
+                ("a type continuation", last_type_decl "continuation" before <> None);
+                ("a type handler", last_type_decl "handler" before <> None);
+                ("match_with", declares_value "match_with" before);
+              ]
+          in
+          match missing with
+          | _ :: _ ->
+              Error
+                ("the program declares no effect interface to handle the \
+                  escaping exception with (missing before the assertion: "
+                ^ String.concat ", " missing ^ ")")
+          | [] -> (
+              let args =
+                List.init arity (fun i -> Printf.sprintf "toplevel_arg%d" (i + 1))
+              in
+              (* each partial application of [f] runs when the wrapper
+                 receives that argument, as it does for [f] itself; taking all
+                 [n] arguments first would postpone a failure of [f a1] until
+                 a second argument arrives, and with a second domain that is
+                 empty for that [a1] the failure was never seen: an assertion
+                 that [f a1] returns a function was answered valid although
+                 [f a1] failed *)
+              let part i = Printf.sprintf "toplevel_part%d" i in
+              let rec chain i =
+                let fn = if i = 1 then name else part (i - 1) in
+                let arg = List.nth args (i - 1) in
+                let app = fn ^ " " ^ arg in
+                if i = arity then
+                  Printf.sprintf "fun %s -> %s" arg
+                    (handler_text ~body:app
+                       ~exn_cds:(constructors_of "exn" before)
+                       ~eff_cds:(Option.get (constructors_of "eff" before))
+                       ())
+                else
+                  Printf.sprintf "fun %s -> let %s = %s in %s" arg (part i)
+                    app
+                    (chain (i + 1))
+              in
+              let text = Printf.sprintf "let %s = %s" name (chain 1) in
+              match Parse.implementation (Lexing.from_string text) with
+              | [ si ] -> Ok si
+              | _ -> Error "the wrapper did not parse as one item")
+        in
+        let rec go before = function
+          | [] -> Ok (List.rev before)
+          | si :: rest -> (
+              match
+                List.filter
+                  (fun (loc, _, _) -> same_loc loc si.pstr_loc)
+                  wraps
+              with
+              | [] -> go (si :: before) rest
+              | ws -> (
+                  let rec add before = function
+                    | [] -> Ok before
+                    | (_, name, arity) :: ws -> (
+                        match wrapper ~before:(List.rev before) (name, arity) with
+                        | Ok w -> add (w :: before) ws
+                        | Error _ as e -> e)
+                  in
+                  match add before ws with
+                  | Ok before -> go (si :: before) rest
+                  | Error _ as e -> e))
+        in
+        let n_found =
+          List.length
+            (List.filter
+               (fun (loc, _, _) ->
+                 List.exists (fun si -> same_loc loc si.pstr_loc) str)
+               wraps)
+        in
+        if n_found < List.length wraps then
+          Error "an assertion to wrap is not an item of the program"
+        else go [] str

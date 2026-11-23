@@ -1,0 +1,11 @@
+/* A lower bound on reaching a region that a failure flag closes.  X counts x up to 10 and, at each step, sets the
+   flag s to -1 with probability 1/100; at the end the region is s >= 0, so from x = 0, s = 1 the value is
+   0.99^10 = 0.904...  The domain 0 <= x <= 10, -1 <= s <= 1 is closed.  A post-fixpoint template affine on the loop
+   branch is 0 where s = -1 (the value there) and is then constant and non-positive where s = 1, so no certificate
+   exists until the template splits on s >= 0, the guard of an argument every call passes unchanged or as a
+   constant; with the split, L = 1 - x / 50 where s >= 0 and 0 where s < 0 is one.  Expected: valid. */
+X 0.0 1.0 >= 0.8
+s.t.
+X (x : real) (s : real) : real requires 0.0 <= x and x <= 10.0 and -1.0 <= s and s <= 1.0 =mu
+  if x <= 9.0 then 0.01 * X (x + 1.0) (-1.0) + 0.99 * X (x + 1.0) s
+  else if s >= 0.0 then 1.0 else 0.0;

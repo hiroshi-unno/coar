@@ -1,0 +1,12 @@
+// SAS 2019 problem ctl2 (sas2019_ctl2.hes): the graph
+//   v1 -[B, -3]-> v2, v2 -[A, +1]-> v3, v3 -[A, +1]-> v1, v1 -[A, +1, n <= 0]-> v4,
+//   v4 -[A, -6, n = 0]-> v3, v4 -[A, +1]-> v2
+// over n; the B edge passes through location b.  The .hes asks from v2.
+START: v2;
+FROM: v1; n := n - 3; TO: b;
+FROM: b; TO: v2;
+FROM: v2; n := n + 1; TO: v3;
+FROM: v3; n := n + 1; TO: v1;
+FROM: v1; assume(n <= 0); n := n + 1; TO: v4;
+FROM: v4; assume(n == 0); n := n - 6; TO: v3;
+FROM: v4; n := n + 1; TO: v2;

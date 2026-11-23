@@ -1,0 +1,4 @@
+; G F (x > 0) -> G F (y > 0) as a one-state deterministic Streett automaton of the runs that satisfy it, whose
+; condition Fin(0) | Inf(1) is read as parity (set 1 at priority 0, set 0 at 1, no set at 2).
+(lts "unfair_response.t2")
+(automaton "fair_response_streett.hoa" accepts)

@@ -1,0 +1,22 @@
+# Source: Chatterjee, Goharshady, Meggendorfer and Žikelić, CAV 2022, https://doi.org/10.1007/978-3-031-13185-1_4 (the
+# figures are in its full version, HAL hal-03675086, Appendix J), Fig. 24 (a three-dimensional random walk). Written
+# from the paper: its variables, loop and branches, probabilities and start. Renders
+# QFL/bounds/pldi2026/chatterjee22_fig24_{lb,ub}.qhes; value 1.
+real x;
+real y;
+real z;
+
+x := 100.0;
+y := 100.0;
+z := 100.0;
+
+while (x >= 0.0 & y >= 0.0 & z >= 0.0){
+	{
+		{ x := x - 1.0; y := y - 1.0; }[0.5]{ z := z - 1.0; }
+	}[0.9]{
+		{ x := x + 0.1; y := y + 0.2; }[0.5]{ z := z + 0.1; }
+	}
+}
+
+?Ex [1] >= 1
+?Ex [1] <= 1

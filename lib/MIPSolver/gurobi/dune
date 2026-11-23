@@ -5,5 +5,5 @@
  (name MIPGurobi)
  (public_name CoAR.MIPGurobi)
  (optional)
- (libraries core ctypes ctypes.foreign lp lp-gurobi)
+ (libraries core CoAR.common ctypes ctypes.foreign lp lp-gurobi)
  (modules gurobiInterface))
