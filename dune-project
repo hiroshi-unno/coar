@@ -1,6 +1,6 @@
 (lang dune 3.10)
 (name CoAR)
-(version 4.2)
+(version 4.2.1)
 (using menhir 2.1)
 
 ; CoAR.opam is generated from the package stanza below (and CoAR.opam.template, which holds

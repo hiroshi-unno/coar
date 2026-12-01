@@ -290,7 +290,7 @@ what you have to the `-p` name, the file extension, a typical configuration and 
 | the same, answered interactively | `muclpinter` | `.hes` | `muval_prove.json` | [Interactive mode](#muval-interactive-conditional-mode) |
 | a **quantified SMT** formula | `smt` | `.smt2` | `mucyc*.json`, `mustrat*.json`, `z3_smt.json` | [Quantified SMT](#quantified-smt) |
 | a **probabilistic** fixpoint formula, or a pGCL / SGCL program | `qfl`, `pgcl`, `sgcl` | `.qhes`, `.pgcl`, `.sgcl` | `muval_*.json` | [QFL](#qfl), [pGCL and SGCL](#probabilistic-programs-pgcl-and-sgcl) |
-| a **fixpoint logic** formula in SMT-LIB2 syntax with `mu` and `nu` marker constants, such as the problems generated from TLA+ specifications | `muclp` | `.smt2` | `muval_*.json`; `muval_tla.json` for the TLA+ problems | [SMT-LIB2 fixpoint form](#smt-lib2-fixpoint-form) |
+| a **fixpoint logic** formula in SMT-LIB2 syntax with `mu` and `nu` marker constants, such as those generated from TLA+ specifications | `muclp` | `.smt2` | `muval_*.json`; `muval_tla.json` for problems generated from TLA+ specifications | [SMT-LIB2 fixpoint form](#smt-lib2-fixpoint-form) |
 | a **higher-order fixpoint** formula (HFL), or a quantitative one (QHFL) as an OCaml program in an expectation mode | `hfl`, `qhfl` | `.in`, `.hfl`, `.ml` (`hfl`); `.ml` (`qhfl`) | `muval_hfl.json`, `muval_qhfl.json` | [HFL and QHFL](#hfl-and-qhfl) |
 | a **SAT / QSAT / DQSAT / HOSAT** instance | `sat`, `qsat`, `dqsat`, `hosat` | `.dimacs` or `.cnf`, `.qdimacs`, `.dqdimacs`, `.hosat` (the first three also gzipped, e.g. `.cnf.gz`) | `dbg_homcsat.json` | [HOMCSat](#sat-qsat-dqsat-and-hosat-with-homcsat) |
 | a **higher-order model checking** problem | `homc` | `.hrs`, `.hors` | `trecs.json`, `horsat2.json`, also `effcaml.json` | [Higher-order model checking](#higher-order-model-checking) |
@@ -896,7 +896,6 @@ found. The same program can have different correct answers under two readings, s
 | Auto | `athena_auto.json` | chosen per program by the rewriting: bit-vectors where a bit operation needs them, otherwise mathematical integers with a reduction modulo 2^N wherever Frama-C's value analysis (Eva; `eva_timeout_s`, `eva_precision`) cannot show that a value stays in its type's range; a signed overflow ends the execution (`Wraps` is refused) | a program of unknown origin with machine integers, when neither of the two above is known to fit |
 | termCOMP | `athena_termcomp.json` | termCOMP's reading of C: unbounded mathematical integers (no over- or underflow), a nondeterministic value in its type's range, a declared-only function terminating without side effects, `__VERIFIER_assume(0)` as `exit(0)`; the rewriting's regions unbounded | termCOMP's category "Termination of C" and corpora that assume mathematical integers; the Athena paper's mode None |
 | termCOMP, unconstrained | `athena_termcomp_unconstrained.json` | as termCOMP, except that a nondeterministic value may be any integer, outside its type's range too | reproducing a tool that reads termCOMP's programs with unbounded nondeterministic values, unlike termCOMP's rules, which give a value of its C type's range: the Athena artifact's mathematical-integer mode, or Ultimate Automizer with "Assume nondeterminstic values are in range" off |
-| termCOMP through the LLVM frontend | `athena_termcomp_llvmfront.json` | termCOMP's reading stated in the LLVM frontend's own file (`config/llvmfront/termcomp.json`) rather than in the Athena fields, with the older solver configuration `muval_yesno_direct.json` | reproducing results taken with it; `athena_termcomp.json` is the entry for termCOMP's reading otherwise |
 | SV-COMP | `athena_svcomp.json` | SV-COMP's reading: machine integers (unsigned arithmetic and narrowing conversions wrap, a signed overflow is undefined and ends the execution), a program with bit operations on variables read again as bit-vectors (`bv_fallback`), a declared-only function declined, `__VERIFIER_assume(0)` looping forever; the rewriting's regions unbounded | an SV-COMP task run by hand with this file, passing the task's data model (ILP32 or LP64, from its `.yml`) with `--c-data-model` (default LP64). The competition scripts do not read this file: `script/svcomp/helpers/solver.sh` writes its own `<task>_athena.json` per task, and `solver_llvm2lts.sh` its own `athena.json` |
 | Three-valued undefined behavior | `athena_direct_three_valued.json` | machine integers as SV-COMP reads them, each question solved twice, once with undefined behavior read as anything at all and once as ending the execution, and the two answers combined: `YES` (holds however the program is compiled), `NO` (fails on an execution free of undefined behavior), `UB-DEPENDENT` (holds when every undefined operation traps, fails under some compilation that exploits one) or `MAYBE` | `-p cterm` and `-p csafe` only: asking whether a verdict depends on how a compiler treats undefined behavior |
 | Three-valued, with forward progress | `athena_direct_three_valued_progress.json` | as above, with C11 6.8.5p6 read: a loop with a non-constant condition that diverges with no observable event is undefined behavior (clang runs without `-fno-finite-loops`) | as above, for a compiler that assumes such loops end, as optimizing clang and gcc builds do |
@@ -1772,14 +1771,8 @@ each name; the two `smt2_marker_successor_loop_*` files differ only in the marke
 ./_build/default/main.exe -c ./config/solver/muval.json -p muclp ./benchmarks/muCLP/simple/smt2_marker_successor_loop_nu_valid.smt2
 ```
 
-`benchmarks/muCLP/tla/tlaplus_examples/` holds the problems generated from the specifications of
-[tlaplus/Examples](https://github.com/tlaplus/Examples) (MIT-licensed): a directory per specification, a file per
-problem (a type invariant, a safety property, deadlock freedom, a liveness property), whose suffix is the verdict
-`muval_tla.json` gave. That configuration is MuVal with the PCSat configuration `pcsat_muval_tla.json`, set up for such problems.
-
-```bash
-./_build/default/main.exe -c ./config/solver/muval_tla.json -p muclp ./benchmarks/muCLP/tla/tlaplus_examples/CoffeeCan__CoffeeCan/domain_safety_valid.smt2
-```
+`muval_tla.json` is MuVal with the PCSat configuration `pcsat_muval_tla.json`, set up for the problems generated from
+TLA+ specifications.
 
 #### MuVal
 
@@ -2088,8 +2081,7 @@ place it in the current directory.
 # sat
 ```
 
-The larger inputs under `benchmarks/HOSAT/AAAI2025/` take minutes: `cps-arity1_ord3.hosat` answers `sat`
-in about 100 to 170 s.
+`cps-arity1_ord3.hosat` is one of the larger inputs under `benchmarks/HOSAT/AAAI2025/`.
 
 For plain SAT the Z3 and MiniSat backends are wrapped as well:
 

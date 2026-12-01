@@ -172,8 +172,8 @@ configuration files are named relative to it). How a name reads:
   `__VERIFIER_assume(0)` as `exit(0)`), `athena_termcomp_unconstrained.json` the same with unbounded nondeterministic
   values (the reading of some compared tools), `athena_svcomp.json` SV-COMP's (machine integers, declared-only
   functions declined, `__VERIFIER_assume(0)` looping); the README's "Which semantics" table maps each source to its
-  configuration. `athena_termcomp_llvmfront.json` (named `athena_direct_unbounded.json` (not kept) until 2026-11-25) is termCOMP's reading stated through `llvmfront/termcomp.json` with the
-  older solver configuration `muval_yesno_direct.json`, kept to reproduce results taken with it, and
+  configuration. `athena_termcomp_llvmfront.json` differs from `athena_termcomp.json` in that the reading is set in the LLVM frontend's file
+  (`llvmfront/termcomp.json`) and the solver is an older MuVal configuration (`muval_yesno_direct.json`); it exists for re-running the earlier C-termination measurements, and
   `athena_direct_three_valued[_progress].json` the three-valued reading of undefined behaviour. The SV-COMP and
   termCOMP wrappers write their own Athena configuration per task.
 - **`svcomp/muval_athena_<property>[_witness]`**: the MuVal configuration the SV-COMP wrapper
