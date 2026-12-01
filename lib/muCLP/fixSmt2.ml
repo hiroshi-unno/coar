@@ -40,10 +40,34 @@
      format gives it no meaning.
    - Every other [assert] is part of the query; the query is the conjunction
      of them, and the problem asks whether it is valid.
+   - [(declare-forall-fun f (S1 ... Sn) R)] declares a function universally
+     quantified over the whole problem, as in CoAR's constraint problems: with
+     arguments an array-sorted variable applied by [select], without them a
+     constant of sort [R].  [(declare-forall-fun f (S1 ... Sn) R :law phi)]
+     declares it with a law [phi], a formula over the declared functions
+     assumed of them.  The problem asks whether the query holds in every
+     interpretation of the declared functions that satisfies the laws: every
+     predicate gets the declared functions as its first parameters, and the
+     conjunction of the laws becomes a premise of the query and of every body
+     ([Problem.thread_universals], which says why this is exact and what it
+     refuses).
+   - [(set-info :candidates (P ((x1 S1) ... (xn Sn)) (A1 ... Ak)))] declares
+     the atoms [A1 ... Ak], formulas over [x1 ... xn] and the declared
+     functions that apply no predicate, as candidates for the solution of the
+     defined predicate [P]: [xi] names P's i-th parameter and must have its
+     sort.  They are stored in the predicate's [candidates] and are hints for
+     the solver, never constraints, so they leave the problem's meaning
+     unchanged.  Several declarations for one [P] add up; one for an
+     undefined predicate, of the wrong arity or sorts, binding a name twice,
+     or with an atom applying a predicate is refused.  This is the syntax the
+     CHC reader takes for an unknown's candidates, with a predicate's name.
    - [define-fun] and [define-sort] are read as in SMT-LIB and expanded;
-     [set-logic], [set-info], [set-option], [check-sat], [get-model] and
-     [exit] are skipped.  Anything else ([declare-datatypes],
-     [define-fun-rec], ...) is refused by name.
+     [declare-datatypes], [declare-datatype] and [define-fun-rec] are read as
+     in SMT-LIB, and the datatypes and recursive functions they declare are
+     registered in the process-wide environments every later stage reads (as
+     the [.hes] reader does for its datatype prelude); [set-logic],
+     any other [set-info], [set-option], [check-sat], [get-model] and [exit] are
+     skipped.  Anything else is refused by name.
 
    The equations keep the order of the file: the first is the outermost, the
    last the innermost, as in the [.hes] format and in the hierarchical equation
@@ -151,15 +175,44 @@ let elim_let phi =
 let skipped_commands =
   [ "set-logic"; "set-info"; "set-option"; "check-sat"; "get-model"; "exit" ]
 
-let passed_commands = [ "define-fun"; "define-sort" ]
+let passed_commands =
+  [
+    "define-fun";
+    "define-sort";
+    "declare-datatypes";
+    "declare-datatype";
+    "define-fun-rec";
+  ]
 
 let of_sexps ~print sexps =
   (* markers, predicate declarations, commands for the SMT-LIB reader, and
      the assertions, each in file order *)
+  (* the universally quantified functions and the laws, in file order *)
+  let forall_funs = ref [] and laws = ref [] in
+  (* the candidate declarations, in file order *)
+  let candidate_decls = ref [] in
   let markers, preds, decls, asserts =
     List.fold sexps ~init:([], Map.Poly.empty, [], [])
       ~f:(fun (markers, preds, decls, asserts) sexp ->
         match sexp with
+        | Sexp.List
+            (Sexp.Atom "declare-forall-fun" :: Sexp.Atom f :: (Sexp.List _ as args)
+             :: ret :: rest) ->
+            (match rest with
+            | [] -> ()
+            | [ Sexp.Atom ":law"; law ] -> laws := law :: !laws
+            | _ ->
+                refuse
+                  "%s: a universally quantified function is declared as \
+                   (declare-forall-fun f (S ...) R), optionally followed by \
+                   :law phi"
+                  f);
+            forall_funs := f :: !forall_funs;
+            ( markers,
+              preds,
+              Sexp.List [ Sexp.Atom "declare-forall-fun"; Sexp.Atom f; args; ret ]
+              :: decls,
+              asserts )
         | Sexp.List
             ( [
                 Sexp.Atom "declare-fun";
@@ -191,6 +244,9 @@ let of_sexps ~print sexps =
               name
         | Sexp.List [ Sexp.Atom "assert"; phi ] ->
             (markers, preds, decls, phi :: asserts)
+        | Sexp.List [ Sexp.Atom "set-info"; Sexp.Atom ":candidates"; decl ] ->
+            candidate_decls := decl :: !candidate_decls;
+            (markers, preds, decls, asserts)
         | Sexp.List (Sexp.Atom cmd :: _)
           when List.mem skipped_commands cmd ~equal:String.equal ->
             (markers, preds, decls, asserts)
@@ -269,12 +325,16 @@ let of_sexps ~print sexps =
       }
       decls
   in
+  (* before any solver domain exists, as for a [.hes] file's prelude *)
+  Util.register_dtenv envs.dtenv;
+  LogicOld.update_fenv envs.fenv;
   let preds_read =
     List.filter_map classified ~f:(function
       | Query _ -> None
       | Def (kind, p, binders, args, body) ->
+          (* the declared functions are in scope in a body, as in the query *)
           let uni_senv, params, _ =
-            SMT.Smtlib2.of_params ~print Map.Poly.empty binders envs.uni_sort
+            SMT.Smtlib2.of_params ~print envs.uni_senv binders envs.uni_sort
               envs.dtenv
           in
           let params =
@@ -300,6 +360,82 @@ let of_sexps ~print sexps =
     not
       (List.exists classified ~f:(function Query _ -> true | Def _ -> false))
   then refuse "no query: every assertion is a definition";
+  (* [(set-info :candidates (P ((x1 S1) ... (xn Sn)) (A1 ... Ak)))]: atoms
+     over [x1 .. xn] (and the declared functions) declared as candidates for
+     the solution of the defined predicate [P], whose parameters they are read
+     at, by position; hints, never constraints ([Pred.t]'s [candidates]).
+     Several declarations for one predicate add up. *)
+  let preds_read =
+    let decls =
+      List.rev_map !candidate_decls ~f:(function
+        | Sexp.List [ Sexp.Atom p; Sexp.List binders; Sexp.List atoms ] ->
+            (p, binders, atoms)
+        | d ->
+            refuse
+              "a candidate declaration is (set-info :candidates (P ((x S) ...) \
+               (A ...))): %s"
+              (Sexp.to_string d))
+    in
+    List.iter decls ~f:(fun (p, _, _) ->
+        if
+          not
+            (List.exists preds_read ~f:(fun (_, pred) ->
+                 String.equal (Ident.name_of_pvar pred.Pred.name) p))
+        then refuse "candidates declared for %s, which is not defined" p);
+    List.map preds_read ~f:(fun (kind, (pred : Pred.t)) ->
+        let atoms =
+          List.concat_map decls ~f:(fun (p, binders, atoms) ->
+              if not (String.equal p (Ident.name_of_pvar pred.name)) then []
+              else
+                let names =
+                  List.map binders ~f:(function
+                    | Sexp.List [ Sexp.Atom x; _ ] -> Ident.Tvar x
+                    | b ->
+                        refuse "candidates for %s: not a parameter: %s" p
+                          (Sexp.to_string b))
+                in
+                if List.length names <> List.length pred.args then
+                  refuse "candidates for %s: %d parameters for %d arguments" p
+                    (List.length names) (List.length pred.args);
+                (match List.find_a_dup names ~compare:Ident.tvar_compare with
+                | Some x ->
+                    refuse "candidates for %s: %s is bound twice" p
+                      (Ident.name_of_tvar x)
+                | None -> ());
+                let uni_senv, params, _ =
+                  SMT.Smtlib2.of_params ~print envs.uni_senv binders
+                    envs.uni_sort envs.dtenv
+                in
+                let sub =
+                  Map.Poly.of_alist_exn
+                  @@ List.map2_exn names pred.args ~f:(fun x (y, s) ->
+                      let s' = Map.Poly.find_exn params x in
+                      (* no derived equality exists for [Sort.t], an
+                         extensible variant; a sort holds no closure, so
+                         structural equality is the one the CHC reader's
+                         sibling check uses too *)
+                      if not Stdlib.(s' = s) then
+                        refuse "candidates for %s: %s has the wrong sort" p
+                          (Ident.name_of_tvar x);
+                      (x, Term.mk_var y s))
+                in
+                List.map atoms ~f:(fun a ->
+                    (* the literals' sorts are inferred here, as the
+                       problem's are later ([Util.typeinf]): the atoms are
+                       not part of any formula that inference visits *)
+                    let phi =
+                      Typeinf.typeinf_formula ~print ~default:(Some T_int.SInt)
+                      @@ Formula.subst sub @@ elim_let
+                      @@ SMT.Smtlib2.of_formula ~print ~inline:true
+                           { envs with uni_senv } a
+                    in
+                    if not (Set.is_empty (Formula.pvs_of phi)) then
+                      refuse "candidates for %s: an atom applies a predicate" p;
+                    phi))
+        in
+        if List.is_empty atoms then (kind, pred)
+        else (kind, { pred with candidates = pred.candidates @ atoms }))
+  in
   let defined = List.map preds_read ~f:(fun (_, pred) -> pred.Pred.name) in
   let body_of p =
     List.find_map preds_read ~f:(fun (_, pred) ->
@@ -343,6 +479,20 @@ let of_sexps ~print sexps =
                  is meant"
                 (Ident.name_of_pvar pred.name)
             else pred)
+  in
+  let forall_decls =
+    List.rev_map !forall_funs ~f:(fun f ->
+        let x = Ident.Tvar f in
+        (x, Map.Poly.find_exn envs.uni_senv x))
+  in
+  let laws =
+    List.rev_map !laws ~f:(fun law ->
+        elim_let @@ SMT.Smtlib2.of_formula ~print ~inline:true envs law)
+  in
+  let preds, query =
+    Problem.thread_universals
+      ~fail:(fun msg -> refuse "%s" msg)
+      forall_decls ~laws preds query
   in
   Problem.elim_neg @@ Problem.bind_fvs_with_forall
   @@ Problem.refuse_free_body_vars @@ Util.typeinf ~print

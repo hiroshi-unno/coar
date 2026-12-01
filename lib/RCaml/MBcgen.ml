@@ -42,6 +42,27 @@ let rec bvs pat acc =
   | Tpat_or (p1, p2, _) -> bvs p1 (bvs p2 acc)
   | _ -> acc
 
+(* The declared effect interface has a closed [eff] GADT, but source programs
+   commonly retain the final forwarding case required by OCaml's open
+   [Effect.t]: [| _ -> None].  It is unreachable once all declared operations
+   have been listed, and is not an operation clause.  Drop exactly the shape
+   that [EffectSyntax.drop_forwarding_case] drops before typing native syntax:
+   a final, unguarded, bare wildcard returning bare [None], with at least one
+   preceding case.  In particular this does not implement implicit forwarding;
+   every other catch-all remains visible to the clause reader and is refused. *)
+let drop_final_forwarding_case (cases : computation case list) =
+  let is_forwarding_case (case : computation case) =
+    match (case.c_lhs.pat_desc, case.c_guard, case.c_rhs.exp_desc) with
+    | ( Tpat_value arg,
+        None,
+        Texp_construct (_, { cstr_name = "None"; _ }, []) ) -> (
+        match (arg :> pattern).pat_desc with Tpat_any -> true | _ -> false)
+    | _ -> false
+  in
+  match List.rev cases with
+  | last :: (_ :: _ as rest) when is_forwarding_case last -> List.rev rest
+  | _ -> cases
+
 (* Alias patterns [p as y] in match, function and try cases are removed before
    translation: the case [P[q as y] -> e] (guard included) becomes
    [P[q'] -> let y = q'' in e], where [q'] is [q] with each wildcard replaced by
@@ -318,9 +339,14 @@ module Make (Config : Config.ConfigType) = struct
 
   type handler_type = ATPHandler | ExceptionHandler | ATMHandler
 
+  (* [Format.str_formatter] buffers its output in the formatter itself, not
+     only in [Format.stdbuf]: without the flush the contents read back are
+     empty, and every failure message built with this function named no
+     type *)
   let str_of_stdbuf ~f obj =
     Buffer.clear Format.stdbuf;
     f Format.str_formatter obj;
+    Format.pp_print_flush Format.str_formatter ();
     Buffer.contents Format.stdbuf
 
   let str_of_typedtree_structure = str_of_stdbuf ~f:Printtyped.implementation
@@ -410,21 +436,36 @@ module Make (Config : Config.ConfigType) = struct
   let ref_id = ref Map.Poly.empty
   let print_log = false
 
-  let rec sort_of_type_expr ?(lift = false) ?(env = Env.empty) dtenv ty =
+  (* [sort_of_type_expr ~scheme ~env dtenv ty]: the sort of the OCaml type
+     [ty] read in the typing environment [env].  A named type variable ['a] is
+     read as the type of the same name that [env] defines, if any: the
+     variables of a function written [fun (type a) ...] come back as ['a]
+     once the function is typed, and inside its body [a] may have a local
+     equation ([a = unit] in a GADT branch).  [~scheme:true] says that [ty] is
+     a type scheme from outside the program (a library value's declared
+     type), whose variables are bound by the scheme and are never a local type
+     of [env]: they are read as sort variables.  Without it, [( := ) : 'a ref
+     -> 'a -> unit] used in an effect clause [fun (type a) ...] whose branch
+     has [a = unit] was read as [unit ref -> unit -> unit], and every
+     assignment of a non-unit reference there failed to type. *)
+  let rec sort_of_type_expr ?(lift = false) ?(scheme = false) ?(env = Env.empty)
+      dtenv ty =
     let repr = Types.Transient_expr.repr ty in
     match repr.desc with
-    | Tlink e -> sort_of_type_expr ~lift ~env dtenv e
+    | Tlink e -> sort_of_type_expr ~lift ~scheme ~env dtenv e
     | Tpoly (ty, tys) ->
         let svs =
           Set.Poly.of_list
           @@ List.map tys ~f:(fun ty ->
-              match sort_of_type_expr ~lift ~env dtenv ty with
+              match sort_of_type_expr ~lift ~scheme ~env dtenv ty with
               | Sort.SVar svar -> svar
               | _ -> failwith "sort_of_type_expr")
         in
-        Sort.mk_poly svs @@ sort_of_type_expr ~lift ~env dtenv ty
+        Sort.mk_poly svs @@ sort_of_type_expr ~lift ~scheme ~env dtenv ty
     | Tconstr (p, args, _) -> (
-        let args = List.map args ~f:(sort_of_type_expr ~lift ~env dtenv) in
+        let args =
+          List.map args ~f:(sort_of_type_expr ~lift ~scheme ~env dtenv)
+        in
         if print_log then
           print_endline
           @@ sprintf "[sort_of_type_expr] Tconstr: (%s) %s"
@@ -435,9 +476,10 @@ module Make (Config : Config.ConfigType) = struct
             try Env.find_type_expansion p env
             with Stdlib.Not_found -> raise NoTypeExpansion
           in
-          (*let params = List.map params ~f:(sort_of_type_expr ~lift ~env dtenv) in*)
+          (*let params = List.map params ~f:(sort_of_type_expr ~lift ~scheme ~env dtenv) in*)
           let sort =
-            if List.is_empty args then sort_of_type_expr ~lift ~env dtenv ty
+            if List.is_empty args then
+              sort_of_type_expr ~lift ~scheme ~env dtenv ty
             else
               (* a parameterised abbreviation ([type 'a t = 'a list = ...]) is
                  read at its arguments: OCaml's own head expansion substitutes
@@ -446,7 +488,7 @@ module Make (Config : Config.ConfigType) = struct
               let whole = Types.Transient_expr.type_expr repr in
               let expanded = Ctype.expand_head env whole in
               if Types.eq_type expanded whole then raise NoTypeExpansion
-              else sort_of_type_expr ~lift ~env dtenv expanded
+              else sort_of_type_expr ~lift ~scheme ~env dtenv expanded
           in
           Debug.print
           @@ lazy
@@ -479,6 +521,7 @@ module Make (Config : Config.ConfigType) = struct
           | _ ->*)
           sort)
     | Tvar None -> Sort.SVar (Ast.Ident.Svar (sprintf "s'%d" repr.id))
+    | Tvar (Some name) when scheme -> Sort.SVar (Svar name)
     | Tvar (Some name) -> (
         try
           let p, _ =
@@ -490,7 +533,7 @@ module Make (Config : Config.ConfigType) = struct
             with Stdlib.Not_found -> raise NoTypeExpansion
           in
           assert (List.is_empty params) (*ToDo*);
-          let sort = sort_of_type_expr ~lift ~env dtenv ty in
+          let sort = sort_of_type_expr ~lift ~scheme ~env dtenv ty in
           Debug.print
           @@ lazy
                (sprintf
@@ -501,23 +544,24 @@ module Make (Config : Config.ConfigType) = struct
     | Tarrow (Nolabel, te1, te2, _) ->
         if lift then
           Sort.SArrow
-            ( sort_of_type_expr ~lift dtenv ~env te1,
+            ( sort_of_type_expr ~lift ~scheme dtenv ~env te1,
               {
                 op_sig = Sort.mk_fresh_empty_open_opsig ();
-                val_type = sort_of_type_expr ~lift dtenv ~env te2;
+                val_type = sort_of_type_expr ~lift ~scheme dtenv ~env te2;
                 cont_eff = Sort.mk_fresh_evar ();
               } )
         else
           Sort.mk_arrow
-            (sort_of_type_expr ~lift dtenv ~env te1)
-            (sort_of_type_expr ~lift dtenv ~env te2)
+            (sort_of_type_expr ~lift ~scheme dtenv ~env te1)
+            (sort_of_type_expr ~lift ~scheme dtenv ~env te2)
             ~cont:Sort.Pure
     | Tarrow ((Labelled _ | Optional _), _, _, _) ->
         failwith @@ "unsupported type expr: tarrow "
         ^ str_of_stdbuf ty ~f:Printtyp.type_expr
     | Ttuple elems ->
         T_tuple.STuple
-          (List.map elems ~f:(snd >> sort_of_type_expr ~lift ~env dtenv))
+          (List.map elems
+             ~f:(snd >> sort_of_type_expr ~lift ~scheme ~env dtenv))
     | Tobject _ ->
         failwith @@ "unsupported type expr: tobject "
         ^ str_of_stdbuf ty ~f:Printtyp.type_expr
@@ -542,6 +586,22 @@ module Make (Config : Config.ConfigType) = struct
 
   let sort_of_expr ?(lift = false) dtenv expr =
     sort_of_type_expr ~lift dtenv ~env:expr.exp_env expr.exp_type
+
+  (* The result type of the function expression [e], read after expanding the
+     head of its type in its own environment.  A function's [exp_type] is not
+     always an arrow on its face: in a branch of a GADT match it can be a
+     locally abstract type whose equation (in [e.exp_env]) makes it one -- an
+     effect handler's [effc] case of an operation [Op : (int -> int) eff]
+     resumes its continuation with a function whose type is the case's
+     abstract result type.  [sort_of_type_expr] expands such types the same
+     way, so the sort and this type agree.  [what] names the caller in the
+     failure, which is raised only when the expanded type is not an arrow. *)
+  let arrow_body_of ~what (e : expression) =
+    match Types.get_desc (Ctype.expand_head e.exp_env e.exp_type) with
+    | Types.Tarrow (_, _, ty_body, _) -> ty_body
+    | _ ->
+        failwith @@ what ^ ": function type expected but "
+        ^ str_of_stdbuf e.exp_type ~f:Printtyp.type_expr
 
   let rec pattern_of dtenv ?(sort = None) (pat : Typedtree.pattern) =
     let sort =
@@ -641,7 +701,7 @@ module Make (Config : Config.ConfigType) = struct
   let is_interpreted name =
     Ast.Rtype.(
       is_fsym name || is_psym name || is_unop name || is_binop name
-      || is_stdlib_model name)
+      || is_stdlib_model name || is_structural_compare name)
     || String.equal name GhostParams.inst_name
 
   let content_of attr =
@@ -1095,7 +1155,10 @@ module Make (Config : Config.ConfigType) = struct
               let x_sort =
                 let x_sort =
                   let ocaml_sort =
-                    sort_of_type_expr dtenv ~env:expr.exp_env ty.val_type
+                    (* the declared type of the value: a scheme whose
+                       variables are not the local types of [exp_env] *)
+                    sort_of_type_expr ~scheme:true dtenv ~env:expr.exp_env
+                      ty.val_type
                   in
                   match Map.Poly.find senv (Ast.Ident.Tvar name) with
                   | Some x_sort ->
@@ -1146,7 +1209,23 @@ module Make (Config : Config.ConfigType) = struct
                  let ref_id =
                    Map.Poly.map !ref_id ~f:(Term.subst_sorts_sort stheta)
                  in
-                 Map.force_merge ref_id stheta);
+                 (* Two uses fixing one sort variable to different sorts: the
+                    variable is free in the environment here although the
+                    host compiler generalised it, as for an application
+                    member of a recursive group that another member reads,
+                    which keeps its type monomorphic because its joint scheme
+                    with that member is not built.  The program is outside
+                    the supported fragment, not ill-typed. *)
+                 Map.force_merge ref_id stheta
+                   ~catch_dup:(fun (svar, sort1, sort2) ->
+                     Common.Refusal.refuse
+                       "[rcaml] refused: %s is used at two sorts (%s is both \
+                        %s and %s) but its type is monomorphic here, although \
+                        OCaml generalised it (an application read by another \
+                        member of its recursive group is not generalised)"
+                       name
+                       (Ast.Ident.name_of_svar svar)
+                       (Term.str_of_sort sort1) (Term.str_of_sort sort2)));
               ( econstrs,
                 oconstrs,
                 if is_interpreted name then
@@ -1187,12 +1266,7 @@ module Make (Config : Config.ConfigType) = struct
                               e' with
                               exp_desc = Texp_function (params, body);
                               exp_type =
-                                (match Types.get_desc e'.exp_type with
-                                | Types.Tarrow (_, _, ty_body, _) -> ty_body
-                                | _ ->
-                                    failwith @@ "shift0 @ 1: "
-                                    ^ str_of_stdbuf e'.exp_type
-                                        ~f:Printtyp.type_expr);
+                                (arrow_body_of ~what:"shift0 @ 1" e');
                             }
                           in
                           let c2 =
@@ -1239,12 +1313,7 @@ module Make (Config : Config.ConfigType) = struct
                               e' with
                               exp_desc = Texp_function (params, body);
                               exp_type =
-                                (match Types.get_desc e'.exp_type with
-                                | Types.Tarrow (_, _, ty_body, _) -> ty_body
-                                | _ ->
-                                    failwith @@ "shift @ 2: "
-                                    ^ str_of_stdbuf e'.exp_type
-                                        ~f:Printtyp.type_expr);
+                                (arrow_body_of ~what:"shift @ 2" e');
                             }
                           in
                           (* type inference for shift (but shift0) introduces fresh type variables! *)
@@ -1302,12 +1371,7 @@ module Make (Config : Config.ConfigType) = struct
                           e' with
                           exp_desc = Texp_function (params, body);
                           exp_type =
-                            (match Types.get_desc e'.exp_type with
-                            | Types.Tarrow (_, _, ty_body, _) -> ty_body
-                            | _ ->
-                                failwith @@ "reset @ 2: "
-                                ^ str_of_stdbuf e'.exp_type
-                                    ~f:Printtyp.type_expr);
+                            (arrow_body_of ~what:"reset @ 2" e');
                         }
                       in
                       let sort1 = sort_of_expr ~lift:true dtenv expr' in
@@ -1463,6 +1527,7 @@ module Make (Config : Config.ConfigType) = struct
                        cases into a handler application before typing, so an
                        [effc] body that had one is no longer a match *)
                     let sort_op = sort_of_expr ~lift:true dtenv e_op in
+                    let cases = drop_final_forwarding_case cases in
                     List.unzip7
                     @@ List.map ~f:(fun case ->
                         let pat =
@@ -1496,7 +1561,15 @@ module Make (Config : Config.ConfigType) = struct
                                         (*dummy*),
                                         sort )
                                   | Ast.Pattern.PVar b -> b
-                                  | _ -> failwith "handling @ eff3") )
+                                  | _ ->
+                                      (* a constant or constructor pattern
+                                         ([Pick ()]) would need a test the
+                                         translation does not make *)
+                                      Common.Refusal.refuse
+                                        "RCaml does not support a pattern \
+                                         other than a variable or _ for an \
+                                         operation's parameter in an effect \
+                                         clause") )
                           | _ -> failwith "handling @ eff4"
                         in
                         let s_annot_opts =
@@ -1768,13 +1841,7 @@ module Make (Config : Config.ConfigType) = struct
                                 exp0 with
                                 exp_desc = Texp_function (args, body);
                                 exp_type =
-                                  (match Types.get_desc exp0.exp_type with
-                                  | Types.Tarrow (_, _, ty_body, _) -> ty_body
-                                  | _ ->
-                                      failwith
-                                      @@ sprintf "handling @ eff11: %s"
-                                           (str_of_stdbuf exp0.exp_type
-                                              ~f:Printtyp.type_expr));
+                                  (arrow_body_of ~what:"handling @ eff11" exp0);
                               }
                             in
                             let c_fin =
@@ -1902,8 +1969,15 @@ module Make (Config : Config.ConfigType) = struct
                                       | Ast.Pattern.PVar b -> b
                                       | _ -> failwith "handling @ exn3") )
                               | Ast.Pattern.(PAny _ | PVar _) ->
-                                  failwith
-                                    "write out all exception clauses explicitly"
+                                  (* the translation gives each exception
+                                     constructor its own clause; a catch-all
+                                     clause names none of them *)
+                                  Common.Refusal.refuse
+                                    "RCaml does not support a handler's \
+                                     exception clause with a variable or \
+                                     wildcard pattern: write out all \
+                                     exception clauses explicitly, one per \
+                                     exception constructor"
                               | _ -> failwith "handling @ exn4"
                             in
                             let s_arity = Sort.mk_fresh_svar () in
@@ -1946,8 +2020,13 @@ module Make (Config : Config.ConfigType) = struct
                         in
                         match sort_arg with
                         | T_dt.SDT _ ->
-                            failwith
-                              "write out all exception clauses explicitly"
+                            (* [exn] is a declared datatype here, whose
+                               constructors each need their own clause *)
+                            Common.Refusal.refuse
+                              "RCaml does not support [exnc = raise] when the \
+                               program declares the type exn: write out all \
+                               exception clauses explicitly, one per \
+                               exception constructor"
                         | Sort.SVar sv
                           when String.(Ast.Ident.name_of_svar sv = "exn") ->
                             (* datatype [exn] is not in dtenv (i.e. [exn] is the build-in type)
@@ -2012,12 +2091,7 @@ module Make (Config : Config.ConfigType) = struct
                                   e_retc with
                                   exp_desc = Texp_function (params, body);
                                   exp_type =
-                                    (match Types.get_desc e_retc.exp_type with
-                                    | Types.Tarrow (_, _, ty_body, _) -> ty_body
-                                    | _ ->
-                                        failwith @@ "handling @ ret1: "
-                                        ^ str_of_stdbuf e_retc.exp_type
-                                            ~f:Printtyp.type_expr);
+                                    (arrow_body_of ~what:"handling @ ret1" e_retc);
                                 } )
                           | _ -> failwith "handling @ ret2")
                       | _ -> failwith "handling @ ret3"
@@ -2071,11 +2145,7 @@ module Make (Config : Config.ConfigType) = struct
                       Texp_apply (e_body_fun, [ (Nolabel, Arg e_body_arg) ]);
                     exp_type =
                       (*dummy*)
-                      (match Types.get_desc e_body_fun.exp_type with
-                      | Types.Tarrow (_, _, ty_body, _) -> ty_body
-                      | _ ->
-                          failwith @@ "handling @ m1: "
-                          ^ str_of_stdbuf expr.exp_type ~f:Printtyp.type_expr);
+                      (arrow_body_of ~what:"handling @ m1" e_body_fun);
                   }
                 in
                 is_hrec :=
@@ -2442,11 +2512,7 @@ module Make (Config : Config.ConfigType) = struct
                       expr with
                       exp_desc = Texp_function (params, body);
                       exp_type =
-                        (match Types.get_desc expr.exp_type with
-                        | Types.Tarrow (_, _, ty_body, _) -> ty_body
-                        | _ ->
-                            failwith @@ "not supported: "
-                            ^ str_of_stdbuf expr.exp_type ~f:Printtyp.type_expr);
+                        (arrow_body_of ~what:"function abstraction" expr);
                     }
                   in
                   let econstrs, oconstrs, next =
@@ -2773,7 +2839,69 @@ module Make (Config : Config.ConfigType) = struct
     | Some (next, cont) -> Some (next, Term.subst_cont maps cont)
     | None -> None
 
-  let sel_of dtenv datatypes cons i (ct : core_type) =
+  (* The sort of a field [ct] of the member [owner] of the declaration group
+     [datatypes] that is not itself a member (a member as the whole field is a
+     by-name [InSel]).
+
+     A member named inside the arguments of a datatype sort constructor, as
+     [tree] in the field [tree list] of [type tree = N of int * tree list], is
+     a nested occurrence.  The field's sort is a complete sort value, so the
+     member cannot stand in it as itself (the group would contain itself); it
+     stands as the member's reference variable [Datatype.member_ref_sort],
+     which [Datatype.sort_of_sel] and [Datatype.sorts_of_cons] replace by the
+     member's instance in the group asked.  So the field of [N] reads as
+     [list[tree]] with the same [SDT tree] that every other occurrence of the
+     datatype has.  The placeholder [SUS "tree"] that [Typeinf.sort_of_name]
+     gives a member it meets elsewhere is a different sort: with it a clause
+     bound one variable at both [list[SUS tree]] and [list[SDT tree]], and a
+     match on a child of sort [SUS tree] had no reading.
+
+     Contract.  A reference is put only where the representation reads it:
+     as an argument of a (non-alias, inductive) datatype in the environment,
+     at any depth of such arguments, for a member without parameters or for
+     [owner] applied to exactly its own formals (the instance the reference
+     denotes in the group asked).  Every other occurrence of a member -- under
+     a tuple, an arrow or a reference, a parametric member at other
+     arguments -- keeps the placeholder, so a field with no nested member
+     reads exactly as before. *)
+  let nested_field_sort ~owner dtenv datatypes (ct : core_type) =
+    let member_named name =
+      List.find datatypes ~f:(Datatype.name_of_dt >> String.( = ) name)
+    in
+    let old ct = sort_of_core_type ~rectyps:(Some datatypes) dtenv ct in
+    let rec field (ct : core_type) =
+      match ct.ctyp_desc with
+      | Ttyp_constr (ret_name, _, (_ :: _ as arg_cts)) -> (
+          let name = Path.name ret_name in
+          match (member_named name, DTEnv.look_up_dt dtenv name) with
+          | None, Some dt when Datatype.is_dt dt ->
+              Ast.Typeinf.sort_of_name ~rectyps:(Some datatypes) dtenv
+                ~args:(List.map arg_cts ~f:arg)
+                name
+          | _ -> old ct)
+      | _ -> old ct
+    and arg (ct : core_type) =
+      match ct.ctyp_desc with
+      | Ttyp_constr (ret_name, _, arg_cts) -> (
+          let name = Path.name ret_name in
+          match member_named name with
+          | Some m ->
+              let formals = Datatype.params_of_dt m in
+              let uniform =
+                if List.is_empty formals then List.is_empty arg_cts
+                else
+                  String.equal name (Datatype.name_of_dt owner)
+                  && Stdlib.( = )
+                       (List.map arg_cts ~f:(sort_of_core_type dtenv))
+                       formals
+              in
+              if uniform then Datatype.member_ref_sort name else old ct
+          | None -> field ct)
+      | _ -> old ct
+    in
+    field ct
+
+  let sel_of ~owner dtenv datatypes cons i (ct : core_type) =
     let sel_name = Datatype.mk_name_of_sel cons.cd_name.txt i in
     match ct.ctyp_desc with
     | Ttyp_constr (ret_name, _, arg_cts) -> (
@@ -2786,15 +2914,17 @@ module Make (Config : Config.ConfigType) = struct
             @@ List.map arg_cts ~f:(sort_of_core_type dtenv)
         | None ->
             Datatype.mk_sel sel_name
-            @@ sort_of_core_type ~rectyps:(Some datatypes) dtenv ct)
+            @@ nested_field_sort ~owner dtenv datatypes ct)
     | _ ->
         Datatype.mk_sel sel_name
         @@ sort_of_core_type ~rectyps:(Some datatypes) dtenv ct
 
-  let cons_of dtenv datatypes (cons : Typedtree.constructor_declaration) =
+  (* [owner] is the member of [datatypes] whose constructor [cons] is *)
+  let cons_of ~owner dtenv datatypes (cons : Typedtree.constructor_declaration)
+      =
     match cons.cd_args with
     | Cstr_tuple cts ->
-        let sels = List.mapi cts ~f:(sel_of dtenv datatypes cons) in
+        let sels = List.mapi cts ~f:(sel_of ~owner dtenv datatypes cons) in
         let cons = Datatype.mk_cons cons.cd_name.txt ~sels in
         Debug.print @@ lazy ("[cons_of] " ^ Datatype.str_of_cons cons);
         cons

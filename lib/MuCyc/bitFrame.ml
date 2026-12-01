@@ -227,6 +227,8 @@ and evaluation =
 external set_decision_var : Minisat.t -> int -> bool -> unit
   = "caml_bitframe_set_decision_var"
 
+external decision_var : Minisat.t -> int -> bool = "caml_bitframe_decision_var"
+
 let checkers : checker option ref Stdlib.Domain.DLS.key =
   Stdlib.Domain.DLS.new_key (fun () -> ref None)
 
@@ -1302,8 +1304,8 @@ let rec checker_lit ?(lazy_nonlinear = false) ?(leaf_templates = false) c phi =
    variables bring their cones in before the next solve), so the decided
    set, the union of two closed sets, is closed, and the extension above
    applies to it *)
-let solve_domain ?pin c assumptions =
-  if not c.cdomain then solve_under c.csv assumptions
+let solve_domain_using ?pin ~set_decision ~run c assumptions =
+  if not c.cdomain then run c.csv assumptions
   else (
     Common.PhaseTime.event "blk-bits-domain-solve";
     let grow a init =
@@ -1314,6 +1316,32 @@ let solve_domain ?pin c assumptions =
     in
     c.cmark <- grow c.cmark 0;
     c.cpinmark <- grow c.cpinmark false;
+    let saved_pinned = c.cpinned in
+    let saved_front = c.cpinfront in
+    let persistent_undo = ref [] in
+    let persistent_seen = Hashtbl.create (module Int) in
+    let remember_persistent v =
+      if not (Hashtbl.mem persistent_seen v) then (
+        Hashtbl.set persistent_seen ~key:v ~data:();
+        persistent_undo :=
+          (v, c.cpinmark.(v), decision_var c.csv.s v) :: !persistent_undo)
+    in
+    let set_persistent v b =
+      remember_persistent v;
+      set_decision c.csv.s v b;
+      c.cpinmark.(v) <- b
+    in
+    let rollback_persistent () =
+      List.iter !persistent_undo ~f:(fun (v, mark, native) ->
+          set_decision_var c.csv.s v native;
+          c.cpinmark.(v) <- mark);
+      c.cpinned <- saved_pinned;
+      c.cpinfront <- saved_front
+    in
+    let committed = ref false in
+    Common.Timer.protect
+      ~finally:(fun () -> if not !committed then rollback_persistent ())
+      (fun () ->
     (* the variables reachable from [roots], stopping at the pinned cone *)
     let cone_of roots =
       c.cepoch <- c.cepoch + 1;
@@ -1330,9 +1358,7 @@ let solve_domain ?pin c assumptions =
       !cone
     in
     let pin_all cone =
-      List.iter cone ~f:(fun v ->
-          c.cpinmark.(v) <- true;
-          set_decision_var c.csv.s v true)
+      List.iter cone ~f:(fun v -> set_persistent v true)
     in
     (* the pinned cone stays closed under [cadj]: clauses added since it was
        last closed for a variable in it ([cadd] records their variables in
@@ -1358,8 +1384,7 @@ let solve_domain ?pin c assumptions =
           | old ->
               Option.iter old ~f:(fun (_, cone) ->
                   List.iter cone ~f:(fun v ->
-                      c.cpinmark.(v) <- false;
-                      set_decision_var c.csv.s v false));
+                      set_persistent v false));
               c.cpinned <- None;
               Common.PhaseTime.event "blk-bits-domain-pin";
               let cone = cone_of [ pv ] in
@@ -1369,11 +1394,24 @@ let solve_domain ?pin c assumptions =
           |> List.filter ~f:(fun l -> not (Minisat.Lit.equal l p))
     in
     let cone = cone_of roots in
-    List.iter cone ~f:(fun v -> set_decision_var c.csv.s v true);
-    Exn.protect
-      ~f:(fun () -> solve_under c.csv assumptions)
-      ~finally:(fun () ->
-        List.iter cone ~f:(fun v -> set_decision_var c.csv.s v false)))
+    let temporary_undo =
+      List.map cone ~f:(fun v -> (v, decision_var c.csv.s v))
+    in
+    let answer =
+      Common.Timer.protect
+        ~finally:(fun () ->
+          List.iter temporary_undo ~f:(fun (v, native) ->
+              set_decision_var c.csv.s v native))
+        (fun () ->
+          List.iter cone ~f:(fun v -> set_decision c.csv.s v true);
+          run c.csv assumptions)
+    in
+    committed := true;
+    answer))
+
+let solve_domain ?pin c assumptions =
+  solve_domain_using ?pin ~set_decision:set_decision_var ~run:solve_under c
+    assumptions
 
 (* whether the formulas of [assumed] (literals of [c]) have a common model;
    if not, the members of a subset that has none.  With [cdomain] and [pin]

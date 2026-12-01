@@ -41,6 +41,84 @@ let str_of_constr = function
 
 let str_of_constrs = String.concat_map_set ~sep:"\n" ~f:str_of_constr
 
+(* Enter and leave a lexical term-variable scope without discarding sorts
+   learned for other free variables while checking the body. *)
+let enter_senv_scope senv bounds =
+  let saved =
+    List.map bounds ~f:(fun (x, _) -> (x, Map.Poly.find senv x))
+  in
+  let senv =
+    List.fold bounds ~init:senv ~f:(fun env (x, sort) ->
+        Map.Poly.set env ~key:x ~data:sort)
+  in
+  (saved, senv)
+
+let leave_senv_scope saved senv =
+  List.fold saved ~init:senv ~f:(fun env (x, old) ->
+      match old with
+      | Some sort -> Map.Poly.set env ~key:x ~data:sort
+      | None -> Map.Poly.remove env x)
+
+(* Predicate and term variables have distinct syntactic namespaces, while the
+   constraint generator stores both in one map.  Rename only formals whose
+   spelling collides with a recursive predicate before entering that map. *)
+let separate_predicate_formals predicates args body =
+  let predicate_tvars =
+    Set.Poly.of_list (List.map predicates ~f:Ident.pvar_to_tvar)
+  in
+  if not (List.exists args ~f:(fun (x, _) -> Set.mem predicate_tvars x)) then
+    (args, body)
+  else
+    (* [Formula.rename] requires binders to be alpha-converted. The formal
+       being separated is free in [body], so this changes only inner scopes. *)
+    let body = Formula.aconv_tvar body in
+    let taken =
+      ref
+        (Set.Poly.union_list
+           [
+             predicate_tvars;
+             Set.Poly.of_list (List.map args ~f:fst);
+             Formula.names_spelled_in body;
+           ])
+    in
+    let args, renaming =
+      List.fold args ~init:([], Map.Poly.empty)
+        ~f:(fun (args, renaming) ((x, sort) as arg) ->
+          if Set.mem predicate_tvars x then
+            let fresh =
+              Ident.mk_fresh_tvar_avoiding ~prefix:"typeinf_arg"
+                ~taken:(Set.mem !taken) ()
+            in
+            taken := Set.add !taken fresh;
+            ((fresh, sort) :: args, Map.Poly.set renaming ~key:x ~data:fresh)
+          else (arg :: args, renaming))
+    in
+    (* [Formula.rename] deliberately gives predicate and term variables one
+       name map. Protect the recursive predicates while renaming the term
+       formals. A rename, unlike substitution, preserves each occurrence's
+       annotated sort so that an inconsistent annotation is still rejected. *)
+    let predicate_renaming =
+      List.filter_map predicates ~f:(fun predicate ->
+          let as_tvar = Ident.pvar_to_tvar predicate in
+          if Map.Poly.mem renaming as_tvar then
+            let fresh =
+              Ident.mk_fresh_tvar_avoiding ~prefix:"typeinf_pred"
+                ~taken:(Set.mem !taken) ()
+            in
+            taken := Set.add !taken fresh;
+            Some (predicate, Ident.tvar_to_pvar fresh)
+          else None)
+      |> Map.Poly.of_alist_exn
+    in
+    let restore_predicates =
+      Map.Poly.to_alist predicate_renaming
+      |> List.map ~f:(fun (old_name, fresh_name) -> (fresh_name, old_name))
+      |> Map.Poly.of_alist_exn
+    in
+    let body = Formula.rename_pvars predicate_renaming body in
+    let body = Formula.rename renaming body in
+    (List.rev args, Formula.rename_pvars restore_predicates body)
+
 let rec cgen_term ~print senv term =
   let open Term in
   print @@ lazy (sprintf "cgen_term: %s" @@ str_of term);
@@ -63,7 +141,7 @@ let rec cgen_term ~print senv term =
                 senv ))
         in
         (senv, sret, constrs)
-    | FunApp (T_bool.Formula phi, _, _) ->
+    | FunApp (T_bool.Formula phi, [], _) ->
         let senv, constrs = cgen_formula ~print senv phi in
         (senv, T_bool.SBool, constrs)
     | FunApp (T_bool.IfThenElse, [ t1; t2; t3 ], _) ->
@@ -332,11 +410,10 @@ let rec cgen_term ~print senv term =
         ( senv,
           T_array.SArray (s1, s2),
           Set.union constrs (Set.Poly.singleton (CEq (s2, ty))) )
-    | FunApp (T_array.ALambda ((_, s1), s2), [ t1 ], _) ->
-        (* the binder is globally fresh, so typing the body in [senv] binds it
-           there exactly as an ordinary variable would; the environment is
-           discarded by every caller anyway *)
+    | FunApp (T_array.ALambda ((x, s1), s2), [ t1 ], _) ->
+        let saved, senv = enter_senv_scope senv [ (x, s1) ] in
         let senv, ty, constrs = cgen_term ~print senv t1 in
+        let senv = leave_senv_scope saved senv in
         ( senv,
           T_array.SArray (s1, s2),
           Set.union constrs (Set.Poly.singleton (CEq (s2, ty))) )
@@ -484,9 +561,11 @@ let rec cgen_term ~print senv term =
                   CEq (T_int.SInt, ty3);
                 ];
             ] )
-    | LetTerm (_, sort, def, body, _) ->
+    | LetTerm (x, sort, def, body, _) ->
         let senv, ty1, constrs1 = cgen_term ~print senv def in
+        let saved, senv = enter_senv_scope senv [ (x, sort) ] in
         let senv, ty2, constrs2 = cgen_term ~print senv body in
+        let senv = leave_senv_scope saved senv in
         ( senv,
           ty2,
           Set.Poly.union_list
@@ -536,9 +615,24 @@ and cgen_atom ~print senv atom =
         (senv, Set.Poly.union_list (constrs0 :: constrs1 :: constrss))
     | App (Predicate.Fixpoint def, ts, _) ->
         print @@ lazy (sprintf "function formula:%s" @@ Formula.str_of def.body);
-        let senv, constrs = cgen_formula ~print senv def.body in
-        let senv, _tys (*ToDo*), constrss = cgen_terms ~print senv ts in
-        (senv, Set.Poly.union_list (constrs :: constrss))
+        let args, body =
+          separate_predicate_formals [ def.name ] def.args def.body
+        in
+        let formal_sorts = List.map args ~f:snd in
+        let self =
+          ( Ident.pvar_to_tvar def.name,
+            Sort.mk_fun (formal_sorts @ [ T_bool.SBool ]) )
+        in
+        let saved, body_senv = enter_senv_scope senv (args @ [ self ]) in
+        let body_senv, constrs = cgen_formula ~print body_senv body in
+        let senv = leave_senv_scope saved body_senv in
+        let senv, tys, constrss = cgen_terms ~print senv ts in
+        let actual_constrs =
+          Set.Poly.of_list
+          @@ List.map2_exn formal_sorts tys ~f:(fun formal actual ->
+                 CEq (formal, actual))
+        in
+        (senv, Set.Poly.union_list (constrs :: actual_constrs :: constrss))
     | App (Predicate.Psym T_bool.(Eq | Neq), [ t1; t2 ], _) ->
         let senv, ty1, constrs1 = cgen_term ~print senv t1 in
         let senv, ty2, constrs2 = cgen_term ~print senv t2 in
@@ -558,6 +652,17 @@ and cgen_atom ~print senv atom =
               constrs1;
               constrs2;
               Set.Poly.of_list [ CEq (ty1, ty2); CEq (ty1, T_int.SInt) ];
+            ] )
+    | App (Predicate.Psym T_int.(PDiv | NotPDiv), [ t1; t2 ], _) ->
+        let senv, ty1, constrs1 = cgen_term ~print senv t1 in
+        let senv, ty2, constrs2 = cgen_term ~print senv t2 in
+        ( senv,
+          Set.Poly.union_list
+            [
+              constrs1;
+              constrs2;
+              Set.Poly.of_list
+                [ CEq (ty1, T_int.SInt); CEq (ty2, T_int.SInt) ];
             ] )
     | App (Predicate.Psym T_real.(RGt | RLt | RGeq | RLeq), [ t1; t2 ], _) ->
         let senv, ty1, constrs1 = cgen_term ~print senv t1 in
@@ -713,23 +818,45 @@ and cgen_formula ~print senv phi =
         (senv, Set.union constrs1 constrs2)
     | Bind (Random rand, bounds, body, _) ->
         let senv, ty, constrs1 = cgen_rand ~print senv rand in
-        let x, sort = List.hd_exn bounds in
-        let senv = Map.Poly.set senv ~key:x ~data:sort in
+        let _, sort = List.hd_exn bounds in
+        let saved, senv = enter_senv_scope senv bounds in
         let senv, constrs2 = cgen_formula ~print senv body in
+        let senv = leave_senv_scope saved senv in
         ( senv,
           Set.Poly.union_list
             [ constrs1; constrs2; Set.Poly.singleton (CEq (ty, sort)) ] )
     | Bind (_, bounds, body, _) ->
-        let senv =
-          List.fold bounds ~init:senv ~f:(fun acc (v, sort) ->
-              Map.Poly.set acc ~key:v ~data:sort)
-        in
+        let saved, senv = enter_senv_scope senv bounds in
         let senv, constrs = cgen_formula ~print senv body in
-        let senv =
-          List.fold bounds ~init:senv ~f:(fun acc -> fst >> Map.Poly.remove acc)
-        in
+        let senv = leave_senv_scope saved senv in
         (senv, constrs)
-    | LetRec (_, body, _) -> cgen_formula ~print senv body
+    | LetRec (defs, body, _) ->
+        let predicate_names = List.map defs ~f:(fun def -> def.name) in
+        let defs =
+          List.map defs ~f:(fun def ->
+              let args, body =
+                separate_predicate_formals predicate_names def.args def.body
+              in
+              { def with args; body })
+        in
+        let predicates =
+          List.map defs ~f:(fun def ->
+              ( Ident.pvar_to_tvar def.name,
+                Sort.mk_fun
+                  (List.map def.args ~f:snd @ [ T_bool.SBool ]) ))
+        in
+        let saved_predicates, senv = enter_senv_scope senv predicates in
+        let senv, def_constrs =
+          List.fold defs ~init:(senv, Set.Poly.empty)
+            ~f:(fun (senv, constrs) def ->
+              let saved_args, senv = enter_senv_scope senv def.args in
+              let senv, body_constrs = cgen_formula ~print senv def.body in
+              let senv = leave_senv_scope saved_args senv in
+              (senv, Set.union constrs body_constrs))
+        in
+        let senv, body_constrs = cgen_formula ~print senv body in
+        let senv = leave_senv_scope saved_predicates senv in
+        (senv, Set.union def_constrs body_constrs)
     | LetFormula (var, sort, def, body, info) ->
         let senv, ty, constrs =
           cgen_term ~print senv
@@ -773,21 +900,49 @@ let sort_of_name ?(rectyps = None) dtenv ?(args = []) = function
       | _ -> failwith "sort_of_name")
   | name -> (
       match DTEnv.look_up_dt dtenv name with
-      | Some dt ->
-          if List.is_empty args then Datatype.sort_of dt
-          else T_dt.SDT (Datatype.update_params dt args (*ToDo*))
+      | Some dt -> (
+          match Datatype.flag_of dt with
+          | Datatype.Alias body when not (List.is_empty args) ->
+              (* an abbreviation applied to arguments is expanded: its
+                 parameters are substituted by the arguments in the sort it
+                 abbreviates, so no sort refers to the abbreviation *)
+              let params = Datatype.params_of dt in
+              let sub =
+                match List.zip params args with
+                | Ok pairs ->
+                    List.filter_map pairs ~f:(function
+                      | Sort.SVar sv, arg -> Some (sv, arg)
+                      | _ -> None)
+                | Unequal_lengths ->
+                    Common.Refusal.refuse
+                      "the type abbreviation %s takes %d argument(s), got %d"
+                      name (List.length params) (List.length args)
+              in
+              Term.subst_sorts_sort (Map.Poly.of_alist_exn sub) body
+          | _ ->
+              if List.is_empty args then Datatype.sort_of dt
+              else T_dt.SDT (Datatype.update_params dt args (*ToDo*)))
       | _ -> (
+          (* an unknown name without arguments is read as an abstract sort;
+             one applied to arguments (the type of a library module whose
+             declaration is not read) has no reading here, and that is the
+             input's limit, not this function's fault: it is refused by
+             name *)
+          let abstract () =
+            if not (List.is_empty args) then
+              Common.Refusal.refuse
+                "the type %s applied to %d argument(s) is not supported: no \
+                 datatype of that name is declared"
+                name (List.length args);
+            Sort.SVar (Svar name) (*ToDo*)
+          in
           match rectyps with
-          | None ->
-              assert (List.is_empty args);
-              Sort.SVar (Svar name) (*ToDo*)
+          | None -> abstract ()
           | Some datatypes -> (
               match
                 List.find datatypes ~f:(Datatype.name_of_dt >> String.( = ) name)
               with
-              | None ->
-                  assert (List.is_empty args);
-                  Sort.SVar (Svar name) (*ToDo*)
+              | None -> abstract ()
               | Some _ -> (*recursive types*) T_dt.SUS (name, args))))
 
 (* The variance of each parameter of the datatype [name], as a pair

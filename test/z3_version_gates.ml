@@ -299,6 +299,58 @@ let read_formula text =
   Core_unix.unlink file;
   phi
 
+let literal_index_class text =
+  let phi = read_formula text in
+  let pos, neg = Formula.atoms_of phi in
+  List.find_map_exn
+    (Set.to_list pos @ Set.to_list neg)
+    ~f:(function
+      | Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _) -> (
+          match
+            match Ast.ArrayLiteralEq.array_sorts_of_literal t1 with
+            | Some sorts -> Some sorts
+            | None -> Ast.ArrayLiteralEq.array_sorts_of_literal t2
+          with
+          | Some (si, _) ->
+              Some (Ast.ArrayLiteralEq.finite_elements_of_index si)
+          | None -> None)
+      | _ -> None)
+
+let enumeration_case name count =
+  let constructors =
+    List.init count ~f:(fun i -> sprintf "(e%d_%s)" i name)
+    |> String.concat ~sep:" "
+  in
+  sprintf
+    "(declare-datatypes ((E_%s 0)) ((%s))) (assert (= (store ((as const (Array \
+     E_%s Bool)) true) e0_%s false) ((as const (Array E_%s Bool)) false)))"
+    name constructors name name name
+
+let enumeration_lambda_case name count =
+  let constructors =
+    List.init count ~f:(fun i -> sprintf "(e%d_%s)" i name)
+    |> String.concat ~sep:" "
+  in
+  sprintf
+    "(declare-datatypes ((E_%s 0)) ((%s))) (assert (= ((as const (Array E_%s \
+     Bool)) true) (lambda ((x_%s E_%s)) true)))"
+    name constructors name name name
+
+let deep_finite_case =
+  "(declare-datatypes ((D0_deep 0) (D1_deep 0) (D2_deep 0) (D3_deep 0) \
+   (D4_deep 0) (D5_deep 0)) (((d0_deep (b_deep Bool))) ((d1_deep (x1_deep \
+   D0_deep))) ((d2_deep (x2_deep D1_deep))) ((d3_deep (x3_deep D2_deep))) \
+   ((d4_deep (x4_deep D3_deep))) ((d5_deep (x5_deep D4_deep))))) (assert (= \
+   (store ((as const (Array D5_deep Bool)) true) (d5_deep (d4_deep (d3_deep \
+   (d2_deep (d1_deep (d0_deep true)))))) false) ((as const (Array D5_deep \
+   Bool)) false)))"
+
+let recursive_index_case =
+  "(declare-datatypes ((L_recursive 0)) (((nil_recursive) (cons_recursive \
+   (head_recursive Bool) (tail_recursive L_recursive))))) (assert (= (store \
+   ((as const (Array L_recursive Bool)) true) nil_recursive false) ((as const \
+   (Array L_recursive Bool)) false)))"
+
 let via_interface phi =
   match
     Z3Smt.Z3interface.check_sat ~timeout:(Some timeout_ms) ~id:None
@@ -310,6 +362,14 @@ let via_interface phi =
   | exception exn ->
       printf "  (the interface raised: %s)\n" (Exn.to_string exn);
       Undecided
+
+let refused_by_interface phi =
+  match
+    Z3Smt.Z3interface.check_sat ~timeout:(Some timeout_ms) ~id:None
+      (get_fenv ()) [ phi ]
+  with
+  | _ -> false
+  | exception Common.Refusal.Refused _ -> true
 
 let correct expected = function
   | Sat -> expected
@@ -330,6 +390,32 @@ let () =
     (if regex_gate then "on" else "off");
   let failures = ref [] in
   let fail s = failures := s :: !failures in
+  (match literal_index_class (enumeration_case "64" 64) with
+  | Ast.ArrayLiteralEq.Elements es when List.length es = 64 -> ()
+  | _ -> fail "a 64-element finite index was not enumerated");
+  (match literal_index_class (enumeration_case "65" 65) with
+  | Ast.ArrayLiteralEq.Too_large -> ()
+  | _ -> fail "a 65-element finite index was not classified over budget");
+  (match literal_index_class deep_finite_case with
+  | Ast.ArrayLiteralEq.Elements es when List.length es = 2 -> ()
+  | _ -> fail "a deep acyclic two-element index was not enumerated");
+  (match literal_index_class recursive_index_case with
+  | Ast.ArrayLiteralEq.Not_finite -> ()
+  | _ -> fail "a recursive index was classified finite");
+  let over_budget_phi = read_formula (enumeration_case "65_query" 65) in
+  let over_budget_lambda_phi =
+    read_formula (enumeration_lambda_case "65_lambda" 65)
+  in
+  Atomic.set ZI.finite_array_literal_eq_rewrite true;
+  let over_budget_refused = refused_by_interface over_budget_phi in
+  let over_budget_lambda_refused =
+    refused_by_interface over_budget_lambda_phi
+  in
+  Atomic.set ZI.finite_array_literal_eq_rewrite array_gate;
+  if not over_budget_refused then
+    fail "an over-budget finite literal equality was not explicitly refused";
+  if over_budget_lambda_refused then
+    fail "an over-budget literal/lambda equality bypassed its exact rewrite";
   if not (Bool.equal array_gate (Z3.Version.major < 5)) then
     fail "the array-literal rewrite is not on exactly below Z3 5";
   if not (Bool.equal regex_gate (Z3.Version.major < 5)) then

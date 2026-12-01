@@ -354,7 +354,29 @@ let () =
   | fs -> violation "aligned: %d forms, expected two" (List.length fs));
   Inst.matched_instance_aligned_hyps := false;
   check "aligned: off, one earlier-pieces form"
-    (List.length (Inst.earlier_pieces_form ~earlier:[ al_a ] al_b) = 1)
+    (List.length (Inst.earlier_pieces_form ~earlier:[ al_a ] al_b) = 1);
+  let poly_sort () =
+    Sort.SPoly
+      (Set.Poly.of_list [ Ident.Svar "aligned_a"; Ident.Svar "aligned_b" ], st)
+  in
+  let bound name sort =
+    Formula.mk_forall [ (Ident.Tvar name, sort) ] (Formula.mk_true ())
+  in
+  check "aligned: independently rebuilt polymorphic binder sorts match"
+    (Option.is_some
+       (Inst.match_formula ~vars:Set.Poly.empty Map.Poly.empty
+          (bound "poly_x" (poly_sort ()))
+          (bound "poly_y" (poly_sort ()))));
+  let pattern_var = Ident.Tvar "poly_pattern" in
+  let target_var = Ident.Tvar "poly_target" in
+  let vars = Set.Poly.singleton pattern_var in
+  let pattern = Term.mk_var pattern_var (poly_sort ()) in
+  let target () = Term.mk_var target_var (poly_sort ()) in
+  check "aligned: repeated polymorphic term binding stays total"
+    (match Inst.match_pattern ~vars Map.Poly.empty pattern (target ()) with
+    | None -> false
+    | Some sub ->
+        Option.is_some (Inst.match_pattern ~vars sub pattern (target ())))
 
 (* ---- element-equation candidates (matched_instance_element_candidates) ---- *)
 

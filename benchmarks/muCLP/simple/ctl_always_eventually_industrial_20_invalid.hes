@@ -1,0 +1,30 @@
+/* Translated from the raw S-expression format of this repository's first MuVal inputs (2018-2019) by a
+   syntax-directed converter: the free variables of the query are universally quantified, each inline
+   fixpoint is a closed equation, and an enclosing fixpoint comes before the ones nested in its body.
+   The original's comments, written beside the S-expression and possibly abbreviating it:
+     forall x. F1 x
+
+     H1 x =nu I1 x /\ (x < 0 => F1 x) /\ (x >= 0 => H2 x)
+     H2 x =nu I2 x /\ H2 x
+     F1 x =nu G1 x /\ (x <= 5 => F2 x) /\ (x <= 5 => F1 (x + 1)) /\ (x > 5 => F1 (x + 1))
+     F2 x =nu G2 x /\ (x <= 2 => F1 x) /\ (x > 2 => F2 (x - 1))
+     I1 x =mu x >= 1 \/ (x < 0 => G1 x) /\ (x >= 0 => I2 x)
+     I2 x =mu x >= 1 \/ I2 x
+     G1 x =mu x >= 1 \/ (x <= 5 /\ G2 x) \/ (x <= 5 => G1 (x + 1)) /\ (x > 5 => G1 (x + 1))
+     G2 x =mu x >= 1 \/ (x <= 2 => G1 x) /\ (x > 2 => G2 (x - 1))
+   Verdict: INVALID */
+forall (x: int). (H1 x)
+s.t.
+H1 (x: int): bool =nu ((I1 x) /\ (((x < 0) => (F1 x)) /\ ((x >= 0) => (H2 x))));
+I1 (x: int): bool =mu ((x >= 1) \/ (((x < 0) => (G1 x)) /\ ((x >= 0) => (I2 x))));
+G1 (x: int): bool =mu ((x >= 1) \/ (((x <= 5) /\ (G2 x)) \/ (((x <= 5) => (G1 (x + 1))) /\ ((x > 5) => (G1 (x + 1))))));
+G2 (x: int): bool =mu ((x >= 1) \/ (((x <= 2) => (G1 x)) /\ ((x > 2) => (G2 (x - 1)))));
+I2 (x: int): bool =mu ((x >= 1) \/ (I2 x));
+F1 (x: int): bool =nu ((G1_2 x) /\ (((x <= 5) => (F2 x)) /\ (((x <= 5) => (F1 (x + 1))) /\ ((x > 5) => (F1 (x + 1))))));
+G1_2 (x: int): bool =mu ((x >= 1) \/ (((x <= 5) /\ (G2_2 x)) \/ (((x <= 5) => (G1_2 (x + 1))) /\ ((x > 5) => (G1_2 (x + 1))))));
+G2_2 (x: int): bool =mu ((x >= 1) \/ (((x <= 2) => (G1_2 x)) /\ ((x > 2) => (G2_2 (x - 1)))));
+F2 (x: int): bool =nu ((G2_3 x) /\ (((x <= 2) => (F1 x)) /\ ((x > 2) => (F2 (x - 1)))));
+G2_3 (x: int): bool =mu ((x >= 1) \/ (((x <= 2) => (G1_3 x)) /\ ((x > 2) => (G2_3 (x - 1)))));
+G1_3 (x: int): bool =mu ((x >= 1) \/ (((x <= 5) /\ (G2_3 x)) \/ (((x <= 5) => (G1_3 (x + 1))) /\ ((x > 5) => (G1_3 (x + 1))))));
+H2 (x: int): bool =nu ((I2_2 x) /\ (H2 x));
+I2_2 (x: int): bool =mu ((x >= 1) \/ (I2_2 x));

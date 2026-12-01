@@ -1,0 +1,20 @@
+# Source: S. Feng, M. Chen, H. Su, B. L. Kaminski, J.-P. Katoen, N. Zhan, "Lower Bounds for Possibly Divergent
+# Probabilistic Programs", OOPSLA 2023 (PACMPL 7, OOPSLA1, Article 99), https://doi.org/10.1145/3586051:
+# Example 16 (1-D biased random walk on Z), written by hand from the example as an integer pGCL program.
+# Program: while (n > 0) { n := n - 1 [1/3] n := n + 1 }, n in Z, post-expectation 1 (termination).
+# Value: the walk steps left with probability 1/3, so from n > 0 it reaches 0 with probability (1/2)^n; from
+# n = 1 it is 1/2.
+#
+# This file: the termination probability from n = 1, asked as a lower bound at its value.
+# Expected: valid.
+int n;
+
+n := 1;
+while (n > 0) {
+	{
+		n := n - 1;
+	}[1 / 3]{
+		n := n + 1;
+	}
+}
+?Ex[1] >= 1 / 2

@@ -562,10 +562,11 @@ let is_word_modulus c =
    constant) becomes [u], for [k] one of 8, 16, 32, 64.  Any other term is
    returned as it is.  The result is equal to [t] exactly on the values where
    the wrap does nothing, so this is a rewriting of vocabulary and never of a
-   constraint. *)
-let strip_word_wrap t =
+   constraint.  [strip_word_wrap_modulus t] is the same term paired with the
+   modulus [2^k] of the wrap removed, [None] when nothing was removed. *)
+let strip_word_wrap_modulus t =
   let word_offset t1 t2 =
-    (* [t1 - t2] as a constant, when it is plus or minus a word modulus *)
+    (* [|t1 - t2|] as a constant, when it is a word modulus *)
     match
       Normalizer.linear_int_monomials_of (Value.Int Z.one) (T_int.mk_sub t1 t2)
     with
@@ -573,20 +574,25 @@ let strip_word_wrap t =
       when Map.Poly.for_alli monos ~f:(fun ~key ~data:_ -> Option.is_none key)
       -> (
         match Map.Poly.find monos None with
-        | Some (Value.Int c) -> is_word_modulus (Z.abs c)
-        | _ -> false)
-    | _ -> false
-    | exception exn_ when not (Common.Timer.is_async exn_) -> false
+        | Some (Value.Int c) when is_word_modulus (Z.abs c) -> Some (Z.abs c)
+        | _ -> None)
+    | _ -> None
+    | exception exn_ when not (Common.Timer.is_async exn_) -> None
   in
   match t with
   | Term.FunApp (T_int.Rem _, [ u; Term.FunApp (T_int.Int c, [], _) ], _)
     when is_word_modulus c ->
-      u
+      (u, Some c)
   | Term.FunApp (T_bool.IfThenElse, [ _; t1; t2 ], _)
-    when Term.is_int_sort (Term.sort_of t1) && word_offset t1 t2 ->
-      (* keep the branch that is not shifted: the smaller term *)
-      if Term.ast_size t1 <= Term.ast_size t2 then t1 else t2
-  | _ -> t
+    when Term.is_int_sort (Term.sort_of t1) -> (
+      match word_offset t1 t2 with
+      | Some c ->
+          (* keep the branch that is not shifted: the smaller term *)
+          ((if Term.ast_size t1 <= Term.ast_size t2 then t1 else t2), Some c)
+      | None -> (t, None))
+  | _ -> (t, None)
+
+let strip_word_wrap t = fst (strip_word_wrap_modulus t)
 
 let add_homogeneous quals =
   Set.union quals
@@ -788,6 +794,11 @@ let qelim_census_seen : (string, unit) Stdlib.Hashtbl.t =
 
 let qelim_census_mutex = Stdlib.Mutex.create ()
 
+(* The process timer may raise at a table operation's safe point.  Keep all
+   access through this exception-safe entry so the next elimination cannot be
+   left waiting on a lock owned by the interrupted call. *)
+let with_qelim_census_lock f = Stdlib.Mutex.protect qelim_census_mutex f
+
 let qelim_census_repeat cls params phi =
   if !Common.PhaseTime.on then (
     let ren =
@@ -799,10 +810,12 @@ let qelim_census_repeat cls params phi =
       Term.str_of_sort (snd (List.last_exn params))
       ^ "|" ^ Formula.str_of (Formula.rename ren phi)
     in
-    Stdlib.Mutex.lock qelim_census_mutex;
-    let seen = Stdlib.Hashtbl.mem qelim_census_seen key in
-    if not seen then Stdlib.Hashtbl.replace qelim_census_seen key ();
-    Stdlib.Mutex.unlock qelim_census_mutex;
+    let seen =
+      with_qelim_census_lock (fun () ->
+          let seen = Stdlib.Hashtbl.mem qelim_census_seen key in
+          if not seen then Stdlib.Hashtbl.replace qelim_census_seen key ();
+          seen)
+    in
     if seen then Common.PhaseTime.event ("qual-qelim-" ^ cls ^ "-repeat"))
 
 
@@ -896,15 +909,14 @@ let extract_terms_from_quals ?(skip_non_numeric = false)
         else if Set.is_empty terms then
           (* [qelim] reads the solver's answer back into a formula, and the
              solver may answer with an operator this tree has no term for
-             (Z3 writes [seq.nth_u] for [seq.nth] outside a sequence's
-             bounds, an uninterpreted function that is not [seq.nth] at an
-             in-range index; over a sequence of Booleans the read is an atom,
-             and the atom decoder re-raises the term decoder's message inside
-             its own).  Such a qualifier is dropped: a missing qualifier only
-             narrows the hypothesis space, it never makes a candidate or a
-             verdict wrong.  Reading [seq.nth_u] back as [seq.nth] would be
-             wrong wherever the answer applies it at an index that can be in
-             range, since there it is free and [seq.nth] is not. *)
+             (the atom decoder re-raises the term decoder's message inside its
+             own when the operator is Bool-valued).  Such a qualifier is
+             dropped: a missing qualifier only narrows the hypothesis space,
+             it never makes a candidate or a verdict wrong.  Z3's internal
+             halves of [seq.nth] ([seq.nth_i], [seq.nth_u]) are not such
+             operators here: [qelim] reads them back as [seq.nth], exactly,
+             because its answer is equivalent to its question under every
+             interpretation of the halves. *)
           let phi' =
             Common.PhaseTime.with_phase "qual-normalize" (fun () ->
                 Normalizer.normalize phi)

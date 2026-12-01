@@ -99,6 +99,33 @@ module Config = struct
             no switch and is the [Reduction] family. *)
   [@@deriving yojson]
 
+  (* With [loop_levels_self_loops], whether the head of the outermost node
+     (depth 1: the whole strongly connected component) is raised as a nested
+     node's head is.  Every choice is a choice of priorities only: the
+     argument of [loop_level_priorities] allows any head that calls itself and
+     shares its node to be raised or not, independently of the others, so the
+     answers do not change, only the template family the search starts from. *)
+  type loop_levels_self_loops_root =
+    | Root_raised
+        (** the outermost head is raised like any other: a self-calling head
+            that shares its node takes one level more than its node *)
+    | Root_kept
+        (** the outermost head keeps its node's level; only a head whose node
+            lies inside another loop is raised.  Raising the outermost head
+            frees no level below it for the node's own cycle (there is none),
+            and on a nest where every node's head calls itself it moves every
+            head up one level, so each head shares its level with its
+            children's heads and the family gains a component *)
+    | Root_raised_unless_nested_raised
+        (** the outermost head is raised exactly when no head of a node
+            nested in it is raised.  A nest whose nested heads are raised
+            already has the levels its guard-only exits need below the
+            outermost head, and raising that head too only adds a component
+            (the [Root_kept] case); a nest where only the outermost head calls
+            itself and shares its node needs that head's level freed for its
+            node's cycle (the [Root_raised] case) *)
+  [@@deriving yojson]
+
   type fixpoint_reduction =
     | Wf_reduction of {
         restrict_ranking_to_cycles : bool; [@default true]
@@ -200,8 +227,12 @@ module Config = struct
                 one ranking component with a strict decrease on every call, so a nested
                 loop needed the template's own lexicographic growth; this gives it a
                 component per nesting level from the start.  It departs from the
-                published reassignment (Kura and Unno, Def. 7.7-7.8): on by default, and a
-                configuration that is to run that paper's method states [false]. *)
+                published reassignment (Kura and Unno, Def. 7.7-7.8), which gives such a
+                component a single ranking component.  On by default; that paper's own
+                experiments also run with it on, presenting it as a heuristic of the
+                template-based synthesis outside the reassignment it proposes, so a
+                configuration of that paper's evaluation keeps it, and only one meant to
+                run the bare reassignment states [false]. *)
         loop_levels_packed : bool; [@default true]
             (** with [loop_levels], pack the loop-hierarchy priorities in
                 pairs as [pack_rank_components] packs alternation depth's: a
@@ -278,6 +309,14 @@ module Config = struct
                 per-predicate (no alternation depth) form ranked at the
                 initial shape.  Read only when [alternation_depth] and
                 [loop_levels] both hold. *)
+        loop_levels_self_loops_root : loop_levels_self_loops_root;
+            [@default Root_raised]
+            (** with [loop_levels_self_loops], whether the head of the
+                outermost node (depth 1: the whole strongly connected
+                component) is raised too (see the type).  Priorities only:
+                every value gives the same answers.  Read only when
+                [alternation_depth], [loop_levels] and
+                [loop_levels_self_loops] hold. *)
         loop_levels_from : loop_levels_from;
             [@default Reduction_unless_unrankable]
             (** when [loop_levels]'s priorities take effect; read only when
@@ -1495,7 +1534,7 @@ module Make (Cfg : Config.ConfigType) = struct
      without the switch, is reduced one predicate at a time, innermost first.
      [MuOrNu] predicates are greatest fixpoints here, so they end a block. *)
   let elim_mu_bra ?(id = None) ?(conv_nu = false) ?layout ?(record_on_head = false)
-      ?(one_relation_per_block = false)
+      ?(one_relation_per_block = false) ?(between_steps = fun () -> ())
       (use_dwf, restrict_ranking_to_cycles) (query : Formula.t) (preds : Pred.t list)
       unknowns =
     let (dg0 : DepGraph.t) = DepGraph.gen_init_graph query preds in
@@ -1514,6 +1553,7 @@ module Make (Cfg : Config.ConfigType) = struct
     let rec inner ~at_block_start unknowns query nu_only = function
       | [] -> ((query, nu_only), unknowns)
       | pred :: rest -> (
+          between_steps ();
           match pred.Pred.kind with
           | Predicate.(Nu | MuOrNu) ->
               if conv_nu then
@@ -1603,8 +1643,13 @@ module Make (Cfg : Config.ConfigType) = struct
      argument still holds, since a child's head is odd and at most every
      priority of the child's own subtree, so the least recurring priority of a
      walk that stays in the node and in none of its children is still an odd
-     head's (the node's, or a child head's equal to it). *)
-  let loop_level_priorities ?(per_node = false) ?(self_loops = false) ~id
+     head's (the node's, or a child head's equal to it).  The argument is
+     local to each node, so each head may be raised or not independently of
+     the others; [~self_loops_root] decides the outermost head's (always,
+     never, or exactly when no nested head is raised), and every choice gives
+     the same refuted walks, so the answers do not depend on it. *)
+  let loop_level_priorities ?(per_node = false) ?(self_loops = false)
+      ?(self_loops_root = Config.Root_raised) ~id
       ~(query : Formula.t)
       ~(all_preds : Pred.t list) (preds : Pred.t list) : Ident.pvar -> int =
     let pri = Hashtbl.Poly.create () in
@@ -1638,8 +1683,14 @@ module Make (Cfg : Config.ConfigType) = struct
               d)
     in
     (* [node]: a strongly connected list of predicates in the order of
-       [preds], with a cycle *)
-    let rec decompose depth (node : Pred.t list) =
+       [preds], with a cycle.  Returns whether some head of the node's subtree
+       (the node's own or a nested node's) was raised by [self_loops].  The
+       nested nodes are visited before the node's own predicates are set,
+       since with [Root_raised_unless_nested_raised] the outermost head's
+       level depends on them; a nested node's level does not depend on its
+       parent's (it is [depth + 1], or its preorder number with [per_node],
+       taken before its children's), so the order changes no priority. *)
+    let rec decompose depth (node : Pred.t list) : bool =
       let level =
         if per_node then (
           incr next_node;
@@ -1654,37 +1705,54 @@ module Make (Cfg : Config.ConfigType) = struct
         | None -> List.find node ~f:is_mu
       in
       match head with
-      | None -> List.iter node ~f:(set (2 * level))
+      | None ->
+          List.iter node ~f:(set (2 * level));
+          false
       | Some head ->
-          (* with [self_loops], a head that calls itself and shares its
-             node with other predicates is one level deeper than its node;
-             its children keep [depth + 1], which is at least the head's
-             level, so the subtree order holds *)
-          let level =
-            if self_loops && calls_itself head && List.length node >= 2 then
-              level + 1
-            else level
-          in
-          set ((2 * level) - 1) head;
           let rest =
             List.filter node ~f:(fun p ->
                 not (Ident.pvar_equal p.Pred.name head.name))
           in
           let comps = call_graph_sccs rest in
           let in_comp = Hash_set.Poly.create () in
-          List.iter comps ~f:(fun comp ->
-              let comp =
-                List.map (List.sort comp ~compare:Int.compare)
-                  ~f:(List.nth_exn rest)
-              in
-              List.iter comp ~f:(fun p -> Hash_set.add in_comp p.Pred.name);
-              match comp with
-              | [ p ] when not (calls_itself p) -> set (2 * level) p
-              | _ -> decompose (depth + 1) comp);
+          let singles, nested_raised =
+            List.fold comps ~init:([], false)
+              ~f:(fun (singles, nested_raised) comp ->
+                let comp =
+                  List.map (List.sort comp ~compare:Int.compare)
+                    ~f:(List.nth_exn rest)
+                in
+                List.iter comp ~f:(fun p -> Hash_set.add in_comp p.Pred.name);
+                match comp with
+                | [ p ] when not (calls_itself p) ->
+                    (p :: singles, nested_raised)
+                | _ ->
+                    let raised = decompose (depth + 1) comp in
+                    (singles, nested_raised || raised))
+          in
+          (* with [self_loops], a head that calls itself and shares its node
+             with other predicates is one level deeper than its node (the
+             outermost head as [self_loops_root] says); its children keep
+             [depth + 1], which is at least the head's level, so the subtree
+             order holds *)
+          let raised =
+            self_loops && calls_itself head
+            && List.length node >= 2
+            && (depth > 1
+               ||
+               match self_loops_root with
+               | Config.Root_raised -> true
+               | Config.Root_kept -> false
+               | Config.Root_raised_unless_nested_raised -> not nested_raised)
+          in
+          let level = if raised then level + 1 else level in
+          set ((2 * level) - 1) head;
+          List.iter singles ~f:(set (2 * level));
           List.iter rest ~f:(fun p ->
-              if not (Hash_set.mem in_comp p.Pred.name) then set (2 * level) p)
+              if not (Hash_set.mem in_comp p.Pred.name) then set (2 * level) p);
+          raised || nested_raised
     in
-    decompose 1 preds;
+    ignore (decompose 1 preds : bool);
     fun p -> Hashtbl.Poly.find_exn pri p
 
   (* [alternation_depths ~id dg0 preds]: the alternation depth of every
@@ -1769,6 +1837,7 @@ module Make (Cfg : Config.ConfigType) = struct
         loop_levels_packed,
         loop_levels_per_node,
         loop_levels_self_loops,
+        loop_levels_self_loops_root,
         loop_levels_from ) (query : Formula.t) (preds : Pred.t list) scc_i =
     let (dg0 : DepGraph.t) = DepGraph.gen_init_graph query preds in
     Debug.print ~id
@@ -1863,7 +1932,8 @@ module Make (Cfg : Config.ConfigType) = struct
           let ((_, sigma, _, _) as res) =
             priorities_of ~pack:loop_levels_packed ~what ~floor:1
               (loop_level_priorities ~per_node:loop_levels_per_node
-                 ~self_loops:loop_levels_self_loops ~id ~query
+                 ~self_loops:loop_levels_self_loops
+                 ~self_loops_root:loop_levels_self_loops_root ~id ~query
                  ~all_preds preds)
           in
           (* the packed and the unpacked forms differ exactly when some
@@ -2089,6 +2159,7 @@ module Make (Cfg : Config.ConfigType) = struct
         loop_levels_packed,
         loop_levels_per_node,
         loop_levels_self_loops,
+        loop_levels_self_loops_root,
         loop_levels_from )
       (query : Formula.t) (preds : Pred.t list) unknowns =
     (* lets a census tell a run that reached this reduction from one that
@@ -2118,6 +2189,7 @@ module Make (Cfg : Config.ConfigType) = struct
                 loop_levels_packed,
                 loop_levels_per_node,
                 loop_levels_self_loops,
+                loop_levels_self_loops_root,
                 loop_levels_from )
               ~id ~all_preds query preds scc_i)
     in
@@ -2137,8 +2209,8 @@ module Make (Cfg : Config.ConfigType) = struct
 
   (* [layout] is filled by [Wf_reduction] only (see [ufp_of]); the parity progress
      measure prepends no copy. *)
-  let elim_mu ?(id = None) ?(conv_nu = false) ?layout (muclp : Problem.t)
-      unknowns =
+  let elim_mu ?(id = None) ?(conv_nu = false) ?layout ?between_steps
+      (muclp : Problem.t) unknowns =
     (match config.reduction with
     | Parity_progress_measure
         {
@@ -2149,6 +2221,7 @@ module Make (Cfg : Config.ConfigType) = struct
           loop_levels_packed;
           loop_levels_per_node;
           loop_levels_self_loops;
+          loop_levels_self_loops_root;
           loop_levels_from;
         } ->
         elim_mu_ppm ~id
@@ -2159,11 +2232,12 @@ module Make (Cfg : Config.ConfigType) = struct
             loop_levels_packed,
             loop_levels_per_node,
             loop_levels_self_loops,
+            loop_levels_self_loops_root,
             loop_levels_from )
     | Wf_reduction
         { restrict_ranking_to_cycles; record_on_head; one_relation_per_block } ->
         elim_mu_bra ~id ~conv_nu ?layout ~record_on_head ~one_relation_per_block
-          (config.use_dwf, restrict_ranking_to_cycles))
+          ?between_steps (config.use_dwf, restrict_ranking_to_cycles))
       muclp.query muclp.preds unknowns
 
   (* [scc_alternation_depths ~id muclp]: the strongly connected components
@@ -2377,7 +2451,12 @@ module Make (Cfg : Config.ConfigType) = struct
        [LogicOld.with_shared_rename]): exact (the same values, the same
        draws), so a body part the predicates share on many paths (the
        optimizer's inlining output) is substituted and renamed once by each
-       of the reduction's maps instead of copied per path *)
+       of the reduction's maps instead of copied per path.  The scopes'
+       tables are emptied between two steps of the elimination (only when
+       this call opened them): each step substitutes and renames under maps
+       of its own, so no entry of an earlier step can hit again, and keeping
+       them held every intermediate problem alive (gigabytes over a few
+       hundred least fixpoints) *)
     let (query', preds'), nu_wfs =
       Common.PhaseTime.with_phase "reduce-elim-mu" @@ fun () ->
       LogicOld.share_checked "elim-mu"
@@ -2386,9 +2465,9 @@ module Make (Cfg : Config.ConfigType) = struct
         ~plain:(fun () ->
           elim_mu ~id ~conv_nu ?layout muclp (Map.Poly.empty, Map.Poly.empty))
         ~shared:(fun () ->
-          LogicOld.with_shared_subst_preds @@ fun () ->
-          LogicOld.with_shared_rename @@ fun () ->
-          elim_mu ~id ~conv_nu ?layout muclp (Map.Poly.empty, Map.Poly.empty))
+          LogicOld.with_stepwise_subst_rename @@ fun clear ->
+          elim_mu ~id ~conv_nu ?layout ~between_steps:clear muclp
+            (Map.Poly.empty, Map.Poly.empty))
     in
     Debug.print ~id @@ lazy (Problem.str_of @@ Problem.make preds' query');
     (* with COAR_SHARE_CENSUS set, the sharing after each elimination (an
@@ -2449,7 +2528,8 @@ module Make (Cfg : Config.ConfigType) = struct
          built without them declares none to its consumers. *)
       PCSP.Params.make ~arg_original_names ~kind_map ~messenger ~id
         ~stable_clauses ~dtenv:(LogicOld.get_dtenv ())
-        ~fenv:(LogicOld.get_fenv ()) exi_senv
+        ~fenv:(LogicOld.get_fenv ())
+        ~declared_measures:(LogicOld.get_declared_measures ()) exi_senv
     in
     (* converted in one exact conversion scope: [of_old] draws no name, so
        the scope gives equal formulas, with a subformula the clauses share on

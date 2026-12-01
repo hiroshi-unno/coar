@@ -78,8 +78,9 @@ COAR_EXE="${COAR_EXE:-/usr/local/bin/coar}"
 CONFIG_DIR="${CONFIG_DIR:-/opt/coar/config}"
 CLANG19="${CLANG19:-/opt/coar/bin/llvm-19.1.7/bin/clang-19}"
 FRAMAC_SITE_SHARE="${FRAMAC_SITE_SHARE:-/opt/coar/share/frama-c}"
-# The same MuVal configuration as solver.sh, for every category.
-TERM_CONFIG="$CONFIG_DIR/solver/muval_yesno.json"
+# The same MuVal configuration as solver.sh, for every category, unless TERM_CONFIG names another
+# solver configuration (MuVal or MuStrat, e.g. $CONFIG_DIR/solver/mustrat.json).
+TERM_CONFIG="${TERM_CONFIG:-$CONFIG_DIR/solver/muval_yesno.json}"
 # C_MemorySafety: how long before --timeout a termination answer stops waiting for the safety side.
 SAFETY_MARGIN_S="${SAFETY_MARGIN_S:-3}"
 

@@ -406,10 +406,13 @@ end
      [(forall n m. m > n \/ G n (m+1)) /\ (forall n m. m <= n \/ F (n+1) m)]
    the repeated [n]/[m] make the names positional, so without renaming the
    binders apart a key names the G-block on one side and the F-block on the
-   other.  Checked: with [MuCLP.Problem.rename_binders_apart] applied first,
+   other.  Checked: with [MuCLP.Problem.rename_canonically] applied first,
    every key present on both sides sits in a block applying the same
    predicates; without it, some key does not (the check is shown able to
-   fail); and the renamed problem is alpha-equivalent to the input. *)
+   fail); the renamed problem is alpha-equivalent to the input under the
+   predicate renaming; and a copy of the input with its predicates and bound
+   variables renamed (and the bound variables of each block swapped) is
+   renamed to the very same problem. *)
 module KeyNames = struct
   module Q = MuCLP.Qelim.Make (struct
     let config =
@@ -419,6 +422,7 @@ module KeyNames = struct
           elimination = SkolemPred;
           share_witnesses = No_witness_sharing;
           bool_witness = false;
+          keep_pure_exists = false;
         }
   end)
 
@@ -463,12 +467,14 @@ module KeyNames = struct
 
   (* key name -> the other predicates applied in the key's block, over P's body *)
   let keys_of muclp =
+    (* [P], the third equation, by position: the renaming renames it *)
+    let p_name = (List.nth_exn muclp.MuCLP.Problem.preds 2).MuCLP.Pred.name in
     let muclp, _ =
       Q.elim_exists ~conv_forall:true (muclp, (Map.Poly.empty, Map.Poly.empty))
     in
     let p =
       List.find_exn muclp.MuCLP.Problem.preds ~f:(fun pred ->
-          String.(Ident.name_of_pvar pred.MuCLP.Pred.name = "P"))
+          Ident.pvar_equal pred.MuCLP.Pred.name p_name)
     in
     List.fold (blocks p.body) ~init:Map.Poly.empty ~f:(fun acc pvs ->
         let names = Set.Poly.map pvs ~f:Ident.name_of_pvar in
@@ -496,7 +502,7 @@ module KeyNames = struct
          phi
 
   let run () =
-    let apart = MuCLP.Problem.rename_binders_apart problem in
+    let apart = MuCLP.Problem.rename_canonically problem in
     let both, primal, differ = compare apart in
     if both = primal && both >= 4 && differ = 0 then
       pass (sprintf "renamed apart: all %d keys name the same block on both sides" both)
@@ -508,13 +514,75 @@ module KeyNames = struct
       pass (sprintf "not renamed: %d of %d keys name different blocks (the check can fail)"
               (differ + primal - both) primal)
     else fail "not renamed: no key mismatch found, the check cannot be seen to fail";
+    (* back: the predicates by position, each equation's parameters to the
+       input's *)
+    let back =
+      Map.Poly.of_alist_exn
+      @@ List.map2_exn apart.preds problem.preds ~f:(fun q p ->
+             (q.MuCLP.Pred.name, p.MuCLP.Pred.name))
+    in
     let same =
       List.for_all2_exn problem.preds apart.preds ~f:(fun p q ->
-          String.(norm p.MuCLP.Pred.body = norm q.MuCLP.Pred.body))
-      && String.(norm problem.query = norm apart.query)
+          List.equal Stdlib.( = ) (List.map ~f:snd p.MuCLP.Pred.args)
+            (List.map ~f:snd q.MuCLP.Pred.args)
+          && String.(
+               norm p.MuCLP.Pred.body
+               = norm
+                   (Formula.rename
+                      (ren_of_sort_env_list q.MuCLP.Pred.args p.MuCLP.Pred.args)
+                      (Formula.rename_pvars back q.MuCLP.Pred.body))))
+      && String.(norm problem.query = norm (Formula.rename_pvars back apart.query))
     in
     if same then pass "the renamed problem is alpha-equivalent to the input"
-    else fail "the renamed problem is not alpha-equivalent to the input"
+    else fail "the renamed problem is not alpha-equivalent to the input";
+    (* a renamed copy: F, G, P become Z, A, M (another name order), the
+       parameters n, m become b, a, and every block binds m, n instead *)
+    let pren =
+      Map.Poly.of_alist_exn
+        [ (Ident.Pvar "F", Ident.Pvar "Z"); (Ident.Pvar "G", Ident.Pvar "A");
+          (Ident.Pvar "P", Ident.Pvar "M") ]
+    in
+    let tren =
+      Map.Poly.of_alist_exn [ (tv "n", tv "b"); (tv "m", tv "a") ]
+    in
+    let copy =
+      let swap = Map.Poly.of_alist_exn [ (tv "n", tv "m"); (tv "m", tv "n") ] in
+      let rec swap_blocks phi =
+        if Formula.is_and phi then
+          let _, phi1, phi2, _ = Formula.let_binop phi in
+          Formula.mk_and (swap_blocks phi1) (swap_blocks phi2)
+        else if Formula.is_forall phi then
+          let senv, body, _ = Formula.let_forall phi in
+          Formula.forall
+            (List.map senv ~f:(fun (x, s) -> (Map.Poly.find_exn swap x, s)))
+            (Formula.rename swap body)
+        else phi
+      in
+      MuCLP.Problem.make
+        (List.map problem.preds ~f:(fun p ->
+             {
+               p with
+               MuCLP.Pred.name = Map.Poly.find_exn pren p.MuCLP.Pred.name;
+               args =
+                 List.map p.args ~f:(fun (x, s) -> (Map.Poly.find_exn tren x, s));
+               body =
+                 Formula.rename_pvars pren
+                   (if List.is_empty p.args then swap_blocks p.body
+                    else Formula.rename tren p.body);
+             }))
+        (Formula.rename_pvars pren problem.query)
+    in
+    let canon_copy = MuCLP.Problem.rename_canonically copy in
+    let printed muclp = MuCLP.Problem.str_of muclp in
+    if String.(printed canon_copy = printed apart) then
+      pass "a renamed copy of the input is renamed to the same problem"
+    else
+      fail
+        (sprintf "a renamed copy is renamed differently:\n%s\nagainst\n%s"
+           (printed canon_copy) (printed apart));
+    if String.(printed copy <> printed problem) then
+      pass "the renamed copy differs from the input as printed (the check can fail)"
+    else fail "the renamed copy prints as the input: the check cannot fail"
 end
 
 (* Fourth part.  The restricted copies a timed-out check falls back to

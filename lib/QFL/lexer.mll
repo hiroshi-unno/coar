@@ -50,6 +50,9 @@ rule main = parse
    [rnd z in [a, b] ~ p. F]: the expectation of [F] for [z] drawn from the
    density [p] on [a, b] (uniform when [~ p] is absent) *)
 | "sup" { Parser.SUP }
+(* [inf z in [a, b]. F]: the infimum of [F] over [z] in [a, b] ([0] when
+   [a > b]) *)
+| "inf" { Parser.INF }
 | "rnd" { Parser.RND }
 | "in" { Parser.IN }
 | "~" { Parser.TILDE }

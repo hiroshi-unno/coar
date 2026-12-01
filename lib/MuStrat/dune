@@ -16,5 +16,5 @@
   CoAR.interpolation
   core_unix
   threads.posix)
- (modules config relComplete rankingCheck chainPairs passedChoices mbpRegion freedValues cav24Guards cav24Regions skolemTerms chainRegions jointWall counterPlay rankCandidate initStrategy reaskInline groundGoals checkContinuation verdictValidation solver)
+ (modules config relComplete rankingCheck chainPairs passedChoices mbpRegion freedValues mkDetermGuards mkDetermRegions skolemTerms chainRegions jointWall counterPlay rankCandidate initStrategy reaskInline groundGoals checkContinuation verdictValidation loopAcceleration solver)
  (synopsis "A fixpoint logic validity checker based on strategy synthesis"))

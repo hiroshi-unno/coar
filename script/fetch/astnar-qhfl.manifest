@@ -1,5 +1,5 @@
-# astnar-qhfl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.7.16 (branch benchauto-1122).
+# astnar-qhfl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.7.16.
 gen_astnar_qhfl.py	benchmarks/QHFL/astnar/astnar_3print_2_3_ast_sat.ml	a791efef362180a29469c845e731a4fe2349fa7ccb4d42fd84971d202e71fb1a
 gen_astnar_qhfl.py	benchmarks/QHFL/astnar/astnar_ex_1_1_p_1_2_ast_sat.ml	c5063ed87c19c69e8661809c70619063441bacc1574e89f92d7548e7b184a253
 gen_astnar_qhfl.py	benchmarks/QHFL/astnar/astnar_geo_1_2_ast_sat.ml	fc5c55f4959b0a1ae3d3b7165ac63c006f3c1f43709961455bc1eabe14b85de5

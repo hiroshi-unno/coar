@@ -2,6 +2,8 @@
 """Convert HyHorn's hyperproperty benchmark suite into CoAR pCSP problems (SMT-LIB 2 with `declare-fun`).
 
     python3 -I script/hyhorn_to_pcsp.py --hyhorn DIR --out OUT [--z3 Z3] [--only NAME ...] [--list]
+        [--no-reduce-locations] [--bool-pc [MAXBITS] | --no-bool-pc] [--no-large-block] [--no-arbiter-state]
+        [--guard-final]
 
 SOURCE.  HyHorn is the tool of Itzhaky, Shoham and Vizel, "Hyperproperty Verification as CHC Satisfiability",
 ESOP 2024 (LNCS 14577, pp. 212-241, doi 10.1007/978-3-031-57267-8_9).  DIR is the `/hyhorn` directory of its
@@ -65,6 +67,29 @@ this suite).  Two encodings, both from the paper:
   property and are not emitted.  `global_assumptions` (one instance, squares_sum, stating facts about a
   nondeterministic value that stands for a*a) is part of HyHorn's model of the program and is conjoined to every
   step, as HyHorn does.  HyHorn's `int` is the mathematical integer and its arrays are Z3 arrays from Int.
+
+  Reductions.  Five reductions of the clause set are chosen by flags, and by default four are applied.
+
+  Exact (each keeps the clause set's satisfiability; the argument is beside each, under "exact encoding
+  reductions" below): --reduce-locations (control nodes that are not observation points are removed, their edges
+  merged) and --bool-pc (a copy's location becomes at most 2 Booleans where it has at most 4 nodes), both on by
+  default; --guard-final (no scheduling obligation once every copy is at its terminal self-loop), off by default:
+  on this suite it made PCSat answer one instance less often than the encoding without it.
+
+  Sound, on by default: --large-block (a copy moves from one synchronisation point to the next in one step) and
+  --arbiter-state (forall-exists only: the arbiters read the state, not the universal copies' next states).  On a
+  k-safety specification --large-block is exact and --arbiter-state does not act.  On a forall-exists
+  specification each changes the game: a solution of the clause set emitted still proves the property (the
+  argument is beside large_block and at the arbiter clause), but the large-block game is NOT equisatisfiable with
+  the per-edge game -- the existential copy sees a whole universal block before it answers, and cannot stop inside
+  its own block -- and --arbiter-state is a strengthening.  So `sat` on such a file is a proof of the property,
+  and `unsat` is weaker than the per-edge game's `unsat`, itself no refutation: it does not mean that the
+  property fails, nor that the per-edge encoding is unsatisfiable.  --no-large-block and --no-arbiter-state give
+  the per-edge game; --no-reduce-locations and --no-bool-pc as well give the encoding above with an integer
+  location over every graph node.
+
+  The comparators of --pdsc-json are emitted without any reduction.  The file's header names the reductions that
+  acted.
 
 Exit status: 0 when every selected instance was written or refused with a reason, 1 on an unexpected failure.
 """
@@ -939,6 +964,12 @@ class Copy:
         self.name, self.sig, self.cfg, self.extra_fn = name, sig, cfg, extra_fn
         self.index = {v: j for j, v in enumerate(cfg.V)}
         self.stutter = {}  # node -> condition under which no edge is enabled (None: never)
+        # The graph the encoding reads: its nodes, its edges as (source, target, path of edge labels) -- one label
+        # each unless --reduce-locations merged edges through a removed node -- and the initial nodes, each with the
+        # path of labels from the specification's start node that reaches it.
+        self.nodes = list(cfg.V)
+        self.redges = [(u, v, [l]) for (u, v, l) in cfg.E]
+        self.start_paths = [(cfg.start, [])]
 
     def pc(self, v):
         return lit(self.index[v])
@@ -997,24 +1028,35 @@ def tr_edges(interp, spec, i, s0, s1, extra):
     """The step formula of copy i as a list of (node, path condition, formula) per edge."""
     c = spec.copies[i]
     out = []
-    for (u, v, l) in c.cfg.E:
-        s = s0.clone()
-        s.path = []
-        s.mw = {}
-        if "label" in l:
-            if l["label"] not in c.cfg.tr:
-                raise Refused(f"no transformer for label {l['label']!r}")
-            r = interp.call(c.cfg.tr[l["label"]], [s] + list(extra), {})
-            if not isinstance(r, State):
-                raise Refused(f"transformer {l['label']!r} returned no state")
-        else:
-            r = s
-        r = r.clone()
+    for (u, v, seq) in c.redges:
+        r = run_seq(interp, spec, i, s0, seq, extra)
         r.locals["pc"] = c.pc(v)
         eqs = [app("=", s1.locals[x], r.locals[x]) for x in c.sig.decls]
         guard = mk_and(app("=", s0.locals["pc"], c.pc(u)), *r.path)
         out.append((u, r.path, mk_and(guard, *eqs)))
     return out
+
+
+def run_seq(interp, spec, i, s0, seq, extra):
+    """The state after copy i runs the transformers of the edge labels `seq` in turn from s0, its path condition
+    the conjunction of every assume met on the way (each over s0's variables and the choices made so far).  The
+    first transformer gets `extra`; a later one gets fresh label arguments, so every edge of a merged path keeps
+    its own nondeterministic choice."""
+    c = spec.copies[i]
+    r = s0.clone()
+    r.path = []
+    for j, l in enumerate(seq):
+        ex = extra if j == 0 else labels_for(spec, i)
+        r.mw = {}
+        if "label" in l:
+            if l["label"] not in c.cfg.tr:
+                raise Refused(f"no transformer for label {l['label']!r}")
+            r2 = interp.call(c.cfg.tr[l["label"]], [r] + list(ex), {})
+            if not isinstance(r2, State):
+                raise Refused(f"transformer {l['label']!r} returned no state")
+            r = r2
+        r = r.clone()
+    return r
 
 
 def copy_vars(st):
@@ -1068,7 +1110,7 @@ def check_totality(interp, spec, z3bin):
             extra = list(State(interp, spec.nondets[i], f"__en_{c.name}").locals.values())
         es = tr_edges(interp, spec, i, s0, s1, extra)
         state_names = {v.name for v in copy_vars(s0)}
-        for node in c.cfg.V:
+        for node in c.nodes:
             ens = []
             for (u, path, _) in es:
                 if u != node:
@@ -1087,6 +1129,315 @@ def check_totality(interp, spec, z3bin):
             if ans != ["sat"]:
                 raise Refused(f"totality of copy {c.name} at node {node} undecided ({r.stdout.strip()[:40]})")
             c.stutter[node] = app("not", enabled)
+
+
+# ------------------------------------------------------------------ exact encoding reductions (each behind a flag)
+#
+# Each of the three reductions below changes the clause set and keeps its satisfiability; the argument is written
+# beside each.  "The encoding" is emit's clause set: for k-safety the paper's Fig. 4a, exact for the trace
+# semantics by the paper's Theorem 2; for forall-exists the game clause set, exact for the game in which the
+# verifier sees the universal copies' next states and makes every choice of the existential copy.  None of them
+# is applied to a specification with `nondets` (its step clauses conjoin the global assumptions at every step) or
+# to a comparator given as formulas.
+
+
+def _always_enabled(interp, spec, i, node, z3bin):
+    """Whether some edge of copy i leaves `node` from every valuation (with some choice), asked of Z3."""
+    c = spec.copies[i]
+    s0 = State(interp, spec.sig, "__en")
+    s1 = State(interp, spec.sig, "__en_next")
+    es = tr_edges(interp, spec, i, s0, s1, labels_for(spec, i))
+    state_names = {v.name for v in copy_vars(s0)}
+    ens = []
+    for (u, path, _) in es:
+        if u != node:
+            continue
+        g = mk_and(*path)
+        choice = [v for n, v in free_vars(g).items() if n not in state_names]
+        ens.append(T("exists", (g,), BOOL, val=choice) if choice else g)
+    enabled = mk_or(*ens) if ens else lit(False)
+    fv = free_vars(enabled)
+    decls = "".join(f"(declare-const {v.name} {sort_str(v.sort)})\n" for v in fv.values())
+    q = f"(set-option :timeout 20000)\n{decls}(assert (not {to_smt(enabled)}))\n(check-sat)\n"
+    r = subprocess.run([z3bin, "-in"], input=q, capture_output=True, text=True, timeout=60)
+    return r.stdout.strip().splitlines()[:1] == ["unsat"]
+
+
+def _seq_effect(interp, spec, i, seq):
+    """Run the label path `seq` once from a fresh state of copy i: (path condition, {var: term}, state names)."""
+    s = State(interp, spec.sig, "__fx")
+    r = run_seq(interp, spec, i, s, seq, labels_for(spec, i))
+    return r.path, {x: r.locals[x] for x in spec.sig.decls if x != "pc"}, {v.name for v in copy_vars(s)}, s
+
+
+def _is_function(interp, spec, i, seq):
+    """The path has no assume and its result mentions no choice: one successor from every state, the same each time."""
+    path, res, names, _ = _seq_effect(interp, spec, i, seq)
+    return not path and all(n in names for t in res.values() for n in free_vars(t))
+
+
+def _is_identity(interp, spec, i, seq):
+    path, res, _, s = _seq_effect(interp, spec, i, seq)
+    return not path and all(t.op == "var" and t.name == s.locals[x].name for x, t in res.items())
+
+
+def reduce_locations(interp, spec, z3bin):
+    """--reduce-locations: remove control nodes of each copy that are not observation points, one at a time.
+
+    A node w of copy i is removed when it is not an observation point of the copy, no edge loops on it, and
+      k-safety: some edge leaves it from every state (w is total, asked of Z3);
+      forall-exists: exactly one edge leaves it, and that edge has no assume and makes no choice (its step is a
+        total function of the state).
+    Removing w replaces each pair of an edge u -> w and an edge w -> v by one edge u -> v that runs both labels in
+    turn (their assumes conjoined, each with its own choices), and an initial node w by the targets of its edges.
+
+    Why this keeps satisfiability.
+    k-safety: the encoding is exact for the trace semantics (the paper's Theorem 2), so it suffices that the
+    property holds of the reduced system iff it holds of the original.  A trace of the original visits w only
+    between two other nodes (no loop on w) and leaves w at once (w is total, so no completion stutters there);
+    deleting its visits to w gives a trace of the reduced system, and every trace of the reduced system arises so.
+    The deleted states are not observed (w is no observation point), so the projections of the traces on the
+    observation points -- all the property reads -- are the same.  Totality elsewhere is unchanged: a merged edge
+    is enabled iff its first edge is, because w is total.
+    forall-exists: no trace argument applies (the encoding is exact for a game, not for traces); the clause sets
+    are equisatisfiable directly.  Let f be the step function of w's edge and h the map that moves every copy at w
+    to v by f.  Reduced to original: given a reduced solution (Inv', A'), put Inv(s) = Inv'(h(s)) and A_M(s, C) =
+    "M is the set of copies at w" when some copy is at w, else A'_M(s, h(C)); a copy at w is unobserved, so that M
+    is valid and no state with a copy at w is bad, its step leaves h unchanged, and every other step of the original
+    is the first half of a merged step of the reduced system.  Original to reduced: given (Inv, A), put
+    Inv'(s') = "some s in Inv has h(s) = s'", and answer for s' as A answers for such an s with the fewest copies
+    at w, dropping those copies from the schedule; at that s, A never schedules only copies at w (their forced
+    step would give a preimage with fewer), so the schedule left is non-empty, it is valid (its copies are unobserved
+    or it is the whole set with none at w), and the step it takes is a merged step of the reduced system.  A
+    preimage with fewest copies at w also shows Inv' has no bad state: at a bad h(s) every other copy is observed,
+    so a valid schedule there moves only copies at w.
+    """
+    notes = []
+    if getattr(spec, "raw", False) or spec.nondets:
+        spec.reduce_note = "locations: not applied (global assumptions or a formula-given copy)"
+        return
+    ksafe = "E" not in spec.qs
+    for i, c in enumerate(spec.copies):
+        dropped = []
+        while True:
+            w = None
+            for n in c.nodes:
+                if n in spec.obs[i]:
+                    continue
+                outs = [e for e in c.redges if e[0] == n]
+                if not outs or any(e[1] == n for e in outs):
+                    continue
+                if len(outs) == 1 and _is_function(interp, spec, i, outs[0][2]):
+                    w = n
+                    break
+                if ksafe and _always_enabled(interp, spec, i, n, z3bin):
+                    w = n
+                    break
+            if w is None:
+                break
+            _remove_node(c, w)
+            dropped.append(w)
+        c.index = {v: j for j, v in enumerate(c.nodes)}
+        notes.append(f"{c.name}:-{','.join(str(n) for n in dropped) or 'none'}")
+    spec.reduce_note = "locations removed " + " ".join(notes)
+
+
+def _remove_node(c, w):
+    """Remove node w (no loop on it) from copy c's graph: each pair of edges u -> w, w -> v becomes one edge u -> v
+    running both label paths in turn, and an initial node w becomes the targets of its edges."""
+    outs = [e for e in c.redges if e[0] == w]
+    red = []
+    for (u, v, seq) in c.redges:
+        if u == w:
+            continue
+        if v == w:
+            red += [(u, v2, seq + seq2) for (_, v2, seq2) in outs]
+        else:
+            red.append((u, v, seq))
+    c.redges = red
+    sp = []
+    for (n, seq) in c.start_paths:
+        sp += [(v2, seq + seq2) for (_, v2, seq2) in outs] if n == w else [(n, seq)]
+    c.start_paths = sp
+    c.nodes.remove(w)
+
+
+LARGE_BLOCK_MAX_EDGES = 512
+
+
+def large_block(interp, spec, z3bin):
+    """--large-block: keep only the synchronisation points of each copy -- its observation points, the nodes where
+    no edge is always enabled (where the completion stutters), the existential copy's initial nodes, and the
+    targets of the back edges of a depth-first search of what is left (so every cycle keeps a node) -- and remove
+    every other node as reduce_locations does, so that a copy moves from one synchronisation point to the next in
+    one step: a block of edges, its assumes conjoined and each edge with its own choices.
+
+    Why this is sound.
+    k-safety: every removed node is unobserved, total and on no cycle of removed nodes, so the removals are the
+    exact step of reduce_locations applied in turn (no removal creates a loop on a node still to be removed, and
+    a merged edge is enabled iff its first edge is); the property and the verdict are unchanged.
+    forall-exists: the clause set is the game one, in which the universal copies move a whole block and the
+    verifier answers with the existential copy's whole block, seeing the universal blocks first.  It is NOT
+    equisatisfiable with the per-edge game in general: the existential copy may now answer a choice the universal
+    copy makes later in its block (more information), and it can no longer stop inside its own block while a
+    universal copy passes an unobserved synchronisation point (less).  What holds is soundness for the trace
+    semantics: given a solution and a trace of each universal copy, let the universal copies play their traces
+    block by block (a block ends at a synchronisation point, and every trace meets one within a bounded number of
+    steps since the removed nodes carry no cycle and never stutter), and let the solution choose the schedules
+    and the existential blocks.  Observation points are synchronisation points, so no block passes one; a copy at
+    one waits until every copy is at one; so whenever all copies are observed, each is at the same index of its
+    observation sequence, and the state is in the invariant, hence not bad.  A copy that moves for ever without
+    reaching an observation point bounds the shortest projection by the observations it already passed, each of
+    which it left in a state where all copies were observed.  So every lock-step tuple up to the shortest
+    projection satisfies the property: a `sat` is a proof; an `unsat` is, as for the per-edge game, no refutation.
+    The existential copy's initial nodes are kept because a block removed there would make its choices the
+    falsifier's (the initial clause is universal in them).
+
+    Not applied (noted) to a specification with `nondets` or given as formulas, nor to a copy whose blocks would
+    exceed LARGE_BLOCK_MAX_EDGES edges."""
+    if getattr(spec, "raw", False) or spec.nondets:
+        spec.large_note = "large blocks: not applied (global assumptions or a formula-given copy)"
+        return
+    ex = len(spec.copies) - 1 if "E" in spec.qs else None
+    notes = []
+    for i, c in enumerate(spec.copies):
+        keep = set(spec.obs[i])
+        keep |= {n for n in c.nodes if n not in keep and not _always_enabled(interp, spec, i, n, z3bin)}
+        if i == ex:
+            keep |= {n for (n, _) in c.start_paths}
+        rest = [n for n in c.nodes if n not in keep]
+        succ = {n: [v for (u, v, _) in c.redges if u == n and v in rest] for n in rest}
+        state = {}
+        for root in rest:  # iterative DFS over the unkept nodes; a back edge's target is kept
+            if root in state:
+                continue
+            state[root] = 1
+            stack = [(root, iter(succ[root]))]
+            while stack:
+                n, it = stack[-1]
+                nxt = next(it, None)
+                if nxt is None:
+                    state[n] = 2
+                    stack.pop()
+                elif nxt not in state:
+                    state[nxt] = 1
+                    stack.append((nxt, iter(succ[nxt])))
+                elif state[nxt] == 1:
+                    keep.add(nxt)
+        saved = (list(c.nodes), list(c.redges), list(c.start_paths))
+        dropped = []
+        for w in [n for n in c.nodes if n not in keep]:
+            _remove_node(c, w)
+            dropped.append(w)
+            if len(c.redges) > LARGE_BLOCK_MAX_EDGES:
+                c.nodes, c.redges, c.start_paths = saved
+                dropped = None
+                break
+        c.index = {v: j for j, v in enumerate(c.nodes)}
+        if dropped is None:
+            notes.append(f"{c.name}:not applied (over {LARGE_BLOCK_MAX_EDGES} edges)")
+        else:
+            notes.append(f"{c.name}:-{','.join(str(n) for n in dropped) or 'none'}")
+    spec.large_note = "large blocks, nodes removed " + " ".join(notes)
+
+
+def reduced_init(interp, spec, s0):
+    """The initial condition after --reduce-locations moved a copy's initial nodes: from an initial state of the
+    specification (`pre` on fresh pre-states), each moved copy runs one of its start paths and is at its end."""
+    pre_states = []
+    for c, st in zip(spec.copies, s0):
+        pre_states.append(st if c.start_paths == [(c.cfg.start, [])] else State(interp, spec.sig, f"_{c.name}_0"))
+    cs = Compound(pre_states)
+    pre = lit(interp.eval_string(spec.pre_src, cs.context()) if isinstance(spec.pre_src, str) else spec.pre_src)
+    parts = []
+    for i, (c, st, ps) in enumerate(zip(spec.copies, s0, pre_states)):
+        if ps is st:
+            parts.append(app("=", st.locals["pc"], c.pc(c.cfg.start)))
+            continue
+        alts = []
+        for (v, seq) in c.start_paths:
+            r = run_seq(interp, spec, i, ps, seq, labels_for(spec, i))
+            eqs = [app("=", st.locals[x], r.locals[x]) for x in c.sig.decls if x != "pc"]
+            alts.append(mk_and(app("=", st.locals["pc"], c.pc(v)), *r.path, *eqs))
+        parts.append(mk_or(*alts))
+    return mk_and(*parts, pre)
+
+
+def final_condition(interp, spec, s):
+    """--guard-final: the condition that every copy is at a final node -- an observation point whose only edge is a
+    loop that changes nothing (the terminal self-loop) -- or None when some copy has no final node."""
+    conj, notes = [], []
+    for i, c in enumerate(spec.copies):
+        fin = []
+        for p in spec.obs[i]:
+            outs = [e for e in c.redges if e[0] == p]
+            if len(outs) == 1 and outs[0][1] == p and _is_identity(interp, spec, i, outs[0][2]):
+                fin.append(p)
+        if not fin:
+            spec.final_note = f"final: none for copy {c.name} (not applied)"
+            return None
+        notes.append(f"{c.name}:{','.join(str(p) for p in fin)}")
+        conj.append(mk_or(*[app("=", s[i].locals["pc"], c.pc(p)) for p in fin]))
+    spec.final_note = "final nodes " + " ".join(notes)
+    return mk_and(*conj)
+
+
+def bool_pc_plan(spec, maxbits):
+    """--bool-pc: copy i's location becomes ceil(log2 n) Booleans (node of index j: the binary digits of j) when
+    that is at most `maxbits`.  Returns {copy index: number of bits}."""
+    plan = {}
+    for i, c in enumerate(spec.copies):
+        n = len(c.nodes)
+        b = max(0, (n - 1).bit_length())
+        if b <= maxbits:
+            plan[i] = b
+    spec.boolpc_note = "location as Booleans " + (" ".join(
+        f"{spec.copies[i].name}:{b}bit" for i, b in plan.items()) or "none")
+    return plan
+
+
+def bool_pc_rewrite(t, pcmap, preds):
+    """Replace each integer location variable named in `pcmap` (name -> list of Boolean variables, least
+    significant first) by its bits: `pc = j` by the bits of j, `pc = pc'` by bitwise equality, and an argument pc
+    of an unknown by its bits.  A location variable anywhere else refuses (the encoding has no such use).
+
+    Why this keeps satisfiability.  Locations are compared only with node indices and with each other, and every
+    clause that derives an unknown sets each location to a node index (init and step heads) or keeps it; so a
+    solution only matters on states whose locations are node indices, and on those the bits are a bijection
+    (indices 0..n-1, n <= 2^bits).  A solution of the original read through that bijection solves the Boolean
+    clause set, with every unknown false on bit patterns of no node; a solution of the Boolean clause set read
+    back, with every unknown false where a location is no node index, solves the original (clauses whose body
+    holds only at such states then hold vacuously)."""
+    if t.op == "var":
+        if t.name in pcmap:
+            raise Refused("a location variable outside a comparison")
+        return t
+    if t.op == "=" and any(a.op == "var" and a.name in pcmap for a in t.args):
+        a, b = t.args
+        if not (a.op == "var" and a.name in pcmap):
+            a, b = b, a
+        bits = pcmap[a.name]
+        if b.op == "var" and b.name in pcmap:
+            return mk_and(*[app("=", x, y) for x, y in zip(bits, pcmap[b.name])])
+        if b.op != "int" or not 0 <= b.val < 2 ** len(bits):
+            raise Refused("a location compared with a non-index")
+        return mk_and(*[x if (b.val >> k) & 1 else app("not", x) for k, x in enumerate(bits)])
+    if t.op in preds:
+        args = []
+        for a in t.args:
+            if a.op == "var" and a.name in pcmap:
+                args += pcmap[a.name]
+            else:
+                args.append(bool_pc_rewrite(a, pcmap, preds))
+        return T(t.op, args, BOOL)
+    if t.op == "exists":
+        bs = []
+        for v in t.val:
+            bs += pcmap.get(v.name, [v])
+        return T("exists", (bool_pc_rewrite(t.args[0], pcmap, preds),), BOOL, val=bs)
+    if not t.args:
+        return t
+    return T(t.op, [bool_pc_rewrite(a, pcmap, preds) for a in t.args], t.sort, t.name, t.val)
 
 
 def schedules(k):
@@ -1122,7 +1473,19 @@ class Pred:
         return T(self.name, args, BOOL)
 
 
-def emit(interp, spec, name, group, table, z3bin):
+def emit(interp, spec, name, group, table, z3bin, opts=None):
+    """`opts`: the reductions asked for -- attributes reduce_locations, bool_pc (None or the most bits), guard_final,
+    large_block, arbiter_state; None (the default) emits the encodings exactly as described above."""
+    raw = getattr(spec, "raw", False)
+    red_loc = bool(opts and opts.reduce_locations)
+    bool_pc = None if raw or not opts else opts.bool_pc
+    guard_fin = bool(opts and opts.guard_final) and not raw
+    large = bool(opts and getattr(opts, "large_block", False)) and not raw
+    arb_state = bool(opts and getattr(opts, "arbiter_state", False)) and not raw
+    if red_loc:
+        reduce_locations(interp, spec, z3bin)
+    if large:
+        large_block(interp, spec, z3bin)
     check_totality(interp, spec, z3bin)
     k = spec.k
     s0 = Compound(State(interp, spec.sig, f"_{c.name}") for c in spec.copies)
@@ -1138,7 +1501,10 @@ def emit(interp, spec, name, group, table, z3bin):
         phi = lit(interp.eval_string(spec.phi_src, s0.context()))
         if pre.sort != BOOL or phi.sort != BOOL:
             raise Refused("precondition or property is not Boolean")
-        init = mk_and(*[app("=", st.locals["pc"], c.pc(c.cfg.start)) for c, st in zip(spec.copies, s0)], pre)
+        if any(c.start_paths != [(c.cfg.start, [])] for c in spec.copies):
+            init = reduced_init(interp, spec, s0)
+        else:
+            init = mk_and(*[app("=", st.locals["pc"], c.pc(c.cfg.start)) for c, st in zip(spec.copies, s0)], pre)
     bad = mk_and(*[obs_at(spec, i, s0[i]) for i in range(k)], app("not", phi))
     F = lit(False)
     clauses = []
@@ -1147,6 +1513,7 @@ def emit(interp, spec, name, group, table, z3bin):
     if ex < 0:
         A = {m: Pred("A_" + mlabel(m, k), sorts) for m in ms}
         preds += [A[m] for m in ms]
+        cvars = []
         s1 = Compound(State(interp, spec.sig, f"_{c.name}_next") for c in spec.copies)
         nd = None
         ga = []
@@ -1157,10 +1524,12 @@ def emit(interp, spec, name, group, table, z3bin):
                 ga = [lit(x) for x in ga]
         elif spec.ga is not None:
             raise Refused("global assumptions without nondets")
+        fin = final_condition(interp, spec, s0) if guard_fin else None
+        nfin = [] if fin is None else [app("not", fin)]
         clauses.append((init, Inv(*vs0), []))
         clauses.append((mk_and(Inv(*vs0), bad), F, []))
         for m in ms:
-            clauses.append((mk_and(Inv(*vs0), A[m](*vs0), app("not", valid(spec, s0, m))), F, []))
+            clauses.append((mk_and(Inv(*vs0), A[m](*vs0), *nfin, app("not", valid(spec, s0, m))), F, []))
         for m in ms:
             parts = []
             for i in range(k):
@@ -1171,30 +1540,36 @@ def emit(interp, spec, name, group, table, z3bin):
                     parts.append(eq_state(s0[i], s1[i]))
             vs1 = [v for st in s1 for v in copy_vars(st)]
             clauses.append((mk_and(Inv(*vs0), A[m](*vs0), *parts, *ga), Inv(*vs1), []))
-        clauses.append((Inv(*vs0), mk_or(*[A[m](*vs0) for m in ms]), []))
+        clauses.append((mk_and(Inv(*vs0), *nfin), mk_or(*[A[m](*vs0) for m in ms]), []))
         enc = "k-safety, the paper's Fig. 4a"
+        pcstates = [s0, s1]
     else:
         if ex != k - 1:
             raise Refused("the existential copy is not the last one")
         fa = list(range(k - 1))
         cand = Compound(State(interp, spec.sig, f"_{c.name}_next") for c in spec.copies)
         cvars = [v for i in fa for v in copy_vars(cand[i])]
-        asorts = sorts + [v.sort for v in cvars]
+        # --arbiter-state: the arbiters read the state only, not the universal copies' next states; a solution of
+        # that clause set is one of the full set whose arbiters ignore C, so it is a strengthening (sound).
+        acvars = [] if arb_state else cvars
+        asorts = sorts + [v.sort for v in acvars]
         A = {m: Pred("A_" + mlabel(m, k), asorts) for m in ms}
         preds += [A[m] for m in ms]
         moves = [step(interp, spec, i, s0[i], cand[i]) for i in fa]
         base = mk_and(Inv(*vs0), *moves)
+        fin = final_condition(interp, spec, s0) if guard_fin else None
+        nfin = [] if fin is None else [app("not", fin)]
         clauses.append((init, Inv(*vs0), []))
         clauses.append((mk_and(Inv(*vs0), bad), F, []))
-        clauses.append((base, mk_or(*[A[m](*vs0, *cvars) for m in ms]), []))
+        clauses.append((mk_and(base, *nfin), mk_or(*[A[m](*vs0, *acvars) for m in ms]), []))
         e = k - 1
         for m in ms:
-            clauses.append((mk_and(base, A[m](*vs0, *cvars), app("not", valid(spec, s0, m))), F, []))
+            clauses.append((mk_and(base, A[m](*vs0, *acvars), *nfin, app("not", valid(spec, s0, m))), F, []))
         for m in ms:
             post = []
             for i in fa:
                 post += copy_vars(cand[i]) if i in m else copy_vars(s0[i])
-            body = mk_and(base, A[m](*vs0, *cvars))
+            body = mk_and(base, A[m](*vs0, *acvars))
             if e in m:
                 te = step(interp, spec, e, s0[e], cand[e])
                 keep = {v.name for v in vs0}
@@ -1206,6 +1581,31 @@ def emit(interp, spec, name, group, table, z3bin):
                 post += copy_vars(s0[e])
                 clauses.append((body, Inv(*post), []))
         enc = "forall-exists game (the paper's Fig. 6a with every choice explicit)"
+        pcstates = [s0, cand]
+    notes = []
+    if red_loc:
+        notes.append(spec.reduce_note)
+    if large:
+        notes.append(spec.large_note)
+    if arb_state and ex >= 0:
+        notes.append("arbiters over the state only")
+    if guard_fin:
+        notes.append(getattr(spec, "final_note", "final: not applied"))
+    if bool_pc is not None:
+        plan = bool_pc_plan(spec, bool_pc)
+        notes.append(spec.boolpc_note)
+        if plan:
+            pcmap = {}
+            for sts in pcstates:
+                for i, b in plan.items():
+                    pv = sts[i].locals["pc"]
+                    pcmap[pv.name] = [var(f"{pv.name}_b{j}", BOOL) for j in range(b)]
+            pnames = {p.name for p in preds}
+            clauses = [(bool_pc_rewrite(b, pcmap, pnames), bool_pc_rewrite(h, pcmap, pnames),
+                        [x for v in evs for x in pcmap.get(v.name, [v])]) for (b, h, evs) in clauses]
+            for p in preds:  # Inv's arguments are vs0, an arbiter's vs0 and, in the game, cvars
+                args = vs0 + (cvars if len(p.sorts) > len(vs0) else [])
+                p.sorts = [x.sort for v in args for x in pcmap.get(v.name, [v])]
     stut = [f"{c.name}:{','.join(str(n) for n in c.stutter)}" for c in spec.copies if c.stutter]
     if getattr(spec, "raw", False):
         stut = [f"{c.name}:any" for c in spec.copies if c.stutter_cond is not None]
@@ -1215,8 +1615,11 @@ def emit(interp, spec, name, group, table, z3bin):
         f"; quantifier prefix {spec.qs}, {k} copies; encoding: {enc}",
         "; nodes where no edge is always enabled (completed by a stutter step): " + (" ".join(stut) or "none"),
     ] + ([f"; the observation tuple has {spec.unread} entries no copy reads (HyHorn ignores them too)"]
-         if getattr(spec, "unread", 0) else [])
+         if getattr(spec, "unread", 0) else []) + (
+        ["; exact reductions (script/hyhorn_to_pcsp.py): " + "; ".join(notes)] if notes else [])
     info = f"copies={k} qs={spec.qs} schedules={len(ms)} stutter={' '.join(stut) or '-'}"
+    if notes:
+        info += " | " + "; ".join(notes)
     return render(preds, clauses, hdr), info
 
 
@@ -1482,6 +1885,19 @@ def main():
     ap.add_argument("--only", nargs="*", help="instance names to convert")
     ap.add_argument("--list", action="store_true", help="list the suite and exit")
     ap.add_argument("--pdsc-json", help="also convert the comparators from script/hyhorn_pdsc_dump.py's output")
+    ap.add_argument("--reduce-locations", action=argparse.BooleanOptionalAction, default=True,
+                    help="remove unobserved control nodes (see reduce_locations); exact, on by default")
+    ap.add_argument("--bool-pc", type=int, nargs="?", const=2, default=2, metavar="MAXBITS",
+                    help="a copy's location as Booleans where it needs at most MAXBITS (default 2); exact, on by default")
+    ap.add_argument("--no-bool-pc", dest="bool_pc", action="store_const", const=None,
+                    help="keep every location an integer")
+    ap.add_argument("--guard-final", action="store_true",
+                    help="no scheduling obligation once every copy is at its terminal self-loop; exact, off by default")
+    ap.add_argument("--large-block", action=argparse.BooleanOptionalAction, default=True,
+                    help="a copy moves from one synchronisation point to the next in one step (see large_block); "
+                         "exact for k-safety, sound but not equisatisfiable for forall-exists; on by default")
+    ap.add_argument("--arbiter-state", action=argparse.BooleanOptionalAction, default=True,
+                    help="forall-exists: the arbiters read the state only (a strengthening, sound); on by default")
     a = ap.parse_args()
     interp = Interp(os.path.abspath(a.hyhorn))
     items = suite(interp)
@@ -1503,7 +1919,7 @@ def main():
                 if not isinstance(inst, Instance):
                     raise Refused("simplified() returned no instance")
             spec = build_spec(interp, inst)
-            text, info = emit(interp, spec, name, group, table, a.z3)
+            text, info = emit(interp, spec, name, group, table, a.z3, a)
             d = os.path.join(a.out, group)
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, name + ".smt2"), "w") as f:

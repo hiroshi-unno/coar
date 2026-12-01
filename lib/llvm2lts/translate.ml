@@ -102,13 +102,23 @@ type state = {
           absolute value of INT_MIN) is UB: the execution stops there, as in
           BV and Wrap_unsigned mode, rather than going on with the
           mathematical value ([signed_overflow_stops]) *)
+  signed_overflow_arbitrary : bool;
+      (** in BV, Wrap_unsigned and the bounded Int Plain and Bitwise modes, a
+          signed overflow (nsw, INT_MIN / -1 and INT_MIN % -1, the absolute
+          value of INT_MIN with its poison flag) is not UB but yields an
+          arbitrary value of the type: any N-bit vector in BV mode, any
+          representative in [0, 2^N) in Wrap_unsigned, any value of the signed
+          range in Plain and Bitwise ([on_signed_overflow]).  The other guards
+          (nuw, a zero divisor, a shift amount, exact) stay UB *)
   wrap_cases : bool;
       (** in Int Plain and Bitwise, a Ptr2Arr reduction ([__p2a_wrap_]) of a
           value already in the type's range is the identity, and of such a
           value plus or minus a constant the identity when the branches taken
           to reach it bound that value so that the sum stays in range
           ([guarded_in_range]), and otherwise one test against the range's
-          bound ([wrap_by_cases]), rather than the remainder formula *)
+          bound ([wrap_delta]); of any other value whose bounds lie within
+          one period of the range, at most three cases by those bounds
+          ([wrap_route]); the remainder formula only where no bound is known *)
   ids : (Llvm.llvalue, int) Hashtbl.t;
   blocks : (Llvm.llbasicblock, string) Hashtbl.t;
   widths : (string, int) Hashtbl.t;
@@ -284,6 +294,22 @@ let in_signed_range n e =
    cut off). *)
 let signed_overflow_stops st =
   match st.mode with Int (Plain | Bitwise) -> st.signed_overflow_stops | _ -> false
+
+(* Whether a signed overflow yields an arbitrary value of its type rather
+   than stopping the execution (--signed-overflow=arbitrary).  Not in
+   Wrap_all, which defines signed overflow as wrapping and so has no breach
+   to choose a value at (the pipeline refuses the combination). *)
+let overflow_arbitrary st =
+  st.signed_overflow_arbitrary
+  && match st.mode with Int Wrap_all -> false | Bv | Int _ -> true
+
+(* Whether Int Plain and Bitwise read a signed overflow at all: when it stops
+   the execution or yields an arbitrary value.  The guard written is the
+   same; only what happens where it fails differs. *)
+let int_reads_signed_overflow st =
+  signed_overflow_stops st
+  || overflow_arbitrary st
+     && match st.mode with Int (Plain | Bitwise) -> true | _ -> false
 
 (* The minimum of n-bit signed values, -2^(n-1). *)
 let signed_min n = Const ("-" ^ two_pow (n - 1))
@@ -574,6 +600,20 @@ let bitwise_int st at instr op =
    being taken as in its type's range) the floor of x / 2^k.  On an
    unsigned representative x, x << k is reduced, and the arithmetic shift
    adds the copies of the sign bit, 2^n - 2^(n-k) when x >= 2^(n-1). *)
+(* An arithmetic instruction's translation: [guard] is the condition for it
+   to be free of UB and poison, [result] its value where [guard] holds.
+   [guard] is equivalent to [ok /\ rest], where [ok] says that no signed
+   overflow happens (True when the instruction has none to guard) and
+   [rest] is the other conditions; [guard] is kept as written so that the
+   output without --signed-overflow=arbitrary is unchanged. *)
+type arith = { guard : cond; ok : cond; rest : cond; result : expr }
+
+(* An instruction whose guard has no signed-overflow part. *)
+let plain guard result = { guard; ok = True; rest = guard; result }
+
+(* One whose guard is the signed-overflow part [ok] and the rest [rest]. *)
+let split ok rest result = { guard = conj ok rest; ok; rest; result }
+
 let shift_int st at instr op =
   let n = width instr in
   let a = term st at (Llvm.operand instr 0) in
@@ -582,7 +622,7 @@ let shift_int st at instr op =
     | Some k when Llvm.classify_value (Llvm.operand instr 1) = ConstantInt -> k
     | _ -> unknown at "a shift by a variable amount in Int mode"
   in
-  if k < 0L || k >= Int64.of_int n then (Not True, Const "0")
+  if k < 0L || k >= Int64.of_int n then plain (Not True) (Const "0")
   else
     let k = Int64.to_int k in
     let exact () =
@@ -598,11 +638,11 @@ let shift_int st at instr op =
           else True
         in
         let nuw = if Ir.has_nuw instr then Compare ("<", r, pow2 n) else True in
-        (conj nsw nuw, Infix ("%", r, pow2 n))
-    | Int (Wrap_unsigned | Wrap_all), LShr -> (exact (), div2 ~nonneg:true a k)
+        split nsw nuw (Infix ("%", r, pow2 n))
+    | Int (Wrap_unsigned | Wrap_all), LShr -> plain (exact ()) (div2 ~nonneg:true a k)
     | Int (Wrap_unsigned | Wrap_all), _ ->
-        ( exact (),
-          Infix
+        plain (exact ())
+          (Infix
             ( "+",
               div2 ~nonneg:true a k,
               Infix
@@ -611,8 +651,11 @@ let shift_int st at instr op =
                   Const (sub_decimal (two_pow n) (two_pow (n - k))) ) ) )
     | _, Shl ->
         let r = Infix ("*", a, pow2 k) in
-        ((if signed_overflow_stops st && Ir.has_nsw instr then in_signed_range n r else True), r)
-    | _ -> (exact (), div2 ~nonneg:false a k)
+        split
+          (if int_reads_signed_overflow st && Ir.has_nsw instr then in_signed_range n r
+           else True)
+          True r
+    | _ -> plain (exact ()) (div2 ~nonneg:false a k)
 
 (* The guards and value of an arithmetic instruction in the wrapping Int
    modes: the result reduced into [0, 2^n), the operands read as signed
@@ -632,25 +675,26 @@ let arith_wrap st at instr ~nsw_read =
   let nonzero = Compare ("!=", b, Const "0") in
   match op with
   | Add ->
-      ( conj
-          (guard_if (nsw ()) (in_signed_range n (Infix ("+", sa (), sb ()))))
-          (guard_if (nuw ()) (Compare ("<", Infix ("+", a, b), m))),
-        Infix ("%", Infix ("+", a, b), m) )
+      split
+        (guard_if (nsw ()) (in_signed_range n (Infix ("+", sa (), sb ()))))
+        (guard_if (nuw ()) (Compare ("<", Infix ("+", a, b), m)))
+        (Infix ("%", Infix ("+", a, b), m))
   | Sub ->
-      ( conj
-          (guard_if (nsw ()) (in_signed_range n (Infix ("-", sa (), sb ()))))
-          (guard_if (nuw ()) (Compare (">=", a, b))),
-        rep (Infix ("-", a, b)) )
+      split
+        (guard_if (nsw ()) (in_signed_range n (Infix ("-", sa (), sb ()))))
+        (guard_if (nuw ()) (Compare (">=", a, b)))
+        (rep (Infix ("-", a, b)))
   | Mul ->
-      ( conj
-          (guard_if (nsw ()) (in_signed_range n (Infix ("*", sa (), sb ()))))
-          (guard_if (nuw ()) (Compare ("<", Infix ("*", a, b), m))),
-        Infix ("%", Infix ("*", a, b), m) )
+      split
+        (guard_if (nsw ()) (in_signed_range n (Infix ("*", sa (), sb ()))))
+        (guard_if (nuw ()) (Compare ("<", Infix ("*", a, b), m)))
+        (Infix ("%", Infix ("*", a, b), m))
   | UDiv ->
-      ( conj nonzero
-          (guard_if (Ir.is_exact instr) (Compare ("==", Infix ("%", a, b), Const "0"))),
-        Infix ("/", a, b) )
-  | URem -> (nonzero, Infix ("%", a, b))
+      plain
+        (conj nonzero
+           (guard_if (Ir.is_exact instr) (Compare ("==", Infix ("%", a, b), Const "0"))))
+        (Infix ("/", a, b))
+  | URem -> plain nonzero (Infix ("%", a, b))
   | SDiv | SRem ->
       (* INT_MIN / -1 overflows: the representatives 2^(n-1) and 2^n - 1. *)
       let no_overflow =
@@ -663,11 +707,34 @@ let arith_wrap st at instr ~nsw_read =
         guard_if (op = SDiv && Ir.is_exact instr)
           (Compare ("==", Infix ("%", sa, sb), Const "0"))
       in
-      ( conj (conj nonzero no_overflow) exact,
-        rep (Infix ((if op = SDiv then "/" else "%"), sa, sb)) )
+      {
+        guard = conj (conj nonzero no_overflow) exact;
+        ok = no_overflow;
+        rest = conj nonzero exact;
+        result = rep (Infix ((if op = SDiv then "/" else "%"), sa, sb));
+      }
   | Shl | LShr | AShr -> shift_int st at instr op
-  | And | Or | Xor -> (True, bitwise_int st at instr op)
+  | And | Or | Xor -> plain True (bitwise_int st at instr op)
   | _ -> unknown at "the instruction %s" (Ir.opcode_name op)
+
+(* The commands that confine [v], an arbitrary value an overflowing n-bit
+   signed operation yields, to the holders of the type's values: none in BV
+   mode (every vector is one), the representatives [0, 2^n) in the wrapping
+   modes, the signed range in Plain and Bitwise. *)
+let overflow_holder st v n =
+  match st.mode with
+  | Bv -> []
+  | Int (Wrap_unsigned | Wrap_all) -> representative st v n
+  | Int (Plain | Bitwise) -> [ Assume (in_signed_range n (Var v)) ]
+
+(* [v] := [value] where [ok] holds, and otherwise an arbitrary value of the
+   n-bit type ([overflow_holder]), every choice an execution of its own:
+   two transitions from [seg], meeting where the block goes on.  Assumes
+   [ok] is not True. *)
+let choose_on_overflow st seg ~ok v n value =
+  branch st seg
+    [ (ok, [ Assign (v, value) ]);
+      (Not ok, Assign (v, Nondet "nondet") :: overflow_holder st v n) ]
 
 (* The guards an arithmetic instruction needs to be free of UB and poison,
    and its value. *)
@@ -684,10 +751,10 @@ let arith st at instr =
   let a = term st at ~unsigned:unsigned_operands (Llvm.operand instr 0) in
   let b = term st at ~unsigned:unsigned_operands (Llvm.operand instr 1) in
   let bv = st.mode = Bv in
-  let stops = signed_overflow_stops st in
+  let stops = int_reads_signed_overflow st in
   let nsw () = bv && Ir.has_nsw instr and nuw () = bv && Ir.has_nuw instr in
-  (* nsw in Plain and Bitwise when signed overflow stops: the mathematical
-     result stays in the signed range. *)
+  (* nsw in Plain and Bitwise when signed overflow stops or yields an
+     arbitrary value: the mathematical result stays in the signed range. *)
   let nsw_int r = if stops && Ir.has_nsw instr then in_signed_range n r else True in
   let exact () = Ir.is_exact instr in
   let guard_if c g = if c then g else True in
@@ -705,60 +772,68 @@ let arith st at instr =
   in
   match op with
   | Add ->
-      ( conj
-          (conj (guard_if (nsw ()) (no_signed_overflow n "+" a b)) (nsw_int (Infix ("+", a, b))))
-          (guard_if (nuw ()) (no_unsigned_overflow n "+" a b)),
-        Infix ("+", a, b) )
+      split
+        (conj (guard_if (nsw ()) (no_signed_overflow n "+" a b)) (nsw_int (Infix ("+", a, b))))
+        (guard_if (nuw ()) (no_unsigned_overflow n "+" a b))
+        (Infix ("+", a, b))
   | Sub ->
-      ( conj
-          (conj (guard_if (nsw ()) (no_signed_overflow n "-" a b)) (nsw_int (Infix ("-", a, b))))
-          (guard_if (nuw ()) (no_unsigned_overflow n "-" a b)),
-        Infix ("-", a, b) )
+      split
+        (conj (guard_if (nsw ()) (no_signed_overflow n "-" a b)) (nsw_int (Infix ("-", a, b))))
+        (guard_if (nuw ()) (no_unsigned_overflow n "-" a b))
+        (Infix ("-", a, b))
   | Mul ->
-      ( conj
-          (conj (guard_if (nsw ()) (no_signed_mul_overflow n a b)) (nsw_int (Infix ("*", a, b))))
-          (guard_if (nuw ()) (no_unsigned_mul_overflow n a b)),
-        Infix ("*", a, b) )
+      split
+        (conj (guard_if (nsw ()) (no_signed_mul_overflow n a b)) (nsw_int (Infix ("*", a, b))))
+        (guard_if (nuw ()) (no_unsigned_mul_overflow n a b))
+        (Infix ("*", a, b))
   | SDiv ->
-      ( conj (conj nonzero not_min_by_minus_one)
-          (guard_if (exact ()) (Compare ("==", Infix ("%", a, b), Const "0"))),
-        Infix ("/", a, b) )
-  | SRem -> (conj nonzero not_min_by_minus_one, Infix ("%", a, b))
+      let exact = guard_if (exact ()) (Compare ("==", Infix ("%", a, b), Const "0")) in
+      {
+        guard = conj (conj nonzero not_min_by_minus_one) exact;
+        ok = not_min_by_minus_one;
+        rest = conj nonzero exact;
+        result = Infix ("/", a, b);
+      }
+  | SRem ->
+      {
+        guard = conj nonzero not_min_by_minus_one;
+        ok = not_min_by_minus_one;
+        rest = nonzero;
+        result = Infix ("%", a, b);
+      }
   | UDiv ->
       let div, rem = if bv then ("udiv", "urem") else ("/", "%") in
-      ( conj nonzero
-          (guard_if (exact ()) (Compare ("==", Infix (rem, a, b), Const "0"))),
-        Infix (div, a, b) )
-  | URem -> (nonzero, Infix ((if bv then "urem" else "%"), a, b))
+      plain
+        (conj nonzero
+           (guard_if (exact ()) (Compare ("==", Infix (rem, a, b), Const "0"))))
+        (Infix (div, a, b))
+  | URem -> plain nonzero (Infix ((if bv then "urem" else "%"), a, b))
   | (Shl | LShr | AShr) when st.mode = Int Bitwise -> shift_int st at instr op
-  | (And | Or | Xor) when st.mode = Int Bitwise -> (True, bitwise_int st at instr op)
+  | (And | Or | Xor) when st.mode = Int Bitwise -> plain True (bitwise_int st at instr op)
   | Shl | LShr | AShr | And | Or | Xor -> (
       int_mode_only_arith st at "a bitwise operation";
       let in_range = Compare ("ult", b, Const (string_of_int n)) in
       match op with
       | Shl ->
           let r = shift "shl" a b in
-          ( conj in_range
-              (conj
-                 (guard_if (Ir.has_nsw instr)
-                    (Compare ("==", shift "ashr" r b, a)))
-                 (guard_if (Ir.has_nuw instr)
-                    (Compare ("==", shift "lshr" r b, a)))),
-            r )
+          let gs = guard_if (Ir.has_nsw instr) (Compare ("==", shift "ashr" r b, a)) in
+          let gu = guard_if (Ir.has_nuw instr) (Compare ("==", shift "lshr" r b, a)) in
+          { guard = conj in_range (conj gs gu); ok = gs; rest = conj in_range gu; result = r }
       | LShr | AShr ->
           let name = if op = LShr then "lshr" else "ashr" in
           let r = shift name a b in
-          ( conj in_range
-              (guard_if (exact ()) (Compare ("==", shift "shl" r b, a))),
-            r )
-      | And -> (True, Apply ("and", [], [ a; b ]))
-      | Or -> (True, Apply ("or", [], [ a; b ]))
+          plain
+            (conj in_range
+               (guard_if (exact ()) (Compare ("==", shift "shl" r b, a))))
+            r
+      | And -> plain True (Apply ("and", [], [ a; b ]))
+      | Or -> plain True (Apply ("or", [], [ a; b ]))
       | _ ->
           (* T2 has no xor: a xor b = (a or b) - (a and b), since the bits
              set in both are counted once in the or and once in the and. *)
-          ( True,
-            Infix ("-", Apply ("or", [], [ a; b ]), Apply ("and", [], [ a; b ]))
-          ))
+          plain True
+            (Infix ("-", Apply ("or", [], [ a; b ]), Apply ("and", [], [ a; b ])))
+          )
   | _ -> unknown at "the instruction %s" (Ir.opcode_name op)
 
 let cast st at instr =
@@ -1562,26 +1637,35 @@ let nondet_range_known name n =
    With [poison_at_min] the minimum value, the one nonzero value equal to
    its own negation (in the wrapping Int modes, the representative
    2^(n-1)), gives poison, so an execution reaching it stops; in Plain and
-   Bitwise only when signed overflow stops (signed_overflow_stops). *)
+   Bitwise only when signed overflow stops (signed_overflow_stops).  Under
+   --signed-overflow=arbitrary it yields an arbitrary value of the type
+   instead ([overflow_holder]). *)
 let absolute st seg at instr ~poison_at_min =
   let a = term st at (Llvm.operand instr 0) in
   let v = var st instr in
   let n = width instr in
-  (if poison_at_min then
-     match st.mode with
-     | Bv ->
-         emit seg
-           (Assume (Or (Compare ("==", a, Const "0"), Compare ("!=", a, Neg a))))
-     | Int (Wrap_unsigned | Wrap_all) ->
-         emit seg (Assume (Compare ("!=", a, pow2 (n - 1))))
-     | Int _ when signed_overflow_stops st ->
-         emit seg (Assume (Compare ("!=", a, signed_min n)))
-     | Int _ -> ());
+  let not_min =
+    if not poison_at_min then None
+    else
+      match st.mode with
+      | Bv -> Some (Or (Compare ("==", a, Const "0"), Compare ("!=", a, Neg a)))
+      | Int (Wrap_unsigned | Wrap_all) -> Some (Compare ("!=", a, pow2 (n - 1)))
+      | Int _ when int_reads_signed_overflow st -> Some (Compare ("!=", a, signed_min n))
+      | Int _ -> None
+  in
   let negative = Compare ("<", signed_term st at (Llvm.operand instr 0), Const "0") in
   (* The representative of -x for a negative x is 2^n - x. *)
   let minus = if wraps st then Infix ("-", pow2 n, a) else Neg a in
-  branch st seg
-    [ (negative, [ Assign (v, minus) ]); (Not negative, [ Assign (v, a) ]) ]
+  match not_min with
+  | Some ok when overflow_arbitrary st ->
+      branch st seg
+        [ (And (ok, negative), [ Assign (v, minus) ]);
+          (And (ok, Not negative), [ Assign (v, a) ]);
+          (Not ok, Assign (v, Nondet "nondet") :: overflow_holder st v n) ]
+  | _ ->
+      Option.iter (fun ok -> emit seg (Assume ok)) not_min;
+      branch st seg
+        [ (negative, [ Assign (v, minus) ]); (Not negative, [ Assign (v, a) ]) ]
 
 (* The n-bit value [x] with its bytes reversed, read as unsigned, written
    with division and remainder by powers of 256: byte k of the unsigned
@@ -1736,24 +1820,35 @@ let widened_in_place st v =
 
 (* Whether the value [v] lies in the range of the n-bit type, signed
    ([-2^(n-1), 2^(n-1))) or unsigned ([0, 2^n)), as the Int Plain and
-   Bitwise modes hold it, judged from how it is made: a constant (read
-   signed, as an operand is), a Ptr2Arr reduction into that range, a
-   __VERIFIER_nondet_T of that range (unless nondeterministic values are
-   unbounded), or a phi or select of such values.  Anything else is not
-   known to be in range.  Sound: each case holds of every execution. *)
+   Bitwise modes hold it, judged from how it is made: a constant, a Ptr2Arr
+   reduction into that range, a __VERIFIER_nondet_T of that range (unless
+   nondeterministic values are unbounded), or a phi or select of such
+   values.  Anything else is not known to be in range.  A constant is read
+   as the term that holds it reads it: signed as an operand, and as a phi's
+   or a select's incoming value by the C type of the object it flows into
+   ([held_term]), so a negative constant flowing into an unsigned object is
+   held as c + 2^n, in the unsigned range and not the signed one (read
+   signed, the reduction of [u = c ? 0xffffffff : 5] into int would be the
+   identity, holding 4294967295 where C holds -1).  Sound: each case
+   holds of every execution. *)
 let in_wrap_range st ~signed n v =
   let visiting = Hashtbl.create 8 in
-  let rec go v =
+  let rec go ?held v =
     match Llvm.classify_value v with
     | ConstantInt -> (
         Llvm.integer_bitwidth (Llvm.type_of v) = n
-        && (signed
-           || match Llvm.int64_of_const v with Some c -> Int64.compare c 0L >= 0 | None -> false))
+        &&
+        let held_unsigned =
+          match held with Some dest -> Ir.held_unsigned ~bits:n dest | None -> false
+        in
+        match Llvm.int64_of_const v with
+        | Some c -> Int64.compare c 0L >= 0 || signed <> held_unsigned
+        | None -> false)
     | Instruction PHI ->
         Hashtbl.mem visiting v
         || (Hashtbl.replace visiting v ();
-            List.for_all (fun (x, _) -> go x) (Llvm.incoming v))
-    | Instruction Select -> go (Llvm.operand v 1) && go (Llvm.operand v 2)
+            List.for_all (fun (x, _) -> go ~held:v x) (Llvm.incoming v))
+    | Instruction Select -> go ~held:v (Llvm.operand v 1) && go ~held:v (Llvm.operand v 2)
     | Instruction Call -> (
         match Scope.classify_callee v with
         | Modelled (Wrap (s, n', _), _) -> s = signed && n' = n
@@ -1769,33 +1864,34 @@ let in_wrap_range st ~signed n v =
   in
   go v
 
-(* A reduction into the n-bit range [lo, hi) of [e], the value of [arg],
-   where [arg] is [x + c], [c + x] or [x - c] with [x] in that range and [c]
-   a constant: then e lies within 2^n of the range on one side, the side of
-   c's sign, and one test against that bound reduces it.  None when [arg]
-   is not of that form. *)
-let wrap_by_cases st ~signed n arg e =
+(* The constant [c] when the reduction's argument [arg] is [x + c], [c + x]
+   or [x - c] (then [-c]) with [x] in the n-bit range ([in_wrap_range]):
+   the argument then lies within 2^n of the range on the side of c's sign,
+   and one test against that bound reduces it ([shift_cases]).  None when
+   [arg] is not of that form. *)
+let wrap_delta st ~signed n arg =
   let constant v =
     if Llvm.classify_value v = ConstantInt then Llvm.int64_of_const v else None
   in
-  let delta =
-    match Llvm.classify_value arg with
-    | Instruction ((Add | Sub) as op) -> (
-        let a = Llvm.operand arg 0 and b = Llvm.operand arg 1 in
-        match (constant a, constant b) with
-        | _, Some c when in_wrap_range st ~signed n a -> Some (if op = Add then c else Int64.neg c)
-        | Some c, _ when op = Add && in_wrap_range st ~signed n b -> Some c
-        | _ -> None)
-    | _ -> None
-  in
-  match delta with
-  | None -> None
-  | Some d ->
-      let m = pow2 n in
-      let lo, hi = if signed then (Neg (pow2 (n - 1)), pow2 (n - 1)) else (Const "0", m) in
-      if Int64.compare d 0L >= 0 then
-        Some [ (Compare (">=", e, hi), Infix ("-", e, m)); (Compare ("<", e, hi), e) ]
-      else Some [ (Compare ("<", e, lo), Infix ("+", e, m)); (Compare (">=", e, lo), e) ]
+  match Llvm.classify_value arg with
+  | Instruction ((Add | Sub) as op) -> (
+      let a = Llvm.operand arg 0 and b = Llvm.operand arg 1 in
+      match (constant a, constant b) with
+      | _, Some c when in_wrap_range st ~signed n a -> Some (if op = Add then c else Int64.neg c)
+      | Some c, _ when op = Add && in_wrap_range st ~signed n b -> Some c
+      | _ -> None)
+  | _ -> None
+
+(* The reduction into the n-bit range [lo, hi) of [e], the value of an
+   argument [wrap_delta] gave [d] for: with d >= 0 the argument is below
+   hi + 2^n and at least lo, so it is e - 2^n when e >= hi and e otherwise;
+   with d < 0 symmetrically against lo. *)
+let shift_cases ~signed n d e =
+  let m = pow2 n in
+  let lo, hi = if signed then (Neg (pow2 (n - 1)), pow2 (n - 1)) else (Const "0", m) in
+  if Int64.compare d 0L >= 0 then
+    [ (Compare (">=", e, hi), Infix ("-", e, m)); (Compare ("<", e, hi), e) ]
+  else [ (Compare ("<", e, lo), Infix ("+", e, m)); (Compare (">=", e, lo), e) ]
 
 (* The dominator tree of [fn] (see [dominance]), by the iterative algorithm
    of Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm"
@@ -1851,15 +1947,38 @@ let dominance_of fn =
   done;
   { index; block_at; preds; idom }
 
+(* The value a Ptr2Arr reduction of a constant holds in Int Plain and
+   Bitwise: [k] a call reducing into the n-bit range, n <= 62, whose
+   argument is a constant c (read signed, as [term] reads an operand); the
+   value is the one of the range congruent to c modulo 2^n, whichever form
+   the reduction is written in.  None for anything else. *)
+let reduced_constant k =
+  match Llvm.classify_value k with
+  | Instruction Call -> (
+      match Scope.classify_callee k with
+      | Modelled (Wrap (signed, n, _), _) when n >= 2 && n <= 62 -> (
+          let c = Llvm.operand k 0 in
+          match (Llvm.classify_value c, Llvm.int64_of_const c) with
+          | ConstantInt, Some c when Llvm.integer_bitwidth (Llvm.type_of (Llvm.operand k 0)) >= 2 ->
+              let m = Int64.shift_left 1L n in
+              let r = Int64.rem (Int64.add (Int64.rem c m) m) m in
+              Some (if signed && Int64.compare r (Int64.shift_left 1L (n - 1)) >= 0 then Int64.sub r m else r)
+          | _ -> None)
+      | _ -> None)
+  | _ -> None
+
 (* Bounds [lo, hi] (each [None] when unknown) on the value of the integer
    [x] wherever [block] runs, from the conditional branches that must have
    been taken to reach it: for each block S on [block]'s dominator chain
    (itself included) entered only by one edge, from a block H other than S
    whose terminator branches on a comparison made in H between [x] and a
-   constant, the comparison's outcome on that edge.  In the Int modes
-   without wrap-around, where only this is asked, the comparison is the
-   one written on the edge: [x]'s variable against the constant (read
-   unsigned for an unsigned predicate), as [icmp_cond] writes it.
+   constant or a reduction of a constant ([reduced_constant]: Ptr2Arr
+   writes [x >= 0x80000000] on an unsigned x against such a reduction), the
+   comparison's outcome on that edge.  In the Int modes without
+   wrap-around, where only this is asked, the comparison is the one written
+   on the edge: [x]'s variable against the constant (read unsigned for an
+   unsigned predicate) or the reduction's variable, as [icmp_cond] writes
+   it.
    Sound: [x] is used in H, so its definition dominates H, and H dominates
    S, which dominates [block]; were [x] defined again after the last pass
    through S, the path from the entry to that definition and on to [block]
@@ -1899,15 +2018,28 @@ let guard_bounds st block x =
                   else if b == x && a != x then Some (swap p, a)
                   else None
                 in
+                (* The constant's value as the comparison reads it, signed
+                   and unsigned: a constant's two readings, or the value a
+                   reduction of a constant holds ([reduced_constant]), which
+                   both predicates read as it is. *)
+                let readings k =
+                  match Llvm.classify_value k with
+                  | ConstantInt -> (
+                      let n = Llvm.integer_bitwidth (Llvm.type_of k) in
+                      match Llvm.int64_of_const k with
+                      | Some kv when n <= 62 ->
+                          Some
+                            ( kv,
+                              if Int64.compare kv 0L < 0 then Int64.add kv (Int64.shift_left 1L n)
+                              else kv )
+                      | _ -> None)
+                  | _ -> ( match reduced_constant k with Some r -> Some (r, r) | None -> None)
+                in
                 match oriented with
-                | Some (p, k) when Llvm.classify_value k = ConstantInt -> (
-                    let n = Llvm.integer_bitwidth (Llvm.type_of k) in
-                    match Llvm.int64_of_const k with
-                    | Some kv when n <= 62 -> (
+                | Some (p, k) -> (
+                    match readings k with
+                    | Some (kv, unsigned_k) -> (
                         let p = if on_true then p else negate p in
-                        let unsigned_k =
-                          if Int64.compare kv 0L < 0 then Int64.add kv (Int64.shift_left 1L n) else kv
-                        in
                         match p with
                         | Slt -> at_most (Int64.pred kv)
                         | Sle -> at_most kv
@@ -1939,7 +2071,7 @@ let guard_bounds st block x =
    taken to reach [instr] give ([guard_bounds]) together with [x]'s own
    range when [in_wrap_range] shows it.  Then the reduction is the identity.
    A counter [i] tested [i < 6] before [i + 1] is the shape: the case split
-   of [wrap_by_cases] would keep a branch that no execution takes, and the
+   of [shift_cases] would keep a branch that no execution takes, and the
    solver must then find the invariant that rules it out. *)
 let guarded_in_range st ~signed n instr arg =
   n <= 62
@@ -1975,6 +2107,320 @@ let guarded_in_range st ~signed n instr arg =
       | Some l, Some u ->
           Int64.compare (Int64.add l delta) lo_t >= 0 && Int64.compare (Int64.add u delta) hi_t <= 0
       | _ -> false)
+
+(* Bounds [lo, hi], both inclusive, on the value Int Plain and Bitwise hold
+   for the integer [v] wherever [block] runs, or None when none is known
+   within 2^61 in magnitude.  Read from how [v] is made: a constant (as the
+   term holding it reads it, see [in_wrap_range]), a Ptr2Arr reduction (its
+   type's range), a sized __VERIFIER_nondet_T (unless nondeterministic
+   values are unbounded), a phi or select of such values (their hull; a
+   phi met again on its own cycle gives up, and a phi of no known hull
+   takes its type's range when [in_wrap_range] shows it), a sum,
+   difference or product of such values (interval arithmetic, joined with
+   the signed range where an nsw overflow yields an arbitrary value of it),
+   a remainder by a nonzero constant d (below |d| in magnitude, whichever
+   way the remainder rounds), and a cast (the identity in these modes, but
+   for an i1 source: zext gives [0, 1] and sext [-1, 0]).  Each value
+   reached from [v] without passing a phi's incoming edge is also bounded
+   by the branches taken to reach [block] ([guard_bounds]): such a value is
+   used, directly or through other such values, by the instruction [v] is
+   read at, so the value the instruction read is the one [block] sees.
+   Sound: each case holds of every execution, and every bound is computed
+   without overflow (each operand within 2^61, a product only when it fits). *)
+let value_range st block v =
+  let lim = Int64.shift_left 1L 61 in
+  let fits x = Int64.compare x (Int64.neg lim) >= 0 && Int64.compare x lim <= 0 in
+  let interval a b = if fits a && fits b && Int64.compare a b <= 0 then Some (a, b) else None in
+  let type_range ~signed n =
+    if n < 2 || n > 60 then None
+    else if signed then
+      Some (Int64.neg (Int64.shift_left 1L (n - 1)), Int64.pred (Int64.shift_left 1L (n - 1)))
+    else Some (0L, Int64.pred (Int64.shift_left 1L n))
+  in
+  let join a b =
+    match (a, b) with
+    | Some (l1, h1), Some (l2, h2) -> Some (Int64.min l1 l2, Int64.max h1 h2)
+    | _ -> None
+  in
+  let meet a b =
+    match (a, b) with
+    | Some (l1, h1), Some (l2, h2) -> interval (Int64.max l1 l2) (Int64.min h1 h2)
+    | x, None | None, x -> x
+  in
+  let mul (l1, h1) (l2, h2) =
+    let prod x y =
+      if Int64.equal x 0L || Int64.equal y 0L then Some 0L
+      else if Int64.compare (Int64.abs y) (Int64.div lim (Int64.abs x)) <= 0 then Some (Int64.mul x y)
+      else None
+    in
+    match (prod l1 l2, prod l1 h2, prod h1 l2, prod h1 h2) with
+    | Some a, Some b, Some c, Some d ->
+        interval (Int64.min (Int64.min a b) (Int64.min c d)) (Int64.max (Int64.max a b) (Int64.max c d))
+    | _ -> None
+  in
+  let held_constant ?held c =
+    let w = Llvm.integer_bitwidth (Llvm.type_of c) in
+    match Llvm.int64_of_const c with
+    | Some x when w >= 2 && w <= 60 ->
+        let held_unsigned =
+          match held with Some dest -> Ir.held_unsigned ~bits:w dest | None -> false
+        in
+        let x = if held_unsigned && Int64.compare x 0L < 0 then Int64.add x (Int64.shift_left 1L w) else x in
+        interval x x
+    | _ -> None
+  in
+  let visiting = Hashtbl.create 8 in
+  let fuel = ref 256 in
+  let rec go ~guarded ?held v =
+    decr fuel;
+    if !fuel < 0 then None
+    else
+      let own =
+        match Llvm.classify_value v with
+        | ConstantInt -> held_constant ?held v
+        | Instruction PHI ->
+            if Hashtbl.mem visiting v then None
+            else (
+              Hashtbl.replace visiting v ();
+              let hull =
+                match Llvm.incoming v with
+                | [] -> None
+                | (x, _) :: rest ->
+                    List.fold_left
+                      (fun acc (x, _) -> join acc (go ~guarded:false ~held:v x))
+                      (go ~guarded:false ~held:v x) rest
+              in
+              Hashtbl.remove visiting v;
+              match hull with
+              | Some _ -> hull
+              | None ->
+                  let n = width v in
+                  let ranged signed = if in_wrap_range st ~signed n v then type_range ~signed n else None in
+                  (match (ranged true, ranged false) with
+                   | Some a, Some b -> interval (Int64.max (fst a) (fst b)) (Int64.min (snd a) (snd b))
+                   | Some r, None | None, Some r -> Some r
+                   | None, None -> None))
+        | Instruction Select ->
+            join (go ~guarded ~held:v (Llvm.operand v 1)) (go ~guarded ~held:v (Llvm.operand v 2))
+        | Instruction ((Add | Sub | Mul) as op) -> (
+            let a = go ~guarded (Llvm.operand v 0) and b = go ~guarded (Llvm.operand v 1) in
+            let r =
+              match (a, b) with
+              | Some (l1, h1), Some (l2, h2) -> (
+                  match op with
+                  | Add -> interval (Int64.add l1 l2) (Int64.add h1 h2)
+                  | Sub -> interval (Int64.sub l1 h2) (Int64.sub h1 l2)
+                  | _ -> mul (l1, h1) (l2, h2))
+              | _ -> None
+            in
+            if overflow_arbitrary st && Ir.has_nsw v then join r (type_range ~signed:true (width v)) else r)
+        | Instruction ((SRem | URem) as op) -> (
+            let d = Llvm.operand v 1 in
+            match (Llvm.classify_value d, Llvm.int64_of_const d) with
+            | ConstantInt, Some c
+              when Int64.compare c 0L > 0 && Llvm.integer_bitwidth (Llvm.type_of d) >= 2 && fits c ->
+                interval (Int64.neg (Int64.pred c)) (Int64.pred c)
+            | ConstantInt, Some c
+              when op = SRem && Int64.compare c 0L < 0
+                   && Llvm.integer_bitwidth (Llvm.type_of d) >= 2 && fits c ->
+                interval (Int64.succ c) (Int64.neg (Int64.succ c))
+            | _ -> None)
+        | Instruction ((ZExt | SExt | Trunc) as op) ->
+            let x = Llvm.operand v 0 in
+            if width x = 1 then
+              (match op with ZExt -> Some (0L, 1L) | SExt -> Some (-1L, 0L) | _ -> go ~guarded x)
+            else go ~guarded x
+        | Instruction Call -> (
+            match Scope.classify_callee v with
+            | Modelled (Wrap (signed, n, _), _) -> type_range ~signed n
+            | Modelled (Nondet, fn)
+              when (not st.unbounded_nondet) && not (Ir.is_held_float (Llvm.type_of v)) -> (
+                let name = Llvm.value_name fn in
+                let n = width v in
+                if is_bool_nondet name || n = 1 then Some (0L, 1L)
+                else
+                  match sized_nondet ~ptr_bits:(ptr_bits st) v name n with
+                  | s ->
+                      let unsigned = String.length s > 7 && s.[7] = 'u' in
+                      let base = if unsigned then String.sub s 8 (String.length s - 8) else String.sub s 7 (String.length s - 7) in
+                      let bits = match base with "char" -> 8 | "short" -> 16 | "int" -> 32 | "long" -> 64 | _ -> 0 in
+                      type_range ~signed:(not unsigned) bits
+                  | exception Outcome.Stop _ -> None)
+            | _ -> None)
+        | _ -> None
+      in
+      if not guarded then own
+      else
+        let glo, ghi = guard_bounds st block v in
+        let lo = match glo with Some l when fits l -> Some l | _ -> None in
+        let hi = match ghi with Some h when fits h -> Some h | _ -> None in
+        match (own, lo, hi) with
+        | Some _, _, _ ->
+            meet own
+              (Some
+                 ( Option.value lo ~default:(Int64.neg lim),
+                   Option.value hi ~default:lim ))
+        | None, Some l, Some h -> interval l h
+        | None, _, _ -> None
+  in
+  go ~guarded:true v
+
+(* How the reduction [instr] into the n-bit range is written in Int Plain
+   and Bitwise with [wrap_cases]: the identity on its argument, one test
+   ([wrap_delta]), the cases of an argument's range ([range_cases]), or the
+   remainder formula. *)
+type wrap_route =
+  | Wrap_identity
+  | Wrap_shift of int64
+  | Wrap_range of Llvm.llvalue * (int64 * int64)
+      (** the reduction of the value [src] (the argument, or the argument
+          of a reduction it is, see [wrap_route]) whose bounds [lo, hi]
+          lie within one period 2^n of the range *)
+  | Wrap_remainder
+
+(* The cases of a reduction into the n-bit range [lo, hi) of [e], a value
+   in [a, b] with lo - 2^n <= a and b < hi + 2^n: e + 2^n below lo, e in
+   the range, e - 2^n at or above hi.  Exactly one of the three lies in
+   [lo, hi), and each is congruent to e modulo 2^n, so the case taken is
+   the reduction's value.  Only the cases [a, b] meets are kept, and a
+   case's test leaves out a bound [a, b] already gives, so a value already
+   in range is one case with no test; a single case is returned with the
+   condition [True]. *)
+let range_cases ~signed n (a, b) e =
+  let m = Int64.shift_left 1L n in
+  let lo, hi = if signed then (Int64.neg (Int64.shift_left 1L (n - 1)), Int64.shift_left 1L (n - 1)) else (0L, m) in
+  let c x = Const (Int64.to_string x) in
+  let below = Int64.compare a lo < 0 and above = Int64.compare b hi >= 0 in
+  let inside = Int64.compare a hi < 0 && Int64.compare b lo >= 0 in
+  let conj p q = match (p, q) with True, x | x, True -> x | p, q -> And (p, q) in
+  List.concat
+    [
+      (if below then [ (Compare ("<", e, c lo), Infix ("+", e, c m)) ] else []);
+      (if inside then
+         [
+           ( conj
+               (if below then Compare (">=", e, c lo) else True)
+               (if above then Compare ("<", e, c hi) else True),
+             e );
+         ]
+       else []);
+      (if above then [ (Compare (">=", e, c hi), Infix ("-", e, c m)) ] else []);
+    ]
+
+(* The route of the reduction [instr] (a call reducing into the n-bit
+   range, signed or unsigned) in Int Plain and Bitwise with [wrap_cases]:
+   - the identity when the argument is in range ([in_wrap_range]) or kept
+     in range by the branches taken ([guarded_in_range]);
+   - one test when [wrap_delta] applies;
+   - otherwise the range cases ([range_cases]) of a value [src] whose
+     bounds ([value_range]) lie within one period of the range: [src] is
+     the argument or, when the argument is itself a reduction into a range
+     of n' >= n bits, that reduction's argument, and so on down; a
+     reduction into 2^n' is congruent to its argument modulo 2^n' and so
+     modulo 2^n, so reducing any [src] of the chain gives the same value.
+     The [src] with the fewest cases is taken, the deepest among equals
+     (the shallower reductions may then be unused, see [wrap_unused]);
+     when even that [src] needs all three cases, the remainder formula
+     (see the note at the choice);
+   - otherwise the remainder formula.
+   Only for n <= 60, where every bound fits [value_range]. *)
+let wrap_route st ~signed n instr arg =
+  if in_wrap_range st ~signed n arg || guarded_in_range st ~signed n instr arg then Wrap_identity
+  else
+    match wrap_delta st ~signed n arg with
+    | Some d -> Wrap_shift d
+    | None when n >= 2 && n <= 60 -> (
+        let block = Llvm.instr_parent instr in
+        let m = Int64.shift_left 1L n in
+        let lo, hi =
+          if signed then (Int64.neg (Int64.shift_left 1L (n - 1)), Int64.pred (Int64.shift_left 1L (n - 1)))
+          else (0L, Int64.pred m)
+        in
+        let one_period (a, b) = Int64.compare a (Int64.sub lo m) >= 0 && Int64.compare b (Int64.add hi m) <= 0 in
+        let rec chain v acc =
+          let acc = v :: acc in
+          match Llvm.classify_value v with
+          | Instruction Call when List.length acc < 16 -> (
+              match Scope.classify_callee v with
+              | Modelled (Wrap (_, n', _), _) when n' >= n -> chain (Llvm.operand v 0) acc
+              | _ -> acc)
+          | _ -> acc
+        in
+        (* deepest first *)
+        let candidates =
+          List.filter_map
+            (fun src ->
+              match value_range st block src with
+              | Some r when one_period r -> Some (src, r, List.length (range_cases ~signed n r (Const "0")))
+              | _ -> None)
+            (chain arg [])
+        in
+        match candidates with
+        | [] -> Wrap_remainder
+        | first :: rest ->
+            let src, r, k =
+              List.fold_left (fun ((_, _, k) as best) ((_, _, k') as c) -> if k' < k then c else best) first rest
+            in
+            (* A split into all three cases (below, inside, above) is
+               written as the remainder formula instead.  Both are exact;
+               the choice is about the downstream solver: measured on
+               termination programs with C integer overflow checks, the
+               three-transition split made MuVal fail (300 s, 3 runs
+               each) on three programs -- two non-termination proofs and
+               one termination proof -- that the remainder form answered
+               every time, while the one- and two-case splits gained
+               answers the remainder form did not give. *)
+            if k >= 3 then Wrap_remainder else Wrap_range (src, r))
+    | None -> Wrap_remainder
+
+(* The reduction a call is, when it is one in Int Plain and Bitwise. *)
+let wrap_of st v =
+  match (Llvm.classify_value v, st.mode) with
+  | Instruction Call, Int (Plain | Bitwise) -> (
+      match Scope.classify_callee v with
+      | Modelled (Wrap (signed, n, _), _) -> Some (signed, n)
+      | _ -> None)
+  | _ -> None
+
+(* The value whose term the reduction [u] writes, in Int Plain and Bitwise
+   with [wrap_cases]: [wrap_route]'s [src], or its argument. *)
+let wrap_reads st u =
+  match wrap_of st u with
+  | Some (signed, n) -> (
+      let arg = Llvm.operand u 0 in
+      match wrap_route st ~signed n u arg with Wrap_range (src, _) -> src | _ -> arg)
+  | None -> u
+
+(* Whether the reduction [instr] can be left out, in Int Plain and Bitwise
+   with [wrap_cases]: every use of it is as the argument of a reduction,
+   and neither that reduction nor any reduction above it whose argument
+   chain passes through [instr] writes [instr]'s value ([wrap_reads]); its
+   value is then read by no command. *)
+let wrap_unused st instr =
+  st.wrap_cases
+  && wrap_of st instr <> None
+  && Llvm.use_begin instr <> None
+  &&
+  let rec unread_above u =
+    (* [u] uses [w] as its argument; is [instr] read by [u] or above? *)
+    wrap_reads st u != instr
+    && Llvm.fold_left_uses
+         (fun ok use ->
+           ok
+           &&
+           let u' = Llvm.user use in
+           (* a use other than as a reduction's argument does not read
+              [instr]: it reads [u] *)
+           not (wrap_of st u' <> None && Llvm.operand u' 0 == u) || unread_above u')
+         true u
+  in
+  Llvm.fold_left_uses
+    (fun ok use ->
+      ok
+      &&
+      let u = Llvm.user use in
+      wrap_of st u <> None && Llvm.operand u 0 == instr && unread_above u)
+    true instr
 
 (* Returns false when the call ends the execution path. *)
 let call st property seg instr =
@@ -2105,31 +2551,44 @@ let call st property seg instr =
              none.  T2's [%] rounds towards zero, so the remainder is made
              non-negative before the signed shift; an argument Ptr2Arr
              has shown non-negative needs only the one remainder. *)
+          let plain = match st.mode with Bv | Int (Wrap_unsigned | Wrap_all) -> false | Int _ -> true in
+          if plain && wrap_unused st instr then ()
+          else (
           let v = var st instr in
           let arg = Llvm.operand instr 0 in
-          let e = term st at arg in
-          let m = Const (two_pow n) in
-          let reduce x = Infix ("%", Infix ("+", Infix ("%", x, m), m), m) in
-          let plain = match st.mode with Bv | Int (Wrap_unsigned | Wrap_all) -> false | Int _ -> true in
-          (if
-             plain && st.wrap_cases
-             && (in_wrap_range st ~signed n arg || guarded_in_range st ~signed n instr arg)
-           then
-             emit seg (Assign (v, e))
-           else
-             match if plain && st.wrap_cases then wrap_by_cases st ~signed n arg e else None with
-             | Some cases -> branch st seg (List.map (fun (c, x) -> (c, [ Assign (v, x) ])) cases)
-             | None ->
-                 let value =
-                   match st.mode with
-                   | Bv | Int (Wrap_unsigned | Wrap_all) -> e
-                   | Int _ when signed ->
-                       let h = Const (two_pow (n - 1)) in
-                       Infix ("-", reduce (Infix ("+", e, h)), h)
-                   | Int _ when nonneg -> Infix ("%", e, m)
-                   | Int _ -> reduce e
-                 in
-                 emit seg (Assign (v, value)));
+          let route = if plain && st.wrap_cases then wrap_route st ~signed n instr arg else Wrap_remainder in
+          (match route with
+          | Wrap_identity -> emit seg (Assign (v, term st at arg))
+          | Wrap_shift d ->
+              let e = term st at arg in
+              branch st seg (List.map (fun (c, x) -> (c, [ Assign (v, x) ])) (shift_cases ~signed n d e))
+          | Wrap_range (src, ((a, b) as r)) -> (
+              if Llvm.classify_value src = ConstantInt && Int64.equal a b then begin
+                (* the reduction of a constant is a constant *)
+                let m = Int64.shift_left 1L n in
+                let lo = if signed then Int64.neg (Int64.shift_left 1L (n - 1)) else 0L in
+                let x = Int64.add (Int64.rem (Int64.add (Int64.rem (Int64.sub a lo) m) m) m) lo in
+                emit seg (Assign (v, Const (Int64.to_string x)))
+              end
+              else
+                let e = term st at src in
+                match range_cases ~signed n r e with
+                | [ (_, x) ] -> emit seg (Assign (v, x))
+                | cases -> branch st seg (List.map (fun (c, x) -> (c, [ Assign (v, x) ])) cases))
+          | Wrap_remainder ->
+              let e = term st at arg in
+              let m = Const (two_pow n) in
+              let reduce x = Infix ("%", Infix ("+", Infix ("%", x, m), m), m) in
+              let value =
+                match st.mode with
+                | Bv | Int (Wrap_unsigned | Wrap_all) -> e
+                | Int _ when signed ->
+                    let h = Const (two_pow (n - 1)) in
+                    Infix ("-", reduce (Infix ("+", e, h)), h)
+                | Int _ when nonneg -> Infix ("%", e, m)
+                | Int _ -> reduce e
+              in
+              emit seg (Assign (v, value))));
           true
       | Rand ->
           (* glibc's RAND_MAX, 2^31 - 1: a value every Int reading and BV
@@ -2303,9 +2762,15 @@ let translate_block st property block =
         | PHI -> ()
         | Add | Sub | Mul | UDiv | SDiv | URem | SRem | Shl | LShr | AShr
         | And | Or | Xor ->
-            let guard, value = arith st at instr in
-            if guard <> True then emit seg (Assume guard);
-            emit seg (Assign (var st instr, value))
+            let { guard; ok; rest; result = value } = arith st at instr in
+            if overflow_arbitrary st && ok <> True then (
+              (* a signed overflow yields an arbitrary value; the other
+                 guards still stop the execution *)
+              if rest <> True then emit seg (Assume rest);
+              choose_on_overflow st seg ~ok (var st instr) (width instr) value)
+            else (
+              if guard <> True then emit seg (Assume guard);
+              emit seg (Assign (var st instr, value)))
         (* --floats=havoc (the allow-list admits these only then): a float
            result is an arbitrary value of the float's width, a comparison
            an arbitrary Boolean, and a conversion to an integer an arbitrary
@@ -2482,6 +2947,7 @@ let initial_commands st =
 
 let translate ~mode ~property ?(unbounded_nondet = false) ?(nondet_any = false)
     ?(assume_exits = false) ?(external_may_not_return = false) ?(signed_overflow_stops = false)
+    ?(signed_overflow_arbitrary = false)
     ?(wrap_cases = false) llmodule =
   let main = Scope.main_function llmodule in
   let st =
@@ -2492,6 +2958,7 @@ let translate ~mode ~property ?(unbounded_nondet = false) ?(nondet_any = false)
       assume_exits;
       external_may_not_return;
       signed_overflow_stops;
+      signed_overflow_arbitrary;
       wrap_cases;
       ids = Hashtbl.create 64;
       blocks = Hashtbl.create 32;

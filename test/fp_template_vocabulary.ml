@@ -130,13 +130,17 @@ let () =
     (PCSatCommon.Cvc5Proof.valid_within ~ms:10000 ~id:None fenv valid_q);
   check "cvc5 does not prove the invalid one"
     (not (PCSatCommon.Cvc5Proof.valid_within ~ms:10000 ~id:None fenv invalid_q));
-  (match PCSatCommon.Cvc5Proof.start_valid ~ms:10000 ~id:None fenv valid_q with
-  | Some p -> check "the raced cvc5 proof finishes proved" (PCSatCommon.Cvc5Proof.finish p)
-  | None -> check "the raced cvc5 proof starts" false);
-  (match PCSatCommon.Cvc5Proof.start_valid ~ms:10000 ~id:None fenv valid_q with
-  | Some p ->
-      PCSatCommon.Cvc5Proof.cancel p;
-      check "a cancelled race leaves no file" true
-  | None -> check "the raced cvc5 proof starts" false);
+  PCSatCommon.Cvc5Proof.with_valid_race ~ms:10000 ~id:None fenv valid_q
+    (function
+      | Some p ->
+          check "the raced cvc5 proof finishes proved"
+            (PCSatCommon.Cvc5Proof.finish p)
+      | None -> check "the raced cvc5 proof starts" false);
+  PCSatCommon.Cvc5Proof.with_valid_race ~ms:10000 ~id:None fenv valid_q
+    (function
+      | Some p ->
+          PCSatCommon.Cvc5Proof.cancel p;
+          check "a cancelled race leaves no file" true
+      | None -> check "the raced cvc5 proof starts" false);
   printf "fp template vocabulary: %d ok, %d violations\n" !ok !bad;
   if !bad > 0 then exit 1

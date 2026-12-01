@@ -1,0 +1,6 @@
+// X 1 = 1/2 * (max(X 0, 1) + max(1, X 0)) = 1/2 * (1 + 1) = 1, so X 1 <= 0.6 is false.  An upper bound must hold for
+// every way the two maxima resolve; reading them by selecting the same argument of both at once gave only
+// X 1 >= 1/2 * (X 0 + 1), which the pre-fixpoint X 0 = 0, X 1 = 1/2 satisfies, and the false bound was proved.
+X 1.0 <= 0.6
+s.t.
+X (x : real) : real =mu if x >= 1.0 then 0.5 * (max (X 0.0) 1.0 + max 1.0 (X 0.0)) else 0.0;

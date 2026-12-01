@@ -102,10 +102,11 @@
    pointer field stored there has its shadow written to them too, and a
    scalar that is not a pointer clears the shadows of the bytes it
    overwrites. With --memtrack-nonterminating memtrack is also checked at
-   every function's entry and every loop's head when a weak probe function
-   chooses so, the execution ending there (__p2a_stop) unless the check
-   reports; a block lost by an execution that runs for ever is then found
-   too (in --memory-cleanup the report is valid-memcleanup).
+   every loop's head, and at the entry of every function on a cycle of the
+   call graph or holding a backward goto, when a weak probe function chooses
+   so, the execution ending there (__p2a_stop) unless the check reports; a
+   block lost by an execution that runs for ever is then found too (in
+   --memory-cleanup the report is valid-memcleanup).
 
    memset, memcpy, memmove, realloc, atexit and the string functions strlen,
    strcmp, strcpy, strncpy and strcat are modelled in every mode by
@@ -457,8 +458,15 @@ type ctx = {
   mutable guess_fn : varinfo option;
   nonterminating : bool;
       (** memtrack also where an execution that does not halt passes: at
-          every function's entry and every loop's head, chosen
+          every loop's head, the entries of [mt3_entry] and the statements
+          of [mt3_targets], chosen
           nondeterministically *)
+  mt3_entry : (int, unit) Hashtbl.t;
+      (** the functions (by [vid]) whose entry holds an MT3 check: those on a
+          cycle of the call graph (mt3_functions) *)
+  mt3_targets : (int, unit) Hashtbl.t;
+      (** the statements (by [sid]) that a backward goto jumps to: each is
+          preceded by an MT3 check (mt3_functions) *)
   mutable mt3_check : fundec option;
       (** the memtrack check at those places (the end check in
           --memory-safety; in --memory-cleanup one that reports
@@ -4414,11 +4422,81 @@ let atexit_handlers file =
   Visitor.visitFramacFileSameGlobals v file;
   List.rev !acc
 
+(* Where MT3 checks memtrack in executions that do not halt.  Such an
+   execution runs some statement infinitely often.  If its call depth is
+   bounded, a frame at some fixed depth runs for ever, and its way back to that
+   statement crosses infinitely often the back edge of a CIL [Loop] (the head
+   of the loop's body holds a check) or a goto whose target is not after it
+   (the target holds a check).  If its depth is unbounded, it makes infinitely
+   many calls that do not return, which a finite call graph allows only along
+   a cycle, whose functions are entered infinitely often (their entries hold a
+   check).  A check at a later point finds a leak an earlier one would have: a
+   block once unreachable stays so.  So these places see every leak the checks
+   at every function's entry saw, and the leaks of goto-only loops too.
+   Returns the functions whose entry gets a check (by [vid]), the targets of
+   the backward gotos (by statement [sid]), and the functions holding some
+   check. *)
+let mt3_functions ?(handlers = []) file =
+  let callees = Hashtbl.create 16 and entry = Hashtbl.create 16 and sites = Hashtbl.create 16 (* global-ok: local to one call *)
+  and targets = Hashtbl.create 16 in
+  let add f g = Hashtbl.replace callees f.vid (g.vid :: Option.value ~default:[] (Hashtbl.find_opt callees f.vid)) in
+  let funcs = List.filter_map (function GFun (fd, _) -> Some fd | _ -> None) file.globals in
+  List.iter
+    (fun fd ->
+      (* statements numbered in preorder, the order sequential flow follows *)
+      let pos = Hashtbl.create 64 and gotos = ref [] and n = ref 0 in
+      let v =
+        object
+          inherit Visitor.frama_c_inplace
+
+          method! vstmt s =
+            Hashtbl.replace pos s.sid !n;
+            incr n;
+            (match s.skind with
+             | Goto (t, _) -> gotos := (s.sid, !t.sid) :: !gotos
+             | Loop _ -> Hashtbl.replace sites fd.svar.vid ()
+             | _ -> ());
+            Cil.DoChildren
+
+          method! vinst i =
+            (match i with
+             | Call (_, Var f, _, _) | Local_init (_, ConsInit (f, _, _), _) ->
+                 if PointsTo.is_defined f then add fd.svar f
+                 else if end_call_kind f = Some Exit then List.iter (fun h -> add fd.svar h) handlers
+             | _ -> ());
+            Cil.SkipChildren
+        end
+      in
+      ignore (Visitor.visitFramacFunction v fd);
+      let at sid = Option.value ~default:max_int (Hashtbl.find_opt pos sid) in
+      List.iter
+        (fun (g, t) ->
+          if at t <= at g then begin
+            Hashtbl.replace targets t ();
+            Hashtbl.replace sites fd.svar.vid ()
+          end)
+        !gotos)
+    funcs;
+  (* on a cycle: reachable from its own callees *)
+  let reaches f =
+    let seen = Hashtbl.create 16 in
+    let rec go g =
+      g = f
+      || (not (Hashtbl.mem seen g))
+         && (Hashtbl.replace seen g ();
+             List.exists go (Option.value ~default:[] (Hashtbl.find_opt callees g)))
+    in
+    List.exists go (Option.value ~default:[] (Hashtbl.find_opt callees f))
+  in
+  List.iter (fun fd -> if reaches fd.svar.vid then Hashtbl.replace entry fd.svar.vid ()) funcs;
+  Hashtbl.iter (fun f () -> Hashtbl.replace sites f ()) entry;
+  (entry, targets, sites)
+
 (* D22 (a): the functions that are proper ancestors, in the call graph, of a
    function holding an end; the variables of theirs that hold pointers are
    made objects, so that a check at the end sees their blocks among the live
-   local blocks. *)
-let memtrack_root_vars ?(all_sites = false) ?(handlers = []) file unreached =
+   local blocks.  [sites]: further functions holding a check (MT3). *)
+let memtrack_root_vars ?sites ?(handlers = []) file unreached =
   let callers = Hashtbl.create 16 and has_end = Hashtbl.create 16 in
   let add_caller f g =
     Hashtbl.replace callers f.vid (g.vid :: Option.value ~default:[] (Hashtbl.find_opt callers f.vid))
@@ -4458,9 +4536,7 @@ let memtrack_root_vars ?(all_sites = false) ?(handlers = []) file unreached =
         end)
       (Option.value ~default:[] (Hashtbl.find_opt callers f))
   in
-  (* with checks where executions that do not halt pass, every function
-     holds one (its entry) *)
-  if all_sites then List.iter (fun fd -> Hashtbl.replace has_end fd.svar.vid ()) funcs;
+  Option.iter (Hashtbl.iter (fun f () -> Hashtbl.replace has_end f ())) sites;
   Hashtbl.iter (fun f () -> up f) has_end;
   List.concat_map
     (fun fd ->
@@ -4569,10 +4645,13 @@ let enter_atomic ctx loc =
     [ stmt (Call (None, Var vi, [], loc)) ]
   end
 
-(* A probe of a program that creates threads at a place where a thread may
-   end or wait for ever ([kind] for the record): when the probe says so,
-   memtrack is checked atomically with [roots] in the site table, and the
-   execution ends. *)
+(* An MT3 probe ([kind] for the record): when the probe says so, memtrack is
+   checked with [roots] in the site table, and the execution ends.  The places
+   are those an execution that does not halt passes after every block it lost
+   (a loop's head, a backward goto's target, the entry of a recursive
+   function) and, in a program that creates threads, those where a thread may
+   end or wait for ever; there the check is atomic ([enter_atomic], nothing
+   in a program without threads). *)
 let thread_probe ctx fd c roots kind =
   let q = Cil.makeLocalVar fd (fresh_name ctx "p2a_q") ity in
   Hashtbl.replace ctx.roles q.vid "generated";
@@ -4804,6 +4883,9 @@ let rewrite_function ctx fd =
   let declared = Hashtbl.create 16 in
   let in_scope v = (not v.vdefined) || Hashtbl.mem declared v.vid in
   let frames = ref [] in
+  (* the variables in scope at each statement a backward goto jumps to (an
+     MT3 check goes before it), taken when the visit reaches it *)
+  let target_scope = Hashtbl.create 4 in
   let next_kind = ref `Block in
   (* a statement [wrap] made to hold another's kind -> that statement *)
   let alias = Hashtbl.create 64 in
@@ -4829,6 +4911,9 @@ let rewrite_function ctx fd =
         Cil.ChangeTo (tr_instr ctx ~sid i)
 
       method! vstmt_aux s =
+        if Hashtbl.mem ctx.mt3_targets s.sid then
+          Hashtbl.replace target_scope s.sid
+            (List.filter in_scope (List.concat_map (fun f -> f.vars) !frames));
         if Hashtbl.mem skip s.sid then Cil.SkipChildren
         else
           let runs_atexit f = end_call_kind f = Some Exit && ctx.run_atexit <> None in
@@ -5074,29 +5159,37 @@ let rewrite_function ctx fd =
               if ends_with_jump b.bstmts then []
               else List.map (gen_stmt skip) (mark_released ctx objs loc0)
             in
-            (* MT3: at the head of a loop's body and at a function's entry
-               (after its local blocks are allocated), memtrack is checked
-               when the probe says so, and the execution then ends *)
+            (* MT3: memtrack is checked when the probe says so, and the
+               execution then ends *)
+            let mt3_probe ?(scope = scope) c point =
+              thread_probe ctx fd c
+                (site_roots ctx fd (scope @ Hashtbl.find ctx.orig_formals fd.svar.vid) loc0)
+                point
+            in
+            (* at the head of a loop's body, and at the entry of a function of
+               mt3_entry (after its local blocks are allocated) *)
             let probe =
               match ctx.mt3_check with
-              | Some c when kind = `Loop || b == fd.sbody ->
-                  let q = Cil.makeLocalVar fd (fresh_name ctx "p2a_q") ity in
-                  Hashtbl.replace ctx.roles q.vid "generated";
-                  let roots =
-                    site_roots ctx fd (scope @ Hashtbl.find ctx.orig_formals fd.svar.vid) loc0
-                  in
-                  let test =
-                    if_stmt (Cil.evar q)
-                      (enter_atomic ctx loc0 @ roots
-                      @ [ stmt (Call (None, Var c.svar, [], loc0));
-                          stmt (Call (None, Var (stop_fn ctx), [], loc0)) ])
-                      []
-                  in
-                  ctx.mt3_points <-
-                    (test.sid, if kind = `Loop then "loop-head" else "function-entry") :: ctx.mt3_points;
-                  [ stmt (Call (Some (Cil.var q), Var (probe_fn ctx), [], loc0)); test ]
+              | Some c when kind = `Loop -> mt3_probe c "loop-head"
+              | Some c when b == fd.sbody && Hashtbl.mem ctx.mt3_entry fd.svar.vid ->
+                  mt3_probe c "function-entry"
               | _ -> []
             in
+            (* before a statement a backward goto jumps to: the statement keeps
+               its labels (the gotos jump to it) and becomes a block of the
+               check and its former kind *)
+            Option.iter
+              (fun c ->
+                List.iter
+                  (fun (st : stmt) ->
+                    if Hashtbl.mem ctx.mt3_targets st.sid then begin
+                      Hashtbl.remove ctx.mt3_targets st.sid;
+                      let scope = Option.value ~default:scope (Hashtbl.find_opt target_scope st.sid) in
+                      let body = Cil.mkStmt ~valid_sid:true st.skind in
+                      st.skind <- Block (Cil.mkBlock (mt3_probe ~scope c "goto-target" @ [ body ]))
+                    end)
+                  b.bstmts)
+              ctx.mt3_check;
             b.bstmts <- prelude @ shadows @ resets @ probe @ b.bstmts @ released;
             b)
     end
@@ -6218,16 +6311,54 @@ let retype ~opaque file =
    input's for a violation. The new name of a variable or function is
    recorded as a name of the program. A renamed function the input only
    declares stays declared: a consumer reads its call as the end of the
-   execution, not a violation (llvm2lts recognises the __p2a_input_ names). *)
-let rename_input_error_events ctx file =
+   execution, not a violation (llvm2lts recognises the __p2a_input_ names).
+   A formal parameter or a block-scope local of either name is renamed too,
+   each to a fresh name of its own: a check placed in its scope calls the
+   file-scope marker, and a local of the marker's name there would capture
+   that call (C rejects the call of an int, and a function pointer would be
+   called in place of the marker). A local and its uses share one variable,
+   so the new name holds everywhere in its scope (a static local is lifted
+   to file scope by the front end under a name of its own).
+   [rename_error_events ~fresh ~renamed file] is that renaming for any pass
+   that places reach_error() (this one with the reach-error markers or the
+   uninitialised-read checks, the signed-overflow checks): [fresh base]
+   returns a name no identifier of the program has, starting with [base],
+   and records it as taken; [renamed v] is called on each variable renamed,
+   function, global or local. Requires: [fresh] knows every name of the
+   program, so the fresh names clash with none. Ensures: no variable,
+   typedef or enumeration constant of the file, at any scope, is named
+   reach_error or __VERIFIER_error. *)
+let rename_error_events ~fresh ~renamed file =
+  let rename_locals original =
+    List.iter
+      (function
+        | GFun (fd, _) ->
+            let formal = ref false in
+            List.iter
+              (fun v ->
+                if v.vname = original then begin
+                  v.vname <- fresh ("__p2a_input_" ^ original);
+                  renamed v;
+                  if List.memq v fd.sformals then formal := true
+                end)
+              (fd.sformals @ fd.slocals);
+            (* the function's type and its formals declaration carry the
+               parameter names its prototype is printed with *)
+            if !formal then begin
+              Cil.setFormals fd fd.sformals;
+              Cil.unsafeSetFormalsDecl fd.svar fd.sformals
+            end
+        | _ -> ())
+      file.globals
+  in
   let rename original =
-    let name = lazy (fresh_name ctx ("__p2a_input_" ^ original)) in
+    let name = lazy (fresh ("__p2a_input_" ^ original)) in
     List.iter
       (function
         | GFun ({ svar = vi; _ }, _) | GFunDecl (_, vi, _) | GVar (vi, _, _) | GVarDecl (vi, _)
           when vi.vname = original ->
             vi.vname <- Lazy.force name;
-            Hashtbl.replace ctx.roles vi.vid "program"
+            renamed vi
         | GType (ti, _) when ti.tname = original -> ti.tname <- Lazy.force name
         | GEnumTag (ei, _) | GEnumTagDecl (ei, _) ->
             List.iter
@@ -6236,8 +6367,17 @@ let rename_input_error_events ctx file =
         | _ -> ())
       file.globals
   in
+  (* the file-scope names first, so that an input's own reach_error keeps
+     the unsuffixed __p2a_input_ name its consumers look for first *)
   rename "reach_error";
-  rename "__VERIFIER_error"
+  rename "__VERIFIER_error";
+  rename_locals "reach_error";
+  rename_locals "__VERIFIER_error"
+
+let rename_input_error_events ctx file =
+  rename_error_events ~fresh:(fresh_name ctx)
+    ~renamed:(fun v -> Hashtbl.replace ctx.roles v.vid "program")
+    file
 
 (* The regions held in one scalar instead of an array: a region whose only
    object is a block alloca allocates with room for one cell of an integer
@@ -6444,9 +6584,13 @@ let run ~size ?(unbounded = false) ?(counter_stops = false) ?(scalar_cells = fal
   let unreached = Hashtbl.create 8 and memtrack_roots = Hashtbl.create 8 in
   let handlers = atexit_handlers file in
   if ends then find_unreached file unreached;
+  let mt3_entry, mt3_targets, mt3_sites =
+    if ends && nonterminating then mt3_functions ~handlers file
+    else (Hashtbl.create 1, Hashtbl.create 1, Hashtbl.create 1)
+  in
   (* memtrack's roots in the callers of the functions it is checked in: at
-     the ends in --memory-safety, and everywhere with checks where
-     executions that do not halt pass *)
+     the ends in --memory-safety, and with checks where executions that do
+     not halt pass, in the functions holding one *)
   if ends && (safety = Some Memory_safety || nonterminating) then
     List.iter
       (fun v ->
@@ -6454,7 +6598,8 @@ let run ~size ?(unbounded = false) ?(counter_stops = false) ?(scalar_cells = fal
           Hashtbl.replace st.address_taken v.vid v;
           Hashtbl.replace memtrack_roots v.vid ()
         end)
-      (memtrack_root_vars ~all_sites:nonterminating ~handlers file unreached);
+      (memtrack_root_vars ?sites:(if nonterminating then Some mt3_sites else None) ~handlers file
+         unreached);
   (* A variable whose type contains a union kept in bytes is an object, its
      address taken or not: a member of the union is read at its own type
      from the bytes another member wrote, which a byte region does and a
@@ -6561,7 +6706,7 @@ let run ~size ?(unbounded = false) ?(counter_stops = false) ?(scalar_cells = fal
       end_check = None; end_points = []; unreached; memtrack_roots; site = None; site_max = 0;
       narrow = narrow && safety = Some Memory_safety && check_memtrack && memtrack_check = Guess && ends;
       site_targets = [];
-      guess_fn = None; nonterminating = nonterminating && ends; mt3_check = None;
+      guess_fn = None; nonterminating = nonterminating && ends; mt3_entry; mt3_targets; mt3_check = None;
       mt3_points = []; count_heap = ends; heap_live = None; probe_fn = None; stop_fn = None; fns = Hashtbl.create 8;
       atexit_ids = Hashtbl.create 4; atexit_targets = []; atexit_table = None; run_atexit = None;
       exhausted_fn = None; heap_released = released_regions st regs file;

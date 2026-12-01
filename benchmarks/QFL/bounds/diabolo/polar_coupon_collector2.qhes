@@ -1,3 +1,0 @@
-X 0.0 0.0 card 1.0 0.0 >= 1.9
-s.t.
-X (c0:real) (c1:real) (card:real) (continue:real) (runtime:real): real =mu if (continue = 1.0) then 1.0 / 2.0 * (if (1.0 = 0.0) then if (1.0 = 1.0 /\ c1 = 1.0) then X 1.0 c1 1.0 0.0 runtime else X 1.0 c1 1.0 continue (runtime + 1.0) else if (c0 = 1.0 /\ 1.0 = 1.0) then X c0 1.0 1.0 0.0 runtime else X c0 1.0 1.0 continue (runtime + 1.0)) + (1.0 - 1.0 / 2.0) * (if (0.0 = 0.0) then if (1.0 = 1.0 /\ c1 = 1.0) then X 1.0 c1 0.0 0.0 runtime else X 1.0 c1 0.0 continue (runtime + 1.0) else if (c0 = 1.0 /\ 1.0 = 1.0) then X c0 1.0 0.0 0.0 runtime else X c0 1.0 0.0 continue (runtime + 1.0)) else runtime;

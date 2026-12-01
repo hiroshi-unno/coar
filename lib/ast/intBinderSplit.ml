@@ -388,4 +388,4 @@ let report_tallies () =
       with Sys_error _ -> ()
     in
     Stdlib.at_exit print;
-    Common.PhaseTime.at_signal print)
+    Common.PhaseTime.at_signal_print print)

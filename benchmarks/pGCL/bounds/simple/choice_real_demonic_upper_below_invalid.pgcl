@@ -1,0 +1,6 @@
+# The demonic choice of x in [0, 1] can give x = 1, so the bound 1/2 fails for that scheduler.
+real x;
+
+x := demonic(0, 1);
+
+?Ex[x] <= 1/2

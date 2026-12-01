@@ -148,9 +148,67 @@ let ite_def u g v1 v2 =
           Formula.and_of [ Formula.negate g; Formula.eq r (T_int.mk_int v2) ];
         ] ) )
 
+(* [const_tuples us]: every tuple of constant definitions [r = v] of [us], one
+   per unknown in the order of [us], the first unknown's value outermost and
+   [0] before [1] at every position; built on demand (there are [2^|us|]). *)
+let rec const_tuples = function
+  | [] -> Sequence.singleton []
+  | u :: us ->
+      Sequence.concat_map (Sequence.of_list values) ~f:(fun v ->
+          Sequence.map (const_tuples us) ~f:(fun rest -> const_def u v :: rest))
+
+(* [candidate_tuples ~max us]: the definition tuples [candidates] tries for
+   the functional unknowns [us], in order (the header): every constant tuple,
+   then every tuple with one two-case definition.
+   Post: exactly the first [max] elements (all when there are fewer) of
+   [candidate_tuples_def us], in its order, each tuple's definitions in the
+   same order.  Only those are built: the full list has
+   [2^k + k * 2^(k-1) * |guards| * 2] tuples for [k] unknowns, which with
+   sixteen unknowns of fourteen to eighteen integer inputs took more than
+   6 GB before the first [max] were taken. *)
+let candidate_tuples ~max us =
+  let level0 = const_tuples us in
+  let level1 =
+    Sequence.concat_map (Sequence.of_list us) ~f:(fun u ->
+        let others = List.filter us ~f:(fun u' -> not (phys_equal u u')) in
+        let gs = guards u in
+        Sequence.concat_map (const_tuples others) ~f:(fun rest ->
+            Sequence.of_list
+              (List.concat_map gs ~f:(fun g ->
+                   List.concat_map values ~f:(fun v1 ->
+                       List.filter_map values ~f:(fun v2 ->
+                           if Z.equal v1 v2 then None
+                           else Some (ite_def u g v1 v2 :: rest)))))))
+  in
+  Sequence.to_list (Sequence.take (Sequence.append level0 level1) (Int.max 0 max))
+
+(* [candidate_tuples_def us]: the reference definition of [candidate_tuples],
+   every tuple built at once; kept for the property test that compares the
+   two, never called by the solver. *)
+let candidate_tuples_def us =
+  let rec const_tuples = function
+    | [] -> [ [] ]
+    | u :: us ->
+        List.concat_map values ~f:(fun v ->
+            List.map (const_tuples us) ~f:(fun rest -> const_def u v :: rest))
+  in
+  let level0 = const_tuples us in
+  let level1 =
+    List.concat_map us ~f:(fun u ->
+        let others = List.filter us ~f:(fun u' -> not (phys_equal u u')) in
+        List.concat_map (const_tuples others) ~f:(fun rest ->
+            List.concat_map (guards u) ~f:(fun g ->
+                List.concat_map values ~f:(fun v1 ->
+                    List.filter_map values ~f:(fun v2 ->
+                        if Z.equal v1 v2 then None
+                        else Some (ite_def u g v1 v2 :: rest))))))
+  in
+  level0 @ level1
+
 (* [candidates pcsp]: the assumptions to try, in order, each the definitions
    of every functional unknown of [pcsp], at most [max] of them; [[]] when
-   [pcsp] is not eligible (see the header).
+   [pcsp] is not eligible (see the header).  Only the assumptions returned
+   are built ([candidate_tuples]).
    Post: every element defines each functional unknown exactly once, by a
    closed formula over the unknown's parameters that is single-valued and
    total in the result. *)
@@ -158,24 +216,7 @@ let candidates ~max pcsp =
   match functional_unknowns pcsp with
   | None -> []
   | Some us ->
-      let rec const_tuples = function
-        | [] -> [ [] ]
-        | u :: us ->
-            List.concat_map values ~f:(fun v ->
-                List.map (const_tuples us) ~f:(fun rest -> const_def u v :: rest))
-      in
-      let level0 = const_tuples us in
-      let level1 =
-        List.concat_map us ~f:(fun u ->
-            let others = List.filter us ~f:(fun u' -> not (phys_equal u u')) in
-            List.concat_map (const_tuples others) ~f:(fun rest ->
-                List.concat_map (guards u) ~f:(fun g ->
-                    List.concat_map values ~f:(fun v1 ->
-                        List.filter_map values ~f:(fun v2 ->
-                            if Z.equal v1 v2 then None
-                            else Some (ite_def u g v1 v2 :: rest))))))
-      in
-      List.take (level0 @ level1) max
+      candidate_tuples ~max us
       |> List.map ~f:(fun defs ->
           ( List.map us ~f:(fun u -> Ident.name_of_pvar u.pvar),
             (Map.Poly.empty, Set.Poly.of_list defs) ))
@@ -441,7 +482,28 @@ let sign_classes ?(drop_unread_signs = false) clauses u =
       [])
     else signs)
 
+(* [coefficient_vectors n]: every vector of [n] coefficients from [1], [-1],
+   [0] with at least one nonzero, those with fewer nonzeros first and, among
+   those with as many, in the lexicographic order that puts [1] before [-1]
+   before [0]; built on demand (there are [3^n - 1]).
+   Post: the elements of [coefficient_vectors_def n], in its order. *)
 let coefficient_vectors n =
+  (* the vectors of length [k] with exactly [c] nonzeros, in that order *)
+  let rec exactly k c =
+    if c < 0 || c > k then Sequence.empty
+    else if k = 0 then Sequence.singleton []
+    else
+      Sequence.concat_map (Sequence.of_list [ 1; -1; 0 ]) ~f:(fun a ->
+          Sequence.map
+            (exactly (k - 1) (if a <> 0 then c - 1 else c))
+            ~f:(fun r -> a :: r))
+  in
+  Sequence.concat_map (Sequence.range 1 n ~stop:`inclusive) ~f:(exactly n)
+
+(* [coefficient_vectors_def n]: the reference definition of
+   [coefficient_vectors], every vector built and then sorted; kept for the
+   property test that compares the two, never called by the solver. *)
+let coefficient_vectors_def n =
   let rec all k =
     if k = 0 then [ [] ]
     else List.concat_map [ 1; -1; 0 ] ~f:(fun a -> List.map (all (k - 1)) ~f:(fun r -> a :: r))
@@ -706,7 +768,11 @@ let goal_score ~id fenv ~queries memo resolvents defs =
    unknown.
    Post: every element defines each functional unknown exactly once
    (single-valued and total in the result) and each paired
-   well-foundedness unknown by a well-founded relation, all closed. *)
+   well-foundedness unknown by a well-founded relation, all closed.
+   The assumptions are ranked by score, so every one is scored before any is
+   returned; they are generated on demand ([const_tuples],
+   [coefficient_vectors]) and only those that discharge their clauses are
+   held. *)
 let ranked_candidates ?(drop_unread_signs = false) ~max pcsp =
   match functional_unknowns pcsp with
   | None -> []
@@ -716,16 +782,10 @@ let ranked_candidates ?(drop_unread_signs = false) ~max pcsp =
       | Some clauses ->
           let id = PCSP.Problem.id_of pcsp in
           let fenv = PCSP.Problem.fenv_of pcsp in
-          let rec const_tuples = function
-            | [] -> [ [] ]
-            | u :: us ->
-                List.concat_map values ~f:(fun v ->
-                    List.map (const_tuples us) ~f:(fun rest -> const_def u v :: rest))
-          in
           let fn_names = List.map us ~f:(fun u -> Ident.name_of_pvar u.pvar) in
-          List.concat_map us ~f:(fun u ->
+          Sequence.concat_map (Sequence.of_list us) ~f:(fun u ->
               match paired_wfs pcsp clauses u with
-              | [] -> []
+              | [] -> Sequence.empty
               | wfs ->
                   let ws = List.map wfs ~f:fst in
                   let others = List.filter us ~f:(fun u' -> not (phys_equal u u')) in
@@ -735,9 +795,9 @@ let ranked_candidates ?(drop_unread_signs = false) ~max pcsp =
                   let memo = Hashtbl.create (module String) in
                   let queries = ref max_goal_queries in
                   let classes = sign_classes ~drop_unread_signs clauses u in
-                  List.concat_map (const_tuples others) ~f:(fun rest ->
-                      List.concat_map classes ~f:(fun classes ->
-                      List.filter_map
+                  Sequence.concat_map (const_tuples others) ~f:(fun rest ->
+                      Sequence.concat_map (Sequence.of_list classes) ~f:(fun classes ->
+                      Sequence.filter_map
                         (coefficient_vectors (List.length u.params - 1))
                         ~f:(fun coeffs ->
                           let lin, d = sign_def ~classes u coeffs in
@@ -748,6 +808,7 @@ let ranked_candidates ?(drop_unread_signs = false) ~max pcsp =
                                 ( fn_names @ List.map ws ~f:Ident.name_of_pvar,
                                   (Map.Poly.empty, Set.Poly.of_list defs) ) )
                           else None))))
+          |> Sequence.to_list
           |> List.stable_sort ~compare:(fun (a, _) (b, _) -> Int.compare b a)
           |> List.map ~f:snd
           |> fun l -> List.take l max)

@@ -1,8 +1,5 @@
 # outputs of script/gen_muclp_pbes.sh mcrl2-models, pinned: name<TAB>sha256 of the .hes, or REFUSED or TOOLARGE
-# 2026-11-10 (task pbesall-1110): mCRL2 202607.0 outputs added; a name on several lines accepts each (mCRL2 prints some PBESs in another order of summands or variables from run to run)
-# 2026-11-10 (task pbeslist-1110): lists, sets over enumerations and map graphs translated; TXT_LIMIT 256 MiB
-# extended 2026-11-10: the outputs the extended translator adds, and mCRL2 202607.0's further print orders seen in that run
-# extended 2026-11-11: 34 new outputs; further mCRL2 print orders of seven earlier outputs (develop's translator gives the same output on those texts)
+# a name on several lines accepts each output: mCRL2 prints some PBESs in another order of summands or variables from run to run, and every order seen with mCRL2 202607.0 is pinned
 academic.abp.abp.infinitely_often_enabled_then_infinitely_often_taken	0adc1fe9390a9fabdab0102fcfc7bb5307dc5de4286cb31ceaf4c194e42f6c8d
 academic.abp.abp.infinitely_often_lost	724e25134b3d3365ea5bfdbb284b34ce2c2966dfd74f5344ca861d799e963c32
 academic.abp.abp.infinitely_often_receive_d1	654bf4678ee41739af4c6952ddc738e17a872b37a71e412d61309c721c82ad57

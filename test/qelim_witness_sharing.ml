@@ -43,7 +43,7 @@ end) =
 MuCLP.Qelim.Make (struct
   let config =
     MuCLP.Qelim.Config.
-      { elimination = MuCLP.Qelim.SkolemPred; share_witnesses = S.sharing; bool_witness = false; verbose = false }
+      { elimination = MuCLP.Qelim.SkolemPred; share_witnesses = S.sharing; bool_witness = false; keep_pure_exists = false; verbose = false }
 end)
 
 module Q_disj = Make_q (struct
@@ -67,6 +67,7 @@ let tv s = Ident.Tvar s
 let n = (tv "n", T_int.SInt)
 let m = (tv "m", T_int.SInt)
 let var (x, s) = Term.mk_var x s
+let eq a b = Formula.mk_atom (T_bool.mk_eq a b)
 let gt a b = Formula.mk_atom (T_int.mk_gt a b)
 let rgt a b = Formula.mk_atom (T_real.mk_rgt a b)
 let ex bounds body = Formula.mk_exists bounds body
@@ -119,6 +120,22 @@ let () =
   (* (b) not licensed *)
   run "conjunction, different bodies" disj ~ctx:[ n ]
     (Formula.mk_and (ex [ x ] (gt (var x) n_t)) (ex [ x ] (gt n_t (var x))))
+    ~expect:2;
+  (* The canonical names are fresh for the whole formula.  With the old fixed
+     [#share0], these two different bodies both became [rel z z] when the
+     enclosing [z] had that spelling, and one witness was reused.  At [z = 1]
+     they need the distinct witnesses [x = 0] and [y = 2]. *)
+  let z = (tv "#share0", T_int.SInt) in
+  let rel a b =
+    Formula.mk_or
+      (Formula.mk_and (eq a (T_int.zero ())) (eq b (T_int.one ())))
+      (Formula.mk_and (eq a (T_int.one ())) (eq b (T_int.mk_int (Z.of_int 2))))
+  in
+  run "conjunction, canonical name collides with enclosing variable" disj
+    ~ctx:[ z ]
+    (Formula.mk_and
+       (ex [ x ] (rel (var x) (var z)))
+       (ex [ y ] (rel (var z) (var y))))
     ~expect:2;
   run "disjunction, different bodies, Same_body" same ~ctx:[ n ]
     (Formula.mk_or (ex [ x ] (gt (var x) n_t)) (ex [ x ] (gt n_t (var x))))

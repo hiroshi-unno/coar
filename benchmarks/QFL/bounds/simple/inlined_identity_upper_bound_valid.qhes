@@ -1,0 +1,5 @@
+// Post is non-recursive and inlined into the query.  Its body x is negative at x < 0, a state the query never
+// evaluates; the bound 1 <= 2 holds at the only instance, x = 1, so the upper bound is proved.
+Post 1.0 <= 2.0
+s.t.
+Post (x : real) : real =mu x;

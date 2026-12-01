@@ -16,6 +16,6 @@
   apron.polkaMPQ
   apronext
   CoAR.OptiMathSAT)
- (modules qflConfig config witness violation lassoPath varRefine templateTiers nontermination certificate solver qflReachInv qflReachPoly qflAffineDiag qflExpTempl qflSolver)
+ (modules qflConfig config witness violation lassoPath varRefine templateTiers declaredCandidates nontermination certificate solver qflReachInv qflReachPoly qflAffineDiag qflExpCert qflExpTempl qflFiniteTable qflSolver)
  (synopsis
   "A fixpoint logic validity checker based on predicate constraint solving"))

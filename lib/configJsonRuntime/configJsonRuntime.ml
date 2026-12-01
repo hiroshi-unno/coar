@@ -2,9 +2,7 @@ let mutex = Mutex.create ()
 let depths : (int, int) Hashtbl.t = Hashtbl.create 8
 let active = Atomic.make false
 
-let locked f =
-  Mutex.lock mutex;
-  Fun.protect f ~finally:(fun () -> Mutex.unlock mutex)
+let locked f = Mutex.protect mutex f
 
 let is_full () =
   if not (Atomic.get active) then false

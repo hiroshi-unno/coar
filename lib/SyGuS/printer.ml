@@ -22,20 +22,52 @@ let mode = SyGuS_IF1
    whether its body is a formula or a term. *)
 type signature = (Ident.tvar, Logic.Sort.t) Map.Poly.t
 
+(* Generated identifiers contain '#'; quote names at both binding and use sites.
+   SMT-LIB has no escape for a bar or backslash inside a quoted symbol.
+   The SMT-LIB reader keeps the bars of a quoted symbol whose content would
+   read as a literal, a keyword or a reserved word ([|::|], [|-1|],
+   [|assert|]), so such a name is already its own quoted symbol and is
+   written as it is. *)
+let str_of_ident name =
+  let bad c = Char.equal c '|' || Char.equal c '\\' in
+  let n = String.length name in
+  if
+    n >= 2
+    && Char.equal name.[0] '|'
+    && Char.equal name.[n - 1] '|'
+    && not (String.exists (String.sub name ~pos:1 ~len:(n - 2)) ~f:bad)
+  then name
+  else if String.exists name ~f:bad then
+    failwith
+      (sprintf "identifier %S cannot be represented as an SMT-LIB quoted symbol"
+         name)
+  else "|" ^ name ^ "|"
+
+(* A sort as the input that declared it names it.  A datatype, a sort of
+   [declare-sort] and a sort variable (a sort of [declare-forall-sort], which
+   the solver keeps uninstantiated) are written by their declared names,
+   quoted, applied to their parameters when they have any: the SMT-LIB reader
+   keeps a declared name verbatim (the bars removed), so the printed name is
+   the one the input declared.  Raises on a sort SMT-LIB cannot name (a
+   function sort, a sort this printer does not know), so no definition is
+   printed with a sort the reader of the answer would not recognise. *)
 let rec str_of_sort = function
   | T_int.SInt -> "Int"
   | T_bool.SBool -> "Bool"
+  | T_real.SReal -> "Real"
   | T_array.SArray (index, value) ->
       sprintf "(Array %s %s)" (str_of_sort index) (str_of_sort value)
+  | T_dt.SDT dt -> str_of_sort_app (Datatype.name_of dt) (Datatype.params_of dt)
+  | T_dt.SUS (name, params) -> str_of_sort_app name params
+  | Sort.SVar (Ident.Svar name) -> str_of_ident name
   | s ->
       failwith (sprintf "[str_of_sort] %s not supported" (Term.str_of_sort s))
 
-(* Generated identifiers contain '#'; quote names at both binding and use sites.
-   SMT-LIB has no escape for a bar or backslash inside a quoted symbol. *)
-let str_of_ident name =
-  if String.exists name ~f:(fun c -> Char.equal c '|' || Char.equal c '\\') then
-    failwith "identifier cannot be represented as an SMT-LIB quoted symbol"
-  else "|" ^ name ^ "|"
+and str_of_sort_app name params =
+  if List.is_empty params then str_of_ident name
+  else
+    sprintf "(%s %s)" (str_of_ident name)
+      (String.concat_map_list ~sep:" " params ~f:str_of_sort)
 
 let str_of_params params =
   String.concat_map_list ~sep:" " params ~f:(fun (Ident.Tvar name, sort) ->
@@ -50,8 +82,10 @@ let rec str_of_formula = function
       sprintf "(or %s %s)" (str_of_formula phi1) (str_of_formula phi2)
   | Formula.BinaryOp (Imply, phi1, phi2, _) ->
       sprintf "(=> %s %s)" (str_of_formula phi1) (str_of_formula phi2)
-  | Formula.BinaryOp (Iff, _, _, _) -> failwith "'Iff' is not supported yet"
-  | Formula.BinaryOp (Xor, _, _, _) -> failwith "'Xor' is not supported yet"
+  | Formula.BinaryOp (Iff, phi1, phi2, _) ->
+      sprintf "(= %s %s)" (str_of_formula phi1) (str_of_formula phi2)
+  | Formula.BinaryOp (Xor, phi1, phi2, _) ->
+      sprintf "(xor %s %s)" (str_of_formula phi1) (str_of_formula phi2)
   | Formula.Bind (Forall, params, phi, _) ->
       sprintf "(forall (%s) %s)"
         (str_of_params params)
@@ -72,6 +106,12 @@ and str_of_atom = function
   | Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _) when T_bool.is_false t2
     ->
       sprintf "(not %s)" (str_of_term t1)
+  | Atom.App (Predicate.Psym (T_dt.IsCons (name, _)), [ t ], _) ->
+      sprintf "((_ is %s) %s)" (str_of_ident name) (str_of_term t)
+  | Atom.App (Predicate.Psym (T_dt.NotIsCons (name, _)), [ t ], _) ->
+      sprintf "(not ((_ is %s) %s))" (str_of_ident name) (str_of_term t)
+  | Atom.App (Predicate.Psym T_irb.IsInt, [ t ], _) ->
+      sprintf "(is_int %s)" (str_of_term t)
   | Atom.App (Predicate.Psym op, [ t1; t2 ], _) ->
       sprintf "(%s %s %s)" (str_of_psym op) (str_of_term t1) (str_of_term t2)
   | Atom.App (pred, args, _) ->
@@ -96,7 +136,32 @@ and str_of_term = function
   | Term.FunApp (T_int.Int n, [], _) ->
       if Z.sign n < 0 then sprintf "(- %s)" (Z.to_string (Z.neg n))
       else Z.to_string n
-  | Term.FunApp (T_real.Real _, [], _) -> failwith "real literal not supported"
+  | Term.FunApp (T_real.Real q, [], _) ->
+      (* a decimal, since a numeral is an [Int] in SMT-LIB *)
+      let dec z = Z.to_string (Z.abs z) ^ ".0" in
+      let mag =
+        if Z.equal (Q.den q) Z.one then dec (Q.num q)
+        else sprintf "(/ %s %s)" (dec (Q.num q)) (dec (Q.den q))
+      in
+      if Q.sign q < 0 then sprintf "(- %s)" mag else mag
+  | Term.FunApp (T_dt.DTCons (name, _, dt), [], _) ->
+      (* a constant constructor of a parametric datatype does not determine
+         its sort, so SMT-LIB writes it with [as] *)
+      if List.is_empty (Datatype.params_of dt) then str_of_ident name
+      else sprintf "(as %s %s)" (str_of_ident name) (str_of_sort (T_dt.SDT dt))
+  | Term.FunApp (T_dt.DTCons (name, _, _), args, _)
+  | Term.FunApp (T_dt.DTSel (name, _, _), args, _) ->
+      sprintf "(%s %s)" (str_of_ident name)
+        (String.concat_map_list ~sep:" " ~f:str_of_term args)
+  | Term.FunApp (FVar (Ident.Tvar name, _, _), [], _) -> str_of_ident name
+  | Term.FunApp (FVar (Ident.Tvar name, _, _), args, _) ->
+      sprintf "(%s %s)" (str_of_ident name)
+        (String.concat_map_list ~sep:" " ~f:str_of_term args)
+  | Term.FunApp (T_real.RNeg, [ t ], _) -> sprintf "(- %s)" (str_of_term t)
+  | Term.FunApp (T_irb.IntToReal, [ t ], _) ->
+      sprintf "(to_real %s)" (str_of_term t)
+  | Term.FunApp (T_irb.RealToInt, [ t ], _) ->
+      sprintf "(to_int %s)" (str_of_term t)
   | Term.FunApp (T_array.ASelect _, [ array; index ], _) ->
       sprintf "(select %s %s)" (str_of_term array) (str_of_term index)
   | Term.FunApp (T_array.AStore _, [ array; index; value ], _) ->
@@ -119,7 +184,9 @@ and str_of_term = function
       | SyGuS_IF1 -> sprintf "(- 0 %s)" (str_of_term t)
       | SyGuS_IF2 -> sprintf "(- %s)" (str_of_term t))
   | Term.FunApp (T_int.Abs, [ t ], _) -> sprintf "(abs %s)" (str_of_term t)
-  | _ -> failwith "unknown function application"
+  | t ->
+      failwith
+        ("[SyGuS printing] unknown function application: " ^ Term.str_of t)
 
 and str_of_funsym = function
   | T_int.Neg -> "-"
@@ -134,7 +201,13 @@ and str_of_funsym = function
          explicit encoding"
   (*| T_int.Power _ -> "pow"*)
   | T_bool.IfThenElse -> "ite"
-  | _ -> failwith "unknown function symbol"
+  | T_real.RAdd -> "+"
+  | T_real.RSub -> "-"
+  | T_real.RMul -> "*"
+  | T_real.RDiv -> "/"
+  | sym ->
+      failwith
+        ("[SyGuS printing] unknown function symbol: " ^ Term.str_of_funsym sym)
 
 and str_of_psym = function
   | T_bool.Eq -> "="
@@ -142,6 +215,10 @@ and str_of_psym = function
   | T_int.Geq -> ">="
   | T_int.Lt -> "<"
   | T_int.Gt -> ">"
+  | T_real.RLeq -> "<="
+  | T_real.RGeq -> ">="
+  | T_real.RLt -> "<"
+  | T_real.RGt -> ">"
   (* [@@] and not a bare [^]: [failwith "..." ^ s] applies [failwith] to the
      literal alone and never evaluates the concatenation, so the symbol the
      message is about was dropped *)
@@ -160,7 +237,11 @@ type body = Pred of Formula.t | Fun of Sort.t * Term.t
    selector is an integer constant in range becomes the branch it selects,
    and one whose branches are all equal becomes that branch, each equal to
    the original wherever the original is defined; any other [Case] makes
-   [str_of_term] raise, so nothing is printed for it. *)
+   [str_of_term] raise, so nothing is printed for it.  A predicate's body is
+   also simplified by Z3 with each query bounded: an unbounded query on a
+   body over recursive datatypes ran past a two-minute budget after the
+   solver had answered sat, and the answer was lost; an undecided query
+   keeps its atom, so the bound changes only how much is simplified. *)
 let str_of_definition (Ident.Tvar ident, params, body) =
   match body with
   | Pred formula ->
@@ -168,7 +249,8 @@ let str_of_definition (Ident.Tvar ident, params, body) =
         (str_of_params params)
       @@ str_of_formula @@ Formula.elim_neq
       (* T_bool.Neq is not supported by SyGuS-IF *)
-      @@ Z3Smt.Z3interface.simplify ~id:None Map.Poly.empty
+      @@ Z3Smt.Z3interface.simplify ~timeout:(Some 1000) ~id:None
+           Map.Poly.empty
       (* TODO *) @@ Evaluator.simplify formula
   | Fun (sort, term) ->
       sprintf "(define-fun %s (%s) %s %s)" (str_of_ident ident)

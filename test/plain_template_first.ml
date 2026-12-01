@@ -134,6 +134,7 @@ let instance ?extra ?svo ?ua ?nso ?(formulas = []) ?(params = params) ~first ~k
               let problem_formulas = lazy formulas
               let declared_atoms = lazy []
               let problem_clauses = lazy []
+              let problem_has_wf = lazy false
               let sequence_cells = true
               let sequence_sentinel_cell = true
               let hidden_positions () = []

@@ -9,7 +9,8 @@
    (each occurs once, so the term ranges over its whole sort and the quantifier
    can move onto the argument position); removal of predicates unreachable from
    the query; removal of predicate arguments that are the same constant at every
-   call; replacement of each quantified subformula free of predicate variables
+   call; optionally, removal of predicate arguments that every call fills with
+   the same term of the other arguments; replacement of each quantified subformula free of predicate variables
    by [true] when Z3 shows it valid, or by [false] when Z3 shows it
    unsatisfiable (an undecided query leaves it alone); and a final
    simplification and inlining.  With [enable] off only the first step runs.
@@ -190,6 +191,20 @@ module Config = struct
             erasure removes a quantifier over such a havocked variable by unfolding the
             recursion that carries it, which copies an enclosing loop into a second
             component beside the original. *)
+    erase_determined_args : bool; [@default true]
+        (** after the constant-argument removal, remove every argument position
+            of a predicate that each of its applications fills with one term of
+            the other arguments ([EraseDeterminedArgs]: a value read before an
+            inner loop and carried through it beside what it was read from),
+            replacing the parameter by that term in the body.  Exact for least
+            and greatest fixpoints: the predicate is only ever applied to tuples
+            satisfying the dependence, so the reduced problem has the same truth
+            value and the removed predicate's solution is the reduced one
+            conjoined with [parameter = term].  Runs only where [elim_pvar_args]
+            does.  On by default because it is exact and the solver then no
+            longer has to rediscover the dependence: on a termination problem
+            whose inner loop carries such a copy, the answer came in about 9 s
+            against about 165 s without it. *)
     inline_cycle_passthrough : cycle_passthrough;
         [@default Fix_passthrough_unquantified]
         (** [Fix_passthrough_unquantified] by default: exact, and it reaches only the
@@ -251,10 +266,12 @@ module Config = struct
             so exact for every fixpoint.  A game generator writes an opponent's choice
             among k moves as [forall y. (y <> m1 /\ .. /\ y <> mk) \/ psi y] with each
             [<>] spelled by two strict orders, and a player's move as
-            [exists z. (D1 \/ .. \/ Dk) /\ A z]; without this the one-point rule reads
-            none of it and a strategy-based solver Skolemises every coordinate.  On by
-            default because it is exact; it acts only where [one_point_quantifiers] is
-            on *)
+            [exists z. (D1 \/ .. \/ Dk) /\ A z], also one disjunction deeper beside a
+            "stay" alternative, [exists z. ((D1 \/ .. \/ Dk) /\ A z) \/ (E /\ B z)]
+            (the distribution's guard is read through nested operands, [OnePoint]'s
+            (S3')); without this the one-point rule reads none of it and a
+            strategy-based solver Skolemises every coordinate.  On by default because
+            it is exact; it acts only where [one_point_quantifiers] is on *)
     one_point_split_factor : bool; [@default true]
         (** with [one_point_split], before a quantifier is distributed over a
             conjunct (disjunct) of its body, the parts every operand of that
@@ -291,7 +308,10 @@ module Config = struct
             solution is one variable (coefficient 1, no constant) or a constant:
             the moves [0 = y - x] are still read, and a sum constraint
             [x1 + .. + xn = 1] is kept instead of putting [1 - x2 - .. - xn]
-            into every predicate argument [x1] stood in.  A strategy-based solver's
+            into every predicate argument [x1] stood in.  With
+            [one_point_split], the split's blocks also read a translation
+            [y + c] ([v' = v + 1], one variable per argument), so a move that
+            translates one coordinate is removed with its unchanged ones.  A strategy-based solver's
             check over a predicate applied to such a compound argument was seen
             undecided at every retry where the same check with the constraint
             kept was decided in seconds.  Exact (a restriction of an exact
@@ -299,6 +319,19 @@ module Config = struct
             with it the reading decides the universally quantified Horn form of
             reachability games the literal rule leaves undecided, and keeps the
             answers the unrestricted reading lost *)
+    topbot_exact_qe : bool; [@default false]
+        (** the top-bot step first eliminates a quantified subformula's
+            quantifiers exactly when its shape allows ([Ast.LinearQe]: the
+            one-point rule, Cooper's procedure at the integers,
+            Ferrante-Rackoff's at the reals, Boolean expansion) and asks its
+            two questions of the quantifier-free result, which is equivalent
+            in every structure.  The quantified questions alternate
+            quantifiers ([forall free. exists bound. F]), and Z3 was seen to
+            answer unknown on such questions it decides at once without the
+            alternation; a question the quantifier-free form leaves undecided
+            is asked of the quantified form as before.  Exact: a subformula
+            is replaced only when a question about it is decided, and the
+            two forms' questions have the same answer *)
     verbose : bool; [@default false]
   }
   [@@deriving yojson]
@@ -331,7 +364,10 @@ module type OptimizerType = sig
   (** [f muclp] is the optimized problem, whose query is valid iff [muclp]'s is.
       With [erased_constants], every argument position the constant-argument
       step removes is added to it as [(predicate, parameter, constant)] (see
-      [EraseConstVariables]); nothing else about the run changes. *)
+      [EraseConstVariables]), and every position the determined-argument step
+      removes as [(predicate, parameter, term)], the term over the predicate's
+      kept parameters ([EraseDeterminedArgs]); nothing else about the run
+      changes. *)
 end
 
 (* the configuration's types, under a name the functor's parameter does not shadow *)
@@ -2143,8 +2179,12 @@ module Make (Config : Config.ConfigType) = struct
        the calling domain *)
     let undecided = Atomic.make 0
 
-    let check_always_true ~id ~ctx fml =
-      if Fn.non Set.is_empty @@ Formula.pvs_of fml then false
+    (* [decide_always_true ~id ~ctx fml]: [Some true] when Z3 finds the
+       negation of [fml]'s universal closure unsatisfiable, [Some false] when
+       it finds it satisfiable or [fml] mentions a predicate variable (no
+       question is asked then), [None] when Z3 answers unknown or fails *)
+    let decide_always_true ~id ~ctx fml =
+      if Fn.non Set.is_empty @@ Formula.pvs_of fml then Some false
       else (
         Debug.print @@ lazy "\n[optimize][check_always_true]";
         Debug.print @@ lazy (sprintf "input: %s" (Formula.str_of fml));
@@ -2199,16 +2239,81 @@ module Make (Config : Config.ConfigType) = struct
                (sprintf "Z3 on the negation: %s\n"
                   (Z3.Solver.string_of_status z3result));
           match z3result with
-          | Z3.Solver.UNSATISFIABLE -> true
-          | Z3.Solver.SATISFIABLE -> false
-          | Z3.Solver.UNKNOWN ->
-              Atomic.incr undecided;
-              false
+          | Z3.Solver.UNSATISFIABLE -> Some true
+          | Z3.Solver.SATISFIABLE -> Some false
+          | Z3.Solver.UNKNOWN -> None
         with Z3.Error reason ->
           (* timeout *)
           Debug.print @@ lazy (sprintf "Z3 Error: %s" reason);
+          None)
+
+    let check_always_true ~id ~ctx fml =
+      match decide_always_true ~id ~ctx fml with
+      | Some b -> b
+      | None ->
           Atomic.incr undecided;
-          false)
+          false
+
+    (* the counts of the passes with [topbot_exact_qe], printed at the end of
+       each: quantified predicate-free subformulas met, those
+       [LinearQe.eliminate] turned quantifier-free, and the questions the
+       quantifier-free form decided (valid / not valid) or left undecided *)
+    let qe_binds = Atomic.make 0
+    let qe_covered = Atomic.make 0
+    let qe_valid = Atomic.make 0
+    let qe_invalid = Atomic.make 0
+    let qe_undecided = Atomic.make 0
+
+    (* census only (COAR_TOPBOT_QE_SHADOW set): each question the
+       quantifier-free form decided is asked of the quantified form too, and
+       the outcome counted -- unknown, the same answer, or a different one
+       (which would be a defect of the elimination); the answer used is the
+       quantifier-free form's either way *)
+    let shadow = Option.is_some (Sys.getenv "COAR_TOPBOT_QE_SHADOW")
+    let sh_unknown = Atomic.make 0
+    let sh_agree = Atomic.make 0
+    let sh_disagree = Atomic.make 0
+
+    (* [questions ~id ~ctx phi]: the two questions asked of a quantified
+       [phi], "is it valid" and "is its negation valid", each a thunk.
+       Without [topbot_exact_qe] they are [check_always_true] of [phi] and
+       of its negation.  With it, when [LinearQe.eliminate] gives a
+       quantifier-free [psi] equivalent to [phi] in every structure, each is
+       asked of [psi] (of its negation) first, and of [phi] only when that
+       is undecided.  CONTRACT: each thunk returns [true] only when Z3 found
+       the negation of the closure of a formula equivalent to the question's
+       formula unsatisfiable, so the replacement is the one the questions
+       on [phi] license. *)
+    let questions ~id ~ctx phi =
+      let neg_phi () = Evaluator.simplify_neg phi in
+      let plain () =
+        ( (fun () -> check_always_true ~id ~ctx phi),
+          fun () -> check_always_true ~id ~ctx (neg_phi ()) )
+      in
+      if not config.topbot_exact_qe then plain ()
+      else if Fn.non Set.is_empty @@ Formula.pvs_of phi then plain ()
+      else (
+        Atomic.incr qe_binds;
+        match LinearQe.eliminate phi with
+        | None -> plain ()
+        | Some psi ->
+            Atomic.incr qe_covered;
+            let ask qf orig () =
+              match decide_always_true ~id ~ctx qf with
+              | Some b ->
+                  Atomic.incr (if b then qe_valid else qe_invalid);
+                  (if shadow then
+                     match decide_always_true ~id ~ctx (orig ()) with
+                     | None -> Atomic.incr sh_unknown
+                     | Some b' ->
+                         Atomic.incr
+                           (if Bool.equal b b' then sh_agree else sh_disagree));
+                  b
+              | None ->
+                  Atomic.incr qe_undecided;
+                  check_always_true ~id ~ctx (orig ())
+            in
+            (ask psi (fun () -> phi), ask (Formula.mk_neg psi) neg_phi))
 
     (* each node's result remembered by physical identity for the pass, so
        that a subformula shared on many paths is rebuilt (and its quantified
@@ -2242,9 +2347,9 @@ module Make (Config : Config.ConfigType) = struct
           Formula.mk_unop ~info op (replace_to_topbot ~id ~ctx phi1)
       | Formula.Atom (_, _) as phi -> phi
       | Formula.Bind (binder, bounds, fml, info) as phi ->
-          if check_always_true ~id ~ctx phi then Formula.mk_true ()
-          else if check_always_true ~id ~ctx (Evaluator.simplify_neg phi) then
-            Formula.mk_false ()
+          let always_true, always_false = questions ~id ~ctx phi in
+          if always_true () then Formula.mk_true ()
+          else if always_false () then Formula.mk_false ()
           else
             Formula.mk_bind binder bounds ~info
             @@ replace_to_topbot ~id ~ctx fml
@@ -2255,7 +2360,25 @@ module Make (Config : Config.ConfigType) = struct
         Z3.mk_context [ ("timeout", string_of_int timeout_milliseconds) ]
       in
       let tbl = PhysMemo.create () in
-      Problem.map_formula (replace_to_topbot ~tbl ~id ~ctx) muclp
+      let counts () =
+        List.map ~f:Atomic.get
+          [
+            qe_binds; qe_covered; qe_valid; qe_invalid; qe_undecided;
+            sh_unknown; sh_agree; sh_disagree;
+          ]
+      in
+      let before = counts () in
+      let res = Problem.map_formula (replace_to_topbot ~tbl ~id ~ctx) muclp in
+      (if config.topbot_exact_qe then
+         match List.map2_exn (counts ()) before ~f:( - ) with
+         | [ b; c; v; i; u; su; sa; sd ] ->
+             eprintf
+               "[topbot-qe] binds=%d covered=%d qf_valid=%d qf_invalid=%d \
+                qf_undecided=%d shadow_unknown=%d shadow_agree=%d \
+                shadow_disagree=%d\n%!"
+               b c v i u su sa sd
+         | _ -> ());
+      res
   end
 
   module EraseConstVariables : sig
@@ -2617,9 +2740,422 @@ module Make (Config : Config.ConfigType) = struct
               body =
                 filter_nonconst_args tvars_of_pvar ht_vt
                 @@ with_shared_subst (fun () -> Formula.subst subst pred.body);
+              (* the declared candidate atoms (over the parameter names) take
+                 the same substitution as the body, so an atom over a removed
+                 position is the same fact over the kept ones rather than an
+                 atom over a parameter that is gone: every application has the
+                 constant there, so the atom holds of a reached tuple exactly
+                 when its instance holds of the tuple's restriction *)
+              candidates =
+                (if Map.Poly.is_empty subst then pred.candidates
+                 else
+                   List.map pred.candidates ~f:(fun phi ->
+                       if
+                         Set.are_disjoint (Map.key_set subst)
+                           (Formula.tvs_of phi)
+                       then phi
+                       else (
+                         Common.PhaseTime.event "cand-carry/muclp-const-carried";
+                         Formula.subst subst phi)));
             })
       in
       Problem.make preds query
+  end
+
+  (* Removal of determined argument positions.
+
+     A position [k] of a predicate [P] with formals [x_1 .. x_n] is determined
+     by a term [t] over [P]'s other formals when every application [P(a_1 ..
+     a_n)] in the problem -- in the query, in other predicates' bodies and in
+     [P]'s own body -- passes at [k] a term equal to [t] with each [x_j]
+     replaced by [a_j].  Then [P] is only ever applied to tuples with [x_k =
+     t(x)], its value elsewhere is never read, and the position can go: [x_k]
+     is replaced by [t] in [P]'s body and the argument is dropped at every
+     application.  The typical source is a value read once before an inner
+     loop and carried through it unchanged beside what it was read from (an
+     array cell [select(a, i)] carried with [a] and [i]): the loop head's
+     predicate then has a parameter whose relation to the others every
+     solution must restate, and no candidate the solver proposes states it.
+
+     Exactness, for least and greatest fixpoints alike: the interpretations
+     restricted to the tuples satisfying every chosen dependence form the image
+     of a map that preserves all meets and joins, the body operator commutes
+     with it (each body reads its predicates only at such tuples), so the
+     restriction of each fixpoint is the fixpoint of the restricted operator,
+     and a restricted interpretation of [P] is one over its kept positions.
+
+     The test is syntactic and decides only one direction: a term printed
+     equal is equal under every interpretation of the underspecified symbols
+     (both sides are the same term), and a dependence the test does not see
+     is simply kept.  The determining terms are drawn from the applications
+     of [P] outside its own body: in one application, the first argument that
+     is a bare variable [v] gives the basis position for [v], and an argument
+     whose free variables are all such basis variables, and which contains no
+     binder (no quantified formula, no array lambda, no let), offers the
+     candidate [t], itself with each [v] replaced by its basis formal.  A
+     position takes the first candidate offered for it that mentions no
+     chosen position and whose own formal no chosen term mentions, so the
+     terms of one predicate never mention each other's positions.  The
+     candidates are then checked at every application, inside bodies already
+     rewritten under their own predicate's candidates, and a failing one is
+     dropped until none fails: the greatest set that checks.  The pass
+     declines (returns the problem unchanged) on a shape [covered] does not
+     cover, and on a predicate with two parameters of one name. *)
+  module EraseDeterminedArgs : sig
+    val optimize :
+      ?record:(Ident.pvar * Ident.tvar * Term.t) list ref ->
+      Problem.t ->
+      Problem.t
+    (** [optimize ?record muclp] removes every determined argument position
+        (above).  With [record], each removed position is added to it as
+        [(predicate, parameter, term)], the term over the predicate's kept
+        parameters: the removed predicate's solution is the reduced one
+        conjoined with [parameter = term], as for a removed constant. *)
+  end = struct
+    (* [binder_free tbl t]: [t] contains no quantified formula, array lambda
+       or let, so substituting into it cannot capture and its value is a
+       function of its free variables' values alone.  Shared nodes are
+       answered once ([tbl] by physical identity). *)
+    let rec binder_free tbl t =
+      PhysMemo.memo tbl t () () (fun () ->
+          match t with
+          | Term.Var _ -> true
+          | Term.LetTerm _ -> false
+          | Term.FunApp ((T_array.ALambda _ | T_bool.Formula _), _, _) -> false
+          | Term.FunApp (_, args, _) -> List.for_all args ~f:(binder_free tbl))
+
+    (* syntactic equality, by [Stdlib.compare], which (unlike [Stdlib.( = )])
+       does not descend into physically equal parts, so two argument terms
+       sharing a large subterm are compared without walking it; a comparison
+       polymorphic compare cannot make (a functional value inside a term)
+       counts as different, which only keeps the position *)
+    let same_term (t1 : Term.t) (t2 : Term.t) =
+      phys_equal t1 t2
+      || (try Stdlib.compare t1 t2 = 0 with Invalid_argument _ -> false)
+
+    (* [same_value t1 t2]: [same_term t1 t2], or the two are the same term
+       once [Evaluator.simplify_term] has rewritten each.  Contained in
+       equality under every interpretation as far as the simplifier is
+       meaning-preserving, which the optimizer's own simplification steps
+       already assume of it on every problem.  It is what lets an entry
+       application whose arguments are constants (a [sext] of a 32-bit zero
+       against the 64-bit zero the frontend folded) meet a term drawn from a
+       recursive application.  A simplifier failure counts as different,
+       which only keeps the position. *)
+    let same_value t1 t2 =
+      same_term t1 t2
+      ||
+      try same_term (Evaluator.simplify_term t1) (Evaluator.simplify_term t2)
+      with exn_ when not (Common.Timer.is_async exn_) -> false
+
+    (* every application of a defined predicate in [phi]: [(callee, args)];
+       the traversal is the one the rewriting below uses ([map_atom_shared]),
+       so the applications checked are the applications rewritten *)
+    let calls_of phi =
+      let acc = ref [] in
+      ignore
+        (map_atom_shared phi ~f:(fun atm ->
+             (match atm with
+             | Atom.App (Predicate.Var (pvar, _), args, _) ->
+                 acc := (pvar, args) :: !acc
+             | _ -> ());
+             Formula.mk_atom atm));
+      !acc
+
+    (* the candidates of the predicate with formals [formals] drawn from the
+       application [args]: [(k, t)] with [t] over the basis formals *)
+    let candidates_of_site tbl formals args =
+      let basis = Hashtbl.Poly.create () in
+      List.iteri args ~f:(fun j a ->
+          match a with
+          | Term.Var (v, _, _) ->
+              if not (Hashtbl.Poly.mem basis v) then
+                Hashtbl.Poly.set basis ~key:v ~data:j
+          | _ -> ());
+      let formal_term j =
+        let x, s = List.nth_exn formals j in
+        Term.mk_var x s
+      in
+      List.filter_mapi args ~f:(fun k a ->
+          match a with
+          | Term.Var (v, _, _) -> (
+              match Hashtbl.Poly.find basis v with
+              | Some j when j <> k -> Some (k, formal_term j)
+              | _ -> None)
+          | _ ->
+              let fvs = Term.tvs_of a in
+              if
+                binder_free tbl a
+                && Set.for_all fvs ~f:(Hashtbl.Poly.mem basis)
+              then
+                let sub =
+                  Map.Poly.of_alist_exn
+                  @@ List.map (Set.to_list fvs) ~f:(fun v ->
+                         (v, formal_term (Hashtbl.Poly.find_exn basis v)))
+                in
+                Some (k, Term.subst sub a)
+              else None)
+
+    (* [term_candidates_of_site tbl formals args ~open_]: the candidates of
+       the second draw, for the positions [k] with [open_ k].  The basis is
+       wider than [candidates_of_site]'s: besides the first position of each
+       bare variable, the first position of each argument that is not a
+       variable, mentions a variable and has no binder.  [a_k] offers itself
+       with each maximal subterm equal to another position's basis term
+       replaced by that position's formal and each remaining variable by its
+       basis formal; an argument with a variable left over offers nothing.  A
+       recursive application [P (..., vold[sext (i + 1)], ..., i + 1, ...,
+       vold)] so offers [x_vold[sext x_i]] for the first position, which the
+       bare-variable basis cannot, [i + 1] being no variable.  The abstraction
+       is replaced back by [args] to [a_k] itself, so the offered term holds
+       at the drawing application; [settle] checks every other one. *)
+    let term_candidates_of_site tbl formals args ~open_ =
+      let var_basis = Hashtbl.Poly.create () in
+      let term_basis = ref [] in
+      List.iteri args ~f:(fun j a ->
+          match a with
+          | Term.Var (v, _, _) ->
+              if not (Hashtbl.Poly.mem var_basis v) then
+                Hashtbl.Poly.set var_basis ~key:v ~data:j
+          | _ ->
+              if
+                (not (Set.is_empty (Term.tvs_of a)))
+                && binder_free tbl a
+                && not (List.exists !term_basis ~f:(fun (u, _) -> same_term u a))
+              then term_basis := !term_basis @ [ (a, j) ]);
+      let formal_term j =
+        let x, s = List.nth_exn formals j in
+        Term.mk_var x s
+      in
+      List.filter_mapi args ~f:(fun k a ->
+          let rec go a =
+            match
+              List.find !term_basis ~f:(fun (u, j) -> j <> k && same_term u a)
+            with
+            | Some (_, j) -> Some (formal_term j)
+            | None -> (
+                match a with
+                | Term.Var (v, _, _) -> (
+                    match Hashtbl.Poly.find var_basis v with
+                    | Some j when j <> k -> Some (formal_term j)
+                    | _ -> None)
+                | Term.FunApp (sym, ts, info) ->
+                    Option.map (Option.all (List.map ts ~f:go)) ~f:(fun ts ->
+                        Term.mk_fsym_app ~info sym ts)
+                | Term.LetTerm _ -> None)
+          in
+          if open_ k && binder_free tbl a then
+            Option.map (go a) ~f:(fun t -> (k, t))
+          else None)
+
+    (* [covered phi]: [phi] is built only from predicate-variable
+       applications whose arguments mention no predicate, other atoms that
+       mention none, connectives and ordinary quantifiers -- the shapes the
+       collection and the rewriting below see whole.  An application inside an
+       argument term or an atom, a fixpoint predicate inside a formula, a
+       [let] or a random binder would be an application the arity change
+       misses, so the pass declines on it, as the irrelevant-argument removal
+       does.  Shared nodes are answered once. *)
+    let covered phi =
+      let seen = PhysMemo.create () in
+      let rec go phi =
+        PhysMemo.memo seen phi () () (fun () ->
+            match phi with
+            | Formula.Atom (Atom.App (Predicate.Var _, args, _), _) ->
+                List.for_all args ~f:(fun a -> Set.is_empty (Term.pvs_of a))
+            | Formula.Atom (Atom.App (Predicate.Fixpoint _, _, _), _) -> false
+            | Formula.Atom (atm, _) -> Set.is_empty (Atom.pvs_of atm)
+            | Formula.UnaryOp (_, f, _) -> go f
+            | Formula.BinaryOp (_, f1, f2, _) -> go f1 && go f2
+            | Formula.Bind ((Formula.Forall | Formula.Exists), _, f, _) -> go f
+            | _ -> false)
+      in
+      go phi
+
+    let once ?record muclp =
+      let preds = muclp.Problem.preds in
+      if
+        not
+          (covered muclp.Problem.query
+          && List.for_all preds ~f:(fun (p : Pred.t) ->
+                 (not
+                    (List.contains_dup p.args ~compare:(fun (x, _) (y, _) ->
+                         Ident.tvar_compare x y)))
+                 && covered p.body))
+      then muclp
+      else
+      let formals_of = Hashtbl.Poly.create () in
+      List.iter preds ~f:(fun (p : Pred.t) ->
+          Hashtbl.Poly.set formals_of ~key:p.name ~data:p.args);
+      let tbl = PhysMemo.create () in
+      (* the candidates of each predicate, drawn first from its applications
+         outside its own body in order (the query's first), then, for the
+         positions left open, by the second draw below: a position takes the first
+         term offered for it whose formals are no chosen position's and which
+         mentions no chosen position's formal, so the chosen terms of one
+         predicate never mention each other's positions *)
+      let cands : (Ident.pvar, (int * Term.t) list) Hashtbl.Poly.t =
+        Hashtbl.Poly.create ()
+      in
+      (* [draw ~self ~offers caller phi]: add to [cands] what [offers] gives at
+         each application in [phi] -- of a predicate other than [caller]'s,
+         or with [self] of [caller]'s own only *)
+      let draw ~self ~offers caller phi =
+        List.iter (List.rev (calls_of phi)) ~f:(fun (callee, args) ->
+            match Hashtbl.Poly.find formals_of callee with
+            | Some formals
+              when List.length formals = List.length args
+                   && Bool.equal self
+                        (Option.exists caller ~f:(Ident.pvar_equal callee)) ->
+                let chosen =
+                  Option.value ~default:[] (Hashtbl.Poly.find cands callee)
+                in
+                let chosen =
+                  List.fold (offers callee formals args) ~init:chosen
+                    ~f:(fun chosen (k, t) ->
+                      let xk = fst (List.nth_exn formals k) in
+                      let chosen_x =
+                        List.map chosen ~f:(fun (j, _) ->
+                            fst (List.nth_exn formals j))
+                      in
+                      if
+                        List.exists chosen ~f:(fun (j, t') ->
+                            j = k || Set.mem (Term.tvs_of t') xk)
+                        || List.exists chosen_x
+                             ~f:(Set.mem (Term.tvs_of t))
+                      then chosen
+                      else chosen @ [ (k, t) ])
+                in
+                Hashtbl.Poly.set cands ~key:callee ~data:chosen
+            | _ -> ())
+      in
+      let offers1 _ formals args = candidates_of_site tbl formals args in
+      draw ~self:false ~offers:offers1 None muclp.Problem.query;
+      List.iter preds ~f:(fun (p : Pred.t) ->
+          draw ~self:false ~offers:offers1 (Some p.name) p.body);
+      let cands_of p =
+        Option.value ~default:[] (Hashtbl.Poly.find cands p)
+      in
+      let any () = not (Hashtbl.Poly.for_all cands ~f:List.is_empty) in
+      (* [x_k := t] for each surviving candidate of [p] *)
+      let subst_of (p : Pred.t) =
+        List.fold (cands_of p.name) ~init:Map.Poly.empty
+          ~f:(fun m (k, t) ->
+            Map.Poly.set m ~key:(fst (List.nth_exn p.args k)) ~data:t)
+      in
+      let rewritten (p : Pred.t) =
+        let sub = subst_of p in
+        if Map.Poly.is_empty sub then p.body
+        else with_shared_subst (fun () -> Formula.subst sub p.body)
+      in
+      (* drop each candidate failing at some application, until none does *)
+      let rec settle () =
+        let failing = Hash_set.Poly.create () in
+        let check phi =
+          List.iter (calls_of phi) ~f:(fun (callee, args) ->
+              match (cands_of callee, Hashtbl.Poly.find formals_of callee) with
+              | [], _ | _, None -> ()
+              | cs, Some formals ->
+                  if List.length formals <> List.length args then
+                    List.iter cs ~f:(fun (k, _) ->
+                        Hash_set.add failing (callee, k))
+                  else
+                    let sub =
+                      Map.Poly.of_alist_exn
+                      @@ List.map2_exn formals args ~f:(fun (x, _) a ->
+                             (x, a))
+                    in
+                    List.iter cs ~f:(fun (k, t) ->
+                        if
+                          not
+                            (same_value (List.nth_exn args k)
+                               (Term.subst sub t))
+                        then Hash_set.add failing (callee, k)))
+        in
+        check muclp.Problem.query;
+        List.iter preds ~f:(fun p -> check (rewritten p));
+        if not (Hash_set.is_empty failing) then (
+          Hashtbl.Poly.filter_mapi_inplace cands ~f:(fun ~key ~data ->
+              Some
+                (List.filter data ~f:(fun (k, _) ->
+                     not (Hash_set.mem failing (key, k)))));
+          settle ())
+      in
+      if any () then settle ();
+      (* the second draw, for the positions the first left without a
+         surviving candidate: the term basis of [term_candidates_of_site],
+         from each predicate's applications in its own body first (a
+         recursive application shows how a position moves with the others,
+         where an entry application often fixes them all to constants), then
+         from the query and the other bodies as above; then [settle] again,
+         which keeps the greatest closed subset of all the candidates *)
+      let before = Hashtbl.Poly.map cands ~f:List.length in
+      let offers2 callee formals args =
+        let taken = cands_of callee in
+        term_candidates_of_site tbl formals args ~open_:(fun k ->
+            not (List.exists taken ~f:(fun (j, _) -> j = k)))
+      in
+      List.iter preds ~f:(fun (p : Pred.t) ->
+          draw ~self:true ~offers:offers2 (Some p.name) p.body);
+      draw ~self:false ~offers:offers2 None muclp.Problem.query;
+      List.iter preds ~f:(fun (p : Pred.t) ->
+          draw ~self:false ~offers:offers2 (Some p.name) p.body);
+      if
+        Hashtbl.Poly.existsi cands ~f:(fun ~key ~data ->
+            List.length data
+            <> Option.value ~default:0 (Hashtbl.Poly.find before key))
+      then settle ();
+      if not (any ()) then muclp
+      else
+        let dropped p k =
+          List.exists (cands_of p) ~f:(fun (k', _) -> k = k')
+        in
+        let drop_args =
+          map_atom_shared ~f:(function
+            | Atom.App (Predicate.Var (pvar, sorts), args, info)
+              when not (List.is_empty (cands_of pvar)) ->
+                let args, sorts =
+                  List.filteri (List.zip_exn args sorts) ~f:(fun k _ ->
+                      not (dropped pvar k))
+                  |> List.unzip
+                in
+                Formula.mk_atom @@ Atom.mk_pvar_app pvar sorts args ~info
+            | atm -> Formula.mk_atom atm)
+        in
+        let preds =
+          List.map preds ~f:(fun (p : Pred.t) ->
+              let sub = subst_of p in
+              List.iter (cands_of p.name) ~f:(fun (k, t) ->
+                  Common.PhaseTime.event "muclp-determined-args/erased";
+                  Option.iter record ~f:(fun r ->
+                      r := (p.name, fst (List.nth_exn p.args k), t) :: !r));
+              let kept k = not (dropped p.name k) in
+              {
+                p with
+                args = List.filteri p.args ~f:(fun k _ -> kept k);
+                arg_original_names =
+                  (if
+                     List.length p.arg_original_names = List.length p.args
+                   then List.filteri p.arg_original_names ~f:(fun k _ -> kept k)
+                   else p.arg_original_names);
+                body = drop_args (rewritten p);
+                (* a declared candidate atom over a removed parameter is the
+                   same fact over the kept ones at every reached tuple *)
+                candidates =
+                  (if Map.Poly.is_empty sub then p.candidates
+                   else List.map p.candidates ~f:(Formula.subst sub));
+              })
+        in
+        Problem.make preds (drop_args muclp.Problem.query)
+
+    (* rounds until one removes nothing: a round draws its candidates from
+       the bodies as they are, so a position whose generating application
+       passes a parameter the same round removes from the caller is drawn in
+       the next one.  Each further round removes at least one position, so
+       there are at most as many rounds as positions. *)
+    let rec optimize ?record muclp =
+      let res = once ?record muclp in
+      if phys_equal res muclp then res else optimize ?record res
   end
 
   (* Removal of irrelevant argument positions.
@@ -2845,12 +3381,184 @@ module Make (Config : Config.ConfigType) = struct
                  (List.init (List.length p.args) ~f:Fn.id)
                  ~f:(fun i -> not (Hash_set.mem relevant_pos (p.name, i))) ))
 
+    (* The value a dropped position receives at every application, when there
+       is one.  [Unreached]: no application gives the position a value (yet);
+       [Const t]: every application gives the closed term [t]; [Varying]:
+       anything else. *)
+    type received = Unreached | Const of Term.t | Varying
+
+    (* two closed terms are one value when they are equal as values of OCaml;
+       a term polymorphic equality cannot compare (it raises) counts as
+       different, which only loses a substitution *)
+    let same_term t1 t2 =
+      try Stdlib.( = ) t1 t2
+      with exn_ when not (Common.Timer.is_async exn_) -> false
+
+    let join v1 v2 =
+      match (v1, v2) with
+      | Unreached, v | v, Unreached -> v
+      | Const t1, Const t2 when same_term t1 t2 -> v1
+      | _ -> Varying
+
+    (* [received_constants irr muclp]: for each dropped position [(P, i)] (as
+       [irr] gives them) whose argument at every application of [P] in the
+       query and in the bodies is one closed term [c] -- written there as [c]
+       itself, or as the formal of a dropped position of the caller that
+       itself receives [c] -- the term [c], keyed by [(P, i)].  It is the
+       least solution of "a position receives the join of what its
+       applications pass", over the lattice [Unreached < Const c < Varying]
+       (a monotone system of finite height, solved by iterating to its
+       fixed point), so a position on a cycle of pass-throughs fed by one
+       constant receives that constant.  An argument with a free variable
+       bound on the path, or a formal of a kept position, is [Varying].
+       Guarantee: if [(P, i) |-> c] is returned, then in every unfolding of
+       the problem from its query every application of [P] has [c] at
+       position [i] (induction on the depth of the unfolding).  Assumes the
+       shapes [irrelevant] accepts (it raised [Unsupported] otherwise). *)
+    let received_constants irr muclp =
+      (* each edge: (target position, `Closed c | `From position | `Other) *)
+      let edges = ref [] in
+      let add tgt src = edges := (tgt, src) :: !edges in
+      let scan_body formals fml =
+        let seen = PhysMemo.create () in
+        let rec scan bound fml =
+          match PhysMemo.find seen fml bound () with
+          | Some () -> ()
+          | None ->
+              scan_node bound fml;
+              PhysMemo.store seen fml bound () ()
+        and scan_node bound fml =
+          match fml with
+          | Formula.Atom (Atom.App (Predicate.Var (pvar, _), args, _), _) ->
+              let drop = dropped irr pvar in
+              if not (Set.is_empty drop) then
+                List.iteri args ~f:(fun i arg ->
+                    if Set.mem drop i then
+                      let tgt = (pvar, i) in
+                      match arg with
+                      | Term.Var (y, _, _) when not (Set.mem bound y) -> (
+                          match Map.Poly.find formals y with
+                          | Some srcs ->
+                              List.iter srcs ~f:(fun src -> add tgt (`From src))
+                          | None -> add tgt `Other)
+                      | _ ->
+                          if
+                            Set.is_empty (Term.tvs_of arg)
+                            && Set.is_empty (Term.pvs_of arg)
+                          then add tgt (`Closed arg)
+                          else add tgt `Other)
+          | Formula.Atom _ -> ()
+          | Formula.UnaryOp (_, f, _) -> scan bound f
+          | Formula.BinaryOp (_, f1, f2, _) ->
+              scan bound f1;
+              scan bound f2
+          | Formula.Bind (_, bounds, f, _) ->
+              scan (Set.union bound (Set.Poly.of_list (List.map ~f:fst bounds))) f
+          | _ -> ()
+        in
+        scan Set.Poly.empty fml
+      in
+      scan_body Map.Poly.empty muclp.Problem.query;
+      List.iter muclp.Problem.preds ~f:(fun p ->
+          (* a formal maps to the dropped positions it is the parameter of; a
+             formal of a kept position is not in the map, so passing it on is
+             [`Other] *)
+          let drop = dropped irr p.Pred.name in
+          let kept_names =
+            Set.Poly.of_list
+            @@ List.filter_mapi p.Pred.args ~f:(fun i (x, _) ->
+                   if Set.mem drop i then None else Some x)
+          in
+          let formals =
+            List.foldi p.Pred.args ~init:Map.Poly.empty ~f:(fun i acc (x, _) ->
+                if Set.mem drop i && not (Set.mem kept_names x) then
+                  Map.Poly.add_multi acc ~key:x ~data:(p.Pred.name, i)
+                else acc)
+          in
+          scan_body formals p.Pred.body);
+      let value = Hashtbl.Poly.create () in
+      let get pos = Option.value (Hashtbl.find value pos) ~default:Unreached in
+      let changed = ref true in
+      while !changed do
+        changed := false;
+        List.iter !edges ~f:(fun (tgt, src) ->
+            let v =
+              match src with
+              | `Closed c -> Const c
+              | `From pos -> get pos
+              | `Other -> Varying
+            in
+            let old = get tgt in
+            let nv = join old v in
+            let moved =
+              match (old, nv) with
+              | Unreached, Unreached | Varying, Varying -> false
+              | Const _, Const _ -> false
+              | _ -> true
+            in
+            if moved then (
+              Hashtbl.set value ~key:tgt ~data:nv;
+              changed := true))
+      done;
+      Hashtbl.filter_map value ~f:(function Const c -> Some c | _ -> None)
+
+    (* [carry_candidates irr muclp p]: [p]'s declared candidate atoms
+       ([Pred.t]'s [candidates], over [p]'s parameter names) for [p] without
+       its dropped positions.  An atom that mentions a dropped formal [x_i]
+       receiving the constant [c] at every application
+       ([received_constants]) becomes [phi[c/x_i]]; one that mentions a
+       dropped formal receiving no single constant is returned unchanged, so
+       that the reader of the candidates finds it over a parameter that is no
+       longer there and reports it as not carried, as before.  Exact for the
+       candidates' purpose: every application of [p] reached from the query
+       has [c] at [i], so [phi] holds of every reached argument tuple exactly
+       when [phi[c/x_i]] holds of its restriction to the kept positions; and
+       the candidates are hints that every consumer checks, so no answer
+       depends on them.  [c] is closed, so the substitution captures
+       nothing.  Costs nothing when no atom mentions a dropped formal (the
+       constants are computed lazily, once for the problem). *)
+    let carry_candidates irr consts (p : Pred.t) =
+      let drop = dropped irr p.name in
+      if Set.is_empty drop || List.is_empty p.candidates then p.candidates
+      else
+        let dropped_formals =
+          Set.Poly.of_list
+          @@ List.filter_mapi p.args ~f:(fun i (x, _) ->
+                 if Set.mem drop i then Some x else None)
+        in
+        let mentions phi =
+          not (Set.are_disjoint dropped_formals (Formula.tvs_of phi))
+        in
+        if not (List.exists p.candidates ~f:mentions) then p.candidates
+        else
+          let consts = Lazy.force consts in
+          let sub =
+            List.foldi p.args ~init:Map.Poly.empty ~f:(fun i acc (x, _) ->
+                if Set.mem drop i then
+                  match Hashtbl.find consts (p.name, i) with
+                  | Some c -> Map.Poly.set acc ~key:x ~data:c
+                  | None -> acc
+                else acc)
+          in
+          List.map p.candidates ~f:(fun phi ->
+              if not (mentions phi) then phi
+              else
+                let phi' = Formula.subst sub phi in
+                (* the phase account's act counters: a candidate atom over a
+                   dropped position carried by its constant, or left over a
+                   parameter that is gone; nothing reads them to decide *)
+                if Set.are_disjoint dropped_formals (Formula.tvs_of phi') then
+                  Common.PhaseTime.event "cand-carry/muclp-irrelevant-carried"
+                else Common.PhaseTime.event "cand-carry/muclp-irrelevant-lost";
+                phi')
+
     let optimize muclp =
       try
         let irr = irrelevant muclp in
         if Map.Poly.for_all irr ~f:Set.is_empty then muclp
         else
           let tbl = PhysMemo.create () in
+          let consts = lazy (received_constants irr muclp) in
           let preds =
             List.map muclp.Problem.preds ~f:(fun p ->
                 let drop = dropped irr p.Pred.name in
@@ -2863,6 +3571,7 @@ module Make (Config : Config.ConfigType) = struct
                      then List.filteri p.arg_original_names ~f:keep
                      else p.arg_original_names);
                   body = rewrite tbl irr p.body;
+                  candidates = carry_candidates irr consts p;
                 })
           in
           Problem.make preds (rewrite tbl irr muclp.Problem.query)
@@ -2986,6 +3695,7 @@ module Make (Config : Config.ConfigType) = struct
                 let splits0 = Atomic.get OnePoint.split_count in
                 let factors0 = Atomic.get OnePoint.factor_count in
                 let groups0 = Atomic.get OnePoint.group_count in
+                let nested0 = Atomic.get OnePoint.nested_count in
                 let res =
                   OnePoint.problem_split
                     ~factor:config.one_point_split_factor
@@ -2994,15 +3704,17 @@ module Make (Config : Config.ConfigType) = struct
                     muclp
                 in
                 (* with the step trace on: the distributions (S2/S3),
-                   factorings (S5) and regroupings (S6) this step made and
+                   factorings (S5) and regroupings (S6) this step made, the
+                   distributions only the nested guard (S3') accepted, and
                    the predicates it added, so a census can tell where the
                    split acts (prints only) *)
                 if step_trace then
                   Out_channel.eprintf
-                    "[optimizer-step] one-point-split splits=%d factors=%d groups=%d preds_added=%d\n%!"
+                    "[optimizer-step] one-point-split splits=%d factors=%d groups=%d nested=%d preds_added=%d\n%!"
                     (Atomic.get OnePoint.split_count - splits0)
                     (Atomic.get OnePoint.factor_count - factors0)
                     (Atomic.get OnePoint.group_count - groups0)
+                    (Atomic.get OnePoint.nested_count - nested0)
                     (List.length res.Problem.preds
                     - List.length muclp.Problem.preds);
                 res)
@@ -3090,6 +3802,10 @@ module Make (Config : Config.ConfigType) = struct
       |> step "unreached" EraseUnreachedPredicates.optimize
       |> step "const-args"
            (if elim_pvar_args then EraseConstVariables.optimize ?record:erased_constants
+            else Fn.id)
+      |> step "determined-args"
+           (if elim_pvar_args && config.erase_determined_args then
+              EraseDeterminedArgs.optimize ?record:erased_constants
             else Fn.id)
       |> step "top-bot" (CheckAndReplaceToTopOrBot.optimize ~id)
       |> step "simplify-final" Problem.simplify

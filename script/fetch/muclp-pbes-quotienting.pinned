@@ -1,9 +1,7 @@
 # outputs of script/gen_muclp_pbes.sh pbes-quotienting, pinned: name<TAB>sha256 of the .hes; a name on several lines
 # accepts each (mCRL2 prints traingate.fairness in one of three orders: 24, 2 and 2 of 28 fresh runs, the third,
 # sha256 65327315216e..., not pinned)
-# translator and generator as committed with this pin; mCRL2 202507.0 (1db00c84f6) built from source on EC2, 2026-11-09
-# 2026-11-10 (task pbesall-1110): mCRL2 202607.0 outputs added; a name on several lines accepts each (mCRL2 prints some PBESs in another order of summands or variables from run to run)
-# 2026-11-10 (task pbeslist-1110): lists, sets over enumerations and map graphs translated; TXT_LIMIT 256 MiB
+# a name on several lines accepts each output: mCRL2 prints some PBESs in another order of summands or variables from run to run, and every order seen with mCRL2 202507.0 and 202607.0 is pinned
 abp_oneplacebuffer.finite	229e56fd440e0b15dafd102ca1b5fd78796c1593a3d004703d4d7cb66327a15b
 abp_oneplacebuffer.finite	ad53faf8dccb387c7bb7b73434eae10b46bc546a923870abe54bfed6d182565c
 abp_oneplacebuffer.infinite	9ab9c975a1c41a23bf51ba9216a11e3b7f978f5084e019dacb9d56dc07ffc7ab

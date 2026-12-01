@@ -125,6 +125,21 @@ let dual_of_solution (sol : Logic.term_subst_map) =
 
 let is_fix (q : MuCLP.Pred.t) = Stdlib.( = ) q.kind Predicate.MuOrNu
 
+(* Sorts may contain [Set.Poly] values (in particular [SPoly]), so polymorphic
+   equality can reach their comparator closure.  The datatype key compares the
+   supported first-order sort structure without depending on collection shape. *)
+let equal_sort s1 s2 =
+  phys_equal s1 s2
+  ||
+  try
+    Sexp.equal
+      (Datatype.structural_sort_key s1)
+      (Datatype.structural_sort_key s2)
+  with
+  | Failure msg
+    when String.is_prefix msg ~prefix:"[datatype:structural_sort_key]" -> (
+      try Stdlib.( = ) s1 s2 with Invalid_argument _ -> false)
+
 (* [contexts received w]: the binders of [w]'s round ([w]'s body, each [fix]
    application unfolded), each once, in the order met: (the predicate whose
    body binds it, the binder, its sort, the variables in scope there in
@@ -227,7 +242,7 @@ let mappings (params : sort_env_list) (scope : sort_env_list) cap =
     | (x, s) :: rest ->
         let tails = go rest in
         List.concat_map
-          (List.filter scope ~f:(fun (_, s') -> Stdlib.( = ) s s'))
+          (List.filter scope ~f:(fun (_, s') -> equal_sort s s'))
           ~f:(fun (y, s') ->
             List.map tails ~f:(fun tl -> (x, Term.mk_var y s') :: tl))
   in
@@ -259,7 +274,7 @@ let candidates dual (received : MuCLP.Problem.t) (p, x, s, scope) =
               let targets = pr.args @ List.drop before (List.length before - d) in
               if
                 List.for_all2_exn params targets ~f:(fun (_, s1) (_, s2) ->
-                    Stdlib.( = ) s1 s2)
+                    equal_sort s1 s2)
               then
                 [
                   Term.subst
@@ -279,7 +294,7 @@ let candidates dual (received : MuCLP.Problem.t) (p, x, s, scope) =
   in
   let vars =
     List.filter_map scope ~f:(fun (y, s') ->
-        if Stdlib.( = ) s s' then Some (Term.mk_var y s') else None)
+        if equal_sort s s' then Some (Term.mk_var y s') else None)
   in
   let consts =
     match s with
@@ -335,10 +350,12 @@ let valid ~id phi =
   try Z3Smt.Z3interface.is_valid ~id ~timeout:(Some check_timeout_ms) fenv phi
   with exn_ when not (Common.Timer.is_async exn_) -> false
 
-(* [recurrent ~id ~print received dual w]: a set [D] over [w]'s parameters
-   and the binder terms of [w]'s round such that [D => pre(D)] is valid, or
-   [Error why] *)
-let recurrent ~id ~print (received : MuCLP.Problem.t) dual (w : MuCLP.Pred.t) =
+(* [recurrent ~id ~print ?starts received dual w]: a set [D] over [w]'s
+   parameters and the binder terms of [w]'s round such that [D => pre(D)] is
+   valid, or [Error why].  The sets strengthened into [D] are [starts] when
+   given (over [w]'s parameters), else [start_sets dual w]. *)
+let recurrent ~id ~print ?starts (received : MuCLP.Problem.t) dual
+    (w : MuCLP.Pred.t) =
   let ctxs = contexts received w in
   let combos =
     List.fold ctxs ~init:[ [] ] ~f:(fun combos ((p, x, _, _) as c) ->
@@ -354,7 +371,7 @@ let recurrent ~id ~print (received : MuCLP.Problem.t) dual (w : MuCLP.Pred.t) =
                List.map cands ~f:(fun t -> combo @ [ ((p, x), t) ])))
           max_combos)
   in
-  let starts = start_sets dual w in
+  let starts = match starts with Some l -> l | None -> start_sets dual w in
   let queries = ref 0 in
   let try_one combo d0 =
     let choice p x =
@@ -909,3 +926,116 @@ let witness ?skipped_depths ~id ?(print = fun _ -> ())
                     Error
                       ( "no-lasso-found",
                         String.concat ~sep:"; " (List.rev !reasons) ))))))
+
+(* -- A witness of another problem, checked on this one --------------------- *)
+
+(* [recheck ~id ~print ~received w]: [Ok source] when the non-termination
+   witness [w], found for ANOTHER problem whose predicates have the names
+   and parameters of [received]'s (a system with more runs), is turned into
+   evidence that [received] itself is refuted; [Error why] otherwise.
+   Nothing in [w] is trusted, only its shape is reused:
+   - a lasso ([w.violation] with [cycle_from = Some _]) is replayed on
+     [received] by ground evaluation ([Violation.replay_lasso]), so it is
+     accepted exactly when every step, the nondeterministic values included,
+     is a step of [received] and the back edge closes there;
+   - a recurrent set [D] of a cut point [head] is kept only when [received]
+     has a least fixpoint [head] with the same parameters (names and sorts),
+     [D], strengthened by [received]'s own one-round preimages, passes
+     [recurrent]'s check on [received] (a VALIDITY query, [D => pre(D)],
+     plus [D] shown non-empty), and a stem into the resulting set is found
+     and replayed on [received] by ground evaluation ([stem]);
+   - a cycle head, or no witness, is refused: it says only that the other
+     problem was refuted, which is no evidence about [received].
+   Sound by the argument of [witness]: an accepted lasso or recurrent set
+   with its stem is an infinite run of [received].  Never raises except an
+   asynchronous exception. *)
+(* [cand_of_violation v]: the candidate tree whose replay read off [v]: each
+   step a node with its configuration, its binders' values and its child
+   steps in [v]'s order; the query's binders at [v.initial].  Raises when a
+   recorded value is not a closed term the evaluator reads. *)
+let cand_of_violation (v : Witness.violation) : V.cand_root =
+  let value (b : Witness.binding) = Evaluator.eval_term b.value in
+  let steps = Array.of_list v.steps in
+  let rec node i =
+    let (st : Witness.step) = steps.(i) in
+    {
+      V.cpred = st.pred;
+      cvals = List.map st.args ~f:value;
+      binders =
+        Map.Poly.of_alist_reduce ~f:(fun a _ -> a)
+        @@ List.filter_map st.events ~f:(function
+             | Witness.Bind b -> Some (b.var, value b)
+             | Child _ -> None);
+      children =
+        List.filter_map st.events ~f:(function
+          | Witness.Child j -> Some (node j)
+          | Bind _ -> None);
+    }
+  in
+  {
+    V.qbinders =
+      Map.Poly.of_alist_reduce ~f:(fun a _ -> a)
+      @@ List.map v.initial ~f:(fun b -> (b.var, value b));
+    roots = List.map v.roots ~f:node;
+  }
+
+let recheck ?skipped_depths ~id ?(print = fun _ -> ())
+    ~(received : MuCLP.Problem.t) (w : Witness.t) =
+  let protect f =
+    try f ()
+    with exn_ when not (Common.Timer.is_async exn_) ->
+      Error ("raised " ^ Exn.to_string exn_)
+  in
+  if not (V.is_nontermination_shape received) then
+    Error "not a termination problem (an existential, or no least fixpoint)"
+  else
+    let lasso () =
+      match w.violation with
+      | Some ({ cycle_from = Some _; _ } as v) ->
+          protect (fun () ->
+              Result.map ~f:(fun _ -> "lasso")
+                (V.replay_lasso ~source:"relaxed-lasso" received
+                   (cand_of_violation v)))
+      | Some _ -> Error "a finite path, not a lasso"
+      | None -> Error "no lasso"
+    in
+    let recurrent_entry () =
+      List.find_map w.entries ~f:(function
+        | Witness.Recurrent { head; hparams; set; _ } -> Some (head, hparams, set)
+        | _ -> None)
+    in
+    match lasso () with
+    | Ok src -> Ok src
+    | Error why_lasso -> (
+        match recurrent_entry () with
+        | None ->
+            Error
+              (sprintf "lasso: %s; no recurrent set (a cycle head alone is not checkable)"
+                 why_lasso)
+        | Some (head, hparams, set) -> (
+            match
+              List.find received.preds ~f:(fun (q : MuCLP.Pred.t) ->
+                  Ident.pvar_equal q.name head
+                  && Stdlib.( = ) q.kind Predicate.Mu)
+            with
+            | None ->
+                Error
+                  (sprintf "lasso: %s; %s is not a least fixpoint here" why_lasso
+                     (Ident.name_of_pvar head))
+            | Some (wp : MuCLP.Pred.t)
+              when not
+                     (List.length wp.args = List.length hparams
+                     && List.for_all2_exn wp.args hparams ~f:(fun (x, s) (y, t) ->
+                            Ident.tvar_equal x y && equal_sort s t)) ->
+                Error
+                  (sprintf "lasso: %s; %s has other parameters here" why_lasso
+                     (Ident.name_of_pvar head))
+            | Some wp ->
+                protect (fun () ->
+                    Result.bind
+                      (recurrent ~id ~print ~starts:[ set ] received empty_dual wp)
+                      ~f:(fun (d, _) ->
+                        Result.map (stem ?skipped_depths ~id ~print received wp d)
+                          ~f:(fun _ -> "recurrent set"))
+                    |> Result.map_error ~f:(fun why ->
+                           sprintf "lasso: %s; recurrent set: %s" why_lasso why))))

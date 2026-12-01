@@ -43,8 +43,23 @@
  (libraries external_process_test CoAR.common))
 
 (executable
+ (name ext_process_lifetime)
+ (modules ext_process_lifetime)
+ (libraries core CoAR.ExternalSmt))
+
+(executable
+ (name sequential_portfolio_lifetime)
+ (modules sequential_portfolio_lifetime)
+ (libraries CoAR.common))
+
+(executable
  (name command_status)
  (modules command_status)
  (libraries core unix CoAR.common CoAR.ast CoAR.Z3Smt
   CoAR.PCSat.coordination CoAR.PCSat CoAR.PCSat.common
   CoAR.pCSP CoAR.PCSat.validation))
+
+(executable
+ (name sequential_portfolio_release)
+ (modules sequential_portfolio_release)
+ (libraries unix CoAR.common))

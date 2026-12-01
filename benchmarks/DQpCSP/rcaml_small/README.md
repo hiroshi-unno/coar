@@ -19,7 +19,8 @@ instance, for every `s`; with the least model the converse holds too, so the sma
 program's verdict as the whole instance does.
 
 **Labels** (the manifest, `manifest.tsv` here, gives each one's evidence): `unsat` when the whole instance is labelled
-`unsat` from a violating run of the program replayed in native OCaml (any `s`); `sat` when the whole instance is
+`unsat` (by a violating run of the program replayed in native OCaml, a functor's witness bundle or a re-verified
+refutation of the specialised system) and `he=ok` (any `s`); `sat` when the whole instance is
 labelled `sat` and `s` is the least model, or when PCSat's solution of the small instance is re-verified clause by
 clause, or when `s` comes from a model of the specialised system that Z3 re-verifies clause by clause (which shows the
 whole instance and the small one satisfiable); otherwise `unlabelled`. A solver's own `unsat` is recorded and is not
@@ -41,21 +42,3 @@ derived from the whole instance's file and label.
 **Against the hand-written files.** `arm_counterparts.tsv` here gives, for each of the 34 hand-written instances of
 `benchmarks/DQpCSP/arm/` and `benchmarks/DQpfwCSP/arm/`, its generated counterpart (or none, with the reason), the
 counterpart's label and its evidence.
-
-**How they were made** (2026-11-10): see the manifest's evidence column and the generator's commit in the git log of
-this directory.
-
-Two more were added later on 2026-11-10, `pred_poly_queue_handoff_two_contexts_{sat_small_sat,unsat_small_unsat}`,
-the small forms of the programs `benchmarks/OCaml/safety/pred_poly/queue_handoff_two_contexts_{valid,invalid}.ml` (the
-source programs written for the hand-written `arm_queue_dq_handoff_*` pair), by `--small-of` with the generator and a
-build of CoAR commit 9cc2066af0 (main.exe md5 3ae9bbe7cfd1).
-
-On 2026-11-11 the manifest's `source` column was brought to the program paths after the 2026-11-09 layout change
-(11 rows; each moved program is byte-identical at its new path). The eight unlabelled small forms stay unlabelled:
-seven are small forms of whole instances whose specialised system has no model, so they await an `unsat` rule that
-does not rest on a violating run, and `pred_poly_ghost_free_shift_sat_small`'s PCSat solution leaves one constraint
-undecided by Z3.
-
-On 2026-11-12 three small forms whose derivation from today's whole instance no longer matched the tracked file
-(`pred_poly_ghost_free_queue_1_{sat,unsat}_small`, `pred_poly_ghost_free_amb_3_simpl_unsat_oppoly_small`; the derivation
-gave one file in 5 of 5 runs of each) were regenerated with `script/gen_rcaml_dq_derived.sh small`; labels unchanged.

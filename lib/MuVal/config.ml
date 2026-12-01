@@ -377,6 +377,27 @@ type t = {
           that leaves an outer loop no cycle of its own (every outer pass then
           crosses the inner loop's head), so that the outer ranking must be
           found there, lexicographically with the inner one *)
+  lts_finite_control_dag_walk : bool; [@default true]
+      (** with [lts_finite_control], the split's collection of the
+          assignments and of the variables guards read visits each physically
+          shared compound command once instead of once per path to it.  The
+          collected sets are the same, so the split and the answer are those
+          of the tree walk; only the memory and time of the collection
+          change (the contracted commands are DAGs whose tree can be
+          thousands of times larger: on generated SV-COMP reachability
+          systems the tree walk's assignment list alone reached a 6 GB
+          memory cap, the DAG walk stays under 4 GB).  [false] keeps the
+          tree walk, for comparison only *)
+  lts_scalarize_arrays : bool; [@default true]
+      (** with the [-p lts*] questions about locations (termination,
+          non-termination, safety, Buechi), replace each array-sorted
+          variable of the transition system whose cells are only ever named
+          by constants by one scalar variable per cell
+          ([LTS.Problem.scalarize_arrays]: a forward constant propagation
+          fixes the indices; an array read or written at a non-constant index,
+          or used whole, is left as it is).  The result is bisimilar on the
+          reachable states, so this moves what is searched for, never a
+          verdict *)
   lts_scc_precheck : bool; [@default true]
       (** with [-p ltsterm] on a transition system that names no error
           location, first decide the nontrivial strongly connected
@@ -390,6 +411,58 @@ type t = {
   lts_scc_precheck_limit : float; [@default 10.]
       (** the wall-clock limit, in seconds, of [lts_scc_precheck]'s copy;
           read only when that is on *)
+  lts_scc_precheck_entry : LTS.Problem.scc_entry;
+      [@default LTS.Problem.Every_location]
+      (** where [lts_scc_precheck]'s restriction enters a component
+          ([LTS.Problem.scc_restriction]): [Every_location], at every location
+          of it in every state; [Entry_edges], only along the transitions
+          that enter it from outside, from the states a forward pass over the
+          code before it allows ([LTS.Problem.entry_abstraction]).  The
+          latter is a weaker question: its restriction terminates wherever
+          [Every_location]'s does, and also on loops guarded by the code
+          before them; how fast the solver answers it is measured, not
+          implied.  Read only when [lts_scc_precheck] is on; either way only
+          [YES] is decisive *)
+  lts_scc_precheck_lasso : bool; [@default true]
+      (** whether [lts_scc_precheck]'s solve of the restriction runs the lasso
+          search that [lasso_race] selects; [false] solves it with
+          [lasso_race = No_lasso_race], leaving the whole system's own solve
+          as it is.  The pre-check accepts only [YES] and a lasso answers only
+          [NO], so the search cannot change what the pre-check decides; off,
+          it saves the search's time on every restriction (on a loop-head
+          restriction with [Entry_edges], most of the pre-check's time), and
+          a restriction that has a lasso then runs to [lts_scc_precheck_limit]
+          or to the primal's and dual's own [NO] instead of stopping at the
+          lasso.  Read only when [lts_scc_precheck] is on *)
+  lts_range_guards_relaxed_raced : bool; [@default true]
+      (** with [-p ltsterm], no certificate asked for, on a transition system
+          that carries machine-range guards in its assumptions ([e >=
+          -2^(w-1) && e < 2^(w-1)], what a C translator writes for a signed
+          operation that must not overflow), solve it in a forked copy and,
+          beside it, the same system with those guards taken out
+          ([LTS.Problem.relax_range_guards]), and answer the first of: the
+          guarded copy's [YES] or [NO], or the relaxed copy's [YES].  Taking
+          a guard out only adds runs, so a relaxed system that terminates
+          proves the guarded one terminates; a relaxed [NO] (a run the guards
+          may forbid) is never reported, and with no [YES] from either the
+          guarded copy's answer stands.  It can only add [YES] answers, at
+          the cost of a second solver beside the first on the inputs it acts
+          on.  Raced, never substituted: a guard can be what makes a loop
+          finite (a counter that cannot pass the type's maximum), and then
+          only the guarded system terminates *)
+  lts_range_relaxed_values : bool; [@default true]
+      (** with [lts_range_guards_relaxed_raced], the relaxed copy also takes
+          out the ranges a translator states of typed values: a sized
+          nondeterministic value ([nondet_int ()]) is read as an unsized
+          one, and a range assumption on a variable or a memory cell (a pair
+          of a type's bounds, a lone bound at a type's extreme whose
+          complement no assumption states, a disjunction [drawn[i] == 0 ||
+          (lo <= t && t < hi)]) is taken out
+          ([LTS.Problem.relax_range_guards ~values]).  It only adds runs to
+          the relaxed copy, so its soundness is the race's: only the relaxed
+          copy's [YES] is used.  It makes the race act on every generated
+          system with a typed draw, not only on those with operation
+          guards *)
   lts_explicit_states : int; [@default 1_000_000]
       (** with [-p ltsterm] on a transition system whose data is only ever
           compared with constants (assignments of numerals, copies and
@@ -402,6 +475,58 @@ type t = {
           [YES] or [NO] as the system is; past this many configurations it
           answers nothing and the system is solved as without it.  0 turns
           it off.  Not asked when a certificate is to be printed *)
+  lts_explicit_fold_values : int; [@default 16]
+      (** with [lts_explicit_states] positive, on a transition system outside
+          the explicit search's shape, first rewrite the commands that take
+          it outside by a case split over the finite value sets of the
+          variables they read, found by a forward analysis from the start
+          ([LTS.ExplicitSearch.fold_constant_values]): an assignment of
+          arithmetic over variables of at most this many values becomes a
+          choice of numeral assignments, a comparison of such arithmetic
+          becomes a choice of equalities with numerals; then search the
+          rewritten system if it is in the shape.
+          Contract: exact.  The rewrite keeps the runs from the start (the
+          same reachable states and the same transitions between them), and
+          termination from the start is a property of those runs, so the
+          search's answer on the rewritten system is the original system's;
+          a system the rewrite does not bring into the shape, or the search
+          does not finish within [lts_explicit_states], is solved as without
+          it, at the cost of the analysis and that bounded search.  The value
+          is the size of an exact case split, past which the split is
+          declined (a value set larger than it, or more combinations than it
+          in one command); it is not a time budget.  At 16, on the T2
+          translations of the termination corpora, every system the rewrite
+          brought into the shape was then decided by the search within 0.4 s
+          with the verdict it had without the rewrite.  0 turns it off *)
+  lts_explicit_wide : bool; [@default false]
+      (** with [lts_explicit_states] positive, on a transition system the
+          explicit search does not decide (outside its shape, or past its
+          bound), search the system as given by the wide search
+          ([LTS.ExplicitSearch.decide_wide]): over unbounded integers and
+          bit-vectors of up to 60 bits, compared with each other and with
+          numerals and computed on, each value read as a cut point, a
+          concrete value, or a tag of the interval between two cut points;
+          an interval's tags are made concrete when an order between them or
+          arithmetic needs it and it has at most [lts_explicit_fold_values]
+          values, and otherwise the search stops with no answer.
+          Contract: exact.  [YES] only from an exhaustive search of an
+          abstraction that simulates every concrete step, [NO] only when a
+          second search over concrete values alone closes a cycle, a real
+          infinite run; a decline, a stop or [lts_explicit_states]
+          configurations give no answer and the system is solved as without
+          it.  Off by default until it is measured *)
+  lts_explicit_wide_offsets : bool; [@default false]
+      (** with [lts_explicit_wide], let the wide search keep a tag plus or
+          minus a constant as such (the tag's unknown value shifted by a known
+          amount, modulo 2^w at width [w]) instead of making the tag's
+          interval concrete at the addition; an atom on such a value is
+          decided by the shifted interval's position where that fixes it,
+          and otherwise the interval is made concrete as before.  Contract:
+          exact, as [lts_explicit_wide] (every concrete state is still
+          represented); false is the wide search unchanged.  A shift is part
+          of a configuration, so a loop that keeps adding to a value it never
+          compares can reach [lts_explicit_states] (no answer).  Off by
+          default until it is measured *)
   automaton : LTS.Problem.automaton; [@default LTS.Problem.default_automaton]
       (** how [-p ltsmucal] reduces a linear-time property ([(ltl ...)],
           or [(automaton ... accepts)] with a nondeterministic automaton) to
@@ -521,6 +646,86 @@ type t = {
           assignment that passes there passes over the received problem too
           (the obligations outside the summaries are the same, and a
           summary's is [false => body]).  [false] (default): not run *)
+  split_disjunction_candidates : int; [@default 0]
+      (** at most this many generated split disjunctions per greatest
+          fixpoint ([DeclaredCandidates.split_disjunctions]: a bounded
+          universal on one side of an integer parameter compared with an
+          index, a bounded existential on the other side, and optionally a
+          scalar literal, all read off the predicate's body) are offered
+          beside its declared candidate atoms for the primal, where the
+          qualifier generator reads them, each kept whole, and the Houdini
+          pre-pass reads them only after a run over the declared atoms alone
+          found no solution.  Hints
+          only: nothing asserts them, so no answer depends on them.  Why: an
+          invariant such as "every machine above the token is passive, or one
+          at or below it is black, or the token is black" is a disjunction no
+          conjunction of its parts can stand in for.  [0] (default): none *)
+  universal_clause_candidates : int; [@default 0]
+      (** at most this many generated universal clauses per greatest fixpoint
+          ([DeclaredCandidates.universal_clauses]: disjunctions of at most
+          three literals over at most two indices bounded by a fixed set
+          parameter, the literals read off the predicate's body -- cell
+          literals of its arrays, scalar literals, emptiness of its set
+          parameters -- and an index equality) are offered after the split
+          disjunctions, read as they are.  Hints only: nothing asserts them,
+          so no answer depends on them.  Why: protocol invariants such as "no
+          node holds a grant while another holds an unlock" or "no abort was
+          sent if a commit was" relate cells of two arrays at two indices, or
+          the emptiness of two sets, which neither the cell template nor its
+          qualifiers write.  [0] (default): none *)
+  access_path_clauses : bool; [@default false]
+      (** with [universal_clause_candidates] [> 0]: also offer, per greatest
+          fixpoint, the generated universal clauses whose cells are reached
+          through access paths ([DeclaredCandidates.access_path_clauses]:
+          nested selects, datatype selectors, tuple indices, several indices
+          in one literal, any number of index variables, typed by the
+          positions they are read at), only those with a literal of these
+          kinds, each tier at most [universal_clause_candidates] long: the
+          clauses of one or two literals after the universal clauses, and
+          those of three as a later tier that the Houdini pre-pass reads only
+          when the earlier ones gave no solution.  Hints only: nothing
+          asserts them, so no answer depends on them.  Why: invariants of
+          distributed protocols relate cells of sets of tuples ("no two
+          votes of one node for different values") and of set-valued maps
+          over three or more indices, which the one-index cells of
+          [universal_clauses] cannot write.  [false] (default): none *)
+  quorum_clause_candidates : bool; [@default false]
+      (** add to each greatest fixpoint's declared candidate atoms, before
+          preprocessing, the generated quorum clauses
+          ([DeclaredCandidates.quorum_clauses]: for an action guarded by
+          "some quorum [Q] of a fixed set of sets has every member [m]
+          satisfy [G(m, v)]", the clauses [forall v. D(v) => forall Q. C[Q]
+          => exists n. Q[n] /\ (L(n, v) \/ X(v))], [L] a literal of [G] or its
+          negation, [X] absent or the action's effect cell [R[v]] or its
+          negation), carried with the declared atoms through preprocessing
+          and then read as a generated tier of their own, the first: the
+          Houdini pre-pass tries the declared atoms alone before them, so a
+          problem the declared atoms solve does not pay for their slow
+          checks.  Hints only: nothing asserts them, so no answer depends on
+          them.  Why:
+          the inductive invariants of quorum protocols (toy_consensus,
+          quorum_leader_election) need a lemma of this shape, which no
+          universal-clause candidate can write; declared by hand, the six
+          members of each of those inputs answered as cheaply as the one
+          lemma.  One stderr line per predicate with a guard.  [false]
+          (default): none *)
+  two_index_clauses : bool; [@default false]
+      (** add to each greatest fixpoint's declared candidate atoms, before
+          preprocessing, the generated two-index clauses
+          ([DeclaredCandidates.two_index_clauses]: for a body literal
+          [A[m] = v] over two bound integers, the clauses [forall i j. D(i)
+          /\ D'(j) => L1 \/ L2(i, j)], [L2] that literal or its complement at
+          [i], [j], [D] and [D'] the fixed domains read at [m] and [v], [L1]
+          a cell literal at [i] or at [j]), carried with the declared atoms
+          through preprocessing and then read as a generated tier of their
+          own, after the quorum clauses' tier: the Houdini pre-pass tries
+          the tiers before them first.  Hints only: nothing asserts them, so
+          no answer depends on them.  Why: the invariant of toy_consensus
+          (forall form) needs "every node has voted or its vote is not [v]",
+          which compares a cell with a second binder, a shape no universal
+          clause can write; declared by hand, that one lemma made the input
+          answer under the quorum clauses.  One stderr line per predicate
+          given some.  [false] (default): none *)
   second_round_growth_limit : float option; [@default None]
       (** [ParallelExc] optimizes the problem a second time before splitting
           it into the primal and the dual; with [Some f] the second round's
@@ -661,9 +866,20 @@ type t = {
   path_search : path_search; [@default No_path_search]
       (** whether a bounded search for a violation path runs first (see
           [path_search]); the default runs none *)
-  lasso_race : lasso_race; [@default No_lasso_race]
-      (** whether a lasso search runs beside or before the primal and the
-          dual (see [lasso_race]); the default runs none *)
+  lasso_race : lasso_race; [@default Lasso_path_first { max_depth = 16 }]
+      (** whether a lasso search runs beside or before the primal and the dual
+          (see [lasso_race]); the default runs the bounded search once before
+          them, up to depth 16: on termination problems it answers some
+          non-terminating programs the primal and the dual do not, on no extra
+          core, while the raced form's search has no bound on its memory *)
+  lasso_ranges_at_reads : bool; [@default false]
+      (** whether the lasso search of [lasso_race] states the range of an
+          array whose cells a frontend draws in a range ([lambda j. lo +
+          erem(x[j] - lo, n)]) only at the indices its question reads, instead
+          of at every index; a model is mapped into the range at the other
+          cells before its replay, and a lasso still answers only after the
+          replay (see [LassoPath.relax_ranges_of]).  The default asks the
+          range at every index *)
   witness_depths : witness_depths; [@default Doubling_depths]
       (** which depths the path, lasso and stem searches of a witness ask
           (see [witness_depths]); the default asks the doubling ones only.

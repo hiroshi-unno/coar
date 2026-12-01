@@ -273,64 +273,12 @@
 
   (* Declared functions.  [declare-forall-fun (f: D ->> E);] before the query
      declares [f] as a function universally quantified over the whole
-     problem: an uninterpreted function, read as an array-sorted variable
-     (an array is a total function, and array equality is extensional).
-     Contract: every predicate gains the declared variables as its first
-     parameters, in declaration order, every application of a predicate the
-     problem defines passes them on unchanged, and the query is closed by
-     [forall] over them.  This is exact: no equation changes the value of a
-     declared variable, so for each of its values the system with that value
-     passed along defines, at that value, the fixpoint of the system with it
-     fixed; the query holds for every value iff the problem holds in every
-     interpretation of the function.  A declared name that is also a
-     predicate, a parameter or a quantified variable would make an
-     occurrence mean two things, and is refused.  A problem without
-     declarations is returned as it is. *)
-  let thread_declared decls preds query =
-    if List.is_empty decls then (preds, query)
-    else
-      let names = String.Set.of_list
-          (List.map decls ~f:(fun (x, _) -> Ident.name_of_tvar x)) in
-      (match List.find_a_dup decls ~compare:(fun (x, _) (y, _) ->
-                 Ident.tvar_compare x y) with
-       | Some (x, _) ->
-           fail (sprintf "the function %s is declared twice" (Ident.name_of_tvar x))
-       | None -> ());
-      let defined =
-        String.Set.of_list
-          (List.map preds ~f:(fun (pred : Pred.t) -> Ident.name_of_pvar pred.name))
-      in
-      Set.iter names ~f:(fun x ->
-          if Set.mem defined x then
-            fail (sprintf "%s is declared as a function and defined as a \
-                           predicate" x));
-      let refuse_binder x =
-        if Set.mem names (Ident.name_of_tvar x) then
-          fail (sprintf "%s is declared as a function and bound as a \
-                         variable" (Ident.name_of_tvar x))
-      in
-      let sorts = List.map decls ~f:snd in
-      let terms = List.map decls ~f:(fun (x, s) -> Term.mk_var x s) in
-      let rec walk phi =
-        match phi with
-        | Formula.Atom (Atom.App (Predicate.Var (Ident.Pvar p, ss), args, info), info')
-          when Set.mem defined p ->
-            Formula.mk_atom ~info:info'
-              (Atom.mk_app ~info (Predicate.Var (Ident.Pvar p, sorts @ ss))
-                 (terms @ args))
-        | Formula.Atom _ -> phi
-        | Formula.UnaryOp (op, phi1, info) -> Formula.mk_unop ~info op (walk phi1)
-        | Formula.BinaryOp (op, phi1, phi2, info) ->
-            Formula.mk_binop ~info op (walk phi1) (walk phi2)
-        | Formula.Bind (b, senv, body, info) ->
-            List.iter senv ~f:(fun (x, _) -> refuse_binder x);
-            Formula.mk_bind ~info b senv (walk body)
-        | Formula.LetRec _ | Formula.LetFormula _ -> phi
-      in
-      ( List.map preds ~f:(fun (pred : Pred.t) ->
-            List.iter pred.args ~f:(fun (x, _) -> refuse_binder x);
-            { pred with args = decls @ pred.args; body = walk pred.body }),
-        Formula.mk_forall decls (walk query) )
+     problem: an uninterpreted function, read as an array-sorted variable.
+     The threading (every predicate gains the declared variables as its first
+     parameters, the query is closed over them) and its refusals are
+     [Problem.thread_universals]'s; a refusal is a syntax error here. *)
+  let thread_declared (decls, laws) preds query =
+    Problem.thread_universals ~fail decls ~laws preds query
 
   let resolve_bare preds query =
     let nullary =
@@ -404,11 +352,28 @@ query:
       fml
     }
 
-/* [declare-forall-fun (f: int ->> int) (p: int ->> bool);]: functions
-   universally quantified over the whole problem (see [thread_declared]) */
+/* [declare-forall-fun (f: int ->> int) :law forall (x: int). f[x] >= 0;]:
+   functions universally quantified over the whole problem, each declaration
+   optionally with a law assumed of them (see [thread_declared]); the
+   declared functions and the laws, each in file order */
 Decls:
+    { ([], []) }
+  | DECLFUN bounds=Bounds laws=Law SEMI decls=Decls {
+      let funs, laws' = decls in
+      (bounds @ funs, laws @ laws')
+    }
+
+Law:
     { [] }
-  | DECLFUN bounds=Bounds SEMI decls=Decls { bounds @ decls }
+  | COLON kw=ID law=Formula {
+      if not (String.equal kw "law") then
+        fail (sprintf "expected :law after the declared functions, got :%s" kw);
+      (* read like a query with no definitions in scope: a bare identifier
+         is no predicate in it, and [is_C t] is a datatype tester; whether it
+         mentions only declared functions is [thread_declared]'s check *)
+      let _, law = resolve_bare [] law in
+      [ snd (resolve_testers [] law) ]
+    }
 
 Funs:
     f=Fun SEMI preds=Funs { f :: preds }

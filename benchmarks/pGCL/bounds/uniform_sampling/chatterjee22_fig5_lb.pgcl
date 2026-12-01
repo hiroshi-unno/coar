@@ -1,0 +1,30 @@
+# Source: K. Chatterjee, A. K. Goharshady, T. Meggendorfer, D. Zikelic, "Sound and Complete Certificates for
+# Quantitative Termination Analysis of Probabilistic Programs", CAV 2022, LNCS 13371, pp. 55-78,
+# https://doi.org/10.1007/978-3-031-13185-1_4, extended version with appendices https://hal.science/hal-03675086v1:
+# Fig. 5 of Appendix J (PDF p. 36), "A Deterministic Variant of Our Running Example"; Table 2 (PDF p. 41) reports the
+# lower bound 1 - p = 0.99.
+# Program (Fig. 5, invariant annotations omitted):
+#   x = 0
+#   while x >= 0 do
+#     r1 := Uniform([-1, 0.5]); x := x + r1;
+#     if x >= 100 then r2 := Uniform([-1, 2]); x := x + r2
+# Translation: x := unif_c(a, b) draws from [a, b]; an if without else has else skip; -1 is written 0 - 1.
+#
+# This file: the termination probability asked as a lower bound at 0.99.
+# Expected: valid.
+real x;
+real r1;
+real r2;
+
+x := 0;
+while (x >= 0) {
+	r1 := unif_c(0 - 1, 0.5);
+	x := x + r1;
+	if (x >= 100) {
+		r2 := unif_c(0 - 1, 2);
+		x := x + r2;
+	} else {
+		skip;
+	}
+}
+?Ex[1] >= 0.99

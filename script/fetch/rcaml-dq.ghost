@@ -1,9 +1,9 @@
 # Programs whose ghost-parameter instances (benchmarks/{pfwnCSP,CHC}/rcaml_ghost/) are generated, one path per line:
 # gen_rcaml_dq_corpus.py --encoding ghost reads them, and script/check_rcaml_dq_derived.sh re-dumps them.  The
-# programs that need ghosts: those of the 2026-11-08 ghost-route corpus run that RCaml without ghosts left undecided
-# (safety/tacas2015, safety/simple, safety/ADTs, HFL/ocaml), the four POPL 2013 pins safety/simple/ghost_*, and the
+# programs that need ghosts: those that RCaml without ghosts left undecided (neither valid nor invalid) in a run over
+# safety/tacas2015, safety/simple, safety/ADTs and HFL/ocaml, the four POPL 2013 pins safety/simple/ghost_*, and the
 # ghost-free copies of the POPL 2024 ARM programs (safety/pred_poly/ghost_free_*, without ghost_free_amb_3_simpl_invalid,
-# whose constraint generation was unsound when the cache was made).  Some print no instance (the dump fails or no
+# whose constraint generation was unsound when the list was made).  Some print no instance (the dump fails or no
 # ghost is inserted); they stay listed so that a change that makes them print one is found as NEW.
 benchmarks/OCaml/safety/ADTs/stdlib-list-src.ml
 benchmarks/OCaml/safety/ADTs/stdlib-list.ml

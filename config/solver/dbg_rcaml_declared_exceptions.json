@@ -1,0 +1,18 @@
+[
+    "RCaml",
+    {
+        "solver": [
+            "Filename",
+            "./config/solver/dbg_pcsat_rcaml.json"
+        ],
+        "chc_optimizer": [
+            "Filename",
+            "./config/solver/dbg_optpcsat_nc_pcsat_improver.json"
+        ],
+        "cgen_config": {
+            "external_exceptions": [
+                "Declared_exceptions"
+            ]
+        }
+    }
+]

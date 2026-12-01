@@ -32,6 +32,7 @@
   query
   frameSearch
   inductiveEntailmentSearch
+  readOnlyArrays
   uchcRefine
   uchcBranches
   uchcBoundedUnfolding

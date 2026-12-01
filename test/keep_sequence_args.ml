@@ -1,4 +1,4 @@
-(* With [DimReducer.keep_sequence_args] (the preprocessor's
+(* With [DimReducer.elim_pcsp_args ~keep_sequences:true] (the preprocessor's
  * [argument_reduction.reduce.keep_sequences], on by default), does argument reduction
  * keep every argument of sequence sort and otherwise erase no more than it
  * erases with the switch off?
@@ -29,7 +29,6 @@ let seq_s = T_seq.SSeq int_s
 let iv n = Term.mk_var (Ident.Tvar n) int_s
 let sv n = Term.mk_var (Ident.Tvar n) seq_s
 let num i = T_int.mk_int (Z.of_int i)
-
 let p_sort = Sort.mk_arrow int_s (Sort.mk_arrow seq_s T_bool.SBool)
 let q_sort = Sort.mk_arrow seq_s (Sort.mk_arrow int_s T_bool.SBool)
 
@@ -81,25 +80,21 @@ let last_acts = ref 0
 (* the erased positions of each unknown, by original position *)
 let erased keep phis =
   reset_counters ();
-  DR.keep_sequence_args := keep;
   let pcsp =
-    PCSP.Problem.of_old_formulas
-      ~params:(PCSP.Params.make exi_new)
+    PCSP.Problem.of_old_formulas ~params:(PCSP.Params.make exi_new)
       (Set.Poly.of_list (List.map phis ~f:(fun phi -> (senv_of phi, phi))))
   in
   let param_logs = DR.init_param_logs_of (PCSP.Problem.senv_of pcsp) in
   Atomic.set Preprocessing.DimReducer.count_kept_sequence_acts true;
   let a0 = Atomic.get Preprocessing.DimReducer.kept_sequence_acts in
-  let res = DR.elim_pcsp_args param_logs pcsp in
+  let res = DR.elim_pcsp_args ~keep_sequences:keep param_logs pcsp in
   last_acts := Atomic.get Preprocessing.DimReducer.kept_sequence_acts - a0;
-  DR.keep_sequence_args := false;
   fun p ->
     match Map.Poly.find (PCSP.Problem.erasure_trail_of res) (Ident.Pvar p) with
     | None -> Int.Set.empty
     | Some l -> Int.Set.of_list (List.concat_map l ~f:snd)
 
 let seq_pos = function "P" -> 1 | _ -> 0
-
 let failures = ref 0
 
 let check name b =
@@ -119,12 +114,26 @@ let ghost () =
     Formula.mk_imply (papp x s) (Formula.geq x (num 0));
   ]
 
-let rand_int () = if Random.int 3 = 0 then num (Random.int 3) else iv (pick ints)
+let ghost_sequence_erased keep =
+  let phis = ghost () in
+  let pcsp =
+    PCSP.Problem.of_old_formulas ~params:(PCSP.Params.make exi_new)
+      (Set.Poly.of_list (List.map phis ~f:(fun phi -> (senv_of phi, phi))))
+  in
+  let param_logs = DR.init_param_logs_of (PCSP.Problem.senv_of pcsp) in
+  let res = DR.elim_pcsp_args ~keep_sequences:keep param_logs pcsp in
+  match Map.Poly.find (PCSP.Problem.erasure_trail_of res) (Ident.Pvar "P") with
+  | None -> false
+  | Some l -> List.exists (List.concat_map l ~f:snd) ~f:(Int.equal 1)
+
+let rand_int () =
+  if Random.int 3 = 0 then num (Random.int 3) else iv (pick ints)
 
 let rand_seq () =
   match Random.int 4 with
   | 0 -> T_seq.mk_empty int_s
-  | 1 -> T_seq.mk_concat int_s (sv (pick seqs)) (T_seq.mk_unit int_s (rand_int ()))
+  | 1 ->
+      T_seq.mk_concat int_s (sv (pick seqs)) (T_seq.mk_unit int_s (rand_int ()))
   | _ -> sv (pick seqs)
 
 let rand_atom () =
@@ -151,7 +160,8 @@ let () =
   let off = erased false g and on = erased true g in
   check "ghost: off erases the history" (Set.mem (off "P") 1);
   check "ghost: on keeps the history" (not (Set.mem (on "P") 1));
-  check "ghost: the counter stays" (not (Set.mem (off "P") 0 || Set.mem (on "P") 0));
+  check "ghost: the counter stays"
+    (not (Set.mem (off "P") 0 || Set.mem (on "P") 0));
   check "ghost: the act counted" (!last_acts = 1);
   let acted = ref 0 in
   Random.init 20261021;
@@ -159,7 +169,9 @@ let () =
   for i = 1 to total do
     let phis = List.init (2 + Random.int 4) ~f:(fun _ -> rand_clause ()) in
     let off = erased false phis in
-    check (sprintf "problem %d: an act counted with the switch off" i) (!last_acts = 0);
+    check
+      (sprintf "problem %d: an act counted with the switch off" i)
+      (!last_acts = 0);
     let on = erased true phis in
     let differ =
       List.exists [ "P"; "Q" ] ~f:(fun p -> not (Set.equal (off p) (on p)))
@@ -173,14 +185,26 @@ let () =
     List.iter [ "P"; "Q" ] ~f:(fun p ->
         if Set.mem (off p) (seq_pos p) then incr vacuous;
         check
-          (sprintf "problem %d %s: a sequence position erased with the switch on" i p)
+          (sprintf
+             "problem %d %s: a sequence position erased with the switch on" i p)
           (not (Set.mem (on p) (seq_pos p)));
         check
           (sprintf "problem %d %s: on erases a position off keeps" i p)
           (Set.is_subset (on p) ~of_:(off p)))
   done;
-  printf "%d problems, %d (unknown, problem) pairs with the sequence erased off, %d acts counted, %d failures\n"
-    total !vacuous !acted !failures;
+  let concurrent_rounds = 50 in
+  let run keep expected =
+    List.for_all (List.init concurrent_rounds ~f:Fn.id) ~f:(fun _ ->
+        Bool.equal (ghost_sequence_erased keep) expected)
+  in
+  let kept = Domain.spawn (fun () -> run true false) in
+  let erased = Domain.spawn (fun () -> run false true) in
+  check "concurrent opposite policies stay call-local"
+    (Domain.join kept && Domain.join erased);
+  printf
+    "%d problems, %d (unknown, problem) pairs with the sequence erased off, %d \
+     acts counted, %d concurrent policy pairs, %d failures\n"
+    total !vacuous !acted concurrent_rounds !failures;
   if !failures > 0 || !vacuous = 0 || !acted = total || !acted = 0 then (
     printf "FAILED\n";
     exit 1)

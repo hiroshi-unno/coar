@@ -2,6 +2,6 @@
  (name Cad)
  (public_name CoAR.cad)
  (libraries zarith z3)
- (modules stats poly factor ran formula decomp rootTerm singleCell mfactor lazardCell nraSat linearCell)
+ (modules stats poly factor ran formula decomp rootTerm singleCell mfactor lazardCell nraSat linearCell arrangement)
  (synopsis
   "Exact real-algebraic computation for cylindrical algebraic decomposition: polynomials over Q, real algebraic numbers, quantifier-free formulas, full CAD with exact cell formulas (more layers to come)"))

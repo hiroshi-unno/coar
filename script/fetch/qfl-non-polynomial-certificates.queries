@@ -1,0 +1,28 @@
+# The programs of benchmarks/pGCL/bounds/non_polynomial_certificates whose QFL problem script/fetch_benchmarks.sh
+# qfl-non-polynomial-certificates generates (script/gen_qhes_from_pgcl.sh --queries): PATH relative to that directory,
+# with no query (each program states its own).  Listed: the programs whose printed problem was the hand-written .qhes
+# of benchmarks/QFL/bounds/non_polynomial_certificates of the same stem, up to renaming, inlining, the integer domain
+# and the association of sums, or the same by a reading recorded per file (hark19_ex43: max(y - 1, 0) split into two
+# cases, equal on the naturals; feng23_ex27_lb, hark19_ex50_lb: the printed problem guards each choice weight w over
+# program variables by 0 <= w <= 1, true on every state the query reaches).  hark19_ex52_ub asks the bound 2, below the
+# value 9/4, and expects invalid.  feng23_ex29_lb_approx: the same question as its former hand file, with the disk
+# (x - 1)^2 + (y - 1)^2 < 4 written expanded.  Not listed, and their hand files kept: hark19_ex48_N2_{lb,ub}
+# (another query: the hand files ask the runtime without the charge for x := N), olmedo18_ex4-4_{lb,ub} (they ask the
+# example's conditional probability, the hand files its numerator and denominator).
+chatterjee22_fig2_lb.pgcl
+feng23_ex16_lb.pgcl
+feng23_ex16_ub.pgcl
+feng23_ex24_lb_approx.pgcl
+feng23_ex26_a2b1_lb.pgcl
+feng23_ex26_a2b1_ub.pgcl
+feng23_ex27_lb.pgcl
+feng23_ex28_N4_lb.pgcl
+feng23_ex28_N4_ub.pgcl
+feng23_ex29_lb_approx.pgcl
+hark19_ex43_lb.pgcl
+hark19_ex43_ub.pgcl
+hark19_ex50_lb.pgcl
+hark19_ex51_lb.pgcl
+hark19_ex51_ub.pgcl
+hark19_ex52_lb.pgcl
+hark19_ex52_ub.pgcl

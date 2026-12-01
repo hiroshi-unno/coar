@@ -82,7 +82,11 @@ athena-witness --input IN.c --record OUT.p2a.json --property PROP.prp --result t
   every one of them has an invariant line. What was dropped is named on stderr.
 - When the source map holds several targets for the property, the result
   does not say which one is reached; the first by input line and column is
-  taken, and stderr says so.
+  taken, and stderr says so, naming the candidates' lines
+  (`guessed the target: N candidates for P on lines L1, L2, ...`).
+  `--target-line L` keeps the candidates on line L (a caller that learnt the
+  line from another run, such as the SV-COMP wrapper's per-line reruns of a
+  no-overflow violation); a line with none of them leaves the guess.
 
 Exit status: 0 the witness was written; 2 this result gets no witness (the
 reason on stderr, nothing written); 1 an error (nothing written).

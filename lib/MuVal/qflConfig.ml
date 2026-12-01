@@ -59,6 +59,15 @@ type quant_template = {
           doi:10.1007/978-3-031-30820-8_25).  Read by the pre- and
           post-fixpoint templates; the ranking template ignores it.  Off,
           every leaf is templated. *)
+  lift_arith_ites : bool; [@default true]
+      (** with [use_orig_ite], an if-then-else that is an operand of real
+          arithmetic and whose condition is over the arguments is first
+          lifted above it ([w * (if c then a else b)] becomes [if c then w * a
+          else w * b], an exact rewrite), so the template splits on [c] as
+          on a top-level condition.  Off, such a conditional is inside one
+          leaf, and a certificate that differs on the two sides of [c] is not
+          in the template (an input whose step multiplies a probability by a
+          mode test had none) *)
 }
 [@@deriving yojson]
 
@@ -217,6 +226,18 @@ type omega_regular = {
       (** with [inv_search] [Separate_then_joint], how the template invariant
           solves of the separate first step state consecution *)
   stochastic_invariant : si_search; [@default Two_step]
+  si_constant_functions : bool; [@default true]
+      (** before the stochastic-invariant step builds its templates, the
+          functions whose solution the system's shape gives are substituted
+          ([QFL.UnitInterval.eliminate_constant_functions]: a closed set of
+          least fixpoints reading 0, of greatest fixpoints reading 1, and
+          bodies that apply nothing).  Exact: every equation keeps its
+          solution.  Why: a rejecting loop [R =mu R] reached after a draw had
+          to be kept out of the region by a template whose sign test then sat
+          under the integral, with an unknown coefficient of the integration
+          variable, which the exact integration refuses; and a loop of value
+          0 left inside the region has no progress measure.  Off: the step
+          reads the system as given. *)
   stochastic_invariant_step : bool; [@default true]
       (** the almost-sure procedure's quantitative step: a bound it does not
           prove by the value 1 (of the system, or of the dual for an upper
@@ -225,11 +246,84 @@ type omega_regular = {
           procedure the almost-sure query had before it became the bound
           [F e >= 1] (with [refute_by_negation] off, it answers what that
           procedure answered) *)
+  si_every_state : bool; [@default true]
+      (** with [stochastic_invariant_step], the step is also tried on a query
+          over every state of its function with no precondition and a bound
+          [b >= 0] of the system it reads, when that function's solution
+          depends on none of its arguments (the query then asks one value,
+          at the queried point).  The step's region holds the queried
+          function's states but not those of a rejecting loop it reaches, so
+          it proves values strictly between 0 and 1 there (a race won with
+          probability 0.4), which the value-1 certificates cannot.  Sound
+          either way (an extra certificate attempt, after the value-1 ones);
+          on a function of its state it is not tried (its bilinear problem
+          did not return within a minute on walks).  Off: such a query is
+          answered by the value-1 certificates only. *)
+  si_irrelevant_args : bool; [@default true]
+      (** the step's templates fix to 0 every argument the solution of its
+          function does not depend on (the complement of the least fixpoint
+          of relevance: read by the body other than passed on to another such
+          argument).  Sound, since it only narrows the templates, and it
+          loses no certificate of the step's templates (affine in the
+          argument on cells that do not test it, where a non-zero
+          coefficient would exceed 1 inside the region); an arbitrary
+          certificate, one capped by a [min], can be lost.  Why: a variable drawn and then overwritten (a fresh draw per
+          round) is passed to the next function, whose template coefficient
+          on it put the integration variable into the sign test
+          [l_Y t >= 0] under the integral, which the exact integration
+          refuses.  Off: templates over every argument. *)
+  si_guard_cells : int; [@default 3]
+      (** when a body tests a condition on its function's arguments under a
+          sampling binder (an integral or a draw), which the input-following
+          template ([use_orig_ite]) does not reach, the step's template of
+          that function is split into the cells of the first [si_guard_cells]
+          distinct such conditions of its body, each cell one affine
+          template, and a cell shown to be of value 0 ([si_zero_cells]) gets
+          the constant [-1].  A template only restricts or enlarges the
+          candidates: a certificate found is checked by both steps as before,
+          so this cannot make an answer wrong.  Why: an integer tested for
+          [f = 0] is relaxed to the reals, where an affine [l] cannot be 1 at
+          [f = 0] and negative at every [f <> 0], so a loop of value 0 (a
+          faulty server that never grants) stayed inside the region and step
+          2 found no progress measure.  0: the template as before. *)
+  si_zero_cells : bool; [@default true]
+      (** with [si_guard_cells], the cells whose body, with the cell's
+          conditions decided, reads only 0 or applications landing in such
+          cells (each landing proved valid by Z3 under the path's guards),
+          and where each cell of a greatest-fixpoint function reaches a cell
+          of an earlier (higher-priority) least-fixpoint function by steps of
+          positive constant probability, are a closed set of states of value
+          0 (every run stays there, collects no constant, and almost surely
+          unfolds a least fixpoint as its earliest recurring function); the
+          template is the constant [-1] there (outside the region).
+          Exact: any certificate stays one with [l = -1] there, since its [l]
+          is at most 0 there ([l+] is at most the value, 0).  Why: step 1
+          alone admits [l = 1] on a loop of value 0 (a post-fixed point of
+          its greatest-fixpoint reading), which leaves step 2 no progress
+          measure; on a dual system the loop of value 0 can pass through
+          greatest-fixpoint functions (a sound server, whose pending request
+          is granted almost surely, refuting a bound through the dual).
+          Off: every cell is an affine template. *)
+  si_closed_domains : bool; [@default true]
+      (** the substitution of functions of known solution
+          ([si_constant_functions]) and the closed-form verdict also take
+          functions with a declared domain ([requires], or the [x >= 0] of a
+          [nat] variable), when every call a body makes from a state of its
+          function's domain is proved (Z3, valid) to land in the callee's
+          domain.  Exact: the system restricted to closed domains is closed,
+          its solution on the domains is the one the input means, and the
+          three rules hold of it as of a system without domains.  Why: a
+          [nat] variable gives every function the domain [g >= 0], so no
+          function of such a program was substituted, and a draw choosing
+          between an accepting and a rejecting loop ([g ~ geometric(1/2); if
+          g >= 1 ...]) was left to the step, whose integrand then tested a
+          template of the drawn value.  Off: such functions are taken as
+          they are. *)
 }
 [@@deriving yojson]
 
-(** a second template shape for the bound check, tried when the first does not
-    settle the query (see [templates.retry]) *)
+(** a second template shape for the bound check, raced beside the first or
+    tried when the first does not settle the query (see [templates.retry]) *)
 type retry_shape = {
   prefp : quant_template;
       [@default Common.Util.config_default quant_template_of_yojson "{}"]
@@ -237,7 +331,8 @@ type retry_shape = {
       [@default Common.Util.config_default quant_template_of_yojson "{}"]
   first_budget_s : int option; [@default None]
       (** the first shape's attempt is given this many seconds and then
-          counts as unsettled ([None]: it runs until it answers).  Masked by
+          counts as unsettled, the two shapes then asked in sequence
+          ([None]: no budget, the two shapes raced).  Masked by
           an enclosing time budget already armed in this process (a nested
           [Timer.enable_timeout] runs unbounded), in which case only an
           [unknown] of the first attempt leads to the retry. *)
@@ -245,11 +340,38 @@ type retry_shape = {
 [@@deriving yojson]
 
 (** the templates of the pre-fixpoint, the ranking supermartingale and the
-    post-fixpoint, with the post-fixpoint's non-constancy constraint *)
+    post-fixpoint, with the post-fixpoint's non-constancy constraint.
+
+    Defaults: the three shapes follow the input's if-then-else structure with
+    no template condition of their own ([num_conds 0], [use_orig_ite]), and,
+    when the configuration states no [templates] object at all, the bound
+    check also asks the free-hyperplane shape, raced beside it ([retry],
+    below; the default is set on the [templates] field of [t], not here).
+    Why: with one free template condition
+    ([num_conds 1]) the condition's coefficients multiply the branch
+    templates', so each synthesis step of a CEGIS back end asks a nonlinear
+    question; on a pGCL loop whose certificate follows the loop guard, the
+    steps were 30-70 times slower (about 2-5 s against 0.03-0.07 s) and the
+    check ran out of time where the fixed partition answers in about one
+    second.  The fixed partition cannot split a piece the body does not
+    split (a body with no conditional gets one affine piece), and on some
+    queries its search does not end at all where the free-hyperplane shape
+    answers, which is what the raced retry restores.  The shared
+    [quant_template] defaults are left at the free-hyperplane shape, which
+    [retry] and the other template users read. *)
 type templates = {
-  prefp : quant_template; [@default Common.Util.config_default quant_template_of_yojson "{}"]
-  rank : quant_template; [@default Common.Util.config_default quant_template_of_yojson "{}"]
-  postfp : quant_template; [@default Common.Util.config_default quant_template_of_yojson "{}"]
+  prefp : quant_template;
+      [@default
+        Common.Util.config_default quant_template_of_yojson
+          {|{"num_conds": 0, "use_orig_ite": true}|}]
+  rank : quant_template;
+      [@default
+        Common.Util.config_default quant_template_of_yojson
+          {|{"num_conds": 0, "use_orig_ite": true}|}]
+  postfp : quant_template;
+      [@default
+        Common.Util.config_default quant_template_of_yojson
+          {|{"num_conds": 0, "use_orig_ite": true}|}]
   postfp_force_non_const : bool; [@default false]
   guard_complement_template : bool; [@default false]
       (** in the lower-bound check, a guarded predicate's template takes an
@@ -257,17 +379,31 @@ type templates = {
           its guard is negative; off, the value there is zero *)
   underapprox : underapprox; [@default Common.Util.config_default underapprox_of_yojson "{}"]
   retry : retry_shape option; [@default None]
-      (** [Some r]: a bound check ([Check] query) whose attempt with
-          [prefp]/[postfp] ends unsettled ([unknown], a backend timeout, or
-          [r.first_budget_s] spent) is asked again with [r.prefp]/[r.postfp]
-          in their place; the second attempt's verdict is the one printed.
+      (** [Some r]: a bound check ([Check] query) is asked with both
+          [prefp]/[postfp] and [r.prefp]/[r.postfp].  With no
+          [r.first_budget_s], the two shapes race in two forked copies and
+          the first [valid] or [invalid] is printed (when forking is
+          impossible, a pareto cache is on, or the check is a probe of a
+          distribution bound, whose certificate the caller reads, in
+          sequence as follows);
+          with one, the attempt with [prefp]/[postfp] comes first, and
+          one that ends unsettled ([unknown], a backend timeout, or the
+          budget spent) is asked again with [r]'s shapes, whose verdict is
+          then the one printed.
           Meant for the fixed-partition template first ([num_conds 0],
           [use_orig_ite], [fix_exit_leaves]: a linear search that answers
           most loops in few rounds but cannot split a piece) and the
           free-hyperplane shape second ([r]'s fields default to that shape),
           the refinement order of Batz et al., TACAS 2023.  A problem with
           integrals keeps its body-guard shape (no retry).  [None]: one
-          attempt. *)
+          attempt.  Default: [None] for a configuration that states a
+          [templates] object (it keeps exactly the shapes it states, so a
+          configuration that fixes its templates -- a paper's arm, a stage
+          of a portfolio -- is never asked a second shape it did not name);
+          [Some r] with [r]'s defaults when the configuration states no
+          [templates] at all (the default of [t.templates]): no budget, so
+          the two shapes race, the free-hyperplane one beside the
+          configured one; the ranking template is not retried. *)
   omega_regular : omega_regular;
       [@default Common.Util.config_default omega_regular_of_yojson "{}"]
 }
@@ -280,6 +416,13 @@ type dist_bound = {
   initialize_standard_basis : bool; [@default false]
   use_strict_bound : bool; [@default false]
   relax : float option; [@default Some 0.1]
+  support_probe : bool; [@default true]
+      (** a tangent-plane cut's probe asks for the least bound the checker
+          proves in the cut's direction (a linear optimisation where the
+          encoded system is linear), its direction rounded to a dyadic grid
+          and its constant rounded up, the grid halved while the rounded cut
+          does not exclude the counterexample vertex; off, the probe asks
+          the tangent plane's own bound and takes any certificate *)
 }
 [@@deriving yojson]
 
@@ -350,7 +493,69 @@ type exp_templates = {
           the template, kept at most 1): a failure probability whose
           complement decays exponentially (a fault that can strike at every
           step), where [theta] itself is a post-fixpoint-like lower bound of
-          the success probability *)
+          the success probability *)  lower : bool; [@default true]
+      (** after the upper forms, refute the bound by a lower bound: a
+          post-fixpoint [theta] or [1 - theta] above the threshold, below
+          [u = 1] on the template pieces, with an affine ranking
+          supermartingale for [u] found by a linear program (the rule of
+          Kura, Unno and Tsukada, PLDI 2026, Theorem 4.1, which needs no
+          almost-sure termination); answers [invalid] after the exact
+          check *)
+  certificate : bool; [@default false]
+      (** print, for each answer of the stage, its certificate as one JSON
+          line on stderr ([[exp-certificate] ...]): the lattices, the cut,
+          the classes and their polyhedra, the exact bases and prefactors
+          and, for a lower bound, the ranking supermartingale, for a separate
+          checker to re-derive and decide every obligation; changes no
+          answer *)
+  poly_degree : int; [@default 0]
+      (** when positive, a shape whose exponential candidate fails its exact
+          check (plain form, one template, every application a translation)
+          is tried as [t^v * h(v)], [h] a polynomial of at most this degree
+          (at most 6) found by a linear program, every obligation decided
+          exactly; and, on a system whose equations have one integer
+          coordinate and whose applications are translations, the upper
+          bound [q_k(x) t^x] per template with one base [t] shared by every
+          template, [t] a rational root of a self-loop's harmonic equation,
+          the unbounded cases' residuals identically zero; 0 tries neither.
+          A binomial tail (two counters racing) is a polynomial times an
+          exponential, and its best single exponential is the Chernoff
+          bound; a walk restarted after a kill has a value whose polynomial
+          factor grows by one degree per restart *)
+  poly_lower : bool; [@default false]
+      (** with [poly_degree > 0] and [lower], after every other form (and
+          the polynomial upper template) has failed: a lower bound
+          [eta'_k(x) = q_k(x) t^x] per template of one integer coordinate,
+          [q_k] of degree at most [poly_degree] and one rational base [t]
+          shared by every template, with [u = 1] and the direct lower form's
+          affine ranking supermartingale; every obligation decided exactly.
+          A walk restarted after a kill (an Erlang clock) has a value whose
+          polynomial factor grows by one degree per restart, which no single
+          exponential per equation reaches *)
+  finite_table : bool; [@default true]
+      (** before the templates, try the finite-table route
+          ([QflFiniteTable]): when the states reachable from the query close
+          in a finite set (at most 20000 states, strongly connected
+          components of at most 400), solve the least fixpoint there exactly
+          by rational elimination and answer by one comparison of the value
+          with the bound, a threshold equal to the value included; an
+          infinite reachable set, a body it does not evaluate or a query
+          parameter read other than by copying declines it and leaves the
+          stage as it was.  Exact: on a problem it declines it changes
+          nothing, and where it answers the answer is the least fixpoint's *)
+  level_saturation_skip : bool; [@default true]
+      (** skip the level split of a coordinate with [K'] levels once its
+          split with fewer levels [K] left no rest piece: when
+          [v_i >= b + K/d] has no real point on any template piece, every
+          level [j >= K] and the [K']-rest lie inside that empty set, so the
+          [K']-split is the [K]-split (the same pieces, order and labels)
+          and its attempts repeat the [K]-split's, which all failed.  A skip
+          gives no answer, so it cannot be unsound; it loses only a second
+          draw of a query with a time limit.  On by default: over the
+          stage's corpora it fired on few files and lost no verdict there,
+          and on a file whose ladder runs past the smaller split unanswered
+          it removes a whole repeated round.  Off: the split is tried again
+          (with [COAR_ACT_CENSUS] set, each skip it would make is noted) *)
 }
 [@@deriving yojson]
 
@@ -436,7 +641,15 @@ type t = {
       (** append the solving time to the answer line *)
   output_witness : bool; [@default false]
       (** append the witness, when there is one, to the answer line *)
-  templates : templates; [@default Common.Util.config_default templates_of_yojson "{}"]
+  templates : templates;
+      [@default
+        {
+          (Common.Util.config_default templates_of_yojson "{}") with
+          retry = Some (Common.Util.config_default retry_shape_of_yojson "{}");
+        }]
+      (** absent: the default shapes with the free-hyperplane retry on;
+          stated (even as [{}]): exactly what it states, the retry off unless
+          it states [retry] (see [templates.retry]) *)
   enable_geometric_pla : bool; [@default false]
   pareto_cache : pareto_cache; [@default No_cache]
   dist_bound : dist_bound; [@default Common.Util.config_default dist_bound_of_yojson "{}"]
@@ -445,6 +658,64 @@ type t = {
           but its fixpoint obligations are stated at the integer states only
           (an [is_int] hypothesis per relaxed argument) instead of at every
           real state; no effect on a problem without an integer sort *)
+  int_guards_wide_retry : bool; [@default true]
+      (** a query over integer-sorted states whose relaxation to the reals
+          with the narrow reading of the integer comparisons settles nothing
+          is decided once more on the relaxation with the wide reading
+          ([a >= b] as [a + 1 > b]); both readings agree with the input on
+          the integers, so either verdict is the integer problem's.  No
+          effect on a query already relaxed wide ([lb_widen_int_guards]) or
+          on one without an integer comparison. *)
+  int_guards_wide_raced : bool; [@default true]
+      (** with [int_guards_wide_retry], when the narrow reading's bound
+          attempt and its refutation race in forked copies
+          ([negation_schedule = Bound_and_negation_raced]), the bound checker
+          on the wide reading runs as one more copy beside them, its [valid]
+          or [invalid] kept as the retry keeps it.  Why: a true bound that the
+          narrow reading cannot certify leaves its refutation searching for
+          a proof of a false negation, which need not end within the run's
+          limit, so the retry, which waits for the narrow attempt to end,
+          was never reached although the wide reading proves the bound at
+          once.  It changes no verdict (each reading's verdict is the integer
+          problem's), only whether the wide reading's proof is reached in
+          time; in sequence ([Bound_then_negation]) nothing is added. *)
+  integer_states_raced : bool; [@default true]
+      (** with [integer_states] off, when the bound's attempt and its
+          refutation race in forked copies
+          ([negation_schedule = Bound_and_negation_raced]), the reading of
+          [integer_states] (obligations at the integer states only) runs as
+          two more copies beside them, its bound attempt and its
+          refutation (the attempt on a false bound need not end, so the
+          refutation does not wait for it); a decisive answer of either kept.
+          The race does not wait for these two: it ends when its other
+          copies have ended, so what follows an undecided race (the retry,
+          a later stage) starts exactly when it did without them.
+          Started only where the reading exists: some argument is shown to
+          hold an integer at every state the query reaches (an
+          integer-sorted one, or a real-sorted one that only integral terms
+          reach) or some query parameter is an integer.  Why: on such
+          states a bound guarded by open real comparisons ([0 < x < 20])
+          can have no affine certificate valid at every real state although
+          one valid at the integer states exists, and the refutation then
+          searches for a proof of a false negation that need not end within
+          the run's limit.  It changes no verdict (the reading's verdict is
+          the input's), only whether its certificate is reached in time; as
+          a default for the main attempt the reading lost answers, so it is
+          raced rather than switched on.  In sequence nothing is added. *)
+  integer_states_chained : bool; [@default false]
+      (** with [integer_states_raced], the reading's bound attempt is forked
+          only once the bound's own attempt has ended without a decisive
+          value, and its refutation only once the refutation has, instead of
+          both at the start; each is then given as long a run as it would
+          have had from the start.  Why: where the bound's attempt and the
+          refutation run to the run's limit (every input neither reading
+          answers, in the copies observed), the reading's two copies ran
+          beside them to the limit too, doubling the copies' processor time
+          for no answer; chained, they are never forked there.  It changes no
+          verdict, and keeps every answer of the reading the race kept
+          unchained, provided a copy's run does not depend on when it is
+          forked and its trigger ends; the answer may come later, by at most
+          the trigger's time. *)
   lb_widen_int_guards : bool; [@default false]
       (** a lower-bound query over integer-sorted states is relaxed to the
           reals with every integer comparison of the bodies and of the bound
@@ -485,6 +756,43 @@ type t = {
           the body's non-negativity at zero unknowns; and every obligation is
           restricted to an SMT-checked invariant of the states the query
           reaches, when one is found *)
+  lb_ladder_retry : bool; [@default true]
+      (** a lower-bound check (without the geometric PLA) that ends with no
+          certificate -- the solver answers [unsat] or [unknown], not a time
+          out -- is tried once more with the under-approximation's term
+          degree 0 (each leaf scaled by a constant in [0,1]) and the
+          [lb_max_on_invariant] certificate shape, by the same constraint
+          solver.  Only the templates and the certificate shape change, each
+          sound on its own, so a certificate the retry finds proves the bound
+          exactly as one found under that configuration would; the retry runs
+          only after the first attempt ended with no certificate, so it can
+          turn an [unknown] into [valid] or into a time out and never changes
+          a [valid].  No effect when the configuration already asks that
+          question ([lb_max_on_invariant] with the under-approximation's term
+          degree 0) *)
+  lb_on_invariant : bool; [@default true]
+      (** in the lower-bound check (without the geometric PLA and without
+          [lb_max_on_invariant]), every obligation is asked only on an
+          SMT-checked invariant of the states the query reaches, when one is
+          found ([QflReachInv]): the least solution restricted to a family of
+          states that contains the query's points and is closed under the
+          equations is the least solution of the restricted equations, so a
+          lower-bound certificate needs to hold only there.  This only
+          weakens obligations; its use is that the invariant's linear facts
+          become premises, which a certificate needs when the body's own
+          conditions bound the state only non-linearly (a disc) *)
+  bound_inv_domain : sep_domain; [@default Boxes]
+      (** the abstract domain of the bound checker's reachable-state
+          invariant ([lb_on_invariant], [lb_max_on_invariant],
+          [ub_on_invariant]): interval boxes ([QflReachInv]), convex
+          polyhedra ([QflReachPoly]), or the conjunction of both families
+          (each proved closed on its own, so the conjunction is closed).
+          Every family is used only after its closure obligations are proved
+          valid, so the choice changes which premises the obligations get,
+          never their soundness.  A box cannot state a relation between
+          arguments ([y <= x] for a walk whose [y] moves by at most the step
+          of [x]), which a positivity certificate on a compact region may
+          need *)
   ub_on_invariant : bool; [@default true]
       (** in the upper-bound check (without the geometric PLA), the
           pre-fixpoint and template non-negativity obligations are asked

@@ -381,6 +381,15 @@ CASES_LIST = [
     case("false-unreach-call-no-caller", "unreach2", "unreach-call", "false", 0,
          LP64 + invariants("end_caller_none"), spec="unreach-call", data_model="LP64", target=(7, 16, "check"),
          transform=targets_calling("reach_error"), stderr=["guessed the target: 2 candidates"]),
+    # A target line the caller determined decides among several candidates;
+    # a line with none of them leaves the guess.
+    case("false-target-line", "unreach2", "unreach-call", "false", 0, LP64 + ["--target-line", "13"],
+         spec="unreach-call", data_model="LP64", target=(13, 5, "main"),
+         stderr=["1 of 2 targets on line 13, the given target line"]),
+    case("false-target-line-none", "unreach2", "unreach-call", "false", 0, LP64 + ["--target-line", "99"],
+         spec="unreach-call", data_model="LP64", target=(7, 16, "check"),
+         stderr=["no target on line 99, the given target line",
+                 "guessed the target: 2 candidates for unreach-call on lines 7, 13, took the first (line 7)"]),
     case("false-unreach-call-0", "unreach0", "unreach-call", "false", 2, LP64,
          stderr=["no target of unreach-call"]),
     case("false-unreach-call-other-function", "unreach1", "unreach-call-verifier-error", "false", 2,

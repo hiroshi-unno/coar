@@ -6,6 +6,7 @@
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Instruction.h>
 #include <llvm/IR/Instructions.h>
@@ -31,6 +32,7 @@ value llvmbind_outer_debug_loc(value instr);
 value llvmbind_loop_inlined(value term);
 value llvmbind_debug_chain(value instr);
 value llvmbind_held_int_kind(value v);
+value llvmbind_function_result_kind(value fn);
 value llvmbind_int_leaves(value v);
 }
 
@@ -129,6 +131,33 @@ value llvmbind_held_int_kind(value v) {
   Store_field(pair, 0, Val_int(kind));
   Store_field(pair, 1, Val_int(static_cast<long>(bits)));
   CAMLreturn(caml_alloc_some(pair));
+}
+
+// llvalue (a function) -> (int * int) option: the C integer type of the
+// function's result as its debug information gives it, (kind, bits) with kind
+// as int_kind gives it; None when the function carries no subprogram, returns
+// void or a type that is not an integer.  clang attaches a subprogram to a
+// declaration only when it compiles with optimisation (the call-site
+// information it is emitted for), so at -O0 a declared-only function has none.
+value llvmbind_function_result_kind(value fn) {
+  CAMLparam1(fn);
+  CAMLlocal1(pair);
+  if (auto *f = llvm::dyn_cast<llvm::Function>(unwrap_value(fn)))
+    if (llvm::DISubprogram *sp = f->getSubprogram())
+      if (llvm::DISubroutineType *ty = sp->getType()) {
+        llvm::DITypeRefArray types = ty->getTypeArray();
+        if (types.size() > 0) {
+          uint64_t bits = 0;
+          int kind = int_kind(types[0], &bits);
+          if (kind >= 0) {
+            pair = caml_alloc_tuple(2);
+            Store_field(pair, 0, Val_int(kind));
+            Store_field(pair, 1, Val_int(static_cast<long>(bits)));
+            CAMLreturn(caml_alloc_some(pair));
+          }
+        }
+      }
+  CAMLreturn(Val_none);
 }
 
 // Appends to [out] the integer leaves of the C type [t] placed at bit

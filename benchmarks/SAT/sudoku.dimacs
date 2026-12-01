@@ -4,7 +4,7 @@ c  -----+-----
 c   9 10|11 12
 c  13 14|15 16
 c
-c 24*12+16+10+1 = 315
+c 24*12+16+9 = 313: 16 cell clauses, 12 groups of 24 pairwise exclusions, 9 clues
 c
 p cnf 164 313
 c
@@ -27,7 +27,7 @@ c
 151 152 153 154 0
 161 162 163 164 0
 c
-c the 1st column contains no duplicate numbers
+c the 1st row contains no duplicate numbers
 c
 -11 -21 0
 -11 -31 0
@@ -54,7 +54,7 @@ c
 -24 -44 0
 -34 -44 0
 c
-c the 2nd column contains no duplicate numbers
+c the 2nd row contains no duplicate numbers
 c
 -51 -61 0
 -51 -71 0
@@ -81,7 +81,7 @@ c
 -64 -84 0
 -74 -84 0
 c
-c the 3rd column contains no duplicate numbers
+c the 3rd row contains no duplicate numbers
 c
 -91 -101 0
 -91 -111 0
@@ -108,7 +108,7 @@ c
 -104 -124 0
 -114 -124 0
 c
-c the 4th column contains no duplicate numbers
+c the 4th row contains no duplicate numbers
 c
 -131 -141 0
 -131 -151 0
@@ -135,7 +135,7 @@ c
 -144 -164 0
 -154 -164 0
 c
-c the 1st row contains no duplicate numbers
+c the 1st column contains no duplicate numbers
 c
 -11 -51 0
 -11 -91 0
@@ -162,7 +162,7 @@ c
 -54 -134 0
 -94 -134 0
 c
-c the 2nd row contains no duplicate numbers
+c the 2nd column contains no duplicate numbers
 c
 -21 -61 0
 -21 -101 0
@@ -189,7 +189,7 @@ c
 -64 -144 0
 -104 -144 0
 c
-c the 3rd row contains no duplicate numbers
+c the 3rd column contains no duplicate numbers
 c
 -31 -71 0
 -31 -111 0
@@ -216,7 +216,7 @@ c
 -74 -154 0
 -114 -154 0
 c
-c the 4th row contains no duplicate numbers
+c the 4th column contains no duplicate numbers
 c
 -41 -81 0
 -41 -121 0
@@ -374,6 +374,7 @@ c 3 4|1 2
 c 2 1|4 3
 c 4 3|2 1
 c
+c adding the clause below (314 clauses) excludes this output and leaves the next one:
 c -11 -22 -33 -53 -64 -92 -101 0
 c
 c output:

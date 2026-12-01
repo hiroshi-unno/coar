@@ -1,0 +1,7 @@
+# Against a lower bound the demonic choice is the infimum over the interval, read by the ranking rule with the
+# choice opened as a universally quantified variable: the least reachable x is 0, so E[x] >= 0 holds for every choice.
+real x;
+
+x := demonic(0, 1);
+
+?Ex[x] >= 0

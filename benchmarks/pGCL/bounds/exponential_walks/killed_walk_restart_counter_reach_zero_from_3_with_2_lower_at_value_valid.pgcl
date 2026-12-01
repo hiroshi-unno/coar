@@ -1,0 +1,35 @@
+# A killed walk with a restart counter:  x := s; k := K; while (x > 0 && k >= 0) { x := x + 1 w.p. 3/8;
+# x := x - 1 w.p. 1/2; k := k - 1 w.p. 1/8 }, with the success indicator [x = 0] at the end, from integer starts
+# s >= 1, K >= 0 (the walk is killed w.p. 1/8 per step and restarts from where it was killed, at most K times;
+# K = 1 and K = 2 are the one- and two-restart walks of this family's single-variable files, as one equation).
+# One equation in two variables: X(x, k) = 3/8 X(x + 1, k) + 1/2 X(x - 1, k) + 1/8 X(x, k - 1) on x > 0, k >= 0,
+# X(0, k) = 1, X(x, -1) = 0 for x > 0.
+# Exact value (2/3 the least root of 3 rho^2 - 8 rho + 4 = 0, a repeated characteristic root per restart):
+# X(s, 0) = (2/3)^s, X(s, 1) = (1 + s/4)(2/3)^s, X(s, 2) = (1 + 5s/16 + s^2/32)(2/3)^s.
+# The loop terminates almost surely (k drops w.p. 1/8 per iteration, so after K + 1 kills the loop stops).
+# Templates: the value as a lower bound has a certificate per level of k (levels k = 0, 1, ... each a one-variable
+# piece in x, eta' = q_k(x) (2/3)^x with q_k the value's factor at the levels the start reaches and 0 elsewhere,
+# u = 1, an affine ranking 8x + 8k + 8); exact desk check of the premises over the reals per level, and at every
+# lattice state with x <= 80, k <= 12.
+#
+# This file: start s = 3, K = 2 restarts.
+# Asked: the value as a lower bound, >= 71/108.
+# Proved by: the per-level certificate (the value itself at k = 0, 1, 2).
+# Expected: valid.
+int x;
+int k;
+
+x := 3;
+k := 2;
+while ((x > 0) & (k >= 0)) {
+	{
+		x := x + 1;
+	}[(3.0 / 8.0)]{
+		{
+			x := x - 1;
+		}[(4.0 / 5.0)]{
+			k := k - 1;
+		}
+	}
+}
+?Ex [[x = 0]] >= (71.0 / 108.0)

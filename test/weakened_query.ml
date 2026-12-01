@@ -30,6 +30,12 @@
  *   - [WeakenedQuery.leaves_cells_undecided] (the validator's
  *     [weaken_unreturnable_keep_cells]): the switch is set only by the
  *     weakening, and not when the cells are kept.
+ *   - the self-feeding universal ([Z3interface.self_feeding_universal], set
+ *     aside under [self_feeding_refusal]): the upward-closure law of a
+ *     majority-quorum constant has the shape and the other quorum laws do
+ *     not; with the switch on, the question q_529 that carries it is [sat]
+ *     with a model of the whole (both partitions), and a question whose
+ *     unsatisfiability needs the law gets no [sat] from the weaker rest.
  *
  *   dune build test/weakened_query.exe && ./_build/default/test/weakened_query.exe *)
 
@@ -100,7 +106,9 @@ let instantiate_validator config =
   ()
 
 (* the model, substituted into the whole query, leaves a formula whose
-   negation a forked copy shows unsatisfiable *)
+   negation is shown unsatisfiable (in this process when the negation is not a
+   refused shape, else in a forked copy, which OCaml refuses to fork once a
+   test below has spawned a domain) *)
 let model_satisfies phi model =
   let sub =
     Map.Poly.of_alist_reduce ~f:(fun t _ -> t)
@@ -108,7 +116,7 @@ let model_satisfies phi model =
          | (v, _), Some t -> Some (v, t)
          | _ -> None)
   in
-  WeakenedQuery.unsat_in_copy ~id:None ~ms:5000 fenv
+  WeakenedQuery.unsat_here_or_in_copy ~id:None ~ms:5000 fenv
     (Formula.mk_neg (Formula.subst sub phi))
 
 let () =
@@ -289,5 +297,225 @@ let () =
                 let inherited = TruthTable.leave_unreturnable_cells () in
                 TruthTable.with_leave_unreturnable_cells false (fun () -> ());
                 inherited && TruthTable.leave_unreturnable_cells ()))));
+  (* the self-feeding universal (the upward-closure law of a majority-quorum
+     constant), on the question q_529 of a TLA+ input whose shared-body ask
+     ran Z3 to its memory cap: [x0] the set [S], [x1] the quorums [Q],
+       law 1: forall s. Q[s] => s != {} /\ s subset S
+       law 3: Q[S] \/ S = {}
+       closure C: forall s. Q[s] => forall j. S[j] => Q[store s j true]
+     and the ground facts [S[0]], [not x2[0]].  Without [C] Z3 answers [sat]
+     at once with [S] and the one quorum the full set; [C] holds under any
+     such model, so the weakened question is [sat] with a model of the whole.
+     The other direction: with [S[5]], [Q[{0}]] and [not Q[{0, 5}]] added,
+     [C]'s own instance at [s := {0}, j := 5] makes the question
+     unsatisfiable, while the rest without [C] is satisfiable; the weakened
+     question must then give no [sat] -- a model of the rest falsifies [C]. *)
+  let bset = T_array.SArray (T_int.SInt, T_bool.SBool) in
+  let qsort = T_array.SArray (bset, T_bool.SBool) in
+  let x0 = Term.mk_var (Ident.mk_fresh_tvar ()) bset in
+  let x1 = Term.mk_var (Ident.mk_fresh_tvar ()) qsort in
+  let x2 = Term.mk_var (Ident.mk_fresh_tvar ()) bset in
+  let tt = T_bool.mk_true () and ff = T_bool.mk_false () in
+  let mem a i = Formula.eq (T_array.mk_select T_int.SInt T_bool.SBool a i) tt in
+  let quorum s = Formula.eq (T_array.mk_select bset T_bool.SBool x1 s) tt in
+  let empty = T_array.mk_const_array T_int.SInt T_bool.SBool ff in
+  let law1 =
+    let s = Ident.mk_fresh_tvar () and k = Ident.mk_fresh_tvar () in
+    let vs = Term.mk_var s bset and vk = Term.mk_var k T_int.SInt in
+    Formula.mk_forall [ (s, bset) ]
+      (Formula.mk_imply (quorum vs)
+         (Formula.and_of
+            [
+              Formula.neq vs empty;
+              Formula.mk_forall [ (k, T_int.SInt) ]
+                (Formula.mk_imply (mem vs vk) (mem x0 vk));
+            ]))
+  in
+  let law3 = Formula.or_of [ quorum x0; Formula.eq x0 empty ] in
+  let closure =
+    let s = Ident.mk_fresh_tvar () and j = Ident.mk_fresh_tvar () in
+    let vs = Term.mk_var s bset and vj = Term.mk_var j T_int.SInt in
+    Formula.mk_forall [ (s, bset) ]
+      (Formula.mk_imply (quorum vs)
+         (Formula.mk_forall [ (j, T_int.SInt) ]
+            (Formula.mk_imply (mem x0 vj)
+               (quorum (T_array.mk_store T_int.SInt T_bool.SBool vs vj tt)))))
+  in
+  let q529 =
+    Formula.and_of
+      [ Formula.mk_neg (mem x2 (int 0)); law1; closure; law3; mem x0 (int 0) ]
+  in
+  (* [y = {0}] a quorum, [5] in [S], and [{0, 5}] not a quorum: [C] at
+     [s := y, j := 5] says it is; without [C] it is satisfiable ([S] any
+     superset of [{0, 5, 6}] -- [S] itself must be a quorum by law 3, so
+     [S = {0, 5}] is not a model) *)
+  let singleton0 = T_array.mk_store T_int.SInt T_bool.SBool empty (int 0) tt in
+  let needs_closure =
+    Formula.and_of
+      [
+        q529;
+        mem x0 (int 5);
+        quorum singleton0;
+        Formula.mk_neg
+          (quorum
+             (T_array.mk_store T_int.SInt T_bool.SBool singleton0 (int 5) tt));
+      ]
+  in
+  let sf = Z3Smt.Z3interface.self_feeding_universal in
+  check "self-feeding: the closure law has the shape, the other laws do not"
+    (sf closure && (not (sf law1)) && (not (sf law3)) && sf q529
+    && not (sf (law_dep vx)));
+  (* both directions of the [store] rule: a binder written by [store] and
+     occurring nowhere else ([forall s j. S[j] \/ not Q[store s j true]], the
+     shape of a voting specification's validator questions) feeds no trigger
+     and is not self-feeding; read once more outside the write ([s[j]], a
+     [select] the array procedure can match against the new [store]) it is *)
+  let only_written, read_too =
+    let s = Ident.mk_fresh_tvar () and j = Ident.mk_fresh_tvar () in
+    let vs = Term.mk_var s bset and vj = Term.mk_var j T_int.SInt in
+    let w = T_array.mk_store T_int.SInt T_bool.SBool vs vj tt in
+    let mk extra =
+      Formula.mk_forall
+        [ (s, bset); (j, T_int.SInt) ]
+        (Formula.or_of (extra @ [ mem x0 vj; Formula.mk_neg (quorum w) ]))
+    in
+    (mk [], mk [ Formula.mk_neg (mem vs vj) ])
+  in
+  check "self-feeding: a binder only written by store is not, one also read is"
+    ((not (sf only_written)) && sf read_too);
+  check "self-feeding: an existential is self-feeding only under a negation"
+    (match closure with
+    | Formula.Bind (Formula.Forall, senv, body, _) ->
+        let ex = Formula.mk_exists senv (Formula.mk_neg body) in
+        (not (sf ex)) && sf (Formula.mk_neg ex)
+    | _ -> false);
+  check "self-feeding: the closure law is not refused with the switch off"
+    (not (Z3Smt.Z3interface.may_not_return closure));
+  check "self-feeding, switch off: nothing is set aside on q_529"
+    (Option.is_none (decide q529));
+  Atomic.set Z3Smt.Z3interface.self_feeding_refusal true;
+  check "self-feeding: the closure law is refused with the switch on"
+    (Z3Smt.Z3interface.may_not_return closure
+    && not (Z3Smt.Z3interface.may_not_return law1));
+  let answer_str = function
+    | `Sat _ -> "sat"
+    | `Unsat -> "unsat"
+    | `Unknown r -> "unknown " ^ r
+    | `Timeout -> "timeout"
+  in
+  let rest_of phi =
+    Formula.and_of
+      (List.filter (Formula.conjuncts_list_of phi) ~f:(fun c -> not (sf c)))
+  in
+  (* with the reason [decide] gives, printed on a failure *)
+  let sat_whole name ?seq_binders_only phi =
+    let r, why =
+      WeakenedQuery.decide ?seq_binders_only ~id:None ~timeout:(Some 5000)
+        fenv phi
+    in
+    let b =
+      match r with Some (`Sat m) -> model_satisfies phi m | _ -> false
+    in
+    if not b then (
+      printf "  (%s: %s)\n" name why;
+      (* the rest's model as Z3 gives it here, and the dropped conjuncts with
+         its values substituted, which [model_extends] asks about *)
+      match
+        Z3Smt.Z3interface.check_sat ~id:None ~timeout:(Some 5000) fenv
+          [ rest_of phi ]
+      with
+      | `Sat m ->
+          List.iter m ~f:(fun ((v, srt), t) ->
+              printf "    model %s : %s = %s\n" (Ident.name_of_tvar v)
+                (Term.str_of_sort srt)
+                (match t with Some t -> Term.str_of t | None -> "(none)"));
+          let sub =
+            model_assigned_subst
+              ~target:(Formula.term_sort_env_of phi)
+              m
+          in
+          List.iter (Formula.conjuncts_list_of phi) ~f:(fun c ->
+              if sf c then (
+                let c' = Evaluator.simplify (Formula.subst sub c) in
+                printf "    dropped, under the model: %s\n" (Formula.str_of c');
+                (* what the closed negation gets asked in-process and in a
+                   killed copy, as [model_extends] asks it *)
+                (* a copy that raises names the exception on stderr *)
+                Core_unix.putenv ~key:"COAR_FORK_EXN" ~data:"1";
+                let copy =
+                  match
+                     ForkedQuery.run_forked ~ms:5000 (fun () ->
+                         answer_str
+                           (Z3Smt.Z3interface.check_sat ~id:None
+                              ~timeout:None fenv [ Formula.mk_neg c' ]))
+                   with
+                  | `Value a -> a
+                  | `Lost -> "lost (killed or died)"
+                  | `Not_forked -> "not forked"
+                in
+                printf "    its negation, killed copy: %s\n" copy;
+                (* why a copy was not forked: the memory test's figures, and
+                   a bare fork whose child exits at once *)
+                (if String.equal copy "not forked" then
+                   let r = !Common.ForkGuard.readings in
+                   let mb b = b / 1048576 in
+                   printf
+                     "    fork guard: fits=%b need_mb=%d headroom_mb=%s \
+                      pending_mb=%d refused=%d live=%d\n"
+                     (Common.ForkGuard.fits ())
+                     (mb (Common.ForkGuard.copy_need ()))
+                     (match r.headroom () with
+                     | Some h -> string_of_int (mb h)
+                     | None -> "none")
+                     (mb (Common.ForkGuard.pending_bytes ()))
+                     (Atomic.get Common.ForkGuard.refused)
+                     (List.length (Atomic.get Common.ForkGuard.live));
+                   match Common.ForkGuard.fork_reserving ~bytes:0 () with
+                   | `In_the_child -> Common.ProcessExit.immediately 0
+                   | `In_the_parent pid ->
+                       ignore (Core_unix.waitpid pid : Core_unix.Exit_or_signal.t);
+                       printf "    a bare fork: forked\n"
+                   | exception exn when not (Common.Timer.is_async exn) ->
+                       printf "    a bare fork raised: %s\n" (Exn.to_string exn));
+                (* asked in-process only when the copy answered: a question
+                   that did not return there may not return here either *)
+                if List.mem [ "sat"; "unsat" ] copy ~equal:String.equal then (
+                printf "    its negation, in-process: %s\n"
+                  (answer_str
+                     (Z3Smt.Z3interface.check_sat ~id:None
+                        ~timeout:(Some 5000) fenv [ Formula.mk_neg c' ]));
+                printf "    its negation, fresh context: %s\n"
+                  (answer_str
+                     (Z3Smt.Z3interface.check_sat ~id:None
+                        ~timeout:(Some 5000) ~fresh_solver:true fenv
+                        [ Formula.mk_neg c' ])))))
+      | r -> printf "    rest asked again: %s\n" (answer_str r));
+    check name b
+  in
+  sat_whole "self-feeding pin, sat direction: q_529 is sat with a model of the whole"
+    q529;
+  sat_whole "self-feeding pin, sat direction: also with seq binders only"
+    ~seq_binders_only:true q529;
+  check "self-feeding pin, unsat direction: no sat from the weaker rest"
+    (match decide needs_closure with
+    | Some (`Sat _) -> false
+    | Some `Unsat | None -> true);
+  List.iter
+    [ ("q_529", q529); ("the closure-needed question", needs_closure) ]
+    ~f:(fun (name, phi) ->
+      List.iter [ false; true ] ~f:(fun fresh_solver ->
+          printf "  (the rest of %s, %s context: %s)\n" name
+            (if fresh_solver then "fresh" else "pooled")
+            (answer_str
+               (Z3Smt.Z3interface.check_sat ~id:None ~timeout:(Some 5000)
+                  ~fresh_solver fenv [ rest_of phi ]))));
+  check "self-feeding pin, unsat direction: the rest alone is satisfiable"
+    (match
+       Z3Smt.Z3interface.check_sat ~id:None ~timeout:(Some 5000)
+         ~fresh_solver:true fenv [ rest_of needs_closure ]
+     with
+    | `Sat _ -> true
+    | _ -> false);
+  Atomic.set Z3Smt.Z3interface.self_feeding_refusal false;
   printf "weakened_query: %d ok, %d failed\n" !ok !bad;
   if !bad > 0 then exit 1

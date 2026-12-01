@@ -2,10 +2,10 @@
 _build
 .vscode
 
-cav21ae_dt
-cav21ae_rel
-popl24ae
-icfp24ae
+artifacts/cav21ae_dt
+artifacts/cav21ae_rel
+artifacts/popl24ae
+artifacts/icfp24ae
 script/starexec
 learner
 script

@@ -23,12 +23,16 @@ printed call, runs it with the `ocaml` toplevel and compares what happens with t
     it being true leaves the run unconfirmed rather than contradicted; a run with no predicate is unconfirmed;
   - "an assertion failed": `Assert_failure` must escape;
   - "the exception Division_by_zero escaped": `Division_by_zero` must escape;
+  - "the exception Invalid_argument "Random.int" escaped": that exception must escape (OCaml's `Random.int n` raises
+    it for a bound outside 0 < n <= 2^30 - 1, before any draw);
   - "the operation C was performed and not handled": `Effect.Unhandled` must escape;
   - "the exception C escaped": the program's own exception must escape (a declared `exn` value, or a native
-    exception of an `exception C` item whose constructor is `C`);
-  - "an assertion failed during the top-level evaluation" (printed with the call `()`) and "the exception
-    Division_by_zero escaped during the top-level evaluation": the source's own top level must end with that
-    exception uncaught, so that the appended call never runs (the `ocaml` toplevel's `Exception: ...` line).
+    exception of an `exception C` item whose constructor is `C`; for `C` one of Assert_failure, Division_by_zero and
+    Invalid_argument, which the exception syntax rewrites into the declared `exn` where a handler can catch them, the
+    native built-in exception itself);
+  - "an assertion failed during the top-level evaluation" (printed with the call `()`), "the exception
+    Division_by_zero escaped during the top-level evaluation" and its `Invalid_argument "Random.int"` twin: the
+    source's own top level must end with that exception uncaught, so that the appended call never runs (the `ocaml` toplevel's `Exception: ...` line).
 Every replayed run is also checked for integer overflow: the native program's `+ - * / ~- abs succ pred incr decr`
 are replaced by versions that record when the mathematical result leaves OCaml's native range (the run itself goes
 on wrapping, as native code does).  RCaml's integers are mathematical, so a native run that overflowed is not a run
@@ -242,7 +246,8 @@ def nondet_shim(name, arity, result):
 def choices_prelude(choices):
     """The run's recorded choices, as a queue every nondeterministic source of the native program takes from in order:
     a nondeterministic external of int or bool result, and [Random.int n] (a [Random] module shadowing the library's,
-    whose draw must lie in [0, n)).  A draw past the end of the record, a draw of the other type, a [Random.int] draw
+    whose draw must lie in [0, n); a bound outside 0 < n <= 2^30 - 1 raises Invalid_argument "Random.int" before any
+    draw, as the library's does).  A draw past the end of the record, a draw of the other type, a [Random.int] draw
     outside its bound and a record not used up at the end are mismatches: the native run does not follow the recorded
     one, and the replay says so (`REPLAY choices-mismatch ...`) rather than going on with a value the run never chose.
     The first mismatch is also kept in a reference, so a program that catches every exception cannot hide it."""
@@ -268,7 +273,9 @@ def choices_prelude(choices):
         "let coar_choose_bool () = match coar_next () with\n"
         "  | Coar_bool b -> b | Coar_int _ -> coar_mismatch \"a bool choice where the run chose an int\"\n"
         "module Random = struct\n"
-        "  let int (n : int) = let v = coar_choose_int () in\n"
+        "  let int (n : int) =\n"
+        "    if Stdlib.( || ) (Stdlib.( <= ) n 0) (Stdlib.( > ) n 0x3FFFFFFF) then Stdlib.invalid_arg \"Random.int\" else\n"
+        "    let v = coar_choose_int () in\n"
         "    if Stdlib.( || ) (v < 0) (v >= n) then coar_mismatch \"a Random.int draw outside its bound\" else v\n"
         "end\n" % "; ".join(vals))
 
@@ -319,6 +326,7 @@ def native_program(source, call, expect_result, shims=SHIMS, choices=(), refinem
         "  | Stdlib.Error e -> (match e with\n"
         '    | Assert_failure _ -> report "assertion-failure"\n'
         '    | Division_by_zero -> report "division-by-zero"\n'
+        '    | Invalid_argument "Random.int" -> report "random-int-invalid-argument"\n'
         '    | Effect.Unhandled _ -> report "unhandled-operation"\n'
         '    | Effect.Continuation_already_resumed -> report "multi-shot"\n'
         '    | Coar_replay_exn _ -> report "exception"\n'
@@ -336,12 +344,16 @@ def expectation(outcome):
         return "toplevel-assertion-failure"
     if outcome == "the exception Division_by_zero escaped during the top-level evaluation":
         return "toplevel-division-by-zero"
+    if outcome == 'the exception Invalid_argument "Random.int" escaped during the top-level evaluation':
+        return "toplevel-random-int-invalid-argument"
     if outcome.startswith("the result is outside"):
         return "result-equal"
     if outcome == "an assertion failed":
         return "assertion-failure"
     if outcome == "the exception Division_by_zero escaped":
         return "division-by-zero"
+    if outcome == 'the exception Invalid_argument "Random.int" escaped':
+        return "random-int-invalid-argument"
     if outcome.startswith("the operation ") and outcome.endswith("was performed and not handled"):
         return "unhandled-operation"
     if outcome.startswith("the exception ") and outcome.endswith(" escaped"):
@@ -414,6 +426,8 @@ def replay(source_path, run, tamper):
                 return "toplevel-assertion-failure", None
             if uncaught and uncaught[-1].startswith("Exception: Division_by_zero"):
                 return "toplevel-division-by-zero", None
+            if uncaught and uncaught[-1].startswith('Exception: Invalid_argument "Random.int"'):
+                return "toplevel-random-int-invalid-argument", None
             err = [l for l in p.stderr.split("\n") if "Error" in l or "rror:" in l]
             return None, "the native program did not run: %s" % (err[0] if err else p.stderr.strip()[:200])
         extra["overflow"] = "overflow" in got[1:]
@@ -447,6 +461,13 @@ def replay(source_path, run, tamper):
         native = got[len("other "):].split("(")[0].strip().split(".")[-1]
         printed = run["outcome"][len("the exception "):-len(" escaped")].split("(")[0].strip()
         if native and native == printed:
+            got = "exception"
+    if want == "exception" and tamper is not True:
+        # a built-in exception the exception syntax rewrote into the declared `exn` (a handler elsewhere can catch it)
+        # is printed by its constructor, and the native run reports it under its own outcome: the same exception
+        printed = run["outcome"][len("the exception "):-len(" escaped")].split("(")[0].split(" ")[0].strip()
+        if (got, printed) in (("assertion-failure", "Assert_failure"), ("division-by-zero", "Division_by_zero"),
+                              ("random-int-invalid-argument", "Invalid_argument")):
             got = "exception"
     if got != want:
         return "DISAGREES", "native %s, printed %s (%s)" % (got, want, mode)

@@ -3,11 +3,11 @@
     {
         "preprocessor": [
             "Filename",
-            "./config/pcsat/preprocessor/enable.json"
+            "./config/pcsat/preprocessor/enable_fn_skolem_wf_goals.json"
         ],
         "coordinator": [
             "Filename",
-            "./config/pcsat/coordinator/tbq_ar_preimage_quals.json"
+            "./config/pcsat/coordinator/tbq_ar_preimage_quals_scalar_affine.json"
         ],
         "sol_printer": [
             "Filename",
@@ -17,6 +17,19 @@
             "inner_skolem": {
                 "mode": [
                     "Raced"
+                ]
+            },
+            "fn_assumption": {
+                "mode": [
+                    "Raced"
+                ]
+            }
+        },
+        "recursive_functions": {
+            "lemmas": {
+                "closed_form": [
+                    "Closed_form",
+                    {}
                 ]
             }
         }

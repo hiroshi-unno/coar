@@ -95,16 +95,16 @@ module Make
 
   let run_phase iters e =
     if RLCfg.config.enable then (
-      if RLCfg.config.show_elapsed_time then (
-        RLConfig.lock ();
-        Debug.print_stdout @@ lazy "begin resolver";
-        RLConfig.unlock ());
+      if RLCfg.config.show_elapsed_time then
+        RLConfig.with_lock (fun () ->
+            Debug.print_stdout @@ lazy "begin resolver";
+            ());
       let tm = Timer.make () in
       let res = run_phase iters e in
-      if RLCfg.config.show_elapsed_time then (
-        RLConfig.lock ();
-        Debug.print_stdout @@ lazy (sprintf "end resolver: %f" (tm ()));
-        RLConfig.unlock ());
+      if RLCfg.config.show_elapsed_time then
+        RLConfig.with_lock (fun () ->
+            Debug.print_stdout @@ lazy (sprintf "end resolver: %f" (tm ()));
+            ());
       res)
     else run_phase iters e
 end

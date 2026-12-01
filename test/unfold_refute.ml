@@ -36,6 +36,12 @@
  *     unfolding while [refute_fitting] keeps levels 1 to 3 (a prefix of the
  *     unbounded levels, each within the bound) and refutes at level 3; it
  *     refutes nothing satisfiable, and asks nothing when no level fits;
+ *   - the shared form of the levels ([sharing]): with four single-atom steps
+ *     each shared level is equivalent to the copied one (asked of Z3, in the
+ *     linear and the doubling form) and grows by a constant per level, while
+ *     the copied one grows about fourfold; under a bound the copied level 5
+ *     exceeds, [Shared_over_size] refutes at depth 5 and not at 4, keeps the
+ *     copied levels when they all fit, and refutes no satisfiable twin;
  *   - a question that applies a recursive function under a quantifier is not
  *     read as refuted (the solver's [sat] about it is not a model): a
  *     satisfiable count loop whose goal puts the recursive count under a
@@ -307,6 +313,123 @@ let fitting () =
   check "refute_fitting: a goal over the bound at every level is not asked"
     (Option.is_none (fit ~ask:counting ~max_size:level1 ~depth:12 unsat)
     && !asked = 0)
+
+(* [sharing]: P(0); P(x) /\ x < 20 => P(x + k) for k = 1, 2, 3, 5.  The goal
+   P z => z < 20 is refuted by 0, 5, 10, 15, 20, which needs four steps, so
+   level 5 and not level 4; every reachable value is at most 24, so the goal
+   P z => z <= 24 holds.  With four single-atom steps each copied level is
+   about four times the one below, and the shared one grows by a constant. *)
+let shared () =
+  let steps goal =
+    clause ~ps:[ p x ] (Formula.neq x (int 0))
+    :: List.map [ 1; 2; 3; 5 ] ~f:(fun k ->
+           clause ~ps:[ p (T_int.mk_add x (int k)) ] ~ns:[ p x ]
+             (Formula.geq x (int 20)))
+    @ [ clause ~ns:[ p z ] goal ]
+  in
+  let unsat = steps (Formula.lt z (int 20)) in
+  let sat = steps (Formula.leq z (int 24)) in
+  let levels ?max_size ?(linear = true) ~sharing ~depth clauses =
+    match
+      Map.Poly.data
+        (U.levels_with_depth ?max_size ~sharing ~linear ~depth ~max_copies:4096
+           unknowns clauses)
+    with
+    | [ (xs, ls, _) ] -> Some (xs, ls)
+    | _ -> None
+  in
+  let sizes = List.map ~f:(U.size_up_to Int.max_value) in
+  let tree = levels ~sharing:U.Tree ~depth:5 unsat in
+  let named = levels ~sharing:U.Shared ~depth:5 unsat in
+  (* each shared level equivalent to the copied one, over the same
+     parameters *)
+  let equivalent (xs, ls) (ys, ms) =
+    let ren =
+      Map.Poly.of_alist_exn
+      @@ List.map2_exn ys xs ~f:(fun (y, _) (x, s) -> (y, Term.mk_var x s))
+    in
+    List.length ls = List.length ms
+    && List.for_all2_exn ls ms ~f:(fun l m ->
+           Z3Smt.Z3interface.is_valid ~id:None (get_fenv ())
+             (Formula.mk_iff l (Formula.subst ren m)))
+  in
+  check "shared levels: five levels in both forms"
+    (match (tree, named) with
+    | Some (_, ls), Some (_, ms) -> List.length ls = 5 && List.length ms = 5
+    | _ -> false);
+  check "shared levels: each level equivalent to the copied one (Z3)"
+    (match (tree, named) with
+    | Some t, Some n -> equivalent t n
+    | _ -> false);
+  let tree_sizes = Option.value_map tree ~default:[] ~f:(fun t -> sizes (snd t)) in
+  let named_sizes = Option.value_map named ~default:[] ~f:(fun t -> sizes (snd t)) in
+  let diffs l =
+    List.map2_exn (List.drop_last_exn l) (List.tl_exn l) ~f:(fun a b -> b - a)
+  in
+  check "shared levels: from level 2 each level adds the same number of nodes"
+    (match diffs (List.tl_exn named_sizes) with
+    | d :: ds -> List.for_all ds ~f:(( = ) d)
+    | [] -> false);
+  check "shared levels: the copied level 5 is over twice the shared one"
+    (List.last_exn tree_sizes > 2 * List.last_exn named_sizes);
+  (* a bound the shared level 5 and its resolvent fit and the copied level 5
+     does not *)
+  let bound =
+    List.fold
+      (U.resolvents
+         (Map.Poly.map
+            (U.unfoldings_with_depth ~sharing:U.Shared ~linear:true ~depth:5
+               ~max_copies:4096 unknowns unsat)
+            ~f:(fun (xs, l, _) -> (xs, l)))
+         unknowns unsat)
+      ~init:(List.last_exn named_sizes)
+      ~f:(fun m phi -> Int.max m (U.size_up_to Int.max_value phi))
+  in
+  check "shared levels: the copied level 5 is over the bound"
+    (List.last_exn tree_sizes > bound);
+  let refutes_with sharing ~depth clauses =
+    match
+      U.refute ~max_size:bound ~sharing ~linear:true ~depth ~max_copies:4096
+        ~expired:(fun () -> false)
+        ~ask unknowns clauses
+    with
+    | _, Some _ -> true
+    | _, None -> false
+  in
+  check "shared levels: the copied form refutes nothing under the bound"
+    (not (refutes_with U.Tree ~depth:5 unsat));
+  check "shared levels: Shared_over_size refutes under the bound at depth 5"
+    (refutes_with U.Shared_over_size ~depth:5 unsat);
+  check "shared levels: Shared_over_size does not refute at depth 4"
+    (not (refutes_with U.Shared_over_size ~depth:4 unsat));
+  check "shared levels: the satisfiable twin is not refuted at depth 6"
+    (not (refutes_with U.Shared_over_size ~depth:6 sat));
+  check "shared levels: Shared_over_size keeps the copied levels when they fit"
+    (match
+       ( levels ~max_size:bound ~sharing:U.Shared_over_size ~depth:2 unsat,
+         tree )
+     with
+    | Some (_, ls), Some (_, ts) ->
+        List.take (sizes ts) 2 |> List.for_all ~f:(fun n -> n <= bound)
+        && List.equal ( = ) (sizes ls) (List.take (sizes ts) 2)
+    | _ -> false);
+  (* the doubling form: one single-atom step and one two-atom step, two
+     groups of shared positions *)
+  let mixed =
+    [
+      clause ~ps:[ p x ] (Formula.neq x (int 1));
+      clause ~ps:[ p (T_int.mk_add x (int 1)) ] ~ns:[ p x ] (Formula.geq x (int 9));
+      clause ~ps:[ p (T_int.mk_add x y) ] ~ns:[ p x; p y ] (Formula.geq x (int 9));
+      clause ~ns:[ p z ] (Formula.lt z (int 6));
+    ]
+  in
+  check "shared levels, doubling form: each level equivalent to the copied one"
+    (match
+       ( levels ~linear:false ~sharing:U.Tree ~depth:3 mixed,
+         levels ~linear:false ~sharing:U.Shared ~depth:3 mixed )
+     with
+    | Some t, Some n -> equivalent t n
+    | _ -> false)
 
 (* A recursive function under a quantifier in the question.  The count
    [cnt x t a] (how many [i < t] have [a[i] = x]) is a recursive definition,
@@ -694,6 +817,7 @@ let () =
     (Z3Smt.Z3interface.is_valid ~id:None (get_fenv ())
        (Formula.mk_iff closed explicit));
   fitting ();
+  shared ();
   recursive_under_binder ();
   printf "%d ok, %d failed\n" !ok !bad;
   exit (if !bad = 0 then 0 else 1)

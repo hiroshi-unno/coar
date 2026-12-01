@@ -8,7 +8,12 @@
    rational constant are stored as the same polynomial.
 
    Method.  The content in the main variable and the primitive part are
-   factored separately (the content recursively).  A primitive part in one
+   factored separately (the content recursively).  The main variable itself,
+   when it divides the primitive part, is split off first (a monomial
+   factor: see [strip_main_var]); this is the only monomial factor a
+   primitive part can have, since a variable other than the main one that
+   divided it would divide every coefficient and so the content.  A
+   primitive part in one
    variable is factored by [Factor.irreducible_factors] (Zassenhaus).  A
    primitive part in several variables is factored by Kronecker's
    substitution: with D greater than its degree in every variable, the map
@@ -24,7 +29,11 @@
    (a shape bound, never a clock), or when the univariate factoriser stops
    splitting, the remainder is returned as one factor and the result is
    marked uncertified: it is then still a product of coprime square-free
-   factors, but one of them may be reducible. *)
+   factors, but one of them may be reducible.  Monomial factors are split off
+   before these bounds are met, so they are found even when the remainder is
+   not split: an uncertified factor is never divisible by its main variable.
+   (Constant factors never appear: every factor is normalised and constants
+   are dropped.) *)
 
 (* bounds on the Kronecker route: the substituted degree and the number of
    univariate factors recombined *)
@@ -171,9 +180,45 @@ let primitive_multivariate p =
       search tagged p 1;
       (!found, true)
 
-(* [factors p]: the distinct irreducible factors of [p] over Q in canonical
-   form, nonconstant ones only (the empty list for a constant), and whether
-   every one of them is certified irreducible.  Deterministic. *)
+(* [strip_main_var v p]: for [p] of level [v], the [q] with
+   [p = x_v^k * q] and [x_v] not dividing [q] (its coefficient of [x_v^0] is
+   nonzero), and whether [k > 0].  Exact: the coefficients are shifted, no
+   division is performed.
+
+   Why it precedes the routes below: the Kronecker substitution sends the
+   main variable, the largest, to [y^(D^(n-1))], so a factor [x_v] alone
+   contributes [D^(n-1)] copies of [y] to the univariate factors and puts
+   the recombination past its bound; and in any case it raises the degree
+   in [v], hence [D].  A factor kept whole by the give-up path would then be
+   divisible by its main variable, and its trailing coefficient in [v]
+   would be zero, which the Lazard projection's construction cannot accept.
+   [x_v] is irreducible, so it is certified whatever happens to [q]. *)
+let rec strip_main_var v p =
+  match p with
+  | Poly.P (w, cs) when w = v && Poly.is_zero cs.(0) ->
+      let q, _ =
+        strip_main_var v (Poly.mk v (Array.sub cs 1 (Array.length cs - 1)))
+      in
+      (q, true)
+  | _ -> (p, false)
+
+(* [factors p]: the factorisation of [p] into irreducibles over Q, up to
+   multiplicities and constants.
+
+   Input: any polynomial.
+   Output: [factors] is the list, sorted by [Poly.compare] and without
+   duplicates, of pairwise distinct nonconstant polynomials in canonical
+   form ([Poly.normalize]d) whose product equals [Poly.sqfree p] up to a
+   nonzero rational constant (the empty list for a constant [p]); they are
+   pairwise coprime, so they have the same zero set as [p] together.  Every
+   variable [x_w] dividing [p] is in the list, as the polynomial [x_w], and
+   no other entry is divisible by its own main variable.
+   [certified = true] guarantees that every entry is irreducible over Q, so
+   the list is exactly the set of irreducible factors of [p] up to
+   constants; [certified = false] says only that some entry may be
+   reducible (a bound of the Kronecker route or of the univariate
+   recombination was met), never which one; the monomial entries are
+   irreducible in either case.  Deterministic. *)
 let rec factors p : result =
   if Poly.is_const p then { factors = []; certified = true }
   else
@@ -184,13 +229,15 @@ let rec factors p : result =
         let c = Poly.content v p in
         let pp = Poly.primpart v p in
         let rc = factors c in
+        let pp, has_xv = strip_main_var v pp in
+        let mono = if has_xv then [ Poly.var v ] else [] in
         let fs, cert =
           match Poly.vars pp with
           | [] -> ([], true)
           | [ w ] -> univariate w pp
           | _ -> primitive_multivariate pp
         in
-        let all = List.fold_left add_unique [] (rc.factors @ fs) in
+        let all = List.fold_left add_unique [] (rc.factors @ mono @ fs) in
         {
           factors = List.sort Poly.compare all;
           certified = rc.certified && cert;

@@ -218,6 +218,20 @@ type simplifier = {
           default: meaning-preserving but not answer-neutral -- on a
           Rust-derived filter loop it took the CEGIS loop from 7 rounds and
           3 s to 126-148 rounds and 83-120 s *)
+  bool_ite_connectives : bool; [@default false]
+      (** rewrite a Boolean conditional with a constant branch into a
+          connective ([ite c a false] to [c /\ a], and the three mirrors),
+          and one whose condition and branches are conditional-free formulas
+          with an atom common to both branches into [(c /\ a) \/ (not c /\
+          b)]; exact ([Ast.Evaluator.simplify_bool_ite_connectives]).  It
+          turns a frontend's unsigned comparison over integers, a case split
+          on the operands' signs, into a linear disjunction that the clause
+          transformations and the qualifiers read atom by atom.  Off by
+          default: on a census of 1,525 inputs it acted on about a fifth
+          (never on LTS or C-frontend inputs), its single-run verdict
+          changes there lost more answers than they gained, and on the
+          generated loop it was built for the solve stayed as slow as
+          without it. *)
   skip_simplified : bool; [@default true]
       (** a conditional lifted out of an application simplifies only the nodes
           the lift built, taking its already simplified parts as they are;
@@ -264,6 +278,77 @@ type simplifier = {
           needs a long sequence.  Exact: an answer it gives is the answer to
           the same question, and anything else is asked as before.  On by
           default, being exact.  Process-wide once on. *)
+  truth_table_fresh_quantified : bool; [@default true]
+      (** a truth-table cell's validity question that holds a quantifier,
+          asked without a budget, is asked in a Z3 context of its own instead
+          of a pooled one, unless its shape is one the solver may not return
+          on.  Same question, same reading of the answer.  Why: in a pooled,
+          pushed context Z3 answers a quantified goal without its default
+          preprocessing; on a Thrust input a cell question over sort
+          variables, sequences and a constant array ran to the end of a 400 s
+          run there, while the z3 5.1.0 binary decided it [unsat] in 0.04 s.
+          On by default: the same question, so the same answer whenever
+          both return.
+          [false]: every cell question is asked in a pooled context. *)
+  truth_table_ground_store_ranges : bool; [@default true]
+      (** a closed integer quantifier in a truth-table cell's validity
+          question, whose bound variable occurs only in comparisons with
+          numerals and as the index of reads of ground arrays (a constant
+          array under finitely many stores), is decided by evaluating its body
+          at one point of each interval those numerals and stored indices cut
+          the integers into ([Ast.RangePin.decide_ground_store_ranges]),
+          instead of being asked of Z3.  Exact: the replacement is an
+          equivalence in every model, and a quantifier outside that shape is
+          asked as before.  Why: the
+          bounded-universal qualifiers of a liveness problem, each asked at
+          each ground example as a quantified question in a Z3 context of its
+          own, took most of a 300 s run.  On by default, being exact.
+          Process-wide once set. *)
+  truth_table_free_array_index_sets : bool; [@default true]
+      (** a quantified truth-table cell's validity question whose quantifiers
+          are universals reached from the root through conjunctions and
+          disjunctions, and integer existentials there whose bound variable
+          occurs only in comparisons with numerals and as the index of reads
+          of ground arrays and of free arrays read nowhere else but at
+          numerals, is asked as a quantifier-free question of the same
+          validity ([Ast.RangePin.free_array_index_sets]: universals made
+          fresh constants, each existential the disjunction of its body at
+          the numerals and stored indices it meets and at one point of each
+          gap between them, the free arrays' reads there fresh values), in a
+          pooled Z3 context instead of one of its own.  Exact: only validity
+          is read and it is preserved.  Why: a parametric example's cells over
+          a free array, each in a fresh context released by a forced full
+          collection, took 178 s of a 300 s liveness run whose Z3 work on them
+          was 5 s.  On by default, being exact.  Process-wide once set. *)
+  truth_table_ematching_off_race : bool; [@default false]
+      (** a cell question [truth_table_fresh_quantified] asks in a context of
+          its own (one that holds a quantifier, asked without a budget) is
+          asked in a forked copy, and, when that copy has not answered within
+          a second, raced against the same question asked with Z3's
+          E-matching off in a second copy ([PCSatCommon.TruthTable.race_ematching_off]).
+          A proof or refutation of the second copy that comes first is read as
+          the first ask's would be; an undecided one is not read.  Neither
+          copy has a budget; the loser is killed.  Same question, same reading
+          of the answer.  Why: on a Thrust input the labeller's quantified
+          cell question ran to the end of a 400 s run, and the same question
+          given alone to the z3 5.1.0 binary timed out at 60 s and was
+          [unsat] with [smt.ematching=false].  [false]: the question is asked
+          in this process, as before. *)
+  truth_table_fresh_quantified_pool : bool; [@default false]
+      (** a cell question [truth_table_fresh_quantified] asks in a context of
+          its own is given a clean pooled context ([Z3interface.Clean_pool]'s
+          reset context) when one that declares exactly the recursive
+          definitions the question reaches is waiting, and a new context
+          otherwise ([Z3interface.with_clean_reset_pool_keyed]).  Same
+          question, same reading of the answer; what differs is the
+          context's term identifiers, as under the clean pool.  Why: a row
+          asks hundreds to thousands of such questions, nearly all reaching
+          the same few definitions through the example's guard, so the plain
+          clean pool (which never keeps a context with a recursive
+          definition) served none of them, and each new context paid a share
+          of a forced full major collection: on Rust-derived [place_fields]
+          inputs those collections were about half of the labeller's time.
+          [false]: each such question gets a new context, as before. *)
   truth_table_int_instances : bool; [@default false]
       (** a truth-table cell's validity question that binds an integer
           existentially and reads a sequence by [seq.nth] is asked with that
@@ -719,6 +804,20 @@ type reconstruction =
               terms); on the inputs where it acts it removed a truth-table
               cell that did not return and lost no answer.  [false]: every
               reconstruction gets a name of its own *)
+      after_elimination : bool; [@default true]
+          (** run the reconstruction once more on the problem predicate
+              elimination leaves (the preprocessor's post-elimination hook),
+              with the atoms of other unknowns dropped from each defining
+              clause: there a function's result unknown is guarded by its
+              own precondition unknown or a caller's context in every
+              defining clause, so none is eligible as above
+              ([RecFunReconstruct.reconstruct ~drop_other_unknowns:true]).
+              Every function so added passes the same checks on the clauses
+              so weakened (exclusive guards, totality, every applied
+              function total) and is vocabulary only, never put in the
+              unknown's place, and the lemmas are proved for these new
+              functions only.  Only enlarges the hypothesis space.
+              [false]: the reconstruction runs once, before elimination *)
       replace_predicates : bool; [@default false]
           (** also replace each reconstructed unknown [rho(a, b)] by
               [b = f(a)] and drop its defining clauses (equisatisfiable for a
@@ -733,6 +832,44 @@ type reconstruction =
               the Houdini pre-pass alike *)
     }
       (** the default *)
+[@@deriving yojson]
+
+(** Closed-form polynomial lemmas.  Every field bounds the guess; none is a
+    time.  The candidates are proved or dropped by the induction, so the
+    bounds decide which lemmas can be found, never whether a recorded one
+    holds. *)
+type closed_form =
+  | No_closed_form  (** the default: no closed-form candidate *)
+  | Closed_form of {
+      max_degree : int; [@default 3]
+          (** the polynomial's total degree; 3 covers [x (x + 1) / 2] and a
+              sum of squares *)
+      max_arity : int; [@default 3]
+          (** a function with more formals gets no candidate; at arity 3 and
+              degree 3 a fit has 20 unknowns and 125 sample points *)
+      thresholds : int; [@default 2]
+          (** per formal, the first this many of [0] and the constants of its
+              guards, by absolute value *)
+      max_regions : int; [@default 27]
+          (** box regions tried, fewest bounded formals first: 27 is every
+              region at arity 1 and 2, and at arity 3 the unbounded one, the
+              12 with one bound and 14 of the 48 with two *)
+      max_candidates : int; [@default 8]
+          (** fits kept after the held-out check, in region order; the
+              second stage then asks at most 36 questions *)
+      fuel : int; [@default 4096]
+          (** unfoldings of the definition per sample point; a point not
+              evaluated within it drops its region, not the run *)
+      keep_covered_repeated_addition : bool; [@default false]
+          (** in the pass after predicate elimination, keep a
+              repeated-addition recursion (otherwise refused) when its proved
+              closed forms cover its domain, which makes it definable
+              without induction.  [false]: such a function is refused as
+              without closed forms.  Off by default: on the inputs where it
+              fires it gained no answer, and keeping the function sent a
+              problem that preprocessing otherwise solves into CEGIS, 1.3 to
+              13 times slower on one program *)
+    }
 [@@deriving yojson]
 
 (** Lemmas about the recursive functions shown total (an input
@@ -757,6 +894,16 @@ type lemmas = {
           proved: one not proved is ignored (reported in the trace), never
           assumed.  No effect on an input stating no lemma.  [false]: user
           lemmas are read and ignored *)
+  closed_form : closed_form; [@default No_closed_form]
+      (** also guess closed-form polynomial lemmas [B(x) => L * v = P(x)]
+          for a function whose formals and result are integers, from its
+          values at sample points of box regions
+          ([PCSatCommon.RecFunClosedForm]), and record those proved by the
+          same induction, in a second stage after the built-in and user
+          candidates' (which it leaves unchanged).  Sound whatever is
+          guessed: an unproved candidate is never recorded.  Not exact: a
+          recorded lemma is conjoined at every application of the function
+          in every question, so a linear question can become nonlinear *)
 }
 [@@deriving yojson]
 
@@ -855,6 +1002,59 @@ type definitions = {
           Why: in Z3 5.1.0 an unused recursive definition in a context stops
           the elimination of unconstrained terms.  Process-wide once set.
           [false]: every such question asked as before *)
+  kill_unreturning_under_binder : bool; [@default true]
+      (** select, besides the sequence shapes, every question that applies a
+          recursive function (or one reaching a recursive function) inside a
+          quantifier or array-lambda body as one on which Z3 may ignore its
+          own timeout ([Z3interface.may_ignore_timeout]), so that the callers
+          that select by that test ask it in a forked copy killed after its
+          budget instead of in process; also every budgeted [check_sat] of
+          such a question, from any stage, with no stage margin configured
+          ([Z3interface.runaway_fork_plan], killed a second past its budget),
+          and the solution tidying's quantifier elimination of such a
+          definition is declined unasked (the definition is printed and
+          checked as it is).  Only the bound changes: the copy
+          runs the same check with the same Z3 budget, a proof or refutation
+          comes back as it is, and a copy that runs out reads as the timeout
+          the budget gives.  Why: Z3 5.1.0 does not keep its [timeout] on
+          such a question -- a satisfiability check of a universal over a
+          list datatype whose body applies a recursive guard to the tail,
+          3.4 KB, given alone to the z3 5.1.0 binary with [-t:5000] did not
+          answer within 60 s, and the mutually recursive variant ran out of
+          memory at 7.6 GB after 54 s, while [-T:20] (a process clock)
+          returned [timeout] at 20 s.  Scoped to one solver.  Default
+          [true]: only an answer Z3 would give more than a second past its
+          own budget can change.  [false]: the sequence shapes only *)
+  drop_unreached_with_property : bool; [@default false]
+      (** in the satisfiability entry point every question goes through
+          ([Z3interface.check_sat_base]), when its definitions are
+          declarations rather than stated equations, also leave out of the
+          question's context every defined function the question does not
+          reach that is on no cycle of the call graph and that no kept
+          function calls, whatever its recorded property
+          ([Z3interface.unreached_drop]).  The property of a function is
+          stated to Z3 only beside an atom that applies the function, and
+          nothing in the question applies one it does not reach, so the
+          question Z3 receives differs only by definitions it may give the
+          value of their bodies.  Why: on an input with 55 unreached
+          definitions, each with a property, Z3 5.1.0 left 50 questions
+          undecided in their contexts that it answered in about 0.02 s with
+          those definitions absent.  Scoped to one solver.  [false]: only
+          the drop of unreached definitions with a true property, at
+          [Z3interface.check_sat]'s entry, as before *)
+  lambda_unsat_ignores_unreached_definitions : bool; [@default false]
+      (** read a native [unsat] to a question holding an array [lambda] as a
+          refutation when the question applies no defined function and every
+          definition of its context is on no cycle of the call graph
+          ([Z3interface.lambda_refutation_reaches_no_definition]), as it is
+          read when the context holds no definition.  Such definitions are a
+          conservative extension of the question (each takes the value of its
+          body), and the reason an array-lambda refutation beside recursive
+          definitions is otherwise declined needs an application of one.
+          Why: a size function generated for a datatype, unused by the
+          question, made an inductive invariant's preservation proof read as
+          undecided.  Scoped to one solver.  [false]: every such refutation
+          beside a definition not stated as an equation is undecided *)
   residual_contexts : residual_contexts; [@default Residual_clean_pool]
       (** where the known-function certificate asks its residual question
           (the question with the model's values substituted and the
@@ -2106,6 +2306,29 @@ type z3 = {
           answer Z3 gives more than [m] ms past its budget can change.
           Process-wide; a configuration that names no stage does not switch
           off one another named.  [[]] (default): no scope *)
+  self_feeding_refusal : bool; [@default false]
+      (** also refuse, as a shape Z3 may not return on
+          ([Z3interface.may_not_return]), a formula holding a self-feeding
+          universal: a universal one of whose binders occurs in a value of
+          its own sort built by a store or a constructor in its body, so that
+          each instance makes a new term its trigger matches again (the
+          upward-closure law of a TLA+ majority-quorum constant,
+          [forall s. Q[s] => forall j. S[j] => Q[store s j true]]); see
+          [Z3interface.self_feeding_universal].  Every site that reads the
+          refusal then sets such a conjunct aside the way it sets aside a
+          sequence universal: Houdini's shared-body solver holds the body
+          without it and checks a model against it, the weakened question
+          ([WeakenedQuery.decide]) asks the rest and returns [sat] only when
+          the conjunct is shown to hold under the rest's model, and the whole
+          question is otherwise asked in a killed copy rather than in
+          process.  A conjunct set aside only weakens the question, so its
+          [unsat] is the question's and its [sat] is read only past that
+          check; what can change is which questions are decided, and how
+          fast.  Z3 5.1.0 ran such a question to a 12 GB memory cap in
+          80-108 s, its own timer not stopping it first.  Process-wide; a
+          configuration that leaves it off does not switch off what another
+          turned on.  [false] (default): such a formula is asked as any
+          other *)
   hold_objects : bool; [@default false]
       (** hold every Z3 object an OCaml handle refers to until its context is
           deleted, rather than release it when the collector finalizes the
@@ -2131,11 +2354,21 @@ type z3 = {
           without such a nest reaches Z3 as the same term as with [None],
           which is why a threshold and not [flat_and_or]: that changes every
           question's term and measured 22 % slower in total *)
-  fp_fresh_context : bool; [@default false]
+  fp_fresh_context : bool; [@default true]
       (** ask a satisfiability question that has a floating-point variable in
           a solver context of its own rather than in a pooled one; see
           [Z3interface.with_fp_policy].  Scoped together with
-          [fp_tactic_chain] around admission, solving and preprocessing *)
+          [fp_tactic_chain] around admission, solving and preprocessing.
+          On by default: in a pooled, pushed context Z3 (5.1.0) answers such
+          a question with its incremental core instead of bit-blasting it,
+          and the validation questions of a binary32 division loop took
+          2.5-3.4 s there against 0.15-0.36 s for the same questions in a
+          fresh context; the whole solve went from 9-17 s to 2-3 s with the
+          same answer and the same number of rounds, and its time no longer
+          grew past a minute when the run shared two cores with others.
+          The question asked and the reading of its answer are the same
+          either way; only which questions are decided within their budget
+          can change *)
   fp_tactic_chain : z3_fp_chain option; [@default None]
       (** with [fp_fresh_context], the chain of Z3 tactics such a question is
           asked with: each [timed] stage for at most its budget, then [last]
@@ -2156,6 +2389,17 @@ type z3 = {
           [Z3interface.set_left_to_right_creation].  Every question is the
           same term either way, but Z3 orders operands and decision atoms by
           creation, so its search can differ *)
+  drop_universe_fun_values : bool; [@default false]
+      (** drop, when a model's function values are read (the
+          arrays-as-functions and sequence-as-array routes, the finite
+          defining expansion), every value whose table or default mentions an
+          element of an uninterpreted sort ([<sort>!val!<k>]), as the
+          decoding did before such values were kept; the route then asks its
+          untranslated question instead of reading the model back.  Sound
+          either way: a kept value is the model's own and a dropped one is
+          not used; only which countermodel the solver gets can change.  See
+          [Z3interface.with_drop_universe_fun_values].  Scoped around
+          admission, solving and preprocessing *)
   int_to_bv : z3_int_to_bv;
       [@default Common.Util.config_default z3_int_to_bv_of_yojson {|["Range", {}]|}]
   words : z3_words; [@default Common.Util.config_default z3_words_of_yojson "{}"]
@@ -2227,6 +2471,28 @@ type t = {
           then its declared arguments. When off, the file is read as SyGuS
           [define-fun]s, whose sorts are atoms only. *)
   solve_each_query : bool; [@default false]  (** solve each query independently *)
+  complement_to_horn : bool; [@default true]
+      (** a problem that has a clause with two or more positive atoms is
+          solved as the Horn problem obtained by renaming some of its
+          ordinary Boolean-valued unknowns to their complements (unknowns of
+          other kinds are kept as they are), when such a
+          renaming exists ([PCSP.Problem.complement_to_horn]); the answer is
+          the same, and each renamed unknown is given the complement of its
+          copy's solution.  Decided from the clauses' shape before any solver
+          call *)
+  cnf_image_refusals : bool; [@default true]
+      (** two refusals that otherwise read the clausal form of a problem
+          given as formulas are read on images of it computed by the same
+          walk without building the clauses: [complement_to_horn]'s "two
+          positive atoms of unknowns that may not be renamed" and the 2-CNF
+          it solves for the renaming, and the
+          repeated-premises probe's "no premise dropped"
+          ([PCSP.Problem.complement_to_horn], [repeated_premises_probe]).
+          The same decisions in every case (a formula with a [let] level
+          takes the clausal form as before); only the time differs, which the
+          clausal form, exponential in the formula's alternations of
+          conjunction under disjunction, can dominate.  On by default, being
+          exact; [false] builds the clausal form to read all three *)
   split_parts : bool; [@default false]
       (** an SMT-LIB input whose unknowns fall into two or more groups that no
           assertion or definition connects is solved one group at a time, each
@@ -2236,6 +2502,19 @@ type t = {
           parts); read by the command-line driver before the input is read *)
   check_problem : bool; [@default false]  (** check the well-formedness of the input pfwCSP *)
   check_solution : bool; [@default false]  (** check the correctness of the output solution *)
+  dq_spec_solver : string option; [@default None]
+      (** the solver configuration file (a Spacer one, e.g.
+          ["./config/solver/spacer.json"]) with which a dependency-quantified
+          system is also solved specialised at the instances its clients pass
+          its dependent unknowns ([PCSP.DqSpec]), in a forked copy raced beside
+          this solver, the first verdict printed being the run's: an [unsat]
+          of the specialisation is the input's, and a [sat] is the input's
+          when the specialisation is exact and its model passes a
+          clause-by-clause check.  Any other outcome of the copy, or an input
+          outside the shape, leaves this solver's run to answer alone; no
+          copy is forked for an input that declares no dependent unknown.
+          Read only by the constraint-solving entry ([-p pcsp], [-p ltsrel]),
+          never when PCSat is nested under another solver.  [None]: off *)
   witness : PCSatCommon.WitnessConfig.t;
       [@default PCSatCommon.WitnessConfig.default]
       (** what to record for sat/unsat witnesses; all on by default *)

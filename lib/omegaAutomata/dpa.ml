@@ -232,13 +232,8 @@ let of_hoa text =
 
 (** {2 Spot} *)
 
-(* The formula is passed inside double quotes to a shell started with
-   [bash -c '...'], so it may not contain a quote, a dollar sign, a backquote
-   or a backslash. *)
+(* The command boundary transports the formula as one literal argument. *)
 let of_ltl formula =
-  if String.exists formula ~f:(fun c -> String.mem "\"'$`\\" c) then
-    refuse "the LTL formula %S contains a quote, $, backquote or backslash"
-      formula;
   let out =
     try
       Common.Util.Command.sync_command
@@ -248,9 +243,9 @@ let of_ltl formula =
           "-P";
           "-S";
           "-C";
-          "--colored-parity=\"min even\"";
+          "--colored-parity=min even";
           "-H";
-          "\"" ^ formula ^ "\"";
+          formula;
         ]
         []
     with Common.Util.Command.Shell_error out ->

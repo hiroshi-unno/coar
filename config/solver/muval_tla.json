@@ -1,0 +1,34 @@
+[
+    "MuVal",
+    {
+        "pcsp_solver_primal": [
+            "Filename",
+            "./config/solver/pcsat_muval_tla.json"
+        ],
+        "pcsp_solver_dual": [
+            "Filename",
+            "./config/solver/pcsat_muval_tla.json"
+        ],
+        "qelim": {
+            "keep_pure_exists": true
+        },
+        "universal_clause_candidates": 4096,
+        "task": [
+            "Parallel",
+            {}
+        ],
+        "dual_witness_refutation": [
+            "Seed_primal_labeling",
+            {
+                "atom_budget": 20000,
+                "max_combos": 64,
+                "choice_values": [
+                    0
+                ],
+                "seed_keep": [
+                    "Refutation_cone"
+                ]
+            }
+        ]
+    }
+]

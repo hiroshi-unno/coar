@@ -1,0 +1,20 @@
+# The weight x / (x + 1) of the choice inside the loop is over a program variable.  At x = 1 it
+# is 1/2, so c counts the failures before the first success of a fair coin: E[c] = 1 >= 1/2.
+# The weight lies in [0, 1] at every state, and a lower bound on wp gives a run reaching a weight
+# outside it the value 0, so the loop is reduced (the upper-bound twin of this shape is refused:
+# choice_weight_state_in_loop_upper_rejected.pgcl).  The preexpectation of the choice is
+# w * X + (1 - w) * Y; distributed by the linear normal form into X * w + Y - Y * w, an unknown
+# under a subtraction, it was refused as not a QFL input.
+# Expected: valid.
+nat x;
+nat c;
+x := 1;
+c := 0;
+while (x > 0) {
+	{
+		x := 0;
+	}[x / (x + 1)]{
+		c := c + 1;
+	}
+}
+?Ex [c] >= 1 / 2

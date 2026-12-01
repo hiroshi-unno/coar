@@ -16,6 +16,19 @@
         "qelim": {
             "verbose": true
         },
-        "verbose": true
+        "verbose": true,
+        "dual_witness_refutation": [
+            "Seed_primal_labeling",
+            {
+                "atom_budget": 20000,
+                "max_combos": 64,
+                "choice_values": [
+                    0
+                ],
+                "seed_keep": [
+                    "Refutation_cone"
+                ]
+            }
+        ]
     }
 ]

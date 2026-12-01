@@ -6,6 +6,11 @@ https://doi.org/10.5281/zenodo.19068567.  This directory holds the files its tab
 of the same programs.  `script/bench_runs.txt` (corpus `pldi26ae_lower`) runs the Table 2 rows with their
 configurations.
 
+The programs are also written in pGCL, in `benchmarks/pGCL/bounds/pldi2026/`: one `.pgcl` per program, named by the
+stem of the files here without `_lb`/`_ub`, whose QFL (`-c ./config/solver/printer.json -p pgcl`) equals the `.qhes` here up
+to the normalisation `script/prob_bounds_render.py` states (`script/check_prob_bounds_render.sh` compares them, and
+`script/prob_bounds_render.pairs` lists which file each renders).
+
 ## The files the tables ran on
 
 | table row | file(s) |

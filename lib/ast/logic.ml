@@ -98,7 +98,15 @@ type sort_env_map = (Ident.tvar, Sort.t) Map.Poly.t
    callers catch that failure as an ordinary outcome and retry, so the dump
    would flood a normal run's stderr; solvers turn it on when their
    configuration is verbose. *)
-let print_unbound_envs = Atomic.make false
+let print_unbound_envs = Stdlib.Domain.DLS.new_key (fun () -> false)
+
+let print_unbound_envs_here () = Stdlib.Domain.DLS.get print_unbound_envs
+
+let with_print_unbound_envs enabled f =
+  let previous = print_unbound_envs_here () in
+  Stdlib.Domain.DLS.set print_unbound_envs enabled;
+  Exn.protect ~f ~finally:(fun () ->
+      Stdlib.Domain.DLS.set print_unbound_envs previous)
 
 let mk_fresh_sort_env_list : Sort.t list -> sort_env_list =
   List.map ~f:(fun sort -> (Ident.mk_fresh_tvar (), sort))
@@ -680,7 +688,7 @@ module Term : TermType = struct
       let equal = phys_equal
       let hash = Common.Ext.Hashtbl.phys_hash
     end) in
-    let tbl = Tbl.create 1024 in
+    let tbl = Tbl.create 16 in
     let rec aux ~next t =
       match t with
       | Var (var, _) ->
@@ -805,7 +813,7 @@ module Term : TermType = struct
       let equal = phys_equal
       let hash = Common.Ext.Hashtbl.phys_hash
     end) in
-    let seen : (term * int) Phys.t = Phys.create 4096 in
+    let seen : (term * int) Phys.t = Phys.create 16 in
     let canon = Common.Ext.Hashtbl.PolyDeep.create () in
     let next = ref 0 in
     let intern key node =
@@ -1182,8 +1190,18 @@ module Term : TermType = struct
      n], or a replay's name, which is not generated -- asks the full set as
      before.  [uniform_draws] compares the same [n] with the counter as
      before: the set's largest generated number is read when the set is
-     built, before [fresh] adds a drawn name to it. *)
-  let substitution_freshness_recording env input =
+     built, before [fresh] adds a drawn name to it.
+
+     [census_of] (default [input]) is the term whose number stands for
+     [input]'s: it must spell every name [input] spells, e.g. a lambda whose
+     body is [input].  Its number is then a bound of [input]'s rather than
+     the exact largest, and a bound is exact by the same argument as [record]
+     below: a larger [n] only sends more draws to the full set, and can only
+     turn [uniform_draws] from [true] to [false], which declines [subst]'s
+     many-argument reduction for the one-argument steps whose result and
+     draws it equals. *)
+  let substitution_freshness_recording ?(census_of = Fn.id) env input =
+    let census_of = census_of input in
     let occupied = lazy (census_timed 0 @@ fun () ->
       let module Seen = Stdlib.Hashtbl.Make (struct
         type t = term
@@ -1220,7 +1238,7 @@ module Term : TermType = struct
         (if not by_index then snd (Lazy.force occupied)
          else
            census_timed 1 @@ fun () ->
-           Map.Poly.fold env ~init:(largest_generated_index input)
+           Map.Poly.fold env ~init:(largest_generated_index census_of)
              ~f:(fun ~key ~data acc ->
                let acc =
                  match generated_index key with
@@ -1324,7 +1342,14 @@ module Term : TermType = struct
     go Map.Poly.empty r ~next
 
   let rec subst ?(beta_red = true) env ?(next = Fn.id) t =
-    let fresh, uniform_draws, record = substitution_freshness_recording env t in
+    subst_census ~beta_red ~census_of:Fn.id env ~next t
+
+  (* [subst] with the name census of [census_of t] standing for [t]'s (see
+     [substitution_freshness_recording]) *)
+  and subst_census ~beta_red ~census_of env ~next t =
+    let fresh, uniform_draws, record =
+      substitution_freshness_recording ~census_of env t
+    in
     subst_ren ~fresh ~uniform_draws ~beta_red env Map.Poly.empty
       ~next:(fun r -> record r; next r) t
 
@@ -1426,8 +1451,21 @@ module Term : TermType = struct
   and beta_reduce_spine ~next = function
     | App (fn, arg, info) ->
         beta_reduce_spine fn ~next:(function
-          | Bin (Lambda, var, _sort, term', _) ->
-              subst (Map.Poly.singleton var arg) term' ~next
+          | Bin (Lambda, var, _sort, term', _) as lam ->
+              (* the census of the lambda stands for its body's.  A lambda
+                 here is a definition from a substitution map, read once
+                 and remembered, or the result of the previous step of this
+                 spine, for which [subst] remembered a bound; the body is a
+                 subterm built by that step and seen nowhere before, so its
+                 own census read it whole at every step: an application of
+                 a definition of some 34 thousand nodes to 27 arguments,
+                 one step per argument where the many-argument reduction
+                 declines, read about 0.9 million nodes, and those reads
+                 were two thirds of constraint generation's substitution
+                 time on a TLA+ liveness problem *)
+              subst_census ~beta_red:true
+                ~census_of:(fun _ -> lam)
+                (Map.Poly.singleton var arg) term' ~next
           | t -> next @@ App (t, arg, info))
     | t -> next t
 
@@ -2092,13 +2130,50 @@ module type BoolTermType = sig
       [2^40]; read by the same walker as [cnf_of], without the clauses *)
 
   val cnf_has_disjunctive_head :
-    sort_env_map -> sort_env_map -> term -> bool option
+    ?keep:(term -> bool) -> sort_env_map -> sort_env_map -> term -> bool option
   (** [Some b]: [b] is whether some clause of [cnf_of exi_senv uni_senv t]
       ([t] in NNF) has two or more distinct positive applications of
       unknowns; [None] when [t] holds a [let] binding an unknown's argument
       context, whose clauses rename atoms.  Read by the same walker as
       [cnf_of], without the clauses, in time linear in [t] times the number
-      of distinct positive atoms *)
+      of distinct positive atoms.  [~keep]: only the positive atoms [keep]
+      accepts are counted, the others read as if they were absent from their
+      clauses' heads; the default accepts all *)
+
+  val cnf_pure_fvs_of :
+    sort_env_map -> sort_env_map -> term -> Ident.tvar Set.Poly.t option
+  (** [Some s]: [s] is the union of [Term.fvs_of] over the pure parts of the
+      clauses of [cnf_of exi_senv uni_senv t] ([t] in NNF); [None] when [t]
+      holds a [let] level, which rewrites the clauses.  Read by the same
+      walker as [cnf_of], without the clauses, in time linear in [t] times
+      the size of the sets *)
+
+  val cnf_member_pairs_of :
+    classify:(pos:bool -> term -> 'l option) ->
+    sort_env_map ->
+    sort_env_map ->
+    term ->
+    ('l * 'l) Set.Poly.t option
+  (** [Some s]: [s] is the set of pairs [(l1, l2)], [l1 <= l2] by
+      [Stdlib.compare], such that some clause of [cnf_of exi_senv uni_senv t]
+      ([t] in NNF) has two distinct atom members (a positive and a negative
+      atom are distinct members) to which [classify ~pos] gives [Some l1] and
+      [Some l2]; members given [None] are left out.  [None] when [t] holds a
+      [let] level, which rewrites the clauses.  Read by the same walker as
+      [cnf_of], without the clauses, in time linear in [t] times the square
+      of the number of labels *)
+
+  val cnf_body_names_heads_of :
+    (Ident.tvar -> int) ->
+    sort_env_map ->
+    sort_env_map ->
+    term ->
+    (int list * [ `Zero | `One of term | `Many ]) Set.Poly.t option
+  (** [Some s]: [s] is the image of [cnf_of exi_senv uni_senv t] ([t] in
+      NNF) under the map from a clause to the strictly increasing list of the
+      ids of the unknowns its negative atoms apply, paired with its positive
+      atoms abstracted to none, the one atom, or two or more distinct ones;
+      [None] when [t] holds a [let] level *)
 
   val cnf_pvar_name_ids_of :
     (Ident.tvar -> int) ->
@@ -2607,8 +2682,8 @@ module BoolTerm : BoolTermType = struct
         Domain.DLS.set nnf_cnf_scope
           (Some
              {
-               nnf_tbl = NnfPhysTbl.create 1024;
-               none_tbl = NnfPhysTbl.create 1024;
+               nnf_tbl = NnfPhysTbl.create 16;
+               none_tbl = NnfPhysTbl.create 16;
              });
         Exn.protect ~f ~finally:(fun () -> Domain.DLS.set nnf_cnf_scope None)
 
@@ -2702,7 +2777,7 @@ module BoolTerm : BoolTermType = struct
         | _ -> term)
 
   let nnf_of_shared () =
-    let tpos = NnfPhysTbl.create 1024 and tneg = NnfPhysTbl.create 1024 in
+    let tpos = NnfPhysTbl.create 16 and tneg = NnfPhysTbl.create 16 in
     let rec pos t =
       match NnfPhysTbl.find_opt tpos t with
       | Some t' -> t'
@@ -3189,14 +3264,21 @@ module BoolTerm : BoolTermType = struct
      whose state has [k] guarded successors is a disjunction of [k]
      conjunctions with an unknown in each, at least [2^k] clauses -- while
      this walk is linear. *)
-  let cnf_has_disjunctive_head exi_senv uni_senv t =
+  (* [~keep] restricts the question to the positive atoms it accepts: an atom
+     it refuses is read as [neg] reads one, a clause member that is not a
+     counted positive atom, which is what the clause's counted head is
+     without it, so the argument above holds of the restricted heads. *)
+  let cnf_has_disjunctive_head ?(keep = fun _ -> true) exi_senv uni_senv t =
     let nonempty (none, one, many, _) = none || many || not (Set.is_empty one) in
     let ops =
       {
         top = (false, Set.Poly.empty, false, true);
         bot = (true, Set.Poly.empty, false, true);
         pure = (fun _ -> (true, Set.Poly.empty, false, true));
-        pos = (fun t -> (false, Set.Poly.singleton t, false, true));
+        pos =
+          (fun t ->
+            if keep t then (false, Set.Poly.singleton t, false, true)
+            else (true, Set.Poly.empty, false, true));
         neg = (fun _ -> (true, Set.Poly.empty, false, true));
         conj =
           (fun (n1, o1, m1, e1) (n2, o2, m2, e2) ->
@@ -3230,6 +3312,242 @@ module BoolTerm : BoolTermType = struct
       aux ops exi_senv (Map.key_set exi_senv) uni_senv t Fn.id
     in
     if exact then Some many else None
+
+  (* The instance of the walker that collects the free variables of the
+     clauses' pure parts, where a clause's pure part is the [or_of] of its
+     recorded pure disjuncts, as [cnf_with] makes it.  A clause set is
+     abstracted by [(af, at)]: [af] is [None] when it has no atom-free clause
+     and otherwise [Some (z, fvs)], [z] whether one of its atom-free clauses
+     has the pure part [false] (no disjunct but [false]) and [fvs] the union
+     of [Term.fvs_of] over their pure parts; [at] is [None] when it has no
+     clause with an atom and otherwise [Some] the same union over those.
+     Exact on a walk with no [let] level, by induction.  No recorded disjunct
+     is ever [true] ([True] is read as [top] before [pure]) and the only
+     [false] ones are merged pure parts, so [Term.fvs_of] of a clause's pure
+     part is the union of its disjuncts' free variables, a [false] disjunct
+     having none.  [top] is the empty set; [bot] one atom-free clause with no
+     disjunct, whose pure part is [false]; [pure t] one atom-free clause with
+     the disjunct [t]; [pos]/[neg] one clause with an atom and no disjunct.
+     A conjunction is a union in which [cnf_of] merges all the atom-free
+     clauses into one whose disjunct is the [and_of] of their pure parts:
+     [false], with no free variables, when one of them is [false] (and_of
+     stops at a [false] operand), the conjunction of them otherwise.  A
+     disjunction pairs every clause of one side with every clause of the
+     other and unions their disjuncts: a pair is atom-free iff both are, its
+     pure part is [false] iff both are, and its free variables are the union
+     of the two; so the union over the pairs with an atom is, per side with
+     an atom, that side's union over clauses with an atom joined with the
+     other side's union over all its clauses (when the other side has one).
+     The [false] case matters: a [false] conjunct swallows the free
+     variables of the pure parts merged with it, and reading them anyway
+     would put an unknown in a pure part where the clausal form has none.
+     A [let] level rewrites the pure parts it wraps, so the answer is then
+     [None].  Why: the question [PCSP.Problem.complement_to_horn] asks of a
+     clausal form (which unknowns occur in a pure part) is answered without
+     the clausal form, which can be exponential in the formula. *)
+  let cnf_pure_fvs_of exi_senv uni_senv t =
+    let saw_let = ref false in
+    let union_opt o1 o2 =
+      match (o1, o2) with
+      | None, o | o, None -> o
+      | Some s1, Some s2 -> Some (Set.union s1 s2)
+    in
+    let all_fvs (af, at) =
+      union_opt (Option.map af ~f:snd) at
+      |> Option.value ~default:Set.Poly.empty
+    in
+    let nonempty (af, at) = Option.is_some af || Option.is_some at in
+    let ops =
+      {
+        top = (None, None);
+        bot = (Some (true, Set.Poly.empty), None);
+        pure = (fun t -> (Some (false, Term.fvs_of t), None));
+        pos = (fun _ -> (None, Some Set.Poly.empty));
+        neg = (fun _ -> (None, Some Set.Poly.empty));
+        conj =
+          (fun (af1, at1) (af2, at2) ->
+            let af =
+              match (af1, af2) with
+              | None, af | af, None -> af
+              | Some (z1, s1), Some (z2, s2) -> Some (z1 || z2, Set.union s1 s2)
+            in
+            (* the merged atom-free clause *)
+            let af =
+              Option.map af ~f:(fun (z, s) ->
+                  if z then (true, Set.Poly.empty) else (false, s))
+            in
+            (af, union_opt at1 at2));
+        disj =
+          (fun ((af1, at1) as r1) ((af2, at2) as r2) ->
+            let af =
+              match (af1, af2) with
+              | Some (z1, s1), Some (z2, s2) ->
+                  Some (z1 && z2, Set.union s1 s2)
+              | _ -> None
+            in
+            (* the pairs of a clause with an atom on one side with any
+               clause of the other *)
+            let side at other =
+              match at with
+              | Some s when nonempty other -> Some (Set.union s (all_fvs other))
+              | _ -> None
+            in
+            (af, union_opt (side at1 r2) (side at2 r1)));
+        let_ =
+          (fun _ _ _ _ res ->
+            saw_let := true;
+            res);
+        let_levels =
+          (fun levels res ->
+            if not (List.is_empty levels) then saw_let := true;
+            res);
+      }
+    in
+    let res = aux ops exi_senv (Map.key_set exi_senv) uni_senv t Fn.id in
+    if !saw_let then None else Some (all_fvs res)
+
+  (* The instance of the walker that records, per clause, the ids of the
+     unknowns its negative atoms apply (a strictly increasing list) and its
+     positive atoms abstracted to [`Zero], [`One a] (the single atom [a]) or
+     [`Many] (two or more distinct atoms).  Exact on a walk with no [let]
+     level, by induction, as for [cnf_pvar_name_ids_of]: a disjunction's
+     clause is the union of one clause of each side, its negative names the
+     union of theirs, and its positive atoms are none when both sides have
+     none, the one atom [a] when one side has [a] and the other none or [a]
+     (atoms compared by the structural equality the concrete sets use), and
+     two or more otherwise; the atom-free clauses [cnf_of] merges have
+     [([], `Zero)] each.  Why: the clause shape a premise-dropping pass
+     tests (a single head atom, the body's unknowns) is read without the
+     clausal form. *)
+  let cnf_body_names_heads_of id_of exi_senv uni_senv t =
+    let rec merge l1 l2 =
+      match (l1, l2) with
+      | [], l | l, [] -> l
+      | x1 :: r1, x2 :: r2 ->
+          if x1 < x2 then x1 :: merge r1 l2
+          else if x2 < x1 then x2 :: merge l1 r2
+          else x1 :: merge r1 r2
+    in
+    let join h1 h2 =
+      match (h1, h2) with
+      | `Zero, h | h, `Zero -> h
+      | `One a1, `One a2 when Stdlib.compare a1 a2 = 0 -> `One a1
+      | _ -> `Many
+    in
+    let saw_let = ref false in
+    let ops =
+      {
+        top = Set.Poly.empty;
+        bot = Set.Poly.singleton ([], `Zero);
+        pure = (fun _ -> Set.Poly.singleton ([], `Zero));
+        pos = (fun t -> Set.Poly.singleton ([], `One t));
+        neg = (fun t -> Set.Poly.singleton ([ id_of (pvar_head_of t) ], `Zero));
+        conj = Set.union;
+        disj =
+          (fun res1 res2 ->
+            Set.cartesian_map res1 res2 ~f:(fun (ns1, h1) (ns2, h2) ->
+                (merge ns1 ns2, join h1 h2)));
+        let_ =
+          (fun _ _ _ _ res ->
+            saw_let := true;
+            res);
+        let_levels =
+          (fun levels res ->
+            if not (List.is_empty levels) then saw_let := true;
+            res);
+      }
+    in
+    let res = aux ops exi_senv (Map.key_set exi_senv) uni_senv t Fn.id in
+    if !saw_let then None else Some res
+
+  (* [cnf_member_pairs_of ~classify exi_senv uni_senv t]: the set of pairs
+     [(l1, l2)], ordered by [Stdlib.compare] ([l1 <= l2]), such that some
+     clause of [cnf_of exi_senv uni_senv t] has two distinct atom members
+     (a positive atom and a negative atom are distinct members even when
+     they are the same term) [x] and [y] with [classify] giving [Some l1] and
+     [Some l2]; a member [classify] gives [None] is left out.  [classify
+     ~pos a] is called with [pos] true for a positive atom [a] and false for a
+     negative one.  [None] when the walk meets a [let] level (which rewrites
+     atoms).  Computed without building any clause.
+
+     Exact on a walk with no [let] level, by induction on the walk.  A
+     clause set is abstracted by [(ne, occ, pairs)]: [ne], it has a clause;
+     [occ], for each label [l], [`One m] when the classified members of label
+     [l] occurring in its clauses are the single member [m] and [`Many] when
+     there are two or more distinct ones; [pairs], the answer above.  [top]
+     has no clause; [bot] and [pure] one clause with no member; [pos] and
+     [neg] one clause with one member.  A conjunction is a union of clause
+     sets (merging atom-free clauses changes no member), so each component
+     is the union.  A disjunction is the set of unions [c1 U c2] of a clause
+     of each side: empty when either side has none; otherwise every member
+     of either side occurs, a pair inside [c1] (or [c2]) stays a pair of
+     [c1 U c2], and a member [x] of [c1] with a member [y] of [c2] is a pair
+     exactly when [x <> y] as members (the concrete union merges equal
+     ones), which for one label holds for some choice of clauses unless both
+     sides' members of that label are one and the same member; members are
+     compared by the structural equality the concrete atom sets use.
+     Why: [PCSP.Problem.complement_to_horn] reads only these pairs of a
+     clausal form (which literals share a clause) to set up its 2-CNF, and
+     the clausal form can be exponential in the formula (a disjunction of [k]
+     conjunctions with an unknown in each has [2^k] clauses) while the pairs
+     are at most quadratic in the labels. *)
+  let cnf_member_pairs_of ~classify exi_senv uni_senv t =
+    let saw_let = ref false in
+    let empty = (false, Map.Poly.empty, Set.Poly.empty) in
+    let one ~pos t =
+      match classify ~pos t with
+      | None -> (true, Map.Poly.empty, Set.Poly.empty)
+      | Some l ->
+          (true, Map.Poly.singleton l (`One (pos, t)), Set.Poly.empty)
+    in
+    let distinct o1 o2 =
+      match (o1, o2) with
+      | `Many, _ | _, `Many -> true
+      | `One m1, `One m2 -> Stdlib.compare m1 m2 <> 0
+    in
+    let merge_occ occ1 occ2 =
+      Map.Poly.merge occ1 occ2 ~f:(fun ~key:_ -> function
+        | `Left o | `Right o -> Some o
+        | `Both (o1, o2) -> Some (if distinct o1 o2 then `Many else o1))
+    in
+    let ordered l1 l2 = if Stdlib.compare l1 l2 <= 0 then (l1, l2) else (l2, l1) in
+    let ops =
+      {
+        top = empty;
+        bot = (true, Map.Poly.empty, Set.Poly.empty);
+        pure = (fun _ -> (true, Map.Poly.empty, Set.Poly.empty));
+        pos = one ~pos:true;
+        neg = one ~pos:false;
+        conj =
+          (fun (n1, occ1, pairs1) (n2, occ2, pairs2) ->
+            (n1 || n2, merge_occ occ1 occ2, Set.union pairs1 pairs2));
+        disj =
+          (fun (n1, occ1, pairs1) (n2, occ2, pairs2) ->
+            if not (n1 && n2) then empty
+            else
+              let cross =
+                Map.Poly.fold occ1 ~init:Set.Poly.empty
+                  ~f:(fun ~key:l1 ~data:o1 acc ->
+                    Map.Poly.fold occ2 ~init:acc ~f:(fun ~key:l2 ~data:o2 acc ->
+                        if Stdlib.compare l1 l2 <> 0 || distinct o1 o2 then
+                          Set.add acc (ordered l1 l2)
+                        else acc))
+              in
+              ( true,
+                merge_occ occ1 occ2,
+                Set.union (Set.union pairs1 pairs2) cross ));
+        let_ =
+          (fun _ _ _ _ res ->
+            saw_let := true;
+            res);
+        let_levels =
+          (fun levels res ->
+            if not (List.is_empty levels) then saw_let := true;
+            res);
+      }
+    in
+    let _, _, pairs = aux ops exi_senv (Map.key_set exi_senv) uni_senv t Fn.id in
+    if !saw_let then None else Some pairs
 
   let cnf_pvar_names_of exi_senv uni_senv t =
     let ids = Hashtbl.Poly.create () in
@@ -4600,7 +4918,8 @@ module type DatatypeType = sig
 
   (** Conversion *)
 
-  val of_old_flag : LogicOld.Datatype.flag -> flag
+  val of_old_flag :
+    (LogicOld.Sort.t -> Sort.t) -> LogicOld.Datatype.flag -> flag
   val of_old_sel : (LogicOld.Sort.t -> Sort.t) -> LogicOld.Datatype.sel -> sel
 
   val of_old_cons :
@@ -4608,7 +4927,8 @@ module type DatatypeType = sig
 
   val of_old_dt : (LogicOld.Sort.t -> Sort.t) -> LogicOld.Datatype.dt -> dt
   val of_old : (LogicOld.Sort.t -> Sort.t) -> LogicOld.Datatype.t -> t
-  val to_old_flag : flag -> LogicOld.Datatype.flag
+  val to_old_flag :
+    (Sort.t -> LogicOld.Sort.t) -> flag -> LogicOld.Datatype.flag
 
   (* val to_old_sort : Sort.t -> LogicOld.Sort.t *)
   val to_old_sel : (Sort.t -> LogicOld.Sort.t) -> sel -> LogicOld.Datatype.sel
@@ -4849,8 +5169,27 @@ module rec Datatype : DatatypeType = struct
 
   (** Observation *)
 
+  (* A nested field holds a member of its own group by the reference variable
+     of [LogicOld.Datatype.member_ref_sort], as a datatype parameter; its sort
+     is read with each reference replaced by that member's instance in [t]. *)
+  let rec unfold_member_refs t sort =
+    match sort with
+    | Sort.SVar (Ident.Svar n) -> (
+        match
+          String.chop_prefix n ~prefix:"#member:"
+        with
+        | Some m when Option.is_some (look_up_dt t m) ->
+            sort_of (update_name t m)
+        | _ -> sort)
+    | DatatypeTerm.SDT u ->
+        let ps = params_of u in
+        let ps' = List.map ps ~f:(unfold_member_refs t) in
+        if List.for_all2_exn ps ps' ~f:phys_equal then sort
+        else DatatypeTerm.SDT (update_params u ps')
+    | _ -> sort
+
   let sort_of_sel t = function
-    | Sel (_, sort) -> sort
+    | Sel (_, sort) -> unfold_member_refs t sort
     | InSel (_, ret_name, params) -> (
         match look_up_dt t ret_name with
         | Some _ -> sort_of @@ update_params (update_name t ret_name) params
@@ -4932,11 +5271,11 @@ module rec Datatype : DatatypeType = struct
 
   (** Conversion *)
 
-  let rec of_old_flag = function
+  let rec of_old_flag of_old_sort = function
     | LogicOld.Datatype.FDt -> FDt
     | LogicOld.Datatype.FCodt -> FCodt
     | LogicOld.Datatype.Undef -> Undef
-    | LogicOld.Datatype.Alias _ -> assert false
+    | LogicOld.Datatype.Alias s -> Alias (of_old_sort s)
 
   and of_old_sel of_old_sort = function
     | LogicOld.Datatype.Sel (name, ret_sort) -> Sel (name, of_old_sort ret_sort)
@@ -4964,15 +5303,15 @@ module rec Datatype : DatatypeType = struct
     let flag = LogicOld.Datatype.flag_of old_t in
     {
       name;
-      flag = of_old_flag flag;
+      flag = of_old_flag of_old_sort flag;
       dts = List.map dts ~f:(of_old_dt of_old_sort);
     }
 
-  let rec to_old_flag = function
+  let rec to_old_flag to_old_sort = function
     | FDt -> LogicOld.Datatype.FDt
     | FCodt -> LogicOld.Datatype.FCodt
     | Undef -> LogicOld.Datatype.Undef
-    | Alias _ -> assert false
+    | Alias s -> LogicOld.Datatype.Alias (to_old_sort s)
 
   and to_old_sel to_old_sort = function
     | Sel (name, ret_sort) -> LogicOld.Datatype.Sel (name, to_old_sort ret_sort)
@@ -4996,7 +5335,7 @@ module rec Datatype : DatatypeType = struct
     let flag = flag_of t in
     LogicOld.Datatype.make name
       (List.map dts ~f:(to_old_dt to_old_sort))
-      (to_old_flag flag)
+      (to_old_flag to_old_sort flag)
 end
 
 and DatatypeTerm :
@@ -5649,6 +5988,13 @@ module type ExtTermType = sig
   val of_old_atom : LogicOld.Atom.t -> term
   val of_old_formula : LogicOld.Formula.t -> term
   val of_old : LogicOld.sort_env_map * LogicOld.Formula.t -> sort_env_map * term
+
+  val sort_opt_equal : Sort.t option -> Sort.t option -> bool
+  (** Whether a cached [to_old] conversion may be reused for a variable of
+      these sorts: [true] only for two absent sorts or two structurally equal
+      ones, [false] whenever the comparison cannot decide (a sort extension
+      holding a closure or an abstract value), so a [true] never merges two
+      different sorts. Never raises [Invalid_argument]. *)
 
   val to_old_term :
     sort_env_map -> sort_env_map -> term -> term list -> LogicOld.Term.t
@@ -6490,11 +6836,11 @@ module ExtTerm :
           Domain.DLS.set term_conversion_scope
             (Some
                {
-                 of_old_fml_tbl = OldFmlPhysTbl.create 1024;
-                 to_old_fml_tbl = TermPhysTbl.create 1024;
-                 vars_tbl = TermPhysTbl.create 1024;
-                 of_old_term_tbl = OldTermPhysTbl.create 1024;
-                 to_old_term_tbl = TermPhysTbl.create 1024;
+                 of_old_fml_tbl = OldFmlPhysTbl.create 16;
+                 to_old_fml_tbl = TermPhysTbl.create 16;
+                 vars_tbl = TermPhysTbl.create 16;
+                 of_old_term_tbl = OldTermPhysTbl.create 16;
+                 to_old_term_tbl = TermPhysTbl.create 16;
                  exact_terms = false;
                });
           Exn.protect
@@ -6529,11 +6875,11 @@ module ExtTerm :
         Domain.DLS.set term_conversion_scope
           (Some
              {
-               of_old_fml_tbl = OldFmlPhysTbl.create 1024;
-               to_old_fml_tbl = TermPhysTbl.create 1024;
-               vars_tbl = TermPhysTbl.create 1024;
-               of_old_term_tbl = OldTermPhysTbl.create 1024;
-               to_old_term_tbl = TermPhysTbl.create 1024;
+               of_old_fml_tbl = OldFmlPhysTbl.create 16;
+               to_old_fml_tbl = TermPhysTbl.create 16;
+               vars_tbl = TermPhysTbl.create 16;
+               of_old_term_tbl = OldTermPhysTbl.create 16;
+               to_old_term_tbl = TermPhysTbl.create 16;
                exact_terms = true;
              });
         Exn.protect
@@ -6563,10 +6909,16 @@ module ExtTerm :
           x
     | TyApp (t1, _, _) | TyLam (_, t1, _) -> vars_occurring tbls t1
 
+  (* Cache reuse requires evidence that the complete sorts agree. Shared sorts
+     agree immediately; an extension carrying closures may be uncomparable,
+     in which case declining reuse is safe. Catch only comparison's refusal,
+     so asynchronous exceptions still propagate. *)
   let sort_opt_equal s1 s2 =
     match (s1, s2) with
     | None, None -> true
-    | Some s1, Some s2 -> phys_equal s1 s2 || Stdlib.compare s1 s2 = 0
+    | Some s1, Some s2 ->
+        phys_equal s1 s2
+        || (try Stdlib.compare s1 s2 = 0 with Invalid_argument _ -> false)
     | _ -> false
 
   let to_old_reusable_in tbls exi_senv uni_senv term entry_exi entry_uni =
@@ -7257,7 +7609,7 @@ module ExtTerm :
                              failure below can be diagnosed -- on STDERR, because
                              stdout carries the verdict and a caller reading it
                              for one used to get these four lines instead *)
-                          if Atomic.get print_unbound_envs then (
+                          if print_unbound_envs_here () then (
                           prerr_endline @@ sprintf "exi_senv: %s"
                           @@ str_of_sort_env_map str_of_sort exi_senv;
                           prerr_endline @@ sprintf "uni_senv: %s"
@@ -7441,7 +7793,7 @@ module ExtTerm :
                     | None ->
                         (* on STDERR: stdout carries the verdict, and a caller
                            reading it for one used to get these four lines *)
-                        if Atomic.get print_unbound_envs then (
+                        if print_unbound_envs_here () then (
                         prerr_endline @@ sprintf "exi_senv: %s"
                         @@ str_of_sort_env_map str_of_sort exi_senv;
                         prerr_endline @@ sprintf "uni_senv: %s"

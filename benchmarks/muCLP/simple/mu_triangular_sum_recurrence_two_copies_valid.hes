@@ -1,0 +1,14 @@
+/* Translated from the raw S-expression format of this repository's first MuVal inputs (2018-2019) by a
+   syntax-directed converter: the free variables of the query are universally quantified, each inline
+   fixpoint is a closed equation, and an enclosing fixpoint comes before the ones nested in its body.
+   The variable `w`, free in the fixpoint body of the original, is existentially quantified there, as its
+   comment reads it.
+   The original's comments, written beside the S-expression and possibly abbreviating it:
+     letrec mu X(x, z). (x=0 /\ z=0) \/
+                        (x>0 /\ z=x + w /\ X(x-1, w))(n, r)
+     in X(n, r1) /\ X(n-1, r2) => r1 = n + r2
+   Verdict: VALID */
+forall (n: int) (r1: int) (r2: int). (((X n r1) /\ (X_2 (n - 1) r2)) => (r1 = (n + r2)))
+s.t.
+X (x: int) (z: int): bool =mu (exists (w: int). (((x = 0) /\ (z = 0)) \/ ((x > 0) /\ ((z = (x + w)) /\ (X (x - 1) w)))));
+X_2 (x: int) (z: int): bool =mu (exists (w: int). (((x = 0) /\ (z = 0)) \/ ((x > 0) /\ ((z = (x + w)) /\ (X_2 (x - 1) w)))));

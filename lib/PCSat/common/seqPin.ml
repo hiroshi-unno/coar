@@ -53,7 +53,7 @@ let free_sequences phi =
     | x, T_seq.SSeq se
       when List.for_all env ~f:(fun (y, s') ->
                (not (Ast.Ident.tvar_equal x y))
-               || Stdlib.( = ) s' (T_seq.SSeq se)) ->
+               || Ast.Evaluator.equal_sorts s' (T_seq.SSeq se)) ->
         Some (x, se)
     | _ -> None)
   |> List.dedup_and_sort ~compare:(fun (x, _) (y, _) ->
@@ -151,6 +151,119 @@ let length_guess_query clauses =
               (T_seq.mk_len se (Term.mk_var s (T_seq.SSeq se))))
       in
       Some (Formula.and_of (relaxed :: defs), named)
+
+(* The length-abstracted relaxation.
+
+   The relaxation above is itself a sequence question whenever the negation
+   reads a sequence out of a sequence: a premise [seq.len s[i] = 3] about a
+   row of a two-dimensional array makes Z3 5.1.0 answer [unknown] (theory seq
+   incomplete) on the relaxation as on the negation, and no length is read.
+   When such a countermodel needs a free sequence longer than the fixed
+   lengths (a row index [i >= seq.len s[i] = 3] inside [s], so [seq.len s >=
+   4]), neither source reaches it, although its lengths follow from linear
+   arithmetic alone.
+
+   So a second relaxation [A] is built from [R] by
+   - replacing [seq.len s] of each free sequence [s] by its [n_s], and every
+     other [seq.len t] (over a sequence term [t] that is not a variable) by a
+     fresh integer [m_t], one per distinct [t], so that two occurrences of the
+     same row's length stay one unknown;
+   - replacing by [true] every literal (an atom or a negated atom reached
+     through conjunctions and disjunctions of the negation normal form) that
+     still mentions a sequence-sorted term;
+   - adding [n_s >= 0] and [m_t >= 0].
+   [A] is implied by [R] -- and so by the negation -- under the assignment
+   [n_s := seq.len s], [m_t := seq.len t]: the abstraction is a consistent
+   renaming of terms by variables that take their values, a literal replaced
+   by [true] only weakens a formula in negation normal form, and lengths are
+   non-negative.  So [A] is a relaxation exactly as [R] is: a model of it is
+   read only for lengths, and [A] having no model proves the clause's
+   negation has none.  [None] when [R] has no [seq.len] over a non-variable
+   term: [A] would then add nothing to [R]. *)
+
+(** the length-abstracted relaxation [A] of the negation of [and_of clauses]
+    described above, with [(s, se, n_s)] per free sequence as in
+    [length_guess_query]; [None] when there is no free sequence or no
+    [seq.len] over a non-variable sequence term *)
+let length_abstracted_query clauses =
+  match free_sequences (Formula.and_of clauses) with
+  | [] -> None
+  | seqs ->
+      let named =
+        List.map seqs ~f:(fun (s, se) -> (s, se, Ast.Ident.mk_fresh_tvar ()))
+      in
+      let n_of s =
+        List.find_map named ~f:(fun (s', _, n) ->
+            if Ast.Ident.tvar_equal s s' then Some n else None)
+      in
+      (* the fresh integer of each non-variable sequence term, in order *)
+      let nested = ref [] in
+      let abstract (t : Term.t) =
+        match t with
+        | Term.FunApp (T_seq.SqLen _, [ Term.Var (s, _, _) ], _) -> (
+            match n_of s with
+            | Some n -> Term.mk_var n T_int.SInt
+            | None -> t)
+        | Term.FunApp (T_seq.SqLen _, [ arg ], _) ->
+            let m =
+              match List.Assoc.find !nested ~equal:Stdlib.( = ) arg with
+              | Some m -> m
+              | None ->
+                  let m = Ast.Ident.mk_fresh_tvar () in
+                  nested := (arg, m) :: !nested;
+                  m
+            in
+            Term.mk_var m T_int.SInt
+        | _ -> t
+      in
+      (* the binder-free map: a term under a binder may name a bound
+         variable, which no fresh integer of the outer scope can stand for *)
+      let abstracted =
+        Formula.map_term_no_binders ~f:abstract
+        @@ ScalarPin.drop_quantified @@ Formula.nnf_of @@ Formula.negate
+        @@ Formula.and_of clauses
+      in
+      if List.is_empty !nested then None
+      else
+        let mentions_sequence phi =
+          let found = ref false in
+          Formula.iter_term phi ~f:(fun t ->
+              (* a term whose sort cannot be read is treated as a sequence:
+                 dropping its literal only weakens the relaxation *)
+              match Term.sort_of t with
+              | T_seq.SSeq _ -> found := true
+              | _ -> ()
+              | exception exn when not (Common.Timer.is_async exn) ->
+                  found := true);
+          !found
+        in
+        let rec sequence_free phi =
+          match phi with
+          | Formula.BinaryOp (((Formula.And | Formula.Or) as op), p, q, _) ->
+              Formula.mk_binop op (sequence_free p) (sequence_free q)
+          | _ when mentions_sequence phi -> Formula.mk_true ()
+          | _ -> phi
+        in
+        let nonneg =
+          List.map
+            (List.map named ~f:(fun (_, _, n) -> n) @ List.map !nested ~f:snd)
+            ~f:(fun v -> Formula.geq (Term.mk_var v T_int.SInt) (T_int.zero ()))
+        in
+        Some (Formula.and_of (sequence_free abstracted :: nonneg), named)
+
+(* The longest length the length-abstracted relaxation's model may pin.  A
+   pinned sequence is spelled out as that many element variables, and Z3
+   5.1.0's answer depends on how many: on the negation this was built for (a
+   sequence of rows [s], a row index [i] with [seq.len s[i] = 3] and
+   [i >= seq.len s[i]]), with [s] spelled out as [k] units and its reads split
+   over the concatenation, Z3 answered [sat] within 0.3 s for each k from 4
+   to 7 and [unknown] for k = 8, 16 and 32, while cvc5 answered [sat] at 8,
+   16 and 32 (over the unsplit concatenation Z3 answered [sat] only at 4:
+   [unknown] at 5 and 6, nothing within 60 s at 7, 16 and 32, and a wrong
+   [unsat] after 20 s at 8).  A pinned question beyond the
+   cap would only cost its time, so it is not asked.  This bounds which
+   questions are asked, not how long one may take. *)
+let abstracted_max_length = 7
 
 (** the length [model] gives each [n_s] of [named], kept only where it is an
     integer literal in [0, max_model_length] *)
@@ -366,6 +479,41 @@ let refute ?guess ?classify ?(already_valid = fun (_ : int) -> false)
       match classify with
       | None -> None
       | Some classify ->
+          (* the relaxation [R] of clause [j] undecided: its
+             length-abstracted relaxation (above) is asked, and the lengths
+             of a model of it are pinned by spelling each sequence out as
+             that many element variables ([stated_pinned_negation]), not by
+             length equations as [R]'s are: on the negation that needed this
+             ([seq.len s >= 4] for a row index [i >= seq.len s[i] = 3]),
+             Z3 5.1.0 answered [unknown] with [seq.len s = 4] added and
+             [sat] with [s] spelled out as four units.  Only lengths up to
+             [abstracted_max_length] are pinned.  The pinned question is a
+             strengthening of the negation (a sequence of length [k] is
+             exactly a concatenation of [k] units), so only its model is
+             read; an unsatisfiable [A] proves the clause's negation has no
+             model and marks the clause hopeless as an unsatisfiable [R]
+             does *)
+          let from_abstracted j c =
+            match length_abstracted_query [ c ] with
+            | None -> None
+            | Some (q, named) -> (
+                Common.PhaseTime.event_here ~in_copy:false "abstracted";
+                match classify q with
+                | `Unsat ->
+                    Hash_set.add hopeless j;
+                    None
+                | `Undecided -> None
+                | `Model model -> (
+                    match
+                      List.filter (lengths_of_model named model)
+                        ~f:(fun (_, _, k) -> k <= abstracted_max_length)
+                    with
+                    | [] -> None
+                    | pins ->
+                        Common.PhaseTime.event_here ~in_copy:false
+                          "abstracted-pinned";
+                        ask (stated_pinned_negation pins c)))
+          in
           List.find_mapi indexed ~f:(fun j c ->
               Option.bind (length_guess_query [ c ]) ~f:(fun (q, named) ->
                   Common.PhaseTime.event_here ~in_copy:false "clause";
@@ -373,7 +521,7 @@ let refute ?guess ?classify ?(already_valid = fun (_ : int) -> false)
                   | `Unsat ->
                       Hash_set.add hopeless j;
                       None
-                  | `Undecided -> None
+                  | `Undecided -> from_abstracted j c
                   | `Model model ->
                       Option.bind
                         (length_pinned_negation (lengths_of_model named model)

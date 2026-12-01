@@ -34,7 +34,18 @@ end)
    the type that function computes. *)
 type t = (Stdlib.Obj.t * Stdlib.Obj.t * Stdlib.Obj.t) Tbl.t
 
-let create () : t = Tbl.create 1024
+(* [create ()]: an empty table.  It starts at 16 buckets and doubles as it
+   fills, so a table that ends with n entries has cost O(n) either way, while
+   one opened per call and left nearly empty costs a few words instead of a
+   1024-word bucket array.  Why: such an array is too large for the minor heap,
+   so each is allocated in the major heap, and the collector's marking and
+   sweeping work is paced by major allocation.  Arrays of 1024 buckets opened
+   once per formula or per resolvent (this table and the per-call tables of the
+   term conversions, the simplifier, the normaliser and the predicate
+   eliminator, all started small together) cost about a tenth of the time of
+   RCaml's constraint generation on small programs.  The initial size changes
+   no lookup, and no caller iterates a table, so nothing else changes. *)
+let create () : t = Tbl.create 16
 
 let memo (tbl : t) (node : 'k) (c1 : 'a) (c2 : 'b)
     (compute : unit -> 'v) : 'v =
@@ -49,9 +60,9 @@ let memo (tbl : t) (node : 'k) (c1 : 'a) (c2 : 'b)
         Tbl.replace tbl key (o1, o2, Stdlib.Obj.repr v);
       v
 
-(* [create_small ()]: an empty table sized for one substitution, opened and
-   dropped once per call; [create] is for a table that lives through a pass. *)
-let create_small () : t = Tbl.create 16
+(* [create_small ()]: the same as [create ()]; kept for the callers that open
+   one table per substitution. *)
+let create_small () : t = create ()
 
 (* [clear tbl]: forget every entry (the table shrinks to its initial size).
    Exact at any point no computation of the table's function is in flight: a
@@ -75,3 +86,6 @@ let find (tbl : t) (node : 'k) (c1 : 'a) (c2 : 'b) : 'v option =
 let store (tbl : t) (node : 'k) (c1 : 'a) (c2 : 'b) (v : 'v) : unit =
   Tbl.replace tbl (Stdlib.Obj.repr node)
     (Stdlib.Obj.repr c1, Stdlib.Obj.repr c2, Stdlib.Obj.repr v)
+
+(* [length tbl]: the number of entries (for a trace; no computation reads it). *)
+let length (tbl : t) : int = Tbl.length tbl

@@ -1,0 +1,19 @@
+// Read over the integers (t2_integers Mathematical, the default of config/solver/muval.json): x is the
+// operand of sign_extend(32, 64, _), so the file makes it a 32-bit variable, and its unbounded nondet() is
+// a C input of type int, whose values lie in [-2^31, 2^31).  The loop runs while x > 2^31 - 1, which no
+// such value satisfies, so every run leaves it at once.  An unbounded draw of 2^31 would keep the loop
+// running forever.  Expected: YES under -p ltsterm.
+START: 0;
+
+FROM: 0;
+x := nondet();
+y := sign_extend(32, 64, x);
+TO: 1;
+
+FROM: 1;
+assume(x > 2147483647);
+TO: 1;
+
+FROM: 1;
+assume(x <= 2147483647);
+TO: 2;

@@ -143,7 +143,8 @@ module Config = struct
      included *)
   and load_config filename =
     let open Or_error in
-    try_with (fun () -> Yojson.Safe.from_file filename) >>= fun raw_json ->
+    Common.Util.or_error_try_with_sync (fun () -> Yojson.Safe.from_file filename)
+    >>= fun raw_json ->
     match of_yojson raw_json with
     | Ok x -> instantiate_ext_files x
     | Error msg ->
@@ -413,6 +414,12 @@ module type SolverType = sig
   val automaton_route : unit -> LTS.Problem.automaton_route
   (** how [-p ltsmucal] reduces a linear-time property to an automaton
       product, as the backend's configuration states it *)
+
+  val frozen_location_invariants : unit -> bool
+  (** whether [-p ltsmucal]'s automaton reductions apply their exact
+      rewrites of the product (frozen-variable atoms, facts and location
+      invariants, and the pruning of accept-all automaton states), as the
+      backend's configuration states it *)
 
   val muclp_of_lts :
     print:(string lazy_t -> unit) -> LTS.Problem.t -> MuCLP.Problem.t
@@ -692,6 +699,153 @@ module Base (Config : Config.ConfigType) = struct
         Printer.print_pcsp pcsp >>= fun _ -> Ok ()
     | _ -> Or_error.unimplemented "Solver.solve_sygus"
 
+  (* [dq_spec_attempt cfg pcsp]: with [cfg.dq_spec_solver] set and [pcsp] a
+     dependency-quantified system of the shape [PCSP.DqSpec] reads, solve its
+     specialisation with that (Spacer) configuration and return the verdict
+     it transfers, [Some (verdict, witness)]: [unsat] always (every
+     specialised clause is an instance of an input clause; no witness), [sat]
+     only when the specialisation is exact and Spacer's model passes a
+     clause-by-clause validity check against it (the witness is the model
+     read back on the input's unknowns).  [None] for any other outcome (a
+     refusal, [unknown], a failed check, a non-Spacer configuration, an
+     exception other than an asynchronous one), with the reason on standard
+     error.  Prints nothing on standard output. *)
+  let dq_spec_attempt (cfg : PCSat.Config.t) pcsp =
+    match cfg.dq_spec_solver with
+    | None -> None
+    | Some path -> (
+        let declined why =
+          Common.PhaseTime.event "dq-spec/declined";
+          prerr_endline ("dq-spec: declined: " ^ why);
+          None
+        in
+        try
+          match PCSP.DqSpec.build pcsp with
+          | None -> None
+          | Some spec -> (
+              prerr_endline
+                ("dq-spec: " ^ PCSP.DqSpec.str_of_stats spec.PCSP.DqSpec.stats);
+              match SolverConfig.load_config path with
+              | Error e -> declined (Error.to_string_hum e)
+              | Ok (SolverConfig.SPACER scfg) -> (
+                  let module S = SPACER.Solver.Make (struct
+                    let config = scfg
+                  end) in
+                  match S.solve ~print_sol:false spec.PCSP.DqSpec.problem with
+                  | Ok (PCSP.Problem.Unsat _) -> Some ("unsat", None)
+                  | Ok (PCSP.Problem.Sat sol) ->
+                      if spec.PCSP.DqSpec.stats.PCSP.DqSpec.exact
+                         && spec.PCSP.DqSpec.stats.PCSP.DqSpec.free = 0
+                         && SPACER.Solver.solution_valid ~timeout:None
+                              ~undecided_valid:false ~on_undecided:ignore
+                              spec.PCSP.DqSpec.problem sol
+                      then
+                        Some ("sat", Some (PCSP.DqSpec.str_of_witness spec sol))
+                      else declined "sat not transferred (inexact, free clauses or a failed check)"
+                  | Ok _ -> declined "no verdict from the specialisation"
+                  | Error e -> declined (Error.to_string_hum e))
+              | Ok _ -> declined "the configuration is not a Spacer one")
+        with
+        | PCSP.DqSpec.Refuse why -> declined why
+        | e when not (Common.Timer.is_async e) ->
+            declined ("exception " ^ Exn.to_string e))
+
+  (* [dq_spec_print cfg (verdict, witness)]: print a verdict of
+     [dq_spec_attempt] as the answer of the run, in [cfg]'s format; the
+     witness goes to standard output beside the verdict when [cfg] checks
+     solutions, to standard error otherwise. *)
+  let dq_spec_print (cfg : PCSat.Config.t) (v, witness) =
+    Common.PhaseTime.event "dq-spec/fired";
+    Common.ForkGuard.before_verdict ();
+    print_endline
+      (match cfg.sol_printer with
+      | Common.Util.ExtFile.Instance
+          { PCSat.SolPrinter.Config.format = Verdict_and_iterations; _ } ->
+          v ^ ",0"
+      | _ -> v);
+    Option.iter witness ~f:(fun w ->
+        if cfg.check_solution then print_endline w else prerr_endline w)
+
+  (* [with_dq_spec_race cfg pcsp solve]: [solve ()] (the constraint solver on
+     [pcsp], which prints its own verdict), raced against [dq_spec_attempt cfg
+     pcsp] in a forked copy of this process when [cfg.dq_spec_solver] is set
+     and [pcsp] declares a dependent unknown; just [solve ()] otherwise.
+
+     The first verdict to be printed is the run's.  The copy builds the
+     specialisation, solves and checks it, and when it has a verdict asks for
+     the right to answer ([PCSatCommon.ParallelRace.start]); given it, it
+     prints that verdict and ends the run, and this process, which is then
+     parked, prints nothing more.  A copy with no verdict (a refusal, Spacer's
+     [unknown], a failed check, a crash) ends silently, and [solve ()] goes
+     on alone.  When [solve ()] reaches its verdict first -- any verdict,
+     [unknown] included -- the race is finished just before that verdict is
+     printed ([Common.ForkGuard.before_verdict], through which every verdict
+     of the constraint solver is printed), which kills the copy, or, when the
+     copy has been given the run in the meantime, never returns; and once
+     more when [solve ()] returns or raises (a timeout, an error printed by a
+     caller), so no copy outlives the call and nothing is printed beside the
+     copy's answer.  Neither side waits for the other beyond that, so the
+     race costs the run a second core and never its time.
+
+     Sound because each side's verdict is one the sequential order could
+     print: the copy's is [dq_spec_attempt]'s (see there), the process's is
+     the solver's own.  When no copy can be forked (the process has a domain,
+     the memory budget refuses it) only [solve ()] runs: the attempt has no
+     time bound of its own, so it is not run in its sequential place.
+
+     Assumes no solver domain exists yet (as [ParallelRace.start] does).  The
+     finishing hook is installed in this process only: a copy that the
+     solver forks later inherits it and must not kill a sibling, so it acts
+     only in the process that started the race, and is removed when
+     [solve ()] ends. *)
+  let with_dq_spec_race (cfg : PCSat.Config.t) pcsp solve =
+    match cfg.dq_spec_solver with
+    | None -> solve ()
+    (* a problem with no dependent unknown: [dq_spec_attempt] would return
+       [None] at once, printing nothing, so the copy would end silently;
+       not forking it is the same run without the fork's cost.  A check that
+       raises takes the race, where [dq_spec_attempt] reports the exception
+       as before *)
+    | Some _
+      when not
+             (try PCSP.DqSpec.has_dependent_unknowns pcsp
+              with e when not (Common.Timer.is_async e) -> true) ->
+        solve ()
+    | Some _ -> (
+        match
+          PCSatCommon.ParallelRace.start ~reads:`None ~site:"dq-spec-race"
+            ~reason:"dq-spec-copy-answered"
+            (fun () -> dq_spec_attempt cfg pcsp)
+        with
+        | `Won answer ->
+            dq_spec_print cfg answer;
+            Ok ()
+        | `Not_started ->
+            Common.PhaseTime.event "dq-spec/not-forked";
+            prerr_endline "dq-spec: declined: no copy could be forked";
+            solve ()
+        | `Racing race ->
+            let owner = Core_unix.getpid () in
+            let finished = ref false in
+            let finish_once () =
+              if (not !finished) && Pid.equal (Core_unix.getpid ()) owner
+              then (
+                finished := true;
+                PCSatCommon.ParallelRace.finish race)
+            in
+            let hook = !Common.ForkGuard.verdict_hook in
+            Common.ForkGuard.verdict_hook :=
+              (fun () ->
+                finish_once ();
+                hook ());
+            Common.Timer.protect
+              ~finally:(fun () ->
+                if Pid.equal (Core_unix.getpid ()) owner then
+                  Common.ForkGuard.verdict_hook := hook;
+                finish_once ())
+              solve)
+
+
   (* A backend that cannot carry this problem's predicate kinds refuses it, and a
      refusal is an UNSUPPORTED INPUT rather than an internal error: it is reported
      as the ordinary verdict [unknown], with the reason on the diagnostic stream.
@@ -703,7 +857,10 @@ module Base (Config : Config.ConfigType) = struct
      treatment for the backends that raise it at the entry the dispatcher calls. *)
   let rec solve_pcsp ?(bpvs = Set.Poly.empty) ?(filename = None)
       ?(require_context_model = false) pcsp =
-    let run () = try
+    let run () =
+      Ast.LogicOld.with_declared_measures
+        (PCSP.Problem.params_of pcsp).PCSP.Params.declared_measures ~f:(fun () ->
+      try
       (* SMT-LIB file contexts require a model of definitions AND assertions.
          Clause validity alone is vacuous for an inconsistent environment.
          Internal pCSP calls keep their per-background-structure semantics;
@@ -1034,33 +1191,58 @@ module Base (Config : Config.ConfigType) = struct
               print_endline "unknown";
               prerr_endline "known-function context needs a model for every background interpretation");
             Ok ())
-          else solve_pcsp_aux ~bpvs ~filename pcsp
+          else
+            (* A defined function is chosen once per model, before the
+               universal functions, among the solutions of its equations; the
+               backend's validity questions read a definition as "every
+               solution", so its refutation stands only for a context with
+               one solution per model, which the totality certificate shows.
+               Without it the backend's [unsat] is printed as [unknown]
+               (PCSat's [unsat_withheld] says why); its [sat] stands. *)
+            let withheld =
+              if
+                require_context_model
+                && (not (Map.Poly.is_empty fenv))
+                && not (Lazy.force total_context)
+              then
+                Some
+                  "a recursive definition is not certified total, so its \
+                   equations may have several solutions and a refutation \
+                   that holds under every one of them does not refute the \
+                   choice of one"
+              else None
+            in
+            PCSat.Solver.with_unsat_withheld withheld (fun () ->
+                solve_pcsp_aux ~bpvs ~filename pcsp)
     with PCSP.Problem.NoTemplate reason ->
       Common.ForkGuard.before_verdict ();
       print_endline "unknown";
       prerr_endline ("unsupported input: " ^ reason);
-      Ok ()
+      Ok ())
     in
     match Config.config with
     | PCSat c ->
         PCSat.Solver.with_seq_axiom_fork_runner c (fun () ->
             PCSat.Solver.with_left_to_right_creation c (fun () ->
+            PCSat.Solver.with_drop_universe_fun_values c (fun () ->
             PCSat.Solver.with_fp_policy c (fun () ->
             PCSat.Solver.with_int_to_bv_policy c (fun () ->
             PCSat.Solver.with_words_policy c (fun () ->
             PCSat.Solver.with_flat_connective_policy c (fun () ->
                 PCSat.Solver.with_z3_context_policy c (fun () ->
-                    PCSat.Solver.with_seq_axiom_policy c run)))))))
+                    PCSat.Solver.with_seq_axiom_policy c run))))))))
     | _ -> run ()
 
   and solve_pcsp_aux ?(bpvs = Set.Poly.empty) ?(filename = None) pcsp =
     match Config.config with
     | PCSat cfg ->
-        let module PCSat = PCSat.Solver.Make (struct
-          let config = cfg
-        end) in
-        PCSat.solve ~bpvs ~filename ~print_sol:true ~solution_read:false pcsp
-        >>= fun _ -> Ok ()
+        with_dq_spec_race cfg pcsp (fun () ->
+            let module PCSat = PCSat.Solver.Make (struct
+              let config = cfg
+            end) in
+            PCSat.solve ~bpvs ~filename ~print_sol:true ~solution_read:false
+              pcsp
+            >>= fun _ -> Ok ())
     | SPACER cfg ->
         let module SPACER = SPACER.Solver.Make (struct
           let config = cfg
@@ -1161,7 +1343,7 @@ module Base (Config : Config.ConfigType) = struct
           match cfg.Printer.Config.muclp_format with
           | Printer.Config.PfwCSP_primal -> Some true
           | PfwCSP_dual -> Some false
-          | MuCLP | ECHC | UCHC -> None
+          | MuCLP | Fix_smt2 | ECHC | UCHC -> None
         in
         let module Printer = Printer.Solver.Make (struct
           let config = cfg
@@ -1560,6 +1742,16 @@ module Base (Config : Config.ConfigType) = struct
     | MuStrat cfg -> cfg.automaton.route
     | _ -> LTS.Problem.default_automaton.route
 
+  (* Whether [-p ltsmucal]'s automaton reductions apply their exact
+     rewrites of the product
+     ([LTS.Problem.automaton]'s field): MuVal's and MuStrat's configurations
+     carry it, and the other backends leave it off. *)
+  let frozen_location_invariants () =
+    match Config.config with
+    | MuVal cfg -> cfg.automaton.frozen_location_invariants
+    | MuStrat cfg -> cfg.automaton.frozen_location_invariants
+    | _ -> LTS.Problem.default_automaton.frozen_location_invariants
+
   (* How the T2 reader reads [/] in a file with a [BUCHI] line: MuVal's and
      MuStrat's configurations carry it, and the other backends read it
      exactly, the default of both. *)
@@ -1652,6 +1844,15 @@ module Base (Config : Config.ConfigType) = struct
         cfg.lts_finite_control
     | _ -> false
 
+  (* Whether [LTS.Problem.analyze]'s finite-control split collects its
+     assignments and guard variables over each shared command once
+     ([finite_control_dag_walk]): MuVal's configuration carries it, and the
+     other backends walk the commands as trees. *)
+  let lts_finite_control_dag_walk () =
+    match Config.config with
+    | MuVal cfg -> cfg.lts_finite_control_dag_walk
+    | _ -> false
+
   (* [compact_after_conversion ()]: one compaction of the major heap between
      reading and converting a transition system and solving the converted
      problem.  Reading a large integer transition system and converting it
@@ -1696,9 +1897,16 @@ module Base (Config : Config.ConfigType) = struct
      solver may spawn domains and fork copies of its own, which this process
      must not have done before its own solve) limited to
      [lts_scc_precheck_limit] seconds; the copy prints a marker line only when
-     the answer is [YES].  Sound for [true] by the argument stated at
-     [scc_restriction]; [false] decides nothing, and the caller then solves
-     the whole system as it would have.  Assumes no domain has been spawned
+     the answer is [YES].  The restriction enters each component as
+     [lts_scc_precheck_entry] says.  Sound for [true] by the argument stated at
+     [scc_restriction], for either entry; [false] decides nothing, and the caller then solves
+     the whole system as it would have.  With [lts_scc_precheck_lasso] off
+     the copy's solve runs no lasso search: a lasso answers only [NO], which
+     is never accepted here, so the result is [true] on no input it would not
+     have been without the search, given the same primal and dual answers;
+     the cost is that a restriction with a lasso runs to the limit (or to
+     the primal's and dual's own answer) instead of stopping at the lasso.
+     Assumes no domain has been spawned
      yet (the conversion of the whole system has not run). *)
   let lts_scc_precheck_marker = "scc-precheck: the components terminate"
 
@@ -1707,19 +1915,31 @@ module Base (Config : Config.ConfigType) = struct
     | MuVal cfg, LTS.Problem.Term
       when cfg.lts_scc_precheck && Option.is_none e && Option.is_none b -> (
         Common.PhaseTime.with_phase "lts-scc-precheck" @@ fun () ->
-        match LTS.Problem.scc_restriction lts with
+        match
+          LTS.Problem.scc_restriction ~entry:cfg.lts_scc_precheck_entry lts
+        with
         | None ->
-            print @@ lazy "scc pre-check: no cycle, the system terminates";
+            print
+            @@ lazy "scc pre-check: no cycle is entered, the system terminates";
             true
         | Some sub ->
             let solve () =
+              (* The solve's lasso search ([lasso_race]) can answer only
+                 [NO], which this pre-check never accepts; with
+                 [lts_scc_precheck_lasso] off it is not run here (the whole
+                 system's solve below keeps it). *)
+              let cfg =
+                if cfg.lts_scc_precheck_lasso then cfg
+                else { cfg with lasso_race = MuVal.Config.No_lasso_race }
+              in
               let module MuVal = MuVal.Solver.Make (struct
                 let config = cfg
               end) in
               let lvs, cps, sub =
                 LTS.Problem.analyze ~print
                   ~cut_point_choice:(lts_cut_point_choice ())
-                  ~finite_control:cfg.lts_finite_control sub
+                  ~finite_control:cfg.lts_finite_control
+                  ~finite_control_dag_walk:cfg.lts_finite_control_dag_walk sub
               in
               let muclp =
                 MuCLP.Util.of_lts ~print ~live_vars:(Some lvs)
@@ -1762,7 +1982,13 @@ module Base (Config : Config.ConfigType) = struct
      certificate is asked for, and [LTS.ExplicitSearch.decide] decides [lts]
      within that many configurations; [None] otherwise, and the caller then
      solves [lts] as it would have.  The answer is exact on the shape the
-     search accepts (its header), so it is the system's verdict. *)
+     search accepts (its header), so it is the system's verdict.  With
+     [lts_explicit_fold_values] positive, a system outside the shape is
+     first rewritten by [LTS.ExplicitSearch.fold_constant_values], which
+     keeps the runs from the start, so the verdict is still the system's.
+     With [lts_explicit_wide], a system [decide] leaves undecided is given,
+     as it came, to [LTS.ExplicitSearch.decide_wide], whose decided answer is
+     exact too. *)
   let lts_explicit_answer ~print (lts, mode) =
     match (Config.config, mode) with
     | MuVal cfg, LTS.Problem.Term
@@ -1772,6 +1998,21 @@ module Base (Config : Config.ConfigType) = struct
               | _ -> false)
       -> (
         Common.PhaseTime.with_phase "lts-explicit" @@ fun () ->
+        let original = lts in
+        let lts =
+          if cfg.lts_explicit_fold_values <= 0 then lts
+          else
+            match
+              LTS.ExplicitSearch.fold_constant_values
+                ~max_values:cfg.lts_explicit_fold_values lts
+            with
+            | Some (lts', n) ->
+                (* one stderr line per input it acts on: what a census counts *)
+                prerr_endline
+                  (sprintf "explicit-search-fold: %d commands or transitions rewritten" n);
+                lts'
+            | None -> lts
+        in
         match LTS.ExplicitSearch.decide ~max_states:cfg.lts_explicit_states lts with
         | Some (v, n) ->
             (* one stderr line per decided input: what a census counts *)
@@ -1785,9 +2026,32 @@ module Base (Config : Config.ConfigType) = struct
               (match v with
               | LTS.ExplicitSearch.Terminates -> "YES"
               | Infinite_run -> "NO")
-        | None ->
+        | None -> (
             print @@ lazy "explicit search: not in its shape, or past its bound";
-            None)
+            if not cfg.lts_explicit_wide then None
+            else
+              (* the wide search reads the system as given: it needs no fold *)
+              match
+                LTS.ExplicitSearch.decide_wide ~offsets:cfg.lts_explicit_wide_offsets
+                  ~stats:prerr_endline ~max_states:cfg.lts_explicit_states
+                  ~max_values:(Int.max 1 cfg.lts_explicit_fold_values) original
+              with
+              | LTS.ExplicitSearch.Wide_decided (v, n) ->
+                  let answer =
+                    match v with LTS.ExplicitSearch.Terminates -> "YES" | Infinite_run -> "NO"
+                  in
+                  prerr_endline
+                    (sprintf "explicit-search-wide: decided %s after %d configurations" answer n);
+                  Some answer
+              | Wide_declined r ->
+                  prerr_endline ("explicit-search-wide: declined " ^ r);
+                  None
+              | Wide_stopped r ->
+                  prerr_endline ("explicit-search-wide: declined at run time: " ^ r);
+                  None
+              | Wide_bound n ->
+                  prerr_endline (sprintf "explicit-search-wide: bound reached after %d configurations" n);
+                  None))
     | _ -> None
 
   (* [muclp_of_lts ~print (lts, mode)]: the system simplified by
@@ -1803,6 +2067,7 @@ module Base (Config : Config.ConfigType) = struct
       LTS.Problem.analyze ~print
         ~cut_point_choice:(lts_cut_point_choice ())
         ~finite_control:(lts_finite_control mode)
+        ~finite_control_dag_walk:(lts_finite_control_dag_walk ())
         lts
     in
     Common.DagCensus.report "lts-to-muclp: analyzed" lts;
@@ -1831,6 +2096,184 @@ module Base (Config : Config.ConfigType) = struct
       ~cut_points:(Some cps) ~significant:(Map.Poly.key_set priority)
       ~priority:(fun l -> Option.value (Map.Poly.find priority l) ~default:top)
       lts
+
+  (* [lts_range_guards_relaxed (lts, mode)]: [Some (relaxed, r)] when MuVal's
+     [lts_range_guards_relaxed_raced] is on, [mode] is [Term], no certificate
+     is asked for, and [lts] carries machine-range assumptions, [relaxed]
+     being [lts] without them and [r] what was taken out
+     ([LTS.Problem.relax_range_guards], with the ranges of typed values too
+     when [lts_range_relaxed_values] is on); [None] otherwise.  A certificate
+     is excluded because a relaxed copy's would certify the relaxed system,
+     not [lts]. *)
+  let lts_range_guards_relaxed (lts, mode) =
+    match (Config.config, mode) with
+    | MuVal cfg, LTS.Problem.Term
+      when cfg.lts_range_guards_relaxed_raced
+           && (match cfg.print_certificates with
+              | MuVal.Config.No_certificates -> true
+              | _ -> false) ->
+        LTS.Problem.relax_range_guards ~values:cfg.lts_range_relaxed_values lts
+    | _ -> None
+
+  (* [race_range_guards_relaxed ~print cfg ~guarded ~relaxed mode]: the
+     answer to [guarded]'s termination question, raced against [relaxed]'s.
+     Requires [relaxed] to have every run of [guarded] (what
+     [LTS.Problem.relax_range_guards] guarantees) and [mode] to be [Term].
+     Each system is solved in a forked copy, as [solve_lts] solves a system
+     after its explicit search (the components' pre-check, the conversion,
+     MuVal); the first decisive value wins and the other copy is killed: the
+     guarded copy's [YES] or [NO], the relaxed copy's [YES], or its [NO]
+     with a witness checked on [guarded] (below).  Sound: an
+     infinite run of [guarded] is one of [relaxed], so [relaxed] terminating
+     means [guarded] terminates; a relaxed [NO] may rest on a run the guards
+     forbid and is never decisive by itself.  With neither decisive, the guarded copy's
+     own answer (an [unknown], a [timeout]) or its error stands, as without
+     the race; its refusal is raised again as a refusal.  A guarded copy
+     that sends nothing (it died -- a memory cap kills the largest process
+     -- or was stopped) is not an error of the run: the relaxed copy's [YES]
+     still decides, and otherwise the answer is [MAYBE], the unknown a run
+     with no answer stands for (without the race the same system would have
+     died with the whole process and printed nothing); a relaxed [NO] beside
+     a dead guarded copy is still not decisive unless its witness is.  The relaxed copy's
+     standard output goes nowhere, so nothing it prints can be taken for the
+     answer.
+
+     A relaxed [NO] is decisive only through its witness, checked on
+     [guarded] ([MuVal.Nontermination.recheck]): the relaxed copy is solved
+     with its certificate kept (unchecked: the check that matters is the one
+     below), and on [NO] it converts [guarded] as the guarded copy does and
+     hands that witness over.  Accepted only when it is a lasso replayed on
+     [guarded]'s muCLP by ground evaluation, or a recurrent set whose
+     closure under [guarded]'s own one-round preimage is a VALID formula,
+     with a stem into it replayed on [guarded]'s muCLP; then [guarded] has an
+     infinite run and its answer is [NO].  A cycle head, a witness whose
+     cut point has other parameters in [guarded]'s conversion, or one that
+     fails the replay or the validity check, is refused, and the relaxed
+     [NO] stays non-decisive as before.  One stderr line says which.
+     Assumes, as [lts_scc_precheck_yes] does, that no solver domain exists
+     yet. *)
+  let race_range_guards_relaxed ~print cfg ~guarded ~relaxed mode =
+    let caught f =
+      match f () with
+      | Ok answer -> `Answer answer
+      | Error err -> `Error (Error.to_string_hum err)
+      | exception Common.Refusal.Refused why -> `Refused why
+      | exception exn when not (Common.Timer.is_async exn) ->
+          `Raised (Exn.to_string exn)
+    in
+    let solve lts =
+      caught (fun () ->
+          if lts_scc_precheck_yes ~print (lts, mode) then Ok "YES"
+          else
+            let muclp = muclp_of_lts ~print (lts, mode) in
+            compact_after_conversion ~print ();
+            let module MuVal = MuVal.Solver.Make (struct
+              let config = cfg
+            end) in
+            MuVal.solve_certified ~print_sol:false muclp
+            >>| fun (solution, _, _, _) -> Common.Verdict.lts_str_of solution)
+    in
+    (* the relaxed system's answer, and on [NO] whether its witness is one
+       of [guarded]: [`Checked_no] or [`Answer "NO"] (refused) *)
+    let solve_relaxed () =
+      let witness = ref None in
+      let r =
+        caught (fun () ->
+            if lts_scc_precheck_yes ~print (relaxed, mode) then Ok "YES"
+            else
+              let muclp = muclp_of_lts ~print (relaxed, mode) in
+              compact_after_conversion ~print ();
+              let module MuVal = MuVal.Solver.Make (struct
+                let config =
+                  {
+                    cfg with
+                    MuVal.Config.print_certificates =
+                      MuVal.Config.Unchecked_certificates;
+                  }
+              end) in
+              MuVal.solve_witnessed ~print_sol:false muclp
+              >>| fun (solution, _, _, w) ->
+              witness := w;
+              Common.Verdict.lts_str_of solution)
+      in
+      match r with
+      | `Answer "NO" -> (
+          let verdict =
+            match !witness with
+            | None -> Error "the relaxed copy kept no witness"
+            | Some w -> (
+                try
+                  let received = muclp_of_lts ~print (guarded, mode) in
+                  Common.PhaseTime.with_phase "lts-range-guards-no-recheck"
+                    (fun () ->
+                      MuVal.Nontermination.recheck ~id:None ~print ~received w)
+                with exn when not (Common.Timer.is_async exn) ->
+                  Error ("raised " ^ Exn.to_string exn))
+          in
+          match verdict with
+          | Ok src ->
+              prerr_endline
+                (sprintf
+                   "range guards: the relaxed system's NO is one of the \
+                    guarded system (its %s, checked on the guarded system)"
+                   src);
+              `Checked_no
+          | Error why ->
+              prerr_endline
+                (sprintf
+                   "range guards: the relaxed system's NO not accepted for \
+                    the guarded system: %s"
+                   why);
+              r)
+      | r -> r
+    in
+    let guarded_copy () = `Guarded (solve guarded) in
+    let relaxed_copy () =
+      (try
+         let null = Core_unix.openfile ~mode:[ O_WRONLY ] "/dev/null" in
+         Core_unix.dup2 ~src:null ~dst:Core_unix.stdout ();
+         Core_unix.close null
+       with exn when not (Common.Timer.is_async exn) -> ());
+      let r = solve_relaxed () in
+      PCSatCommon.ForkedQuery.race_log
+        (sprintf "range-guards relaxed copy: %s"
+           (match r with
+           | `Answer a -> a
+           | `Checked_no -> "NO (checked on the guarded system)"
+           | _ -> "no answer"));
+      `Relaxed r
+    in
+    let decisive = function
+      | `Guarded (`Answer a) -> String.(a = "YES" || a = "NO")
+      | `Relaxed (`Answer a) -> String.(a = "YES")
+      | `Relaxed `Checked_no -> true
+      | `Guarded _ | `Relaxed _ -> false
+    in
+    let of_guarded = function
+      | `Answer a -> Ok a
+      | `Error e -> Or_error.error_string e
+      | `Refused why -> raise (Common.Refusal.Refused why)
+      | `Raised e -> failwith e
+    in
+    match
+      Common.PhaseTime.with_phase "lts-range-guards-race" (fun () ->
+          PCSatCommon.ForkedQuery.race_all ~tree:true ~ms:(86_400 * 1000)
+            ~decisive [ guarded_copy; relaxed_copy ])
+    with
+    | `First (_, `Relaxed `Checked_no) -> Ok "NO"
+    | `First (_, `Relaxed _) ->
+        prerr_endline "range guards: the relaxed system terminates";
+        Ok "YES"
+    | `First (_, `Guarded g) -> of_guarded g
+    | `None_decisive got -> (
+        match got.(0) with
+        | Some (`Guarded g) -> of_guarded g
+        | Some (`Relaxed _) | None ->
+            prerr_endline
+              "range guards: the guarded system's copy sent no answer (it \
+               died or was stopped); answering unknown";
+            Common.PhaseTime.event "lts-range-guards-guarded-lost";
+            Ok (Common.Verdict.lts_str_of Common.Verdict.Unknown))
 
   (* [inexact]: why a NO of [lts] is not one of the program it was
      translated from, when the translation over-approximates it (a float
@@ -1863,6 +2306,23 @@ module Base (Config : Config.ConfigType) = struct
           | _ -> lts)
       | _ -> lts
     in
+    let lts =
+      match Config.config with
+      | MuVal cfg when cfg.lts_scalarize_arrays ->
+          let lts, report =
+            Common.PhaseTime.with_phase "lts-scalarize-arrays" @@ fun () ->
+            LTS.Problem.scalarize_arrays ~print lts
+          in
+          (* one stderr line per input it acts on: what a census counts *)
+          if not (List.is_empty report) then
+            prerr_endline
+              (sprintf "lts-scalarize-arrays: %s"
+                 (String.concat ~sep:", "
+                    (List.map report ~f:(fun (m, n) ->
+                         sprintf "%s (%d cells)" m n))));
+          lts
+      | _ -> lts
+    in
     set_lts_conversion_options ();
     let explicit = lts_explicit_answer ~print (lts, mode) in
     match Config.config with
@@ -1876,6 +2336,22 @@ module Base (Config : Config.ConfigType) = struct
         Ok ()
     | MuVal _ when Option.is_some explicit ->
         say (Option.value_exn explicit);
+        Ok ()
+    | MuVal cfg when Option.is_some (lts_range_guards_relaxed (lts, mode)) ->
+        let relaxed, r =
+          Option.value_exn (lts_range_guards_relaxed (lts, mode))
+        in
+        (* one stderr line per input it acts on: what a census counts *)
+        prerr_endline
+          (sprintf
+             "range guards: %d taken out in a raced copy (%d operation \
+              guards, %d value ranges, %d typed draws)"
+             (r.LTS.Problem.operation_guards + r.value_ranges + r.typed_draws)
+             r.operation_guards r.value_ranges r.typed_draws);
+        Common.PhaseTime.event "lts-range-guards-relaxed-raced";
+        race_range_guards_relaxed ~print cfg ~guarded:lts ~relaxed mode
+        >>= fun answer ->
+        say answer;
         Ok ()
     | MuVal _ when lts_scc_precheck_yes ~print (lts, mode) ->
         say "YES";
@@ -2299,6 +2775,21 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 let solver_config =
                   Filename_unix.temp_file "athena_solver" ".json"
                 in
+                (* the verdict is printed (and flushed) as soon as the two
+                   runs decide it, before any run for a witness starts, so a
+                   run stopped from outside keeps it *)
+                let print_verdict = function
+                  | Athena.Pipeline.Robust_yes -> print_endline "YES"
+                  | Robust_no -> print_endline "NO"
+                  | Ub_dependent ->
+                      prerr_endline
+                        "UB-DEPENDENT: the property holds when every undefined \
+                         operation stops the execution (as under a trapping \
+                         build) and fails under some compilation that exploits \
+                         undefined behaviour";
+                      print_endline "UB-DEPENDENT"
+                  | Undecided -> print_endline "MAYBE"
+                in
                 Exn.protect
                   ~finally:(fun () ->
                     try Sys_unix.remove solver_config
@@ -2306,20 +2797,15 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                   ~f:(fun () ->
                     Yojson.Safe.to_file solver_config
                       (SolverConfig.to_yojson nested);
-                    Athena.Pipeline.run_three_valued cfg ~data_model ~property
+                    Athena.Pipeline.run_three_valued
+                      ~on_verdict:(fun v ->
+                        print_verdict v;
+                        Out_channel.flush stdout)
+                      ~on_witness:(List.iter ~f:print_endline)
+                      cfg ~data_model ~property
                       ~direct_available:LlvmEntry.available ~solver_config
                       filename)
-                >>| function
-                | Athena.Pipeline.Robust_yes -> print_endline "YES"
-                | Robust_no -> print_endline "NO"
-                | Ub_dependent ->
-                    prerr_endline
-                      "UB-DEPENDENT: the property holds when every undefined \
-                       operation stops the execution (as under a trapping \
-                       build) and fails under some compilation that exploits \
-                       undefined behaviour";
-                    print_endline "UB-DEPENDENT"
-                | Undecided -> print_endline "MAYBE")
+                >>| fun (_ : Athena.Pipeline.three_valued) -> ())
         | Termination_memory_safe when (match nested with Printer _ -> true | _ -> false) ->
             (* the side-by-side runs read each side's standard output as its
                answer, so a printed problem would be dropped: the two sides

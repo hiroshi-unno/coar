@@ -54,5 +54,5 @@ let main p a b =
       if perform (Pick p) then a else b
     )
 
-[@@@assert "typeof(main) <: (p: {z:int | 0 <= z && z <= 100}) -> int -> int -> {z: int * int | z = Tuple(x, y) => 0 <= y && y <= 100} list"]
+[@@@assert "typeof(main) <: (p: {z:int | 0 <= z && z <= 100}) -> int -> int -> {z: int * int | z = Tuple(x, y) => 0 <= y && y < 100} list"]
 (*unsat*)

@@ -38,6 +38,7 @@ let exported_fenv pcsp =
     let generated =
       Map.Poly.data (PCSP.Problem.dtenv_of pcsp)
       |> List.filter ~f:(Fn.non Datatype.is_poly)
+      |> Datatype.with_reached_instances
       |> List.map ~f:Datatype.size_fun_of
     in
     let is_generated var entry =
@@ -1202,13 +1203,10 @@ let of_pcsp ~id ?(add_missing_forall = false) pcsp =
    The conclusions may be existential and the premises universal (ECHC and
    UCHC), which the constraint reader of this tool takes and a plain CHC
    solver does not. *)
-let of_clause_system ~id (sys : MuCLP.ToChc.t) =
-  (* Z3 names a subterm met twice with a [let]; the constraint reader takes a
-     [let] over an unknown's application as a Boolean value, not as the
-     application (an ECHC fact came back as a formula it could not put in
-     clausal form, a UCHC premise as [true = Down ...]), so the script is
-     printed with no aliases, Z3's settings restored after (they are read
-     when a context is made, hence set first) *)
+(* [unaliased f]: [f ()] with Z3's printer set to name no subterm with a
+   [let] and to print to any depth, its settings restored after (they are
+   read when a context is made, hence set first) *)
+let unaliased f =
   let alias = Z3.get_global_param "pp.min_alias_size" in
   let depth = Z3.get_global_param "pp.max_depth" in
   Z3.set_global_param "pp.min_alias_size" "1000000000";
@@ -1217,7 +1215,15 @@ let of_clause_system ~id (sys : MuCLP.ToChc.t) =
     ~finally:(fun () ->
       Option.iter alias ~f:(Z3.set_global_param "pp.min_alias_size");
       Option.iter depth ~f:(Z3.set_global_param "pp.max_depth"))
-    ~f:(fun () ->
+    ~f
+
+let of_clause_system ~id (sys : MuCLP.ToChc.t) =
+  (* Z3 names a subterm met twice with a [let]; the constraint reader takes a
+     [let] over an unknown's application as a Boolean value, not as the
+     application (an ECHC fact came back as a formula it could not put in
+     clausal form, a UCHC premise as [true = Down ...]), so the script is
+     printed with no aliases *)
+  unaliased (fun () ->
       let ctx = Z3.mk_context [] in
       let phis =
         List.map sys.clauses ~f:(fun (c : MuCLP.ToChc.clause) ->
@@ -1241,3 +1247,211 @@ let of_clause_system ~id (sys : MuCLP.ToChc.t) =
       readable_sort_names
       @@ Common.Smtlib.strip_annotations
       @@ "(set-logic HORN)\n" ^ Z3.Solver.to_string solver ^ "(check-sat)\n")
+
+(* [expand_aliases text]: [text], SMT-LIB2 as Z3 prints it, with every [let]
+   whose bindings all name a Z3 alias ([a!] and digits) replaced by its body,
+   each alias in it by the term it binds (bindings read in the enclosing
+   scope, as [let]'s are).  Text outside the expanded [let]s is kept byte for
+   byte.
+
+   Why the [let]s are there: Z3's SMT2 printer (src/ast/ast_smt2_pp.cpp in Z3
+   5.1.0) aliases a shared subterm when its weight reaches
+   [pp.min_alias_size] or when it is a quantifier, so a quantified
+   subformula occurring more than once is named whatever that parameter
+   says, and a reader that matches a shape (a definition's [=] directly
+   under its [forall]) refuses the [let].
+
+   Exact: the aliases are names Z3 mints, so no binder of the input is named
+   like one; and the same printer gives each quantifier's body a scope of
+   its own aliases, so an alias is never used under a binder that comes
+   after its [let], and substituting the bound term captures nothing.  That
+   is checked rather than assumed: an alias occurring under a binder
+   ([forall], [exists], [lambda], [let], or a [match] case) entered after its
+   [let] whose name occurs in the bound term is refused, with
+   [Common.Refusal.Refused], instead of being substituted. *)
+let expand_aliases text =
+  let slice a b = String.sub text ~pos:a ~len:(b - a) in
+  let is_alias s =
+    String.length s > 2
+    && String.is_prefix s ~prefix:"a!"
+    && String.for_all (String.drop_prefix s 2) ~f:Char.is_digit
+  in
+  let span = function
+    | Common.Smtlib.Atom (a, b) -> (a, b)
+    | Common.Smtlib.List (a, b, _) -> (a, b)
+  in
+  let rec atoms_of = function
+    | Common.Smtlib.Atom (a, b) -> [ slice a b ]
+    | Common.Smtlib.List (_, _, children) -> List.concat_map children ~f:atoms_of
+  in
+  (* the names a list node binds for its body, if it is a binder *)
+  let binders_of children =
+    match children with
+    | [ Common.Smtlib.Atom (a, b); _; Common.Smtlib.List (_, _, cases) ]
+      when String.equal (slice a b) "match" ->
+        (* every atom of every pattern, a superset of the names they bind *)
+        List.concat_map cases ~f:(function
+          | Common.Smtlib.List (_, _, pattern :: _) -> atoms_of pattern
+          | _ -> [])
+    | Common.Smtlib.Atom (a, b) :: Common.Smtlib.List (_, _, decls) :: _ -> (
+        match slice a b with
+        | "forall" | "exists" | "lambda" | "let" ->
+            List.filter_map decls ~f:(function
+              | Common.Smtlib.List (_, _, Atom (x, y) :: _) -> Some (slice x y)
+              | _ -> None)
+        | _ -> [])
+    | _ -> []
+  in
+  (* [env] maps an alias to its expanded term, the names in that term, and
+     the depth of [bound] at its [let]; [bound] lists the names bound on the
+     path, innermost first *)
+  let rec rebuild env bound a b children =
+    (* a binder's names scope over its children from the third on (the body
+       of [forall], [exists], [lambda] and [let], the cases of [match]); the
+       second (the sorted variables, a [let]'s bindings, the scrutinee) is
+       read outside them *)
+    let inner = binders_of children @ bound in
+    let buf = Buffer.create (b - a) in
+    let pos, _ =
+      List.fold children ~init:(a, 0) ~f:(fun (pos, i) child ->
+          let ca, cb = span child in
+          Buffer.add_string buf (slice pos ca);
+          Buffer.add_string buf
+            (expand env (if i >= 2 then inner else bound) child);
+          (cb, i + 1))
+    in
+    Buffer.add_string buf (slice pos b);
+    Buffer.contents buf
+  and expand env bound = function
+    | Common.Smtlib.Atom (a, b) -> (
+        let raw = slice a b in
+        match Map.find env raw with
+        | None -> raw
+        | Some (term, names, depth) ->
+            let inner = List.take bound (List.length bound - depth) in
+            (match List.find inner ~f:(Set.mem names) with
+            | Some x ->
+                Common.Refusal.refuse
+                  "the alias %s of Z3's printed form occurs under a binder of \
+                   %s, a name its term uses; it is not expanded"
+                  raw x
+            | None -> ());
+            term)
+    | Common.Smtlib.List
+        (_, _, [ Atom (la, lb); List (_, _, (_ :: _ as bindings)); body ])
+      when String.equal (slice la lb) "let"
+           && List.for_all bindings ~f:(function
+                | Common.Smtlib.List (_, _, [ Atom (x, y); _ ]) ->
+                    is_alias (slice x y)
+                | _ -> false) ->
+        let env' =
+          List.fold bindings ~init:env ~f:(fun acc -> function
+            | Common.Smtlib.List (_, _, [ Atom (x, y); term ]) ->
+                Map.set acc ~key:(slice x y)
+                  ~data:
+                    ( expand env bound term,
+                      (* with the names of the aliases it refers to *)
+                      String.Set.union_list
+                        (List.map (atoms_of term) ~f:(fun x ->
+                             match Map.find env x with
+                             | Some (_, names, _) -> Set.add names x
+                             | None -> String.Set.singleton x)),
+                      List.length bound )
+            | _ -> acc)
+        in
+        expand env' bound body
+    | Common.Smtlib.List (a, b, children) -> rebuild env bound a b children
+  in
+  rebuild String.Map.empty [] 0 (String.length text) (Common.Smtlib.parse text)
+
+(* [of_muclp_fix ~id muclp]: [muclp] in the SMT-LIB2 fixpoint format of the
+   MuFolder tool (Kobayashi, Fedyukovich and Gupta, TACAS 2020), which
+   [MuCLP.FixSmt2] reads from a [.smt2] file: the predicates declared as
+   Boolean functions, the markers [mu] and [nu] declared as Boolean
+   constants, the query as the first assertion, and each predicate defined by
+   [(assert (and M (forall ((x S) ...) (= (P x ...) body))))] with [M] its
+   fixpoint's marker, in the order of [muclp.preds] (the reader takes file
+   order as the order of the equations).  Reading the output back gives the
+   problem [MuCLP.FixSmt2] makes of it, which is [muclp] up to that reader's
+   normalisation.  Universally quantified functions and laws have no separate
+   form here: a problem read with them is already threaded, and prints as
+   such.  The fixpoints must be concrete ([Mu] or [Nu]).
+
+   Refused, with [Common.Refusal.Refused] naming the reason: a predicate
+   without parameters (the format defines only predicates of at least one
+   argument); a predicate named [mu] or [nu] (it would read as a marker); and
+   a query or body applying a function of the function environment (its
+   definition would have to be printed as a [define-fun-rec], which this
+   printer does not write, and the application alone would leave it
+   uninterpreted). *)
+let of_muclp_fix ~id (muclp : MuCLP.Problem.t) =
+  let refuse fmt =
+    Printf.ksprintf
+      (fun reason ->
+        Common.Refusal.refuse
+          "no SMT-LIB2 fixpoint form of this muCLP query: %s" reason)
+      fmt
+  in
+  List.iter muclp.preds ~f:(fun pred ->
+      let name = Ident.name_of_pvar pred.MuCLP.Pred.name in
+      if List.is_empty pred.args then
+        refuse
+          "the predicate %s has no parameters, and the format defines only \
+           predicates of at least one argument"
+          name;
+      if String.equal name "mu" || String.equal name "nu" then
+        refuse "the predicate %s would read as a fixpoint marker" name);
+  let fenv = get_fenv () in
+  List.iter
+    (muclp.query :: List.map muclp.preds ~f:(fun pred -> pred.MuCLP.Pred.body))
+    ~f:(fun phi ->
+      Set.iter (Formula.funsyms_of phi) ~f:(function
+        | FVar (v, _, _) when Map.Poly.mem fenv v ->
+            refuse
+              "it applies the recursive function %s, whose definition this \
+               printer does not write"
+              (Ident.name_of_tvar v)
+        | _ -> ()));
+  (* the marker is a Boolean constant written bare, as the reader requires; a
+     Boolean variable of the formula language would reach Z3 as [(= nu
+     true)] *)
+  let marker = function
+    | Predicate.Mu -> "mu"
+    | Predicate.Nu -> "nu"
+    | Predicate.MuOrNu ->
+        refuse "a predicate's fixpoint is not concrete (mu or nu)"
+  in
+  let definitions =
+    List.map muclp.preds ~f:(fun (pred : MuCLP.Pred.t) ->
+        ( marker pred.kind,
+          Formula.forall pred.args
+            (Formula.mk_iff
+               (Formula.mk_atom
+                  (Atom.mk_pvar_app pred.name (List.map pred.args ~f:snd)
+                     (Term.of_sort_env pred.args)))
+               pred.body) ))
+  in
+  let phis = muclp.query :: List.map definitions ~f:snd in
+  unaliased (fun () ->
+      let ctx = Z3.mk_context [] in
+      let dtenv =
+        Z3Smt.Z3interface.z3_dtenv_of_formula ctx (Formula.and_of phis)
+      in
+      let penv =
+        List.map muclp.preds ~f:(fun (pred : MuCLP.Pred.t) ->
+            ( pred.name,
+              Z3.FuncDecl.mk_func_decl_s ctx
+                (Ident.name_of_pvar pred.name)
+                (List.map pred.args ~f:(snd >> Z3Smt.Z3interface.of_sort ctx dtenv))
+                (Z3.Boolean.mk_sort ctx) ))
+      in
+      let z3 = Z3Smt.Z3interface.of_formula ~id ctx [] penv Map.Poly.empty dtenv in
+      let solver = Z3.Solver.mk_solver ctx None in
+      Z3.Solver.add solver
+        (z3 muclp.query
+        :: List.map definitions ~f:(fun (m, def) ->
+               Z3.Boolean.mk_and ctx [ Z3.Boolean.mk_const_s ctx m; z3 def ]));
+      (* with no [let]: the reader matches each definition's shape *)
+      readable_sort_names @@ expand_aliases
+      @@ Common.Smtlib.strip_annotations
+      @@ "(set-logic ALL)\n" ^ Z3.Solver.to_string solver ^ "(check-sat)\n")

@@ -21,8 +21,13 @@ module type SolverType = sig
     ?print_sol:bool ->
     ?preds:(Ident.pvar, sort_env_list * Formula.t) Map.Poly.t ->
     ?copreds:(Ident.pvar, sort_env_list * Formula.t) Map.Poly.t ->
+    ?objective:Term.t ->
     PCSP.Problem.t ->
     (PCSP.Problem.solution * int) Or_error.t
+  (** [objective]: a term over [pcsp]'s unknowns whose least value is asked
+      for where the backend can ask it exactly (PolyQEnt's native encoding,
+      on a linear system); ignored elsewhere, where any model is returned as
+      without it.  An answer is a solution of [pcsp] either way. *)
 
   (* [solve] that also returns the kind certificates PCSat's template recorded
      for a [Sat] answer (the ranking behind each WF/DWF solution), so that a
@@ -36,6 +41,20 @@ module type SolverType = sig
     (PCSP.Problem.solution
     * int
     * (Ident.tvar, PCSatCommon.KindCert.t) Map.Poly.t)
+    Or_error.t
+
+  (* [solve] that also returns what a native PQE call learned besides its
+     answer ([PolyQEnt.Solver.evidence]: the complete-refutation flag, the
+     completeness account, the points where a model failed its check).
+     Contract: the answer and the iteration count are exactly those [solve]
+     returns on the same problem, through the same calls; the evidence is
+     [None] for a backend other than PolyQEnt's native encoding and for an
+     answer [solve] would have turned into [Timeout] or a refusal. *)
+  val solve_with_pqe_evidence :
+    ?timeout:int option ->
+    ?objective:Term.t ->
+    PCSP.Problem.t ->
+    (PCSP.Problem.solution * int * PolyQEnt.Solver.evidence option)
     Or_error.t
 
   val preprocess :
@@ -90,15 +109,15 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
      refusal did not fire -- consistent with that backend's refinement being
      unfinished. This is therefore insurance at a boundary, not a cure for an
      observed failure. *)
-  let rec solve ?(timeout = None) ~preds ~copreds =
-    let dispatch = solve_aux ~timeout ~preds ~copreds in
+  let rec solve ?(timeout = None) ?objective ~preds ~copreds =
+    let dispatch = solve_aux ~timeout ?objective ~preds ~copreds in
     fun ?bpvs ?print_sol pcsp ->
       try dispatch ?bpvs ?print_sol pcsp
       with PCSP.Problem.NoTemplate reason ->
         prerr_endline ("unsupported input: " ^ reason);
         Ok (PCSP.Problem.Unknown, -1)
 
-  and solve_aux ?(timeout = None) ~preds ~copreds =
+  and solve_aux ?(timeout = None) ?objective ~preds ~copreds =
     if Map.Poly.is_empty preds && Map.Poly.is_empty copreds then (
       let open Or_error in
       match solver with
@@ -117,7 +136,8 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
       | SPolyQEnt (module PolyQEnt) ->
           fun ?bpvs ?(print_sol = false) pcsp ->
             ignore bpvs;
-            PolyQEnt.solve ~timeout ~print_sol pcsp >>= fun sol -> Ok (sol, -1)
+            PolyQEnt.solve ~timeout ~print_sol ?objective pcsp >>= fun sol ->
+            Ok (sol, -1)
       | SPolyQEntTempl (module PolyQEntTempl) ->
           fun ?bpvs ?(print_sol = false) pcsp ->
             ignore bpvs;
@@ -184,15 +204,16 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
   (*Or_error.error_string "(co)inductive predicates not supported by the constraint solver"*)
 
   let solve ?(timeout = None) ?(bpvs = Set.Poly.empty) ?(print_sol = false)
-      ?(preds = Map.Poly.empty) ?(copreds = Map.Poly.empty) pcsp =
+      ?(preds = Map.Poly.empty) ?(copreds = Map.Poly.empty) ?objective pcsp =
     match timeout with
     | Some tm when tm > 0 ->
         Timer.enable_timeout tm Fn.id ignore
-          (fun () -> solve ~timeout ~bpvs ~print_sol ~preds ~copreds pcsp)
+          (fun () ->
+            solve ~timeout ?objective ~bpvs ~print_sol ~preds ~copreds pcsp)
           (fun _ res -> res)
           (fun _ -> function
             | Timer.Timeout -> Ok (PCSP.Problem.Timeout, -1) | e -> raise e)
-    | _ -> solve ~bpvs ~print_sol ~preds ~copreds pcsp
+    | _ -> solve ?objective ~bpvs ~print_sol ~preds ~copreds pcsp
 
   let solve_with_kind_certificates ?(timeout = None) ?(bpvs = Set.Poly.empty)
       pcsp =
@@ -223,6 +244,34 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
     | _ ->
         solve ~timeout ~bpvs pcsp
         |> Or_error.map ~f:(fun (sol, n) -> (sol, n, Map.Poly.empty))
+
+  let solve_with_pqe_evidence ?(timeout = None) ?objective pcsp =
+    match solver with
+    | SPolyQEnt (module PolyQEnt) -> (
+        (* the same call, refusal handling and budget as [solve]'s PolyQEnt
+           arm (no inductive predicates, no printing), keeping the evidence:
+           [solve] hands the backend its budget when it is positive and no
+           budget otherwise *)
+        let run ~timeout () =
+          try
+            PolyQEnt.solve_with_evidence ~timeout ~print_sol:false ?objective
+              pcsp
+            |> Or_error.map ~f:(fun (sol, ev) -> (sol, -1, ev))
+          with PCSP.Problem.NoTemplate reason ->
+            prerr_endline ("unsupported input: " ^ reason);
+            Ok (PCSP.Problem.Unknown, -1, None)
+        in
+        match timeout with
+        | Some tm when tm > 0 ->
+            Timer.enable_timeout tm Fn.id ignore (run ~timeout)
+              (fun _ res -> res)
+              (fun _ -> function
+                | Timer.Timeout -> Ok (PCSP.Problem.Timeout, -1, None)
+                | e -> raise e)
+        | _ -> run ~timeout:None ())
+    | _ ->
+        solve ~timeout ?objective pcsp
+        |> Or_error.map ~f:(fun (sol, n) -> (sol, n, None))
 
   let preprocess =
     match solver with

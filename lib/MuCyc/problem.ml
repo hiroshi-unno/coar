@@ -104,15 +104,6 @@ let simplify problem =
   |> HCCS.simplify_lv2 ~tenv
   in
   {problem with dcs = dcs}*)
-let reduce problem = problem (*ToDo*)
-
-(*try apply_on_hcs (HCSSolver.Reduce.reduce (fun _ -> false)) problem with Failure _ -> problem*)
-let slice_forward problem = problem (*ToDo*)
-
-(*try apply_on_hcs HCSSolver.SliceForward.slice problem with Failure _ -> problem*)
-let slice_backward problem = problem
-(*ToDo*)
-(*try apply_on_hcs HCSSolver.SliceBackward.slice problem with Failure _ -> problem*)
 
 (** {6 Lemma/Conjecture Generators} *)
 
@@ -126,6 +117,22 @@ let gen_lemmas ~print problem =
           (EntailmentLemma.pr_list ~wo_guard:true)
           (Set.to_list lemmas));
   { problem with lemmas = Set.union lemmas problem.lemmas }
+
+(* Sorts may contain [Set.Poly] values, so compare the supported structure
+   through its closure-free key rather than polymorphic equality. *)
+let equal_sort s1 s2 =
+  phys_equal s1 s2
+  ||
+  try
+    Sexp.equal
+      (Datatype.structural_sort_key s1)
+      (Datatype.structural_sort_key s2)
+  with
+  | Failure msg
+    when String.is_prefix msg ~prefix:"[datatype:structural_sort_key]" -> (
+      try Stdlib.( = ) s1 s2 with Invalid_argument _ -> false)
+
+let equal_sorts = List.equal equal_sort
 
 (** [add_user_lemmas ~timeout lemmas problem]: [problem] with each lemma a
     user stated -- a closed formula over [problem]'s predicates, such as
@@ -157,7 +164,7 @@ let add_user_lemmas ~timeout lemmas problem =
           Set.to_list
           @@ Set.filter (Formula.pred_sort_env_of phi) ~f:(fun (pvar, sorts) ->
               match Map.Poly.find penv pvar with
-              | Some sorts' -> not (List.equal Stdlib.( = ) sorts sorts')
+              | Some sorts' -> not (equal_sorts sorts sorts')
               | None -> true)
         in
         if List.is_empty missing then First phi

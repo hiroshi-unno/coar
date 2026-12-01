@@ -2775,6 +2775,7 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
     ?(opaque_definitions : (opaque_selection * string list ref) option)
     ?(goal_candidate : GoalRestatedPremise.witness option)
     ?(goal_carried : GoalRestatedPremise.witness list = []) filename =
+  LogicOld.with_declared_measures Map.Poly.empty ~f:(fun () ->
   (* The pin registry belongs to this reading.  Goal probes spawned after it
      inherit the completed list; a later file must not inherit its names. *)
   SMT.Smtlib2.reset_pinned_relations ();
@@ -2825,7 +2826,7 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
         let lexbuf = Lexing.from_channel ic in
         Lexing.set_filename lexbuf filename;
         try SMT.Parser.program SMT.Lexer.token lexbuf
-        with e ->
+        with e when not (Common.Timer.is_async e) ->
           LexingHelper.print_error_information lexbuf;
           raise e)
   in
@@ -3103,13 +3104,14 @@ let from_smt2_file ~print ~inline ?(skolem_pred = false) ?(define_true_names = [
            premise_witness_disjuncts = policy_at_start.premise_witness_disjuncts;
            pin_indexed_relations = policy_at_start.law_pin_indexed_relations;
          }));
-  pcsp
+  pcsp)
 
 let from_gzipped_smt2_file ~print ~inline ?(skolem_pred = false)
     ?(decl_reading = SMT.Problem.Synthesize) ?(uni_sort = Set.Poly.empty)
     ?(uni_senv = Map.Poly.empty) ?(exi_senv = Map.Poly.empty)
     ?(dep_map = Map.Poly.empty) ?(kind_map = Map.Poly.empty)
     ?(fenv = Map.Poly.empty) ?(dtenv = Map.Poly.empty) filename =
+  LogicOld.with_declared_measures Map.Poly.empty ~f:(fun () ->
   let sexps =
     In_channel.with_file ~binary:true filename ~f:(fun raw ->
         let ic = Gzip.open_in_chan raw in
@@ -3119,7 +3121,7 @@ let from_gzipped_smt2_file ~print ~inline ?(skolem_pred = false)
             in
             Lexing.set_filename lexbuf filename;
             try SMT.Parser.program SMT.Lexer.token lexbuf
-            with e ->
+            with e when not (Common.Timer.is_async e) ->
               LexingHelper.print_error_information lexbuf;
               raise e))
   in
@@ -3157,7 +3159,7 @@ let from_gzipped_smt2_file ~print ~inline ?(skolem_pred = false)
       ~default:(if false then None else Some Ast.LogicOld.T_int.SInt (*ToDo*))
       ~to_sus:true phis
   in
-  Problem.make ~skolem_pred phis envs
+  Problem.make ~skolem_pred phis envs)
 
 (* [of_clp_clauses ~print clauses]: the problem whose constraints are the
    clauses [body => head] of [clauses], each closed universally over its free
@@ -3217,7 +3219,7 @@ let from_clp_file ~print filename =
          let lexbuf = Lexing.from_channel ic in
          Lexing.set_filename lexbuf filename;
          try LPParser.parser_main_logic_program LPLexer.token lexbuf
-         with e ->
+         with e when not (Common.Timer.is_async e) ->
            LexingHelper.print_error_information lexbuf;
            raise e)
 

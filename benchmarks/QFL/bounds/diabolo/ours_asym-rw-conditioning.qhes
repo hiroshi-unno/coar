@@ -1,4 +1,0 @@
-Y >= 1.3
-s.t.
-Y : real =mu (1.0 / (3.0 - 1.0 + 1.0) * X (3.0) (3.0) 0.0 + (1.0 - 1.0 / (3.0 - 1.0 + 1.0)) * (1.0 / (2.0 - 1.0 + 1.0) * X (2.0) (2.0) 0.0 + (1.0 - 1.0 / (2.0 - 1.0 + 1.0)) * X 1.0 1.0 0.0));
-X (pos:real) (start:real) (steps:real): real =mu if (pos > 0.0) then 1.0 / 4.0 * X (pos + 1.0) start (steps + 1.0) + (1.0 - 1.0 / 4.0) * X (pos - 1.0) start (steps + 1.0) else if (steps >= 3.0) then start else 0.0;

@@ -1,0 +1,7 @@
+# Against a lower bound the angelic choice is the supremum over the interval, read by a witness at an end: the
+# lower end 0 does not prove E[x] >= 1, the upper end 1 does.
+real x;
+
+x := angelic(0, 1);
+
+?Ex[x] >= 1

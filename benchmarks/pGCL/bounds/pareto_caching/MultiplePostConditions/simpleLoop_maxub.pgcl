@@ -1,0 +1,12 @@
+# A query with one bound per post-condition, written in-house from Kazuki Watanabe's hand-written QFL problem
+# MultiplePostConditions/simpleLoop_maxub by its structure: one loop, a tick for each constant reward, a
+# nondeterministic choice for max (min against a lower bound), a diverging branch for missing probability mass, and
+# the post-expectation and the bound as vectors (one query per index, as the QFL problem's lists are read).
+real x;
+
+x := 2;
+while (x >= 2) {
+	{ { x := 0 } [1/3] { { x := 1 } [3/8] { while (true) { skip } } } } [] { { x := 1 } [1/10] { { x := x + 1 } [1/9] { while (true) { skip } } } }
+}
+
+?Ex[([x = 0] * 1, [not (x = 0)] * ([x = 1] * 1), [x = 0] * 1 + [not (x = 0)] * ([x = 1] * 1))] <= (17/50, 1/4, 59/100)

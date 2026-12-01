@@ -1,5 +1,5 @@
-# koat-prob-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.10.18 (the converter needs 3.8 or later; branch benchauto2-1122).
+# koat-prob-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.10.18 (the converter needs 3.8 or later).
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/koat-prob/Absynth-Suite__2drwalk_absynth_ub.pgcl	0a0175fbde9cf6a2ddb89b4f824e0bfcaf3c9c7129321b254fdf0e1979146d95
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/koat-prob/Absynth-Suite__2drwalk_koat_ub.pgcl	4200ea8c912c2a94851aa6c621eeb81ba6ba3d73e7c4c2fb6b0702f226369441
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/koat-prob/Absynth-Suite__C4B_t09_absynth_ub.pgcl	776dcc9ba79f9485ce5992e5d3bd8ed333670d99eb0f8d42c2eaf8e8eba99d66

@@ -1,0 +1,23 @@
+[
+    "MuCyc",
+    {
+        "pcsp_solver": [
+            "Filename",
+            "./config/solver/spacer_sol.json"
+        ],
+        "refinement_strategy": [
+            "Solve"
+        ],
+
+        "backtrack_strategy": [
+            "Deepest_any_variable"
+        ],
+        "frames": {
+            "model_after_lemma": [
+                "Reset"
+            ],
+            "update_all_frames_j_and_after": true,
+            "reuse_prev_frame": true
+        }
+    }
+]

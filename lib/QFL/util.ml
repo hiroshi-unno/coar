@@ -255,32 +255,25 @@ let orient_query qfl =
    ([F 1 <= G 1]); the reader accepts it, and whether the bound checker can
    certify it is the checker's question: it refuses a recursive function in
    the bound and a head not monotone in the ones it applies. *)
+(* A file with several queries gives one problem per query, and a problem
+   with vectors one per index of its shape ([Problem.components]), in that
+   order. *)
 let parse_from_lexbuf ~print lexbuf =
   try
-    let qfl = orient_query @@ Parser.toplevel Lexer.main lexbuf in
-    match ill_formed qfl with
+    let qfls = List.map ~f:orient_query @@ Parser.toplevel Lexer.main lexbuf in
+    match List.find_map qfls ~f:ill_formed with
     | Some msg -> Or_error.error_string msg
-    | None -> (
-        try Ok [ typeinf ~print qfl ]
-        with exn_ when not (Common.Timer.is_async exn_) ->
-          let rec loop i =
-            match nth i qfl with None -> [] | Some ith -> ith :: loop (i + 1)
-          in
-          let res = loop 0 in
-          Ok
-            (List.map ~f:(typeinf ~print)
-            @@ if List.is_empty res then [ qfl ] else res))
+    | None ->
+        Ok
+          (List.concat_map qfls ~f:(fun qfl ->
+               List.map ~f:(typeinf ~print) (components qfl)))
   with
   | Parser.Error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error"
               (LexingHelper.get_position_string lexbuf))
   | Lexer.SyntaxError error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error: %s"

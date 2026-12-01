@@ -65,7 +65,11 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 | Legacy -> Cgen.from_ml_file filename
                 | Selective_atp ->
                     CPS.Pipeline.from_ml_file ~verbose:config.verbose
-                      ~mbcsol:config.mbcsol CPS.Pipeline.Selective_atp filename
+                      ~mbcsol:config.mbcsol
+                      ~coerce_branches:config.cps_coerce_branches
+                      ~answer_coercion:config.cps_answer_coercion
+                      ~narrow_rec_sig:config.cps_narrow_rec_sig
+                      CPS.Pipeline.Selective_atp filename
               with exn_ when not (Common.Timer.is_async exn_) -> (
                 match exn_ with
                 | Common.Refusal.Refused msg -> Or_error.error_string msg

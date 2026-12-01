@@ -1,0 +1,31 @@
+# Source: K. Chatterjee, A. K. Goharshady, T. Meggendorfer, D. Zikelic, "Sound and Complete Certificates for
+# Quantitative Termination Analysis of Probabilistic Programs", CAV 2022, LNCS 13371, pp. 55-78,
+# https://doi.org/10.1007/978-3-031-13185-1_4, extended version with appendices https://hal.science/hal-03675086v1:
+# Fig. 10 of Appendix J (PDF p. 37), "Biased Random Walk"; Table 2 (PDF p. 41) reports the lower bound 1 - p = 0.88
+# ("terminates if x < 0 and loops forever as soon as x >= 100").
+# Program (Fig. 10, invariant annotations omitted):
+#   x := 10
+#   while x >= 0 do
+#     r := Uniform([-2, 1]); x := x + r;
+#     if x >= 100 then while x >= 100 do skip
+# Translation: x := unif_c(a, b) draws from [a, b]; an if without else has else skip; -2 is written 0 - 2. The test
+#   x >= 100 is on the value after the step, as the figure has it.
+#
+# This file: the termination probability asked as a lower bound at 0.88.
+# Expected: valid.
+real x;
+real r;
+
+x := 10;
+while (x >= 0) {
+	r := unif_c(0 - 2, 1);
+	x := x + r;
+	if (x >= 100) {
+		while (x >= 100) {
+			skip;
+		}
+	} else {
+		skip;
+	}
+}
+?Ex[1] >= 0.88

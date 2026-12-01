@@ -1,0 +1,6 @@
+// Values are in [0, inf]: G (-1) is its body -1 truncated at 0, so G (-1) = 0 and F (-1) = 1, and the upper bound
+// F (-1) <= 0.5 is false.  Inlining both bodies without truncation reads F (-1) = -1 + 1 = 0, which would prove it.
+F (-1.0) <= 0.5
+s.t.
+F (x : real) : real =mu G x + 1.0;
+G (x : real) : real =mu x;

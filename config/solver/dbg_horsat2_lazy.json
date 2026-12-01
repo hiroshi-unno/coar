@@ -1,0 +1,7 @@
+[
+    "HorSat2",
+    {
+        "verbose": true,
+        "lazy": true
+    }
+]

@@ -1,0 +1,33 @@
+# Source: K. Chatterjee, A. K. Goharshady, T. Meggendorfer, D. Zikelic, "Sound and Complete Certificates for
+# Quantitative Termination Analysis of Probabilistic Programs", CAV 2022, LNCS 13371, pp. 55-78,
+# https://doi.org/10.1007/978-3-031-13185-1_4, extended version with appendices https://hal.science/hal-03675086v1:
+# Fig. 11 of Appendix J (PDF p. 37), "Two-dimensional Random Walk"; Table 2 (PDF p. 41) reports the lower bound
+# 1 - p = 0.93.
+# Program (Fig. 11, invariant annotations omitted):
+#   x := 50, y := 50
+#   while x <= 100 do
+#     x := x + 1; r := Uniform([-1, 1]); y := y + r;
+#     if y <= 0 then while y <= 0 do skip
+# Translation: x := unif_c(a, b) draws from [a, b]; an if without else has else skip; -1 is written 0 - 1.
+#
+# This file: the termination probability asked as a lower bound at 0.93.
+# Expected: valid.
+real x;
+real y;
+real r;
+
+x := 50;
+y := 50;
+while (x <= 100) {
+	x := x + 1;
+	r := unif_c(0 - 1, 1);
+	y := y + r;
+	if (y <= 0) {
+		while (y <= 0) {
+			skip;
+		}
+	} else {
+		skip;
+	}
+}
+?Ex[1] >= 0.93

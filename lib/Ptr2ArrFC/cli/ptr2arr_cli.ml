@@ -367,9 +367,12 @@ let usage () =
     \                         without effect, returning an arbitrary value of\n\
     \                         its return type (termCOMP's rules)\n\
     \  --points-to=steens|alias|eva\n\
-    \  --wrap-integers[=unsigned|all]\n\
+    \  --wrap-integers[=unsigned|all|arbitrary]\n\
     \                         make integer wrap-around explicit: unsigned\n\
-    \                         operations only (default), or signed ones too\n\
+    \                         operations only (default), or signed ones too;\n\
+    \                         arbitrary: unsigned ones, and a signed operation\n\
+    \                         that overflows yields an arbitrary value of its\n\
+    \                         type\n\
     \  --integers=auto        choose the integer reading per input: fixed width\n\
     \                         if a bitwise operation needs it, else wrap-around\n\
     \                         made explicit where Eva cannot show it absent\n\
@@ -378,6 +381,13 @@ let usage () =
     \                         with --integers=auto: Eva's precision level (1)\n\
     \  --check-overflow       call reach_error() right before a signed\n\
     \                         operation that overflows (normal mode only)\n\
+    \  --drop-excess-arguments  a call through a function pointer may go to a\n\
+    \                         function with fewer parameters, the extra\n\
+    \                         arguments dropped\n\
+    \  --check-overflow-lines=L1,L2,...\n\
+    \                         with --check-overflow: check the operations on\n\
+    \                         these input lines only; an overflow elsewhere\n\
+    \                         ends the execution (abort())\n\
     \  --check-data-race      call reach_error() when two threads can make\n\
     \                         conflicting accesses next (normal mode only)\n\
     \  --skip-printed-strings  printf's %s of a program string prints nothing\n\
@@ -445,12 +455,14 @@ let valued =
     ("--uninit", "-ptr2arr-uninit"); ("--integers", "-ptr2arr-integers");
     ("--integers-eva", "-ptr2arr-integers-eva");
     ("--integers-eva-precision", "-ptr2arr-integers-eva-precision");
+    ("--check-overflow-lines", "-ptr2arr-check-overflow-lines");
     ("--frama-c", ""); ("--clang", "") ]
 
 (* The flags, with the plugin option each becomes. *)
 let flags =
   [ ("--wrap-integers", "-ptr2arr-wrap-integers"); ("--check", "-ptr2arr-check");
     ("--check-overflow", "-ptr2arr-check-overflow");
+    ("--drop-excess-arguments", "-ptr2arr-drop-excess-arguments");
     ("--check-data-race", "-ptr2arr-check-data-race");
     ("--skip-printed-strings", "-ptr2arr-skip-printed-strings");
     ("--union-report", "-ptr2arr-union-report");
@@ -483,6 +495,8 @@ let allowed = function
         "--memtrack-narrow";
         "--wrap-integers";
         "--check-overflow";
+        "--check-overflow-lines";
+        "--drop-excess-arguments";
         "--check-data-race";
         "--skip-printed-strings";
         "--union-report";
@@ -617,8 +631,8 @@ let parse ?exe args =
   if has "--violation-markers" && not (has "--memory-safety" || has "--memory-cleanup") then
     fail "--violation-markers is used only with --memory-safety or --memory-cleanup";
   (match value "--wrap-integers" with
-   | None | Some ("unsigned" | "all") -> ()
-   | Some v -> fail "invalid --wrap-integers=%s (expected unsigned or all)" v);
+   | None | Some ("unsigned" | "all" | "arbitrary") -> ()
+   | Some v -> fail "invalid --wrap-integers=%s (expected unsigned, all or arbitrary)" v);
   (match value "--integers" with
    | None | Some "auto" -> ()
    | Some v -> fail "invalid --integers=%s (expected auto)" v);
@@ -643,9 +657,13 @@ let parse ?exe args =
     List.iter
       (fun m -> if has m then fail "--check-overflow and %s exclude each other" m)
       [ "--memory-safety"; "--memory-cleanup"; "--assume-safety" ];
-    if value "--wrap-integers" = Some "all" then
-      fail "--check-overflow and --wrap-integers=all exclude each other"
+    (match value "--wrap-integers" with
+     | Some (("all" | "arbitrary") as v) ->
+         fail "--check-overflow and --wrap-integers=%s exclude each other" v
+     | _ -> ())
   end;
+  if has "--check-overflow-lines" && not (has "--check-overflow") then
+    fail "--check-overflow-lines is used only with --check-overflow";
   if has "--check-data-race" then begin
     List.iter
       (fun m -> if has m then fail "--check-data-race and %s exclude each other" m)
@@ -697,7 +715,8 @@ let parse ?exe args =
         match (List.assoc_opt name valued, List.assoc_opt name flags) with
         | _ when name = "--wrap-integers" ->
             "-ptr2arr-wrap-integers"
-            :: (if v = "all" then [ "-ptr2arr-wrap-integers-kind"; "all" ] else [])
+            :: (if v = "all" || v = "arbitrary" then [ "-ptr2arr-wrap-integers-kind"; v ]
+                else [])
         | Some "", _ -> [] (* --frama-c, --clang *)
         | None, Some "" -> [] (* --gcc *)
         | Some opt, _ -> [ opt; v ]

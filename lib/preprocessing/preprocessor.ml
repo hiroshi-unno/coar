@@ -370,7 +370,7 @@ module Config = struct
   [@@deriving yojson]
 
   type elimination_set_aside = {
-    max_clauses : int option; [@default None]
+    max_clauses : int option; [@default Some 10_000]
         (** [Some n]: in each round of predicate elimination, an input formula
             whose clausal form is predicted to have more than [n] clauses is
             set aside -- not put in clausal form, and no unknown it mentions
@@ -389,13 +389,29 @@ module Config = struct
             eliminated, and every pass of every round walked them clause by
             clause; with the switch the elimination ends in 30-45 s where it
             did not end in 300 s.  [None]: every formula is put in clausal
-            form *)
+            form, however many clauses that makes.  The default, [Some
+            10_000] with [trigger_clauses = Some 1_000_000] and
+            [definitional], sets aside only a formula whose clausal form is
+            predicted above 10^6 clauses and splits it into pieces of at most
+            10^4: a bound on the clausal form of every formula, with every
+            formula under the trigger as without the switch.  Why: the
+            product of a disjunction's clause sets has no bound of its own,
+            and a disjunction of conjunctions over unknowns met in a TLA+
+            transition system predicted 5.6 x 10^11 clauses, one on SV-COMP
+            had 5.9 x 10^7: the run died in that product at its memory cap,
+            on both sides of the race.  On 82 TLA+ inputs, predictions were
+            either at most 32,834 or 5.6 x 10^11.  Why this is the default:
+            on the termination and TLA+ inputs the default configurations
+            read, it acts on few inputs (1 of 1,222 and 4 of 82), no answer
+            was lost in repeated runs, no answer was gained, and the runs
+            without it that the memory cap killed (6.2 and 12.3 GB) end
+            within 1.6 GB with it *)
     definitional_args : definitional_args; [@default All_free]
         (** with [definitional]: the fresh unknowns' arguments *)
     naming : set_aside_naming; [@default Every_multiplied]
         (** with [max_clauses]: which formulas are set aside and, with
             [definitional], which disjuncts are named *)
-    trigger_clauses : int option; [@default None]
+    trigger_clauses : int option; [@default Some 1_000_000]
         (** with [max_clauses = Some n]: [Some t] sets a formula aside only
             when its predicted clausal form exceeds [max t n] (and, under
             [Gaining_only], a fresh unknown shortens it); a formula at or
@@ -416,7 +432,7 @@ module Config = struct
             578 s), whose formulas are small.  A trigger
             far above the bound leaves every formula under it as it was and
             splits only the multiplied ones, finely *)
-    definitional : bool; [@default false]
+    definitional : bool; [@default true]
         (** with [max_clauses = Some n]: a formula set aside
             is put in clausal form after the last round with fresh ordinary
             unknowns naming the conjunctions under its disjunctions whose
@@ -1225,6 +1241,17 @@ module Config = struct
             equisatisfiability is argued in both directions).  It is the shape
             left when the unknown the outer witness was for has been
             eliminated.  Asks no solver.  [false]: no such step *)
+    underivable_false : bool; [@default true]
+        (** after the split on constant parameters (when it splits) and at the
+            end of preprocessing, set every ordinary or well-founded unknown
+            that no clause can derive to [false] and drop the clauses that
+            have it as a premise ([PCSP.Problem.elim_underivable_pvars], where
+            the equisatisfiability is argued in both directions; only clauses
+            are dropped).  The split leaves such copies behind: the copy for
+            an assignment no derivation reaches keeps every argument and every
+            clause that uses it, and its templates are synthesised for nothing.
+            Asks no solver.  Phase events [underivable/fired] and
+            [underivable/unknowns=N] when it acts.  [false]: no such step *)
     fn_totality_consequences : bool; [@default true]
         (** add the existential obligation that the totality of a clause's
             functional premises forces on it, when a model falsifies that
@@ -1510,6 +1537,22 @@ module Config = struct
             took 72-168 s of the run on four inputs and about 1.5-2.5 s with
             this pass, and on three inputs of 6 MB about a quarter less.  On by
             default (an exact speed-up) *)
+    canonical_names : bool; [@default false]
+        (** search the condensation of each resolvent's pure part on its
+            canonical spelling ([PvarEliminator.CanonCondense]): the disjuncts
+            and atoms sorted by a rendering that writes every free variable
+            alike, the free variables renamed by their first occurrence in
+            that order, the binders numbered; the result is mapped back to
+            the resolvent's own names.  With [memo_fruitless], the memo key is
+            that spelling, so a renamed copy whose names sort differently is
+            recognised and a hit returns what the search would have returned
+            on this copy, up to renaming.  Exact (condensation is an
+            equivalence whatever it drops); which condensation a
+            budget-bounded search finds can change, as for any change of
+            visiting order.  Why: on a Thrust input one resolvent arrived 96
+            times as renamed copies, none recognised by the name-ordered
+            memo key, and 13 of its searches ran 8-10 s each and dropped
+            nothing.  Off by default *)
     memo_fruitless_min_checks : int; [@default 1_000]
         (** with [memo_fruitless], the normalisations a fruitless search must
             have used to be remembered: a cheaper one is repeated rather than
@@ -2012,6 +2055,25 @@ module Config = struct
                 [m] nodes gets none, and a resolvent of more than [m] nodes is not
                 asked about ([UnfoldRefute.size_up_to]), so that the unfolding
                 costs little on an input it cannot refute *)
+        shared_levels : bool; [@default true]
+            (** in the first pass above, an unknown one of whose levels is over
+                [refute_by_unfolding.max_size] has its levels rebuilt with the
+                level below named once per body position instead of copied
+                into every step ([UnfoldRefute.levels_with_depth]'s
+                [Shared_over_size]), and is given none only when that form is
+                over the bound too.  Exact: the two forms of a level are
+                equivalent in every model, so a resolvent means the same and
+                only its size changes; the depth reached is the copied form's
+                ([max_copies] still counts its copies), and an unknown whose
+                copied levels fit is unfolded as before.  Why: with [n]
+                single-atom steps each copied level is [n] times the one below,
+                so a counterexample a few steps deep was out of reach -- a TLA+
+                two-phase-commit control needs level 5, which the copied form
+                did not bring within a bound of 60,000 nodes, while the shared
+                form grows by a constant per level.  The passes that keep the levels
+                that fit ([fitting_doubling], [exact_levels]) build the copied
+                form as before.  [false]: such an unknown gets no unfolding in
+                the first pass *)
         step_ms : int option; [@default Some 10000]
             (** with [Some n], the question of the unfolding above that decides a
                 resolvent -- the validity question itself where the resolvent has
@@ -2169,6 +2231,24 @@ module Config = struct
                instantiation (a place to leave the race, no deadline-bounded
                solve); elsewhere it runs in its sequential place.  [false]:
                always in its sequential place. *)
+        beside_domains : bool; [@default false]
+            (** while another domain runs (a primal-dual solver's pool), where
+                no copy can be forked: run the pass anyway, asking each
+                resolvent in this process with Z3's timeout as its bound
+                ([PCSatCommon.UnfoldRefute.ask_in_process]: a shape on which
+                Z3 may ignore its timeout -- a binder of a sort it does not
+                bound, or a sequence read -- is not asked), at most
+                [refute_by_unfolding.step_ms] (else [timeout_ms]) per question
+                and within [budget_ms] in all; the passes that need a copy of
+                their own ([exact_levels]) ask nothing.  Exact: an [Invalid]
+                resolvent refutes whoever asks it, and only that is read.
+                Why: under MuVal both sides run in domains, so without it the
+                pass is never started there, and a false invariant whose
+                counterexample is a few steps deep (a token ring's control, a
+                level-4 resolvent refuted in 0.05 s when the pass runs) is
+                left to the CEGIS loop, which refutes it only when its sampled
+                examples happen to reach the negative one.  [false]: not
+                started while another domain runs. *)
         contexts : unfold_contexts; [@default Inherited_contexts]
             (** which Z3 contexts each resolvent's questions are asked in (see
                 [unfold_contexts]) *)
@@ -2214,7 +2294,7 @@ module Config = struct
     | Reduce of {
         keep_sequences : bool; [@default true]
             (** with [argument_reduction.reduce], never erase an argument of sequence sort
-                ([DimReducer.keep_sequence_args], where the reason is given): a
+                ([DimReducer.elim_pcsp_args]'s [keep_sequences], where the reason is given): a
                 ghost history threaded through a loop and read by no constraint
                 is erased otherwise, and the loop's invariant, quantifier-free
                 over the history, becomes an existential over it that no template
@@ -2500,6 +2580,22 @@ module Config = struct
     | Constant_split of {
         ints : bool; [@default true]
             (** integer classes too, on the literals they are compared with *)
+        literal_positions : bool; [@default true]
+            (** also split, per application, each Boolean argument position
+                of an ordinary or functional unknown that every clause applies
+                to a literal (after the clause's definitions) with both truth
+                values occurring, uniform or not: [P(xs, c)] becomes [P_c(xs)],
+                and no clause is instantiated.  Exact (argued at
+                [DimReducer.split_constant_params]): the split problem has a
+                solution iff the input has one, and a solution of either gives
+                one of the other.  Without it such a position stays, and a
+                solution that differs per value needs a template that tells
+                the values apart: a constraint whose only unknown takes such a
+                Boolean position was not answered in 120 s without the split
+                and was answered in 0.35 s, in preprocessing, with it.  On by
+                default because it is exact and, over 2,174 constraint inputs
+                where it acted on 62, changed no answer.  Phase event
+                [const-split/per-application-classes=N] when it acts *)
         max_literals : int; [@default 3]
             (** an integer class compared with more literals is not split *)
         max_copies : int; [@default 8]
@@ -2510,6 +2606,21 @@ module Config = struct
             (** split before the predicate elimination (the unknowns the
                 elimination would resolve away are split too, and it then
                 works on the instances) instead of after it *)
+        eliminate_after : bool; [@default true]
+            (** with the split after the elimination: when the split acts,
+                run the predicate elimination once more on the split problem.
+                The split's instances can leave a copy that no clause derives
+                (its value is never taken, so [false] solves it and the
+                clauses that read it disappear) and copies that occur too
+                rarely to be kept by the resolution threshold, which the
+                elimination before the split saw only as their one unknown.
+                Exact for the reason the first elimination is: each step
+                replaces an unknown by its definition or resolves it away, and
+                the definitions recorded here are merged into the ones the
+                answer is read back through.  Default [true]: an exact step,
+                and on the inputs where it acts it lost no answer and turned
+                one that was a minority draw (one run in three) into one found
+                every time.  [false]: the split's result goes on as it is *)
       }
   [@@deriving yojson]
 
@@ -2676,6 +2787,30 @@ module Config = struct
                 eleven, no pinned negation was a countermodel, and the run
                 ended without an answer, where the unsplit clause was refuted
                 by the early relation pin within 20 s *)
+        split_after_elimination : bool; [@default true]
+            (** with [clauses.split_single_cons], split again, right after the
+                predicate elimination, the variables of each clause that
+                mentions no unknown, and split them down to the bottom of
+                their sorts' nesting however deep it is (a nest of tuples
+                [((a, b), c)] k deep takes k rounds, where the split before
+                the elimination stops after eight).  Each split is the
+                equivalence of the split before the elimination (every value
+                of a single-constructor datatype is its constructor applied
+                to its fields), and a clause without an unknown has no atom
+                to keep in step, so this changes which equivalent clause the
+                solver is asked about, never its meaning.  Why: a variable
+                the input passes whole to an unknown is not read through a
+                selector before the elimination, so it is not split there;
+                the elimination substitutes the unknown's definition, and the
+                unknown-free clause it leaves reads that variable through a
+                chain of selectors.  On a Rust-derived input whose iterator
+                state is a tuple nested 33 deep, Z3 5.1.0, 5.4.1 and 5.4.2
+                given that clause's negation all exhausted 8 GB or crashed,
+                building accessor axioms for the nested selector chains,
+                while the same negation with the two tuple variables split
+                into their 26 integer fields each was answered in under half
+                a second with 38 MB.  [false]: the clauses after the
+                elimination are left as the elimination wrote them *)
       }  (** a clause variable of a single-constructor datatype split into its fields *)
   [@@deriving yojson]
 
@@ -2919,6 +3054,24 @@ module Config = struct
             negative occurrences were mostly in clauses holding it more than
             once, and did not return in 300 s, while the clause was refuted by
             one solver call of a few milliseconds. *)
+    sweep_case_split_equation_binders : bool; [@default true]
+        (** before each sweep question is asked, eliminate every integer
+            binder of the clause that occurs only in equations isolating it
+            ([EquationBinders.rewrite]: the case split on which of the
+            equated terms it equals, or none).  Contract: the formula asked is
+            equivalent to the clause in every model, so the sweep's reading
+            (valid, or a refutation of the problem) is unchanged; a binder
+            outside the rule's shape, or one whose elimination would grow the
+            formula past the rewrite's size cap, is left as it was.  Why on:
+            a universal over a nest of tuples split into one integer per
+            leaf, each leaf fixed by a disequation guard in only some of the
+            body's clauses, was instantiated by E-matching until the 6 GB
+            memory cap in every run, while with its 34 binders eliminated the
+            question was decided and the problem answered [unsat] within
+            100 s; on the other inputs the rewrite acted on, it changed no
+            verdict and the total run time by under one percent, and on
+            most inputs it finds no such binder and leaves every question
+            as it was *)
     sweep_fork_margin_ms : int option; [@default None]
         (** [Some m]: every sweep (the two above and the one before the
             post-elimination hook, which runs whenever there is such a hook
@@ -3515,29 +3668,37 @@ let finite_instance_names_fresh ~names dtenv =
   in
   List.for_all names ~f:(fun name -> not (Set.mem occupied name))
 
+(* Install clean-up before attempting admission.  The unique claim lets the
+   finalizer run on every exit without releasing a different owner's bracket. *)
+let with_finite_env_bracket f =
+  let claim = LogicOld.make_env_bracket_claim () in
+  Common.Timer.protect
+    ~finally:(fun () -> LogicOld.leave_env_bracket_claim claim)
+    (fun () ->
+      if LogicOld.try_enter_env_bracket_claim claim then Some (f ()) else None)
+
 (* Cooperative finite-environment ownership. No callback runs when another
    owner holds the bracket. Ordinary exits restore the pre-extension snapshots;
    only an explicitly successful emission may retain its installed environment.
    The finally is active before freshness checking, construction or installation. *)
 let with_finite_instance_scope ?(reset_pool = false) ~names f =
-  if not (LogicOld.try_enter_env_bracket ()) then None
-  else
+  with_finite_env_bracket (fun () ->
     let original_dtenv = LogicOld.get_dtenv () in
     let original_fenv = LogicOld.get_fenv () in
     let committed = ref false in
     Common.Timer.protect
       ~finally:(fun () ->
-        Common.Timer.protect ~finally:LogicOld.leave_env_bracket (fun () ->
-          if not !committed then (
-            LogicOld.set_fenv original_fenv;
-            LogicOld.set_dtenv original_dtenv);
-          if reset_pool then Z3Smt.Z3interface.clear_instance_pool ()))
+        if not !committed then (
+          LogicOld.set_fenv original_fenv;
+          LogicOld.set_dtenv original_dtenv);
+        if reset_pool then Z3Smt.Z3interface.clear_instance_pool ())
       (fun () ->
         if not (finite_instance_names_fresh ~names original_dtenv) then None
         else
           match f original_dtenv original_fenv with
           | `Restore result -> Some result
-          | `Commit result -> committed := true; Some result)
+          | `Commit result -> committed := true; Some result))
+  |> Option.join
 
 (* THE FINITE INSTANCE OF A PROBLEM, as one function shared by the pass that
    builds it and by the checker that re-derives it, so that a certificate is
@@ -4181,6 +4342,7 @@ module Make (Config : Config.ConfigType) = struct
       condense_fruitless_min_checks =
         config.condensation.pure.memo_fruitless_min_checks;
       condense_private_copies = config.condensation.pure.private_copies;
+      condense_canonical_names = config.condensation.pure.canonical_names;
       merge_pattern_gate = config.condensation.pure.merge_pattern.gate;
     }
 
@@ -4370,8 +4532,9 @@ module Make (Config : Config.ConfigType) = struct
      step that reads a memo in its own scope of it over every formula, so a
      subformula the formulas share is rebuilt once and stays shared: the
      normaliser's and the simplifier's memos for the normalisation, the
-     simplification and the elimination (which simplifies too), and, under
-     [share_term_conversion_terms], the term-conversion tables for the
+     simplification and the elimination (which simplifies too), and, when the
+     term-conversion policy shares term images ([sharing.formulas =
+     Rebuilt_formulas], the default), the term-conversion tables for the
      conversion to the old representation, the conversion back and the
      elimination (which converts both ways); the two directions keep separate
      tables, so a scope around both shared nothing between them.  Why stage
@@ -4395,8 +4558,15 @@ module Make (Config : Config.ConfigType) = struct
       Normalizer.with_shared_normalize @@ fun () ->
       Evaluator.with_shared_simplify f
     in
+    (* gated on the term-conversion policy in force (set from
+       [sharing.formulas] around every preprocessing call), not on the
+       process-wide switch, which nothing sets: gated on the switch, the
+       conversion to the old representation never shared, and on a reduced
+       fixpoint problem whose clauses share large subterms it converted each
+       clause as a tree, gigabytes of old terms that the normaliser's memo
+       then kept alive as well *)
     let converting f =
-      if Atomic.get Logic.ExtTerm.share_term_conversion_terms then
+      if Logic.ExtTerm.term_conversion_terms_enabled () then
         Logic.ExtTerm.with_shared_term_conversion f
       else f ()
     in
@@ -5709,21 +5879,80 @@ module Make (Config : Config.ConfigType) = struct
                           (String.concat_map_list ~sep:"," (Set.to_list dropped)
                              ~f:string_of_int)
                           (Ident.name_of_tvar p) (Formula.str_of e));
-                  moves := (p, sorts, q, dropped) :: !moves;
+                  moves := (p, sorts, q, dropped, cs) :: !moves;
                   (Map.Poly.set defs ~key:p ~data:def, (q, qsort) :: senv))
             in
             let pcsp' = PCSP.Problem.subst ~elim:true defs pcsp in
             let params = PCSP.Problem.params_of pcsp' in
-            (* the declared candidate atoms of [p] go to [q], less those that
-               mention a dropped argument, and so do its tiers *)
+            (* the value of a dropped argument [i] as a term over the kept
+               ones, read off the equalities [cs]: a leaf part is the part of
+               another argument it equals, and a part of a single-constructor
+               datatype (the only non-leaf parts [parts] makes) is the
+               constructor applied to its selectors' values.  A leaf is read
+               from an argument that is kept when one is available, and
+               otherwise from a later dropped argument -- one exists, since an
+               argument was dropped only when each of its leaves equals a
+               part of an argument not dropped before it, and an argument
+               dropped later is never read from an earlier dropped one -- so
+               the definitions are acyclic.  [None] when some leaf has no
+               equality, which [drops] excludes. *)
+            let value_of args sorts cs dropped i =
+              let rec build lp sort depth =
+                let covers =
+                  List.filter_map cs ~f:(fun (i', lp', j, rp) ->
+                      if i' = i && j <> i && Stdlib.(lp' = lp) then Some (j, rp)
+                      else None)
+                in
+                match
+                  ( List.find covers ~f:(fun (j, _) -> not (Set.mem dropped j)),
+                    List.find covers ~f:(fun (j, _) -> j > i) )
+                with
+                | Some (j, rp), _ | None, Some (j, rp) ->
+                    Some (apply rp (List.nth_exn args j))
+                | None, None -> (
+                    match sort with
+                    | T_dt.SDT dt when depth > 0 -> (
+                        match Datatype.conses_of dt with
+                        | [ cons ] ->
+                            Option.map ~f:(T_dt.mk_cons dt (Datatype.name_of_cons cons))
+                            @@ Option.all
+                            @@ List.map (Datatype.sels_of_cons cons) ~f:(fun sel ->
+                                   build
+                                     (lp @ [ (dt, Datatype.name_of_sel sel) ])
+                                     (Datatype.sort_of_sel dt sel) (depth - 1))
+                        | _ -> None)
+                    | _ -> None)
+              in
+              build [] (List.nth_exn sorts i) 3
+            in
+            (* the declared candidate atoms of [p] go to [q] with each
+               dropped argument replaced by its value over the kept ones
+               ([value_of]): [P(xs) = e(xs) /\ Q(kept)] and [e] fixes every
+               dropped argument to that value, so [phi] is a candidate of [P]
+               iff its substitution instance is one of [Q]; an atom that could
+               not be carried is reported.  Its tiers go with it. *)
             let params =
               List.fold !moves ~init:params
-                ~f:(fun params (p, sorts, q, dropped) ->
+                ~f:(fun params (p, sorts, q, dropped, cs) ->
                   let keep i = not (Set.mem dropped i) in
                   PCSP.Params.move_template_tiers ~arity:(List.length sorts)
                     ~from:p ~to_:q ~keep
                   @@ PCSP.Params.move_candidate_atoms params ~from:p ~sorts
-                       ~to_:q ~keep)
+                       ~to_:q ~keep
+                       ~defs:(fun args ->
+                         List.filter_map (Set.to_list dropped) ~f:(fun i ->
+                             Option.map (value_of args sorts cs dropped i)
+                               ~f:(fun t -> (i, t))))
+                       ~on_lost:(fun lost ->
+                         Debug.print
+                         @@ lazy
+                              (sprintf
+                                 "[share_determined_pvar_args] %s: %d declared \
+                                  candidate atom(s) not carried to %s: %s"
+                                 (Ident.name_of_tvar p) (List.length lost)
+                                 (Ident.name_of_tvar q)
+                                 (String.concat_map_list ~sep:" | " lost
+                                    ~f:Formula.str_of))))
             in
             ( PCSP.Problem.update_params pcsp'
                 {
@@ -5781,6 +6010,28 @@ module Make (Config : Config.ConfigType) = struct
       stage_digest name pcsp;
       stage_dump name (fun () -> PCSP.Problem.str_of pcsp);
       stage name
+    in
+    (* [elim_underivable where pcsp]: [PCSP.Problem.elim_underivable_pvars]
+       under [config.elimination.underivable_false], with its phase events;
+       [pcsp] itself when the step is off or finds nothing *)
+    let elim_underivable where pcsp =
+      if not config.elimination.underivable_false then pcsp
+      else
+        let pcsp', pvs =
+          Common.PhaseTime.with_phase "underivable" (fun () ->
+              PCSP.Problem.elim_underivable_pvars ~bpvs pcsp)
+        in
+        if List.is_empty pvs then pcsp
+        else (
+          Common.PhaseTime.event "underivable/fired";
+          Common.PhaseTime.event
+            (sprintf "underivable/unknowns=%d" (List.length pvs));
+          Debug.print
+          @@ lazy
+               (sprintf "underivable unknowns set to false %s: %s" where
+                  (String.concat_map_list ~sep:", " pvs ~f:Ident.name_of_tvar));
+          Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp');
+          pcsp')
     in
     let orig_senv = PCSP.Problem.senv_of pcsp in
     Debug.print @@ lazy "**************** preprocessing  ****************";
@@ -6033,7 +6284,7 @@ module Make (Config : Config.ConfigType) = struct
       let pcsp =
         match config.clauses.split_single_cons with
         | Split_single_cons
-            { selected_only; outside_upper_bound_probe; outside_early_pins }
+            { selected_only; outside_upper_bound_probe; outside_early_pins; _ }
           when (not (PCSP.Problem.is_cnf pcsp))
                && (not (outside_upper_bound_probe && !(in_upper_bound_probe ())))
                && not (outside_early_pins && !(in_early_pins_copy ()))
@@ -6146,7 +6397,10 @@ module Make (Config : Config.ConfigType) = struct
       let sweep_unknown_free ~where pcsp =
         let senv = PCSP.Problem.senv_of pcsp in
         let formulas =
-          List.map ~f:Evaluator.split_seq_reads_for_validity
+          (if config.unknown_free_clauses.sweep_case_split_equation_binders
+           then List.map ~f:EquationBinders.rewrite
+           else Fn.id)
+          @@ List.map ~f:Evaluator.split_seq_reads_for_validity
           @@ PCSatCommon.UnknownFreeSweep.formulas_of_problem senv pcsp
         in
         let started = Common.Clock.now_s () in
@@ -6335,20 +6589,31 @@ module Make (Config : Config.ConfigType) = struct
       let pcsp =
         match config.argument_reduction.split_constant_params with
         | Constant_split
-            { ints; max_literals; max_copies; max_growth; before_elimination = true }
+            {
+              ints;
+              literal_positions;
+              max_literals;
+              max_copies;
+              max_growth;
+              before_elimination = true;
+              _;
+            }
           ->
             let () = stage "split-constant-params" pcsp in
             let pcsp', added =
-              DimReducer.split_constant_params ~bpvs ~ints ~max_literals
-                ~max_copies ~max_growth pcsp
+              DimReducer.split_constant_params ~bpvs ~ints ~literal_positions
+                ~max_literals ~max_copies ~max_growth pcsp
             in
             if List.is_empty added then pcsp
             else (
               Debug.print @@ lazy "split on constant parameters:";
               Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp');
               (* the copies enter the argument record with the input's
-                 unknowns, which the elimination below starts from *)
-              PCSP.Problem.normalize pcsp')
+                 unknowns, which the elimination below starts from; a copy
+                 for an assignment no derivation reaches is set to [false]
+                 before the elimination works on it *)
+              elim_underivable "after the constant split"
+              @@ PCSP.Problem.normalize pcsp')
         | No_constant_split | Constant_split _ -> pcsp
       in
       Debug.print @@ lazy "*************** start elim pvars ***************";
@@ -6397,6 +6662,66 @@ module Make (Config : Config.ConfigType) = struct
               (PCSP.Params.with_refuted_leaf (PCSP.Problem.params_of pcsp)
                  (phi, []))
         | _ -> pcsp
+      in
+      (* [clauses.split_single_cons] once more, on the clauses the elimination
+         left that mention no unknown (see the field), under the conditions of
+         the split before the elimination.  A clause that applies an unknown
+         is left whole, so no atom's argument has to follow its variables; a
+         clause is touched only when its environment holds a splittable sort
+         ([PCSP.Problem.map_old_where]'s round trip is then made on it alone),
+         and the problem comes back as it was when nothing is split.  The
+         event [single-cons-split-after-elim] counts the clauses split. *)
+      let pcsp =
+        match config.clauses.split_single_cons with
+        | Split_single_cons
+            {
+              selected_only;
+              outside_upper_bound_probe;
+              outside_early_pins;
+              split_after_elimination = true;
+            }
+          when (not (PCSP.Problem.is_cnf pcsp))
+               && (not (outside_upper_bound_probe && !(in_upper_bound_probe ())))
+               && not (outside_early_pins && !(in_early_pins_copy ())) ->
+            let exi_senv = PCSP.Problem.senv_of pcsp in
+            let splittable sort =
+              match
+                Evaluator.splittable_sort (Logic.ExtTerm.to_old_sort sort)
+              with
+              | Some _ -> true
+              | None -> false
+              | exception e when not (Common.Timer.is_async e) -> false
+            in
+            let touch (uni_senv, term) =
+              Map.Poly.exists uni_senv ~f:splittable
+              && Set.for_all (Logic.Term.fvs_of term) ~f:(fun x ->
+                     not (Map.Poly.mem exi_senv x))
+            in
+            let count = ref 0 in
+            let pcsp' =
+              PCSP.Problem.map_old_where pcsp ~touch ~f:(fun (uni_senv, phi) ->
+                  let uni_senv', phi', n =
+                    Evaluator.split_single_cons_free_vars ~selected_only
+                      ~max_rounds:
+                        (Evaluator.split_rounds_for (Map.Poly.to_alist uni_senv))
+                      uni_senv phi
+                  in
+                  if n > 0 then (
+                    incr count;
+                    Common.PhaseTime.event "single-cons-split-after-elim";
+                    (uni_senv', phi'))
+                  else (uni_senv, phi))
+            in
+            if !count > 0 then (
+              Debug.print
+              @@ lazy
+                   (sprintf
+                      "single-constructor variables split after the \
+                       elimination: %d clause(s)"
+                      !count);
+              pcsp')
+            else pcsp
+        | Split_single_cons _ | No_single_cons_split -> pcsp
       in
       (* Before [post_elim]: its encoding turns a clause that mentions no
          unknown into clauses over a fresh recursive unknown, and a clause
@@ -6598,9 +6923,7 @@ module Make (Config : Config.ConfigType) = struct
                     ?settle_by:
                       (Option.map settle_ms ~f:(fun ms ->
                            Common.PhaseTime.now () +. (Float.of_int ms /. 1000.)))
-                    ~report:(fun () ->
-                      Common.PhaseTime.report
-                        ~reason:(label ^ "-copy-answered"))
+                    ~reason:(label ^ "-copy-answered")
                     ~log:(fun msg ->
                       (* a line of the phase account, so only when it is on *)
                       if !Common.PhaseTime.on || !Common.PhaseTime.in_child
@@ -6632,7 +6955,9 @@ module Make (Config : Config.ConfigType) = struct
         match config.refute_by_unfolding with
         | No_unfolding -> pcsp
         | Unfold _ when (not may_refute_costly) || !swept_refuted -> pcsp
-        | Unfold _ when Common.Util.Task.other_domains_live () ->
+        | Unfold u
+          when Common.Util.Task.other_domains_live () && not u.beside_domains
+          ->
           (* every resolvent is asked in a forked copy, and OCaml refuses a
              fork while another domain runs (a primal-dual solver's pool), so
              each question would come back undecided and the pass, which only
@@ -6645,13 +6970,25 @@ module Make (Config : Config.ConfigType) = struct
                 no copy could be forked to ask a resolvent";
           pcsp
         | Unfold u ->
+          if Common.Util.Task.other_domains_live () then (
+            (* the firing census of [refute_by_unfolding.beside_domains] *)
+            Common.PhaseTime.event_here "unfold-refute/beside-domains";
+            Debug.print
+            @@ lazy
+                 "[unfold-refute] another domain is running: every resolvent \
+                  is asked in this process");
           Common.PhaseTime.with_phase "unfold-refute" @@ fun () ->
           (* raced, the copy is waited for when the process ends with no
              verdict, up to the pass budget from the fork (the copy's pass
              starts its clock a moment later and stops asking there) plus a
              second for the copy to kill its last question and reply *)
+          (* with another domain running (only with
+             [refute_by_unfolding.beside_domains]) no copy is tried: the pass
+             runs in its sequential place *)
           stage_raced ~settle_ms:(u.budget_ms + 1000)
-            ~label:"refute-by-unfolding" ~enabled:u.parallel ~finite_race pcsp
+            ~label:"refute-by-unfolding"
+            ~enabled:(u.parallel && not (Common.Util.Task.other_domains_live ()))
+            ~finite_race pcsp
           @@ fun () ->
           (* a problem not in clausal form is put in it here: the
              unfoldings read clauses, and the copy is discarded *)
@@ -6770,6 +7107,24 @@ module Make (Config : Config.ConfigType) = struct
                   - Float.iround_down_exn
                       ((Common.Clock.now_s () -. started) *. 1000.)
                 in
+                (* [refute_by_unfolding.beside_domains] with another domain
+                   running: no copy can be forked, so the question is asked
+                   here, bounded by Z3's timeout (at most the step's budget,
+                   and what is left of the pass's); the shapes on which Z3 may
+                   ignore that timeout are not asked *)
+                if Common.Util.Task.other_domains_live () then
+                  PCSatCommon.UnfoldRefute.ask_in_process ~print:Debug.print
+                    ~fresh_native:
+                      (match u.contexts with
+                      | Cleared_fresh_native -> true
+                      | Inherited_contexts | Cleared_contexts -> false)
+                    ~hoist:u.hoist_bounds
+                    ~ms:
+                      (Int.max 1
+                         (Int.min left
+                            (Option.value step_ms ~default:u.timeout_ms)))
+                    ~id:(PCSP.Problem.id_of pcsp) phi
+                else
                 PCSatCommon.UnfoldRefute.ask_forked ~print:Debug.print
                   ~clear_contexts:
                     (match u.contexts with
@@ -6985,6 +7340,10 @@ module Make (Config : Config.ConfigType) = struct
                   ?max_size:u.max_size
                   ?counter_cap:u.counter_depth
                   ~solve_linear:u.solve_linear
+                  ~sharing:
+                    (if u.shared_levels then
+                       PCSatCommon.UnfoldRefute.Shared_over_size
+                     else PCSatCommon.UnfoldRefute.Tree)
                   ~linear:u.linear ~depth:u.depth ~max_copies:4096
                   ~expired:(fun () ->
                     Float.(
@@ -6995,6 +7354,10 @@ module Make (Config : Config.ConfigType) = struct
                       u.fn_skolem
                       && PCSatCommon.UnfoldRefute.mentions_skolem phi
                     then
+                      (* the uniform question is asked only in a forked copy *)
+                      if Common.Util.Task.other_domains_live () then
+                        `Unknown "a uniform question, not asked beside domains"
+                      else
                       let left =
                         u.budget_ms
                         - Float.iround_down_exn
@@ -7026,7 +7389,9 @@ module Make (Config : Config.ConfigType) = struct
               let result =
                 match result with
                 | Some _ -> result
-                | None when u.exact_levels && not (expired ()) -> (
+                | None
+                  when u.exact_levels && (not (expired ()))
+                       && not (Common.Util.Task.other_domains_live ()) -> (
                     (* in a forked copy, so that the names the pass draws for
                        its levels do not shift those of the passes after it:
                        with the names shifted, the doubling pass's question on
@@ -7120,6 +7485,9 @@ module Make (Config : Config.ConfigType) = struct
               | None -> pcsp
               | Some (_, phi, model) ->
                   swept_refuted := true;
+                  if Common.Util.Task.other_domains_live () then
+                    Common.PhaseTime.event_here
+                      "unfold-refute/beside-domains-refuted";
                   (* the refuted goal resolvent and its countermodel go with
                      the [false]; the exact-levels copy sends back only the
                      goal's index, and its [false] (no model) records
@@ -8069,30 +8437,217 @@ module Make (Config : Config.ConfigType) = struct
         | _ -> pcsp
       in
       Debug.print @@ lazy "**************** end elim pvars ****************";
-      let pcsp, param_logs =
+      (* The predicate elimination once more, on the problem the split on
+         constant parameters gave ([eliminate_after]).
+
+         Assumes: [pcsp] is the split problem, [param_logs] the argument
+         record with the split's copies in it, and [records] what the steps
+         before recorded (the definitions of the eliminated unknowns, the
+         reason and order of each, the definitions of the resolved ones and
+         the resolved unknowns without one), the split's own definitions of
+         the unknowns it replaced being in [pcsp]'s parameters.
+
+         Guarantees: the problem returned is satisfiable exactly when [pcsp]
+         is, by the elimination's own contract -- each of its steps
+         substitutes an unknown's definition or resolves the unknown away,
+         and both preserve satisfiability in both directions -- and the
+         records returned extend [records] with this elimination's, so a
+         solution of the returned problem closed over every recorded
+         definition (as the answer is read back) solves [pcsp], and through
+         the split's definitions (the disjunction over the copies guarded by
+         the values, equisatisfiable by the argument at
+         [DimReducer.split_constant_params]) the problem before the split.
+         The split's own definitions are left as they are: they mention the
+         copies, and a copy this elimination defines is substituted into
+         them when the answer is closed.  Two things the split leaves that
+         the elimination before it could not see are what this is for: a
+         copy no clause derives (an instance whose values no derivation
+         takes), which the one-sided elimination defines [false] and whose
+         readers it drops, and copies that occur rarely enough to fall under
+         the resolution threshold where their one unknown did not.
+
+         Preserves: the order of the recorded reasons, since a checker
+         replays the steps in the order they committed: this elimination's
+         are numbered after every one recorded before it.  The unknowns it
+         introduces (the definitional clausal form of a formula set aside)
+         enter the argument record with every argument still to reduce, as
+         after the first elimination. *)
+      let eliminate_after_split ~param_logs
+          (sfe0, reasons0, sfr0, rwd0) pcsp =
+        let senv0 = PCSP.Problem.senv_of pcsp in
+        let before = Map.Poly.length senv0 in
+        let (sfe, reasons, sfr, rwd), pcsp =
+          Common.PhaseTime.with_phase "elim-after-split" @@ fun () ->
+          Z3Smt.Z3interface.with_seq_axiom_fallback_base
+            config.elimination.questions.seq_axiom_fallback.budget_ms
+          @@ fun () ->
+          PvarEliminator.elim_pvs ~record_resolved_defs:witness.WitnessConfig.sat
+            ~elim_one_sided_fn:config.elimination.one_sided_fn_preds
+            ~fn_consequences:config.elimination.fn_totality_consequences ~bpvs
+            ~unsat_kinds_in_place:config.elimination.unsat_kinds_in_place
+            ~set_aside:
+              {
+                aside_max_clauses = config.elimination.set_aside.max_clauses;
+                aside_definitional = config.elimination.set_aside.definitional;
+                aside_shared_args =
+                  (match config.elimination.set_aside.definitional_args with
+                  | Shared -> true
+                  | All_free -> false);
+                aside_gaining =
+                  (match config.elimination.set_aside.naming with
+                  | Gaining_only -> true
+                  | Every_multiplied -> false);
+                aside_trigger = config.elimination.set_aside.trigger_clauses;
+              }
+            pcsp
+        in
+        (* the pure clause this elimination found false goes with the [false]
+           it left, as after the first elimination *)
+        let pcsp =
+          match !(PvarEliminator.refuted_pure ()) with
+          | Some phi
+            when Set.exists (PCSP.Problem.formulas_of pcsp) ~f:(fun (_, t) ->
+                     Logic.BoolTerm.is_false t) ->
+              PCSP.Problem.update_params pcsp
+                (PCSP.Params.with_refuted_leaf (PCSP.Problem.params_of pcsp)
+                   (phi, []))
+          | _ -> pcsp
+        in
+        let pcsp =
+          Common.PhaseTime.with_phase "unused-params" (fun () ->
+              PCSP.Problem.remove_unused_params pcsp)
+        in
+        let after = Map.Poly.length (PCSP.Problem.senv_of pcsp) in
+        Common.PhaseTime.event "const-split/eliminate-after";
+        Common.PhaseTime.event
+          (sprintf "const-split/eliminated-after=%d" (before - after));
+        Debug.print
+        @@ lazy
+             (sprintf "split problem eliminated again (%d -> %d unknowns):"
+                before after);
+        Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp);
+        let offset =
+          let last m =
+            Map.Poly.fold m ~init:0 ~f:(fun ~key:_ ~data:(_, k) acc ->
+                if k = Int.max_value then acc else Int.max acc k)
+          in
+          1
+          + Int.max (last reasons0)
+              (last (PCSP.Problem.elimination_reasons_of pcsp))
+        in
+        let merge_left a b =
+          Map.Poly.merge a b ~f:(fun ~key:_ -> function
+            | `Left v | `Right v -> Some v
+            | `Both (v, _) -> Some v)
+        in
+        let param_logs =
+          Map.Poly.fold (PCSP.Problem.senv_of pcsp) ~init:param_logs
+            ~f:(fun ~key ~data logs ->
+              let pvar = Ident.tvar_to_pvar key in
+              if Map.Poly.mem logs pvar then logs
+              else
+                let args = Logic.Sort.args_of data in
+                Map.Poly.set logs ~key:pvar
+                  ~data:(Array.init (List.length args) ~f:(fun _ -> true), args))
+        in
+        (* an unknown of the split problem that this elimination dropped
+           without accounting for it occurs in no clause any more, so any
+           value of its kind solves it; it gets the default the end of the
+           preprocessing gives the input's unknowns, since a split copy is not
+           one of those and a definition of the original that mentions a copy
+           without one would be dropped from the answer as impure *)
+        let defaults =
+          Map.Poly.filter_mapi senv0 ~f:(fun ~key ~data ->
+              if
+                Map.Poly.mem (PCSP.Problem.senv_of pcsp) key
+                || Map.Poly.mem sfe key || Map.Poly.mem sfr key
+                || Set.mem rwd key
+                || Map.Poly.mem (PCSP.Problem.sol_for_eliminated_of pcsp) key
+                || Map.Poly.mem (PCSP.Problem.sol_for_resolved_of pcsp) key
+              then None
+              else
+                PCSP.Problem.default_solution_of_unused
+                  (PCSP.Problem.params_of pcsp) key data)
+        in
+        let sfe = merge_left sfe defaults in
+        let reasons =
+          Map.Poly.fold defaults ~init:reasons ~f:(fun ~key ~data:_ acc ->
+              if Map.Poly.mem acc key then acc
+              else Map.Poly.set acc ~key ~data:(PCSP.Params.Unused, Int.max_value))
+        in
+        ( pcsp,
+          param_logs,
+          ( merge_left sfe0 sfe,
+            merge_left reasons0
+              (Map.Poly.map reasons ~f:(fun (r, k) ->
+                   (r, if k = Int.max_value then k else offset + k))),
+            merge_left sfr0 sfr,
+            Set.union rwd0 rwd ) )
+      in
+      let ( pcsp,
+            param_logs,
+            ( sol_for_eliminated,
+              elimination_reasons,
+              sol_for_resolved,
+              resolved_without_def ) ) =
+        let unchanged =
+          ( pcsp,
+            param_logs,
+            ( sol_for_eliminated,
+              elimination_reasons,
+              sol_for_resolved,
+              resolved_without_def ) )
+        in
         match config.argument_reduction.split_constant_params with
         | No_constant_split | Constant_split { before_elimination = true; _ } ->
-            (pcsp, param_logs)
+            unchanged
         | Constant_split
-            { ints; max_literals; max_copies; max_growth; before_elimination = false }
+            {
+              ints;
+              literal_positions;
+              max_literals;
+              max_copies;
+              max_growth;
+              before_elimination = false;
+              eliminate_after;
+            }
           ->
           let () = stage "split-constant-params" pcsp in
           let pcsp', added =
-            DimReducer.split_constant_params ~bpvs ~ints ~max_literals ~max_copies
-              ~max_growth pcsp
+            DimReducer.split_constant_params ~bpvs ~ints ~literal_positions
+              ~max_literals ~max_copies ~max_growth pcsp
           in
-          if List.is_empty added then (pcsp, param_logs)
+          if List.is_empty added then unchanged
           else (
             Debug.print @@ lazy "split on constant parameters:";
             Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp');
             (* the copies have every argument still to reduce, as the
                unknowns of the input do *)
-            ( PCSP.Problem.normalize pcsp',
+            (* a copy for an assignment no derivation reaches is set to
+               [false] before the argument reductions ask about it; its entry
+               in the argument record is then never read *)
+            let pcsp = PCSP.Problem.normalize pcsp' in
+            let pcsp = elim_underivable "after the constant split" pcsp in
+            let param_logs =
               List.fold added ~init:param_logs ~f:(fun logs (q, sort) ->
                   let args = Logic.Sort.args_of sort in
                   Map.Poly.set logs ~key:(Ident.tvar_to_pvar q)
                     ~data:(Array.init (List.length args) ~f:(fun _ -> true), args))
-            ))
+            in
+            if not eliminate_after then
+              ( pcsp,
+                param_logs,
+                ( sol_for_eliminated,
+                  elimination_reasons,
+                  sol_for_resolved,
+                  resolved_without_def ) )
+            else
+              eliminate_after_split ~param_logs
+                ( sol_for_eliminated,
+                  elimination_reasons,
+                  sol_for_resolved,
+                  resolved_without_def )
+                pcsp)
       in
       let pcsp, param_logs =
         if not config.argument_reduction.drop_constant_args then (pcsp, param_logs)
@@ -8156,9 +8711,8 @@ module Make (Config : Config.ConfigType) = struct
       let pcsp =
         match config.argument_reduction.reduce with
         | Reduce { keep_sequences } ->
-            DimReducer.keep_sequence_args := keep_sequences;
             PCSP.Problem.remove_unused_params
-            @@ DimReducer.elim_pcsp_args ~bpvs param_logs pcsp
+            @@ DimReducer.elim_pcsp_args ~bpvs ~keep_sequences param_logs pcsp
         | No_arg_reduction -> pcsp
       in
       let pcsp =
@@ -8411,6 +8965,7 @@ module Make (Config : Config.ConfigType) = struct
           pcsp)
         else pcsp
       in
+      let pcsp = elim_underivable "at the end of preprocessing" pcsp in
       stage_dump "end" (fun () -> PCSP.Problem.str_of pcsp);
       Debug.print @@ lazy "*********** preprocessed constraints ***********";
       Debug.print @@ lazy (PCSP.Problem.str_of_info pcsp);

@@ -1,0 +1,4 @@
+// X 0 = 1: some z has max(z, 1 - z) <= 3/4 (z = 1/2), so the guard holds and the upper bound 1 is true.
+X 0.0 <= 1.0
+s.t.
+X (x : real) : real =mu if (exists (z : real). max z (1.0 - z) <= 0.75) then 1.0 else 0.0;

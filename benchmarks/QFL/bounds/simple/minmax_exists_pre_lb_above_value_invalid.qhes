@@ -1,0 +1,6 @@
+// The precondition holds (no z has max(z, 1 - z) <= 1/4), so the query asks X y >= 1 of X = 1/2, which is false.
+// Splitting the maximum inside the existential made each precondition false (exists z. z <= 1/4 and
+// exists z. 1 - z <= 1/4 both hold), and both split queries held vacuously.
+forall (y : real). (not (exists (z : real). max z (1.0 - z) <= 0.25)) => X y >= 1.0
+s.t.
+X (x : real) : real =mu 0.5;

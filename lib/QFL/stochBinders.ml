@@ -1,9 +1,20 @@
-(* Two binders of QFL terms beyond [unif r. F], for stochastic Horn clauses
+(* Three binders of QFL terms beyond [unif r. F], for stochastic Horn clauses
    (constrained Horn clauses over real arithmetic whose bodies take
-   suprema over adversarial choices and expectations over random draws):
+   suprema and infima over choices and expectations over random draws):
 
    - [sup z. F]: the supremum of [F] over [z] ranging over all reals (an
      adversarial choice; with a domain, write [sup z. if D then F else 0.0]);
+   - [inf z in [a, b]. F]: the infimum of [F] over [z] in [a, b] when
+     [a <= b], and [0] when the interval is empty ([a > b]).  The empty
+     interval is a state where the chooser has no move: the run stops there,
+     worth 0 to every expectation, which is also what [sup z. if a <= z /\
+     z <= b then F else 0] is worth there, so a program read with either
+     binder gives its lower and upper bounds one meaning.  (The lattice
+     infimum of the empty set, [+oo], is not a QFL value, and with it one
+     blocked state would be worth 0 to an upper bound and [+oo] to a lower
+     bound of the same query.)  Unlike [sup] the binder carries its
+     interval: with no term for [+oo] the domain cannot be written as a
+     guard.  The operator is monotone in [F];
    - [rnd z in [a, b] ~ p. F]: the expectation of [F] for [z] drawn from the
      density [p] on [a, b], i.e. the integral of [F * p] over [z] in [a, b].
      [p] is meant to be a polynomial in [z] alone, non-negative on [a, b]
@@ -11,12 +22,12 @@
      uniform density [1 / (b - a)].
 
    Representation, as for [unif]: an application of a function symbol whose
-   name is a reader keyword ([FVar "sup"], [FVar "rnd"]) to an array lambda
-   binding [z], so that every traversal that respects an array lambda
-   (capture-avoiding substitution, free variables) respects the binders.
-   [rnd] carries three more arguments: [a], [b] and the density as a second
-   lambda over the same bound variable.  [z] is renamed apart when a term is
-   built.
+   name is a reader keyword ([FVar "sup"], [FVar "inf"], [FVar "rnd"]) to an
+   array lambda binding [z], so that every traversal that respects an array
+   lambda (capture-avoiding substitution, free variables) respects the
+   binders.  [inf] carries two more arguments, [a] and [b]; [rnd] three: [a],
+   [b] and the density as a second lambda over the same bound variable.  [z]
+   is renamed apart when a term is built.
 
    This module builds, recognises and prints the binders, and rewrites a
    draw over a constant interval into what it denotes ([discretise_term],
@@ -31,6 +42,7 @@ open Ast
 open Ast.LogicOld
 
 let sup_name = Ident.Tvar "sup"
+let inf_name = Ident.Tvar "inf"
 let rnd_name = Ident.Tvar "rnd"
 let lambda_sort = T_array.SArray (T_real.SReal, T_real.SReal)
 
@@ -52,6 +64,16 @@ let mk_sup z body =
   let z' = fresh ~prefix:"sup_" z [ body ] in
   Term.mk_fvar_app sup_name [ lambda_sort ] T_real.SReal
     [ lambda z' (rename z z' body) ]
+
+(* [mk_inf z lo hi body] is [inf z in [lo, hi]. body], [z] renamed apart
+   from the variables of all three terms; [lo] and [hi] are outside the
+   binder's scope. *)
+let mk_inf z lo hi body =
+  let z' = fresh ~prefix:"inf_" z [ body; lo; hi ] in
+  Term.mk_fvar_app inf_name
+    [ lambda_sort; T_real.SReal; T_real.SReal ]
+    T_real.SReal
+    [ lambda z' (rename z z' body); lo; hi ]
 
 (* [mk_rnd z lo hi density body] is [rnd z in [lo, hi] ~ density. body];
    [density] defaults to the uniform [1 / (hi - lo)].  [z] is renamed apart
@@ -78,6 +100,15 @@ let let_sup = function
       Some (z, body)
   | _ -> None
 
+(* [let_inf t] is [Some (z, lo, hi, F)] when [t] is [inf z in [lo, hi]. F] *)
+let let_inf = function
+  | Term.FunApp
+      ( FVar (Ident.Tvar "inf", _, _),
+        [ FunApp (T_array.ALambda ((z, _), _), [ body ], _); lo; hi ],
+        _ ) ->
+      Some (z, lo, hi, body)
+  | _ -> None
+
 (* [let_rnd t] is [Some (z, lo, hi, density, F)] when [t] is
    [rnd z in [lo, hi] ~ density. F]; the density is returned over the same
    bound variable as the body. *)
@@ -97,7 +128,10 @@ let let_rnd = function
       Some (z, lo, hi, density, body)
   | _ -> None
 
-let is_binder t = Option.is_some (let_sup t) || Option.is_some (let_rnd t)
+let is_binder t =
+  Option.is_some (let_sup t)
+  || Option.is_some (let_inf t)
+  || Option.is_some (let_rnd t)
 
 let rec term_mentions t =
   match t with
@@ -138,8 +172,8 @@ and formula_mentions phi =
    with a non-constant end, [u] used as a value or compared with a
    non-constant) has no finite form and is left as it is; [discretise_term]
    returns, beside the rewritten term, one reason per binder it left, for
-   the caller's refusal.  [sup] is never rewritten: a supremum over a
-   continuum of choices has no finite form either. *)
+   the caller's refusal.  [sup] and [inf] are never rewritten: an extremum
+   over a continuum of choices has no finite form either. *)
 
 (* [const_q t]: the value of a ground arithmetic constant term, if [t] is one
    built from numerals and the field operations (a zero divisor: [None]) *)
@@ -367,6 +401,17 @@ let discretise_term t =
             (Ident.name_of_tvar z)
           :: !why;
         mk_sup z (go body)
+    | FunApp (_, _, _) when Option.is_some (let_inf t) ->
+        let z, lo, hi, body = Option.value_exn (let_inf t) in
+        why :=
+          sprintf
+            "[inf %s in [...]. ...] is an infimum over a continuum of \
+             choices, read only for a system of least fixpoints: by a \
+             witness against an upper bound, and with the choice opened \
+             universally against a lower bound"
+            (Ident.name_of_tvar z)
+          :: !why;
+        mk_inf z lo hi (go body)
     | FunApp (_, _, _) when Option.is_some (let_rnd t) -> (
         let z, lo, hi, density, body = Option.value_exn (let_rnd t) in
         let body = go body in

@@ -1,5 +1,7 @@
 (* Exact real-root isolation of univariate polynomials with rational
-   coefficients, and the characteristic polynomial of a rational matrix: the
+   coefficients, the exact sign question "is [p < 0] somewhere on an
+   interval" ([negative_point], its contract above it), and the
+   characteristic polynomial of a rational matrix: the
    candidate multipliers of the consecution condition of Ji, Fu, Fang and
    Chen, "Affine Loop Invariant Generation via Matrix Algebra", CAV 2022,
    are the real roots of [det(T^T - mu I)] (Prop. 1, the unguarded case) and
@@ -226,6 +228,118 @@ let isolate (p : poly) =
     in
     let bd = cauchy_bound q in
     go (Q.neg bd) bd
+
+(* [sign_at zp x]: the sign of the integer polynomial [zp] (coefficients by
+   degree) at the rational [x = u / v], [v > 0], from the homogenised value
+   [sum_i zp.(i) u^i v^(n-i) = v^n zp(x)] in integer arithmetic only *)
+let sign_at (zp : Z.t array) (x : Q.t) =
+  let n = Array.length zp - 1 in
+  if n < 0 then 0
+  else
+    let u = Q.num x and v = Q.den x in
+    let acc = ref zp.(n) and vp = ref Z.one in
+    for i = n - 1 downto 0 do
+      vp := Z.mul !vp v;
+      acc := Z.add (Z.mul !acc u) (Z.mul zp.(i) !vp)
+    done;
+    Z.sign !acc
+
+(* [negative_point p lo hi]: is [p < 0] somewhere on the real interval
+   [[lo, hi]] ([hi = None]: [[lo, oo)])?
+
+   Contract: [Some x] with [x] rational, [lo <= x], [x <= hi] and
+   [p(x) < 0]; [None] exactly when [p(x) >= 0] at every real [x] of the
+   interval (also when the interval is empty, [hi < lo], or [p] is the zero
+   polynomial).  Deterministic: [x] is the least point of the set [P] below
+   at which [p] is negative.  Exact rational and integer arithmetic; it
+   never declines, whatever the size of the coefficients.
+
+   Method.  [q], the square-free part of [p], has the real roots of [p],
+   each simple, and [p] keeps one sign on each component of the line minus
+   those roots.  Non-roots [e0 < lo] and [em] above [hi] (above Cauchy's
+   bound of [q] when [hi = None]) are cut, by Sturm's theorem on [q], into
+   intervals holding at most one root each: an interval with two or more is
+   split at a non-root.  Every component that meets [[lo, hi]] then holds
+   [lo], [hi] or one of the cut points inside [[lo, hi]] (a component
+   between two roots of [[lo, hi]] holds the right end of the cut interval
+   of its left root), so the signs of [p] on [P = {lo, hi} u (cut points in
+   [[lo, hi]])] decide the question.  [isolate] is not used: it starts from
+   Cauchy's bound with midpoint bisection, which costs the bound's bit
+   length (thousands of steps for coefficients of thousands of bits), and
+   it narrows each root further than a sign question needs.  Here each
+   Sturm polynomial is kept in primitive integer form (a positive multiple:
+   the same signs) and evaluated homogenised, and a split is at a power of
+   two between [a + 1] and [b] when [0 <= a] and [b > 4 (a + 1)] (mirrored
+   when [b <= 0], at [0] when [a < 0 < b]), so a bound far above the roots
+   costs about the logarithm of its bit length; otherwise, and when that
+   point is a root, the split is at [a + (b - a) k / (k + 1)] for the first
+   [k = 1, 2, ...] that is not a root. *)
+let negative_point (p : poly) (lo : Q.t) (hi : Q.t option) : Q.t option =
+  let p = trim p in
+  let empty = match hi with Some h -> Q.lt h lo | None -> false in
+  if Array.is_empty p || empty then None
+  else
+    let zp = primitive p in
+    let neg x = sign_at zp x < 0 in
+    let cands =
+      if Array.length p = 1 then [ lo ]
+      else
+        let q = square_free p in
+        let zq = primitive q in
+        let seq = List.map (sturm q) ~f:primitive in
+        let var x =
+          let signs = List.filter_map seq ~f:(fun s -> match sign_at s x with 0 -> None | s -> Some s) in
+          let rec count = function a :: (b :: _ as rest) -> (if a <> b then 1 else 0) + count rest | _ -> 0 in
+          count signs
+        in
+        let is_root x = sign_at zq x = 0 in
+        (* the first [x + d / k], [k = 1, 2, ...], that is not a root *)
+        let off x d =
+          let rec go k =
+            let y = Q.add x (Q.div d (Q.of_int k)) in
+            if is_root y then go (k + 1) else y
+          in
+          go 1
+        in
+        let e0 = off lo Q.minus_one in
+        let em = match hi with Some h -> off h Q.one | None -> Q.max (cauchy_bound q) (Q.add lo Q.one) in
+        let four = Q.of_int 4 in
+        (* a power of two in [(a + 1, b]], for [0 <= a] and [b > 4 (a + 1)] *)
+        let geo a b =
+          let na = Z.numbits (Q.to_bigint (Q.add a Q.one)) and nb = Z.numbits (Q.to_bigint b) in
+          Q.of_bigint (Z.shift_left Z.one ((na + nb) / 2))
+        in
+        let split a b =
+          let g =
+            if Q.geq a Q.zero && Q.gt b (Q.mul four (Q.add a Q.one)) then Some (geo a b)
+            else if Q.leq b Q.zero && Q.lt a (Q.mul four (Q.sub b Q.one)) then Some (Q.neg (geo (Q.neg b) (Q.neg a)))
+            else if Q.lt a Q.zero && Q.gt b Q.zero then Some Q.zero
+            else None
+          in
+          match g with
+          | Some m when Q.lt a m && Q.lt m b && not (is_root m) -> m
+          | _ ->
+              let rec go k =
+                let m = Q.add a (Q.div (Q.mul (Q.sub b a) (Q.of_int k)) (Q.of_int (k + 1))) in
+                if is_root m then go (k + 1) else m
+              in
+              go 1
+        in
+        (* [cut a va b vb acc]: [a < b] non-roots, [va], [vb] their sign
+           variations; the right ends of the cut intervals of [(a, b]],
+           pushed on [acc] *)
+        let rec cut a va b vb acc =
+          if va - vb <= 1 then b :: acc
+          else
+            let m = split a b in
+            let vm = var m in
+            cut m vm b vb (cut a va m vm acc)
+        in
+        let pts = cut e0 (var e0) em (var em) [] in
+        let inside x = Q.geq x lo && match hi with Some h -> Q.leq x h | None -> true in
+        (lo :: Option.to_list hi) @ List.filter pts ~f:inside
+    in
+    List.dedup_and_sort cands ~compare:Q.compare |> List.find ~f:neg
 
 (* [charpoly a]: [det(mu I - a)] of the square rational matrix [a], monic of
    degree [n], by Faddeev-LeVerrier: [M_1 = I], [c_{n-1} = -tr a];

@@ -13,12 +13,14 @@ type smt_format = String | SMT2 [@@deriving yojson]
    QFL problem, with the noise [QFL.LtsProb] describes *)
 type lts_format = MuCLP | PCSP | QFL of QFL.LtsProb.noise [@@deriving yojson]
 
-(* how a muCLP query is printed: as itself; as the predicate constraint
-   problem MuVal's reduction gives its primal or its dual side (the problem
-   MuVal solves, [MuVal.Solver.pfwcsp_of_query]); or, for a query of one
-   fixpoint kind, as an ECHC or a UCHC system ([MuCLP.ToChc]), refused with
-   its reason outside the syntax those readers take *)
-type muclp_format = MuCLP | PfwCSP_primal | PfwCSP_dual | ECHC | UCHC
+(* how a muCLP query is printed: as itself ([MuCLP], the [.hes] format, or
+   [Fix_smt2], the SMT-LIB2 form with [mu]/[nu] markers that [-p muclp] reads
+   from a [.smt2] file); as the predicate constraint problem MuVal's
+   reduction gives its primal or its dual side (the problem MuVal solves,
+   [MuVal.Solver.pfwcsp_of_query]); or, for a query of one fixpoint kind, as
+   an ECHC or a UCHC system ([MuCLP.ToChc]), refused with its reason outside
+   the syntax those readers take *)
+type muclp_format = MuCLP | Fix_smt2 | PfwCSP_primal | PfwCSP_dual | ECHC | UCHC
 [@@deriving yojson]
 
 (* how a predicate constraint problem is printed: as clauses ([Clauses], in

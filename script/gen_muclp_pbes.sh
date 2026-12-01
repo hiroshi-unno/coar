@@ -39,6 +39,10 @@
 # script/fetch/muclp-<set>.pinned (name <TAB> sha256 of the .hes, or REFUSED or TOOLARGE for a name the translator
 # or mCRL2 refuses or a size limit leaves out); a difference, a missing or an extra output is listed and the script
 # exits with status 3 (the files are still placed).  PIN_WRITE=FILE writes a pin from this run.
+# GEN_CHECK_ONLY=1 generates nothing: it compares an OUT placed earlier (a copy from script/gen_cache.py, which
+# script/fetch_benchmarks.sh checks this way before using it) with the pin -- each OUT/<name>.hes by its sha256, and the
+# names its MANIFEST.tsv lists as not translated or too large -- and exits 0 when they agree (or there is no pin), 3 when
+# they differ, 1 when OUT has no MANIFEST.tsv.
 # Exit: 0 all as pinned (or no refusals, without a pin); 2 usage; 3 differs from the pin; 4 no mCRL2 for some
 # names; 5 refusals and no pin to say they are expected.
 set -u
@@ -52,6 +56,43 @@ OUT=${2:-benchmarks/muCLP/$WHICH}
 PINNED=${PINNED:-script/fetch/muclp-$WHICH.pinned}
 TR=script/pbes2muclp.py
 die() { echo "gen_muclp_pbes: $*" >&2; exit 1; }
+
+# pin_diffs MISSING RESULTS: one line `name<TAB>pinned<TAB>this run` per name whose result is not one the pin accepts,
+# or that the pin names and RESULTS lacks (unless MISSING lists it: not generated for want of mCRL2, reported apart).
+# RESULTS lines are `name<TAB>sha256 of the .hes`, or REFUSED or TOOLARGE.  A name may be pinned to several accepted
+# values, one line each.
+pin_diffs() {
+  awk -F'\t' 'FILENAME == ARGV[1] { if ($0 !~ /^#/) { ok[$1 "\t" $2] = 1; pin[$1] = pin[$1] (pin[$1] ? "|" : "") $2 }; next }
+              FILENAME == ARGV[2] { skip[$1] = 1; next }
+              { got[$1] = $2; if (!(($1 "\t" $2) in ok)) print $1 "\t" (pin[$1] ? pin[$1] : "-") "\t" $2 }
+              END { for (n in pin) if (!(n in got) && !(n in skip)) print n "\t" pin[n] "\t-" }' \
+      "$PINNED" "$1" "$2"
+}
+
+if [ -n "${GEN_CHECK_ONLY:-}" ]; then
+  [ -f "$OUT/MANIFEST.tsv" ] || die "$OUT/MANIFEST.tsv is missing: not an output of this script"
+  if [ ! -f "$PINNED" ]; then echo "no pin $PINNED: nothing to check $OUT against"; exit 0; fi
+  work=$(mktemp -d) || exit 1
+  trap 'rm -rf "$work"' EXIT
+  : > "$work/none"
+  # the results as a generation reports them, read from what is placed: every top-level .hes by its content (so an
+  # altered, missing or extra file shows), and the refusals and size exclusions its MANIFEST.tsv records
+  { for f in "$OUT"/*.hes; do
+      [ -f "$f" ] && printf '%s\t%s\n' "$(basename "$f" .hes)" "$(sha256sum < "$f" | cut -d' ' -f1)"
+    done
+    sed -n 's/^# not translated or not generated: //p' "$OUT/MANIFEST.tsv" | cut -f1 | sed 's/$/\tREFUSED/'
+    sed -n 's/^# too large: //p' "$OUT/MANIFEST.tsv" | cut -f1 | sed 's/$/\tTOOLARGE/'; } |
+    grep -v '^	' > "$work/results"
+  diffs=$(pin_diffs "$work/none" "$work/results")
+  if [ -n "$diffs" ]; then
+    echo "$OUT DIFFERS FROM THE PIN $PINNED ($(printf '%s\n' "$diffs" | wc -l) files; name, pinned, placed):"
+    printf '%s\n' "$diffs" | sed 's/^/  /'
+    exit 3
+  fi
+  echo "$OUT: every placed output matches the pin $PINNED ($(wc -l < "$work/results") names)"
+  exit 0
+fi
+
 [ -f "$TR" ] || die "no $TR (run from the repository root)"
 if [ -d "$OUT" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then die "$OUT is not empty"; fi
 mkdir -p "$OUT/pbes" || exit 1
@@ -453,7 +494,7 @@ esac
 
 n=$(wc -l < "$body")
 { echo "# muCLP generated from $WHICH by script/gen_muclp_pbes.sh"
-  echo "# date: $(date -u +%Y-%m-%dT%H:%M:%SZ); coar commit: $(git rev-parse HEAD 2>/dev/null || echo unknown)"
+  echo "# regenerate: script/fetch_benchmarks.sh ${FETCH_ENTRY:-<the entry that runs script/gen_muclp_pbes.sh>}"
   echo "# name	source	expected	sha256_pbes_text	sha256_hes"
   cat "$body"; } > "$OUT/MANIFEST.tsv"
 { [ -s "$refused" ] && sed 's/^/# not translated or not generated: /' "$refused"
@@ -478,18 +519,15 @@ if [ -s "$missing" ]; then
 fi
 if [ -n "${PIN_WRITE:-}" ]; then
   { echo "# outputs of script/gen_muclp_pbes.sh $WHICH, pinned: name<TAB>sha256 of the .hes, or REFUSED or TOOLARGE"
-    echo "# from CoAR $(git rev-parse --short=10 HEAD 2>/dev/null)${PIN_NOTE:+, $PIN_NOTE}"
+    echo "# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it"
+    [ -n "${PIN_NOTE:-}" ] && echo "# note: $PIN_NOTE"
     sort "$results"; } > "$PIN_WRITE"
   echo "wrote the pin $PIN_WRITE ($n outputs, $(wc -l < "$results") names)"
 fi
 if [ -f "$PINNED" ]; then
   # a name may be pinned to several accepted values (one line each); an output not generated for want of mCRL2 is
   # reported above, not again as a difference
-  diffs=$(awk -F'\t' 'FILENAME == ARGV[1] { if ($0 !~ /^#/) { ok[$1 "\t" $2] = 1; pin[$1] = pin[$1] (pin[$1] ? "|" : "") $2 }; next }
-                      FILENAME == ARGV[2] { skip[$1] = 1; next }
-                      { got[$1] = $2; if (!(($1 "\t" $2) in ok)) print $1 "\t" (pin[$1] ? pin[$1] : "-") "\t" $2 }
-                      END { for (n in pin) if (!(n in got) && !(n in skip)) print n "\t" pin[n] "\t-" }' \
-            "$PINNED" "$missing" "$results")
+  diffs=$(pin_diffs "$missing" "$results")
   if [ -n "$diffs" ]; then
     echo "DIFFERS FROM THE PIN $PINNED ($(printf '%s\n' "$diffs" | wc -l) files; name, pinned, this run):"
     printf '%s\n' "$diffs" | sed 's/^/  /'

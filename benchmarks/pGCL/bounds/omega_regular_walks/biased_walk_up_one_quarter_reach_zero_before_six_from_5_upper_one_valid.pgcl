@@ -9,7 +9,7 @@
 # not.  From 5 the walk leaves (0, 6) almost surely, at 0 or at 6, so the value is the probability of
 # reaching 0 before 6: the probability of [x <= 0] after while (0 < x < 6) { x := x + 1 [1/4] x := x - 1 }.
 # kappa synthesised by the authors' artifact: set4/reactivityOneControlSynth.py, run unchanged (z3-solver 4.15.4, sympy 1.10.1,
-# 2026-11-24); its model gives deltaControlParameter = 1/4-1/4, so kappa =  (the script's down probability is 1/2 + delta) in the model of its best bound 3/16.  The paper prints no value.
+# 2026-11-24); its model gives deltaControlParameter = 1/4, so kappa = -1/4 (the script's down probability is 1/2 + delta) in the model of its best bound 3/16.  The paper prints no value.
 # Exact value 243/364 ~ 0.6675824: the characteristic roots are 1 and 3, h(x) = (729 - 3^x)/728
 # with h(0) = 1 and h(6) = 0, and h(5) = 486/728.  The loop terminates almost surely.
 # Certificates (derived by hand): affine-exponential, a + b 3^x.

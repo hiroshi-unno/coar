@@ -94,12 +94,12 @@ let head_scope_tests () =
   let x = tv "__merge_head_x" and y = tv "__merge_head_y" in
   let farg = tv "__merge_head_arg" in
   let saved_fenv = get_fenv () in
-  let was_x = Hash_set.mem defined_fvars x and was_y = Hash_set.mem defined_fvars y in
+  let was_x = is_defined_fvar x and was_y = is_defined_fvar y in
   Exn.protect
     ~finally:(fun () ->
       set_fenv saved_fenv;
-      if not was_x then Hash_set.remove defined_fvars x;
-      if not was_y then Hash_set.remove defined_fvars y)
+      if not was_x then remove_defined_fvar x;
+      if not was_y then remove_defined_fvar y)
     ~f:(fun () ->
       let defs = Map.Poly.of_alist_exn
         [x,([farg,int_s],T_bool.SBool,T_bool.mk_true (),true,Formula.mk_true ());

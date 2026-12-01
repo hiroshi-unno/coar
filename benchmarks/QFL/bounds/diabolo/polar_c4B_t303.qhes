@@ -1,5 +1,0 @@
-Z 0.0 0.0 y >= 0.17
-s.t.
-X (swapped:real) (x:real) (y:real): real =mu if (x > 0.0 /\ swapped = 0.0 \/ y > 0.0 /\ swapped = 1.0) then 1.0 / 3.0 * (if (swapped = 0.0) then (if (x >= 1.0) then X 1.0 (x - 1.0) y else X 1.0 0.0 y) else (if (y >= 1.0) then X 0.0 x (y - 1.0) else X 0.0 x 0.0)) + (1.0 - 1.0 / 3.0) * (1.0 / 2.0 * (if (swapped = 0.0) then (if (x >= 2.0) then X 1.0 (x - 2.0) y else X 1.0 0.0 y) else (if (y >= 2.0) then X 0.0 x (y - 2.0) else X 0.0 x 0.0)) + (1.0 - 1.0 / 2.0) * (if (swapped = 0.0) then (if (x >= 3.0) then X 1.0 (x - 3.0) y else X 1.0 0.0 y) else (if (y >= 3.0) then X 0.0 x (y - 3.0) else X 0.0 x 0.0))) else x;
-Y (swapped:real) (x:real) (y:real): real =mu (1.0 - 1.0 / 2.0) * Y swapped x (y + 1.0) + (1.0 - (1.0 - 1.0 / 2.0)) * X swapped x y;
-Z (swapped:real) (x:real) (y:real): real =mu (1.0 - 1.0 / 2.0) * Z swapped (x + 1.0) y + (1.0 - (1.0 - 1.0 / 2.0)) * Y swapped x 0.0;

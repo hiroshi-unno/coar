@@ -25,7 +25,30 @@
    an unknown's application.  [qualifiers ~limit facts bounds params] returns
    at most [limit] closed-over-[params] formulas: every free variable of a
    qualifier is a parameter in [params], and its only binder is the one
-   integer index it introduces (a fresh variable).  Nothing here decides
+   integer index it introduces (a fresh variable).  [split_qualifiers facts
+   bounds params_x] returns formulas of the same shape closed over [params_x],
+   without a limit.
+
+   AT AN OFFSET (the [~offsets] switch of [facts_of], off unless asked
+   for).  A C program whose array lives in a flat memory reaches
+   here with every access at [c + i]: [c] the block's base, a constant once an
+   optimiser has propagated the allocator's result, and [i] the loop counter.
+   With the switch on, an index that is [c + i] for an integer constant [c]
+   and an integer variable [i] is read as [i] at offset [c]: the fact's cell
+   is [ph_arr[c + ph_idx]] instead of [ph_arr[ph_idx]], and the qualifier is
+   [forall j. lo <= j < hi => f(a[c + j], j)] -- the range is over the counter,
+   which is the same set of models as the range [c + lo <= m < c + hi] over the
+   memory's indices ([j |-> c + j] is a bijection) and keeps every range end a
+   parameter or a constant.  The write-loop argument above goes through
+   unchanged: the cells [c + j] for [j < i] differ from [c + i] because integer
+   addition is injective in each argument.  An offset with a variable in it is
+   not read (its variables are clause-local, and nothing here maps them to an
+   unknown's parameters).  Two more things change with the switch: a read of
+   a write at the same index, [select (store a e v) e], is read as [v] before
+   the atoms are read (exact by read-over-write: a write loop's guard can be
+   stated on the cell it has just written); and a READ fact whose atom holds
+   an if-then-else is kept (see [facts_of]).  The ranges are those of the
+   switch off.  Nothing here decides
    anything: the qualifiers widen a hypothesis space, and every candidate built
    from them is checked against the clauses as any other, so they cannot bear
    on the soundness of a verdict. *)
@@ -42,6 +65,44 @@ let ph_arr = Ident.Tvar "bounded_universal_arr"
 let int_var_of = function
   | Term.Var (x, s, _) when Term.is_int_sort s -> Some x
   | _ -> None
+
+(* [Some (c, i)] when the integer term [e] is [c + i] for an integer constant
+   [c] and an integer variable [i], up to the order and grouping of the
+   summands (an affine form with exactly one variable, of coefficient 1);
+   [c = 0] for a bare variable.  [None] for any other term, an index whose
+   offset has a variable in it included. *)
+let affine_index_of e =
+  match int_var_of e with
+  | Some x -> Some (Z.zero, x)
+  | None -> (
+      if not (Term.is_int_sort (Term.sort_of e)) then None
+      else
+        match Affine.of_term (Logic.ExtTerm.of_old_term e) with
+        | None -> None
+        | Some aff -> (
+            match Affine.vars aff with
+            | [ x ] -> (
+                match Affine.get_coeff_of x aff with
+                | Some c when Z.equal c Z.one ->
+                    Some
+                      ( Affine.eval ~default_value:(Some Z.zero) Map.Poly.empty
+                          (Affine.remove x aff),
+                        x )
+                | _ -> None)
+            | _ -> None))
+
+(* [phi] with every read of a write at the syntactically same index,
+   [select (store a e v) e], replaced by [v]: an exact rewrite by the
+   read-over-write axiom. *)
+let read_over_write phi =
+  Formula.map_term phi ~f:(function
+    | Term.FunApp
+        ( T_array.ASelect _,
+          [ Term.FunApp (T_array.AStore _, [ _; e; v ], _); e' ],
+          _ )
+      when Stdlib.(e = e') ->
+        v
+    | t -> t)
 
 (* an integer-indexed array sort, with its element sort *)
 let int_indexed = function
@@ -101,28 +162,48 @@ let contains_term atm t =
    the equation of the cell with it.  A read [select a i] with [a] and [i]
    variables gives every atom over [a] and [i] only that contains the read,
    with [a] read as the array and [i] as the index.  An atom over one of those
-   index variables alone gives its bound constants. *)
-let of_clause phi =
+   index variables alone gives its bound constants.
+
+   With [~offsets], an index [c + i] ([affine_index_of]) is read as [i] at
+   offset [c], the cell being [ph_arr[c + ph_idx]], and the atoms are read
+   after [read_over_write].  Each fact is returned as
+   [(write, sort, off, f)]: whether a write gave it, the array sort it is
+   filed under, the offset of the cell it reads (0 without [~offsets]) and the
+   fact. *)
+let of_clause ~offsets phi =
+  (* the formula the atoms and the reads are read from; with [~offsets] the
+     reads are taken from the rewritten formula too, so that a read and the
+     atoms it is looked for in are the same terms *)
+  let phi_r = if offsets then read_over_write phi else phi in
   let atoms =
-    let pos, neg = Formula.atoms_of phi in
+    let pos, neg = Formula.atoms_of phi_r in
     Set.to_list @@ Set.filter (Set.union pos neg) ~f:(Fn.non Atom.is_pvar_app)
   in
+  let index_of i =
+    if offsets then affine_index_of i
+    else Option.map (int_var_of i) ~f:(fun x -> (Z.zero, x))
+  in
   let facts = ref [] and idx_vars = ref Set.Poly.empty in
-  let add ~write sort f = facts := (write, sort, f) :: !facts in
-  let cell sort =
+  let add ~write sort off f = facts := (write, sort, off, f) :: !facts in
+  let j = Term.mk_var ph_idx T_int.SInt in
+  let cell sort off =
     match int_indexed sort with
     | Some se ->
         Some
           (T_array.mk_select T_int.SInt se (Term.mk_var ph_arr sort)
-             (Term.mk_var ph_idx T_int.SInt))
+             (if Z.equal off Z.zero then j
+              else T_int.mk_add (T_int.mk_int off) j))
     | None -> None
   in
-  let j = Term.mk_var ph_idx T_int.SInt in
-  Formula.iter_term phi ~f:(function
+  let on_store = function
     | Term.FunApp (T_array.AStore (si, se), [ _a; i; v ], _) -> (
         let sort = T_array.SArray (si, se) in
-        match (int_var_of i, cell sort) with
-        | Some xi, Some c -> (
+        match
+          Option.bind (index_of i) ~f:(fun (off, xi) ->
+              Option.map (cell sort off) ~f:(fun c -> (off, xi, c)))
+        with
+        | None -> ()
+        | Some (off, xi, c) -> (
             idx_vars := Set.add !idx_vars xi;
             match v with
             | Term.Var (xv, _, _) ->
@@ -132,7 +213,7 @@ let of_clause phi =
                       Set.mem tvs xv
                       && Set.is_subset tvs ~of_:(Set.Poly.of_list [ xv; xi ])
                     then
-                      add ~write:true sort
+                      add ~write:true sort off
                         (Formula.mk_atom
                         @@ Atom.subst
                              (Map.Poly.of_alist_exn [ (xv, c); (xi, j) ])
@@ -140,28 +221,39 @@ let of_clause phi =
             | _ ->
                 if Set.is_subset (Term.tvs_of v) ~of_:(Set.Poly.singleton xi)
                 then
-                  add ~write:true sort
-                    (Formula.eq c (Term.subst (Map.Poly.singleton xi j) v)))
-        | _ -> ())
+                  add ~write:true sort off
+                    (Formula.eq c (Term.subst (Map.Poly.singleton xi j) v))))
+    | _ -> ()
+  in
+  let on_select = function
     | Term.FunApp (T_array.ASelect (si, se), [ a; i ], _) as rd -> (
         let sort = T_array.SArray (si, se) in
-        match (a, int_var_of i, int_indexed sort) with
-        | Term.Var (xa, _, _), Some xi, Some _ ->
+        match (a, index_of i, int_indexed sort) with
+        | Term.Var (xa, _, _), Some (off, xi), Some _ ->
             idx_vars := Set.add !idx_vars xi;
+            let sub =
+              Map.Poly.of_alist_exn [ (xa, Term.mk_var ph_arr sort); (xi, j) ]
+            in
             List.iter atoms ~f:(fun atm ->
                 let tvs = Atom.tvs_of atm in
                 if
                   Set.is_subset tvs ~of_:(Set.Poly.of_list [ xa; xi ])
                   && Set.mem tvs xa && contains_term atm rd
                 then
-                  add ~write:false sort
-                    (Formula.mk_atom
-                    @@ Atom.subst
-                         (Map.Poly.of_alist_exn
-                            [ (xa, Term.mk_var ph_arr sort); (xi, j) ])
-                         atm))
+                  add ~write:false sort off
+                    (Formula.mk_atom @@ Atom.subst sub atm))
         | _ -> ())
-    | _ -> ());
+    | _ -> ()
+  in
+  (* the stores are taken from [phi] itself: a write that occurs only under a
+     read of it at the same index is gone from [phi_r] *)
+  if offsets then (
+    Formula.iter_term phi ~f:on_store;
+    Formula.iter_term phi_r ~f:on_select)
+  else
+    Formula.iter_term phi ~f:(fun t ->
+        on_store t;
+        on_select t);
   let bounds =
     List.concat_map atoms ~f:(fun atm ->
         match Set.to_list (Atom.tvs_of atm) with
@@ -182,8 +274,10 @@ let has_ite phi =
    index occurs only inside the read [a[j]]: [a[j] <= -1],
    [a[j] <= 4294967295]), [large] telling whether one of its constants is at
    least [2^31 - 1] in magnitude; [None] for any other fact, an equation or a
-   disequation about the value alone ([a[j] = 42]) included. *)
-let value_only_inequality f =
+   disequation about the value alone ([a[j] = 42]) included.  [off] is the
+   fact's own offset: a read [a[c + j]] at that offset counts as the cell,
+   like [a[j]] (and at offset 0 only [a[j]] itself does). *)
+let value_only_inequality ~off f =
   match f with
   | Formula.Atom
       ( Atom.App
@@ -196,6 +290,13 @@ let value_only_inequality f =
                 [ Term.Var (a, _, _); Term.Var (j, _, _) ],
                 _ )
             when Ident.tvar_equal a ph_arr && Ident.tvar_equal j ph_idx ->
+              T_int.zero ()
+          | Term.FunApp (T_array.ASelect _, [ Term.Var (a, _, _); idx ], _)
+            when (not (Z.equal off Z.zero))
+                 && Ident.tvar_equal a ph_arr
+                 && (match affine_index_of idx with
+                    | Some (c, j) -> Z.equal c off && Ident.tvar_equal j ph_idx
+                    | None -> false) ->
               T_int.zero ()
           | t -> t)
       in
@@ -236,28 +337,49 @@ let value_only_inequality f =
    was dropped), while the sign fact is what the initialisation loop of
    [standard_init1_ground-2] ([a[i] = 42] over a signed array read back as
    unsigned) needed: TRUE 4 of 4 with it, 0 of 4 when (3) was dropped for every
-   array. *)
-let facts_of phis =
-  let facts, bounds = List.unzip @@ List.map phis ~f:of_clause in
+   array.
+
+   With [~offsets] (facts at an offset, see [of_clause]) filter (1) spares a
+   READ fact: an atom holding an if-then-else that contains a read is the
+   read's own guard, and a loop that only reads the array steps one way or the
+   other on exactly that guard -- in a flat memory, the signed reading
+   [ite(w >= 2^31, w - 2^32, w) >= 0] of a cell [w] whose type range is
+   [-2^31 <= w < 2^32].  Its decomposition does not survive the other filters:
+   it is [0 <= w <= 2^31 - 1] under that range, and the upper end is a
+   type-range fact, dropped by (2), while [w >= 0] alone admits a cell in
+   [2^31, 2^32), which the loop reads as negative.  The write's guards with an
+   if-then-else are still dropped: the reading loop needs only its own guard.
+   On a reproducer of that shape (SV-COMP's [array12_alloca], its reduced
+   problem with the universals placed by hand) the guard whole as the cell
+   fact answered in about 2 s, and the sign fact alone timed out at 300 s.
+   The alternative -- keeping the type-range end [2^31 - 1] beside a kept sign
+   fact of the same cell -- needs the two halves conjoined by the template,
+   and recognising that end in each of the frontend's forms. *)
+let facts_of ?(offsets = false) phis =
+  let facts, bounds =
+    List.unzip @@ List.map phis ~f:(of_clause ~offsets)
+  in
   let facts = List.concat facts in
   let content_sorts =
-    List.filter_map facts ~f:(fun (write, sort, f) ->
+    List.filter_map facts ~f:(fun (write, sort, off, f) ->
         if
-          write && (not (has_ite f)) && Option.is_none (value_only_inequality f)
+          write
+          && (not (has_ite f))
+          && Option.is_none (value_only_inequality ~off f)
         then Some sort
         else None)
   in
-  let keep (_, sort, f) =
-    (not (has_ite f))
+  let keep (write, sort, off, f) =
+    ((not (has_ite f)) || (offsets && not write))
     &&
-    match value_only_inequality f with
+    match value_only_inequality ~off f with
     | None -> true
     | Some true -> false
     | Some false -> List.mem content_sorts sort ~equal:Stdlib.( = )
   in
   let facts =
     List.filter facts ~f:keep
-    |> List.fold ~init:[] ~f:(fun acc (_, sort, f) ->
+    |> List.fold ~init:[] ~f:(fun acc (_, sort, _, f) ->
         let f = Normalizer.normalize f in
         let nf = Normalizer.normalize (Formula.mk_neg f) in
         if
@@ -269,6 +391,29 @@ let facts_of phis =
   in
   let bounds = List.dedup_and_sort ~compare:Z.compare (List.concat bounds) in
   (facts, bounds)
+
+(* The qualifier [forall j. j < lo \/ hi <= j \/ f(a[j], j)] for each array
+   parameter [a] of [params] that [facts] has facts for, each range of
+   [ranges] and each fact, in that order; [j] is a fresh variable, so the
+   free variables are [a] and those of the range ends. *)
+let range_qualifiers facts (params : sort_env_list) ranges =
+  List.concat_map params ~f:(fun (a, sa) ->
+      let fs =
+        List.filter_map facts ~f:(fun (s, f) ->
+            if Stdlib.(s = sa) then Some f else None)
+      in
+      List.concat_map ranges ~f:(fun (lo, hi) ->
+          List.map fs ~f:(fun f ->
+              let j = Ident.mk_fresh_tvar () in
+              let tj = Term.mk_var j T_int.SInt in
+              let body =
+                Formula.subst
+                  (Map.Poly.of_alist_exn
+                     [ (ph_arr, Term.mk_var a sa); (ph_idx, tj) ])
+                  f
+              in
+              Formula.forall [ (j, T_int.SInt) ]
+              @@ Formula.or_of [ Formula.lt tj lo; Formula.geq tj hi; body ])))
 
 (* The qualifiers of an unknown with parameters [params]: for each parameter
    [a] of an array sort [facts] has facts for, each fact, and each range
@@ -292,23 +437,49 @@ let qualifiers ~limit (facts, bounds) (params : sort_env_list) =
           List.filter_map los ~f:(fun lo ->
               if Stdlib.(lo = hi) then None else Some (lo, hi)))
     in
-    let quals =
-      List.concat_map params ~f:(fun (a, sa) ->
-          let fs =
-            List.filter_map facts ~f:(fun (s, f) ->
-                if Stdlib.(s = sa) then Some f else None)
-          in
-          List.concat_map ranges ~f:(fun (lo, hi) ->
-              List.map fs ~f:(fun f ->
-                  let j = Ident.mk_fresh_tvar () in
-                  let tj = Term.mk_var j T_int.SInt in
-                  let body =
-                    Formula.subst
-                      (Map.Poly.of_alist_exn
-                         [ (ph_arr, Term.mk_var a sa); (ph_idx, tj) ])
-                      f
-                  in
-                  Formula.forall [ (j, T_int.SInt) ]
-                  @@ Formula.or_of [ Formula.lt tj lo; Formula.geq tj hi; body ])))
+    List.take (range_qualifiers facts params ranges) limit
+
+(* The piece-guard qualifiers of a well-founded unknown, over the parameters
+   [params_x] of the first state of the pair it relates.  For each integer
+   parameter [p] of [params_x] and each split point [e] in [p] and [p + 1]:
+   the lower range [0 <= j < e], and the upper ranges [e <= j < hi] with [hi]
+   an integer parameter of [params_x] other than [p] or a bound constant; the
+   qualifiers are [range_qualifiers] of those ranges, each range offered once.
+
+   Why: a ranking function whose case split depends on where in an array the
+   cells with some fact lie relative to a moving position [p] -- a token at
+   [p] that will still visit the cells [0 .. p] and has passed those above --
+   is affine in each case, and the cases are [exists j. 0 <= j <= p /\ not
+   f(a[j], j)] and [exists j. p < j < hi /\ not f(a[j], j)], the negations of
+   universals over [0, p + 1) and [p + 1, hi).  [qualifiers] ends a range at a
+   parameter, never one past it, so the cell at [p] falls on the wrong side of
+   every split it offers; and for a relation over two states it mixes the two
+   states' parameters in one range, which the well-founded template drops.
+   The template's guard hole offers each qualifier and its negation.
+
+   Every free variable of a result is in [params_x]; nothing here decides
+   anything, as for [qualifiers]. *)
+let split_qualifiers (facts, bounds) (params_x : sort_env_list) =
+  if List.is_empty facts then []
+  else
+    let ints =
+      List.filter_map params_x ~f:(fun (x, s) ->
+          if Term.is_int_sort s then Some (Term.mk_var x s) else None)
     in
-    List.take quals limit
+    let consts = List.map bounds ~f:T_int.mk_int in
+    let ranges =
+      List.concat_map ints ~f:(fun p ->
+          let his =
+            List.filter ints ~f:(fun q -> not (Stdlib.( = ) q p)) @ consts
+          in
+          List.concat_map
+            [ p; T_int.mk_add p (T_int.one ()) ]
+            ~f:(fun e ->
+              (T_int.zero (), e)
+              :: List.filter_map his ~f:(fun hi ->
+                  if Stdlib.(hi = e) then None else Some (e, hi))))
+      |> List.fold ~init:[] ~f:(fun acc r ->
+          if List.mem acc r ~equal:Stdlib.( = ) then acc else r :: acc)
+      |> List.rev
+    in
+    range_qualifiers facts params_x ranges

@@ -1,0 +1,14 @@
+/* A parameter named reach_error of the function that makes the racy access: the race check placed there must call the file-scope marker. */
+#include <pthread.h>
+int x = 0;
+static void noop(void) {}
+void inc(void (*reach_error)(void)) { x = x + 1; }
+void *t(void *a) { inc(noop); return 0; }
+int main(void) {
+  pthread_t a, b;
+  pthread_create(&a, 0, t, 0);
+  pthread_create(&b, 0, t, 0);
+  pthread_join(a, 0);
+  pthread_join(b, 0);
+  return 0;
+}

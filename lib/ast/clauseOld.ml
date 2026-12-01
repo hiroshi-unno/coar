@@ -2835,7 +2835,7 @@ let condense_occ_filter =
    variable in the bag: the head is not bound by a quantifier of [phi], it
    has one function sort wherever it is applied, and no free term variable
    has its name.  Then the bag treats the head as it treats a free variable
-   unless the head is a defined function ([defined_fvars]):
+   unless the head is a defined function ([is_defined_fvar]):
    [Formula.term_sort_env_of] collects it (with its function sort), so the
    bag's erasing substitution renames it to a placeholder, and the printer
    prints the head as a backslash followed by that placeholder at each
@@ -2874,7 +2874,7 @@ let condense_occ_profile phi =
         | Some s' ->
             if not (try Stdlib.(s = s') with Invalid_argument _ -> false) then
               outside "fvar-sorts");
-        if not (Hash_set.mem defined_fvars (Ident.Tvar x)) then Hashtbl.incr counts x;
+        if not (is_defined_fvar (Ident.Tvar x)) then Hashtbl.incr counts x;
         List.iter args ~f:(term bvs)
     | Term.FunApp (T_bool.Formula phi, args, _) ->
         formula bvs phi;

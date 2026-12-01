@@ -177,8 +177,10 @@ Executions that do not halt are not checked yet. `--memtrack-check=guess`
 guessed set of blocks, drawn from the weak function `__p2a_guess`;
 `--memtrack-check=fixpoint` computes the reachable blocks and is what the
 differential runner can execute. With `--memtrack-nonterminating` (memory
-safety or memory cleanup) the check also runs at every function's entry and
-every loop's head when the weak function `__p2a_probe` chooses so, and the
+safety or memory cleanup) the check also runs at every loop's head, before
+the target of every backward `goto` and at the entry of every function on a
+cycle of the call graph (the places an execution that never ends passes
+infinitely often) when the weak function `__p2a_probe` chooses so, and the
 execution then ends (`__p2a_stop`, status 0) unless it reports, so that a
 block lost by an execution that never ends is found too; in
 `--memory-cleanup` such a report is valid-memcleanup. `--memory-cleanup` checks valid-deref and

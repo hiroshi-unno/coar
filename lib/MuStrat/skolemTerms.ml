@@ -57,8 +57,14 @@ let z3_solve =
    point [p = a(M)] this is [t(M)], which is all [R] demands of [K_j]; off
    it the function is whatever the term gives, still total and
    single-valued.  An argument of any other shape (two variables, a
-   non-linear term, an integer coefficient other than [+-1], whose inverse
-   would need a divisibility guard) makes [K_j] the constant.
+   non-linear term, an integer coefficient other than [+-1]) makes [K_j] the
+   constant.  The last is a choice of this one-sort route, not a necessity:
+   [(p - k) div c] inverts [c*x + k] exactly for every [c <> 0] and every
+   rounding mode of integer division, since [c*x] is a multiple of [c], and
+   [div] by a non-zero constant is total, so no divisibility guard is needed
+   (what a guard would fix are the values off the graph point, which the
+   problem does not constrain); the sorted route below offers that inverse
+   behind its own switch ([solve_sorted]'s [div_inverse]).
 
    Contract: [Some sol] only if every formula of the problem, with [sol]
    substituted, is valid by a Z3 check made here -- the shape argument above
@@ -78,6 +84,60 @@ exception Shape_mismatch of string
 (* one Z3 validity query per formula of a small acyclic problem; a query
    that does not decide within it sends the refinement to PCSat *)
 let select_check_timeout_ms = 1000
+
+(* [project_cone ~select ~subst ~term_of_atom ~max model ~keep ~root f]:
+   model-based projection, at [model], of the variables connected to [root]
+   in the quantifier-free [f] -- the variables reached from [root] through
+   atoms that share a variable, never passing through one [keep] accepts
+   ([root] included) -- one variable at a time, each replaced by the term
+   [select model x] gives for it in the formula projected so far and
+   substituted by [subst model] (over the integers the model's residue
+   disjunct of the exact substitution).  [None] when more than [max]
+   variables would be projected.  Otherwise [Some (fp, steps)]: [steps] the
+   projected variables with their terms in projection order (each term free
+   of its own variable and of every earlier one), [fp] the projected formula.
+   Assumes: [model] satisfies [f], [select] meets the selection's contract
+   ([M |= F[x := t]], [t] free of [x]) and [subst model x t a] implies
+   [a[x := t]] and holds at [model] when [a[x := t]] does.  Guarantees, by
+   induction over the steps: [model] satisfies [fp], and [fp] implies the
+   existential closure of [f] over the projected variables.  Only the cone
+   is projected because projecting a variable rewrites only the atoms that
+   mention it: the atoms that mention [root] come out the same as after
+   projecting every variable [keep] rejects, at a cost bounded by [max]
+   substitutions over [f]. *)
+let project_cone ~select ~subst ~term_of_atom ~max model ~keep ~root f =
+  let open StratSynth.PreFormula in
+  let rec map_atoms g = function
+    | Atom a -> g a
+    | And l -> And (List.map l ~f:(map_atoms g))
+    | Or l -> Or (List.map l ~f:(map_atoms g))
+    | Bind (b, v, f) -> Bind (b, v, map_atoms g f)
+  in
+  let fvs_of a = Logic.Term.fvs_of (term_of_atom a) in
+  let atom_vars = List.map (atoms f) ~f:fvs_of in
+  let rec close reached =
+    let reached' =
+      List.fold atom_vars ~init:reached ~f:(fun acc vs ->
+          if Set.exists vs ~f:(Set.mem acc) then
+            Set.union acc (Set.filter vs ~f:(fun y -> not (keep y)))
+          else acc)
+    in
+    if Set.length reached' = Set.length reached then reached else close reached'
+  in
+  let cone = Set.remove (close (Set.Poly.singleton root)) root in
+  if Set.length cone > max then None
+  else
+    Some
+      (List.fold (Set.to_list cone) ~init:(f, []) ~f:(fun (f, steps) x ->
+           if not (List.exists (atoms f) ~f:(fun a -> Set.mem (fvs_of a) x))
+           then (f, steps)
+           else
+             let t = select model x f in
+             ( map_atoms
+                 (fun a -> if Set.mem (fvs_of a) x then subst model x t a else Atom a)
+                 f,
+               (x, t) :: steps ))
+      |> fun (f, steps) -> (f, List.rev steps))
 
 type skolem_shape = {
   vars : (Ident.tvar * Logic.Sort.t) list;
@@ -258,8 +318,13 @@ let mentioned_only pfwcsp =
 (* The inverse of one key argument, as described above: [None] when the
    argument is not invertible, [Some None] when it mentions no variable,
    and [Some (Some (x, inv))] when it determines [x], [inv p] being [x]
-   written over the formal parameter [p]. *)
-let inverse_of_arg ~real arg =
+   written over the formal parameter [p].  [real] is the argument's sort.
+   With [div_inverse] (default [false]) an integer argument [c*x + k] with
+   [|c| >= 2] is invertible too, by [inv p = (p - k) div c] (Euclidean
+   division; on the graph point [p = c*x + k] every rounding mode gives [x]).
+   Guarantees: on [Some (Some (x, inv))], [inv(arg) = x] is valid, and
+   [inv p] is a total term of the argument's sort over [p] alone. *)
+let inverse_of_arg ?(div_inverse = false) ~real arg =
   let open LogicOld in
   match arg with
   | Term.Var (x, _, _) ->
@@ -286,7 +351,8 @@ let inverse_of_arg ~real arg =
           match vars with
           | [] -> Some None
           | [ (Term.Var (x, _, _), c) ]
-            when Q.(c <> zero) && (real || Q.(c = one || c = minus_one)) ->
+            when Q.(c <> zero)
+                 && (real || div_inverse || Q.(c = one || c = minus_one)) ->
               let inv p =
                 let pv = Term.mk_var p (if real then T_real.SReal else T_int.SInt) in
                 Logic.ExtTerm.of_old_term
@@ -296,10 +362,17 @@ let inverse_of_arg ~real arg =
                     (T_real.mk_rmul (T_real.mk_real Q.(one / c)) pv)
                     (T_real.mk_real Q.(neg k / c))
                 else
-                  (* [c] is [1] or [-1], so [(p - k) / c = c * (p - k)] *)
                   let kz = Q.to_bigint k in
                   if Q.(c = one) then T_int.mk_sub pv (T_int.mk_int kz)
-                  else T_int.mk_sub (T_int.mk_int kz) pv
+                  else if Q.(c = minus_one) then
+                    (* [(p - k) / -1 = k - p] *)
+                    T_int.mk_sub (T_int.mk_int kz) pv
+                  else
+                    (* [|c| >= 2], only with [div_inverse]: [(c*x + k - k)
+                       div c = x] whatever the rounding *)
+                    T_int.mk_div Value.Euclidean
+                      (T_int.mk_sub pv (T_int.mk_int kz))
+                      (T_int.mk_int (Q.to_bigint c))
               in
               Some (Some (x, inv))
           | _ -> None))
@@ -471,7 +544,7 @@ let resolution_at pfwcsp ~states sol =
    [moved] (empty by default) gives per group further unknowns and their
    definitions, set together with the group's combined definition and only
    when the group combines: the nullary unknowns whose value
-   [cav24_regroup] moved with a copy's value (see there).
+   [mkdeterm_regroup] moved with a copy's value (see there).
    Preserves: asks [valid] at most once, and nothing else of Z3. *)
 let guard_terms ?(moved = Map.Poly.empty) ~real ~sort ~exi_senv ~valid ~groups
     sol =
@@ -551,6 +624,16 @@ module SkolemSelect (A : sig
     Ident.tvar ->
     atom StratSynth.PreFormula.formula ->
     (term * term) option
+
+  (* [project_cone ~max M ~keep ~root F]: the module-level [project_cone]
+     for the theory's selection and substitution *)
+  val project_cone :
+    max:int ->
+    (Ident.tvar, domain) Map.Poly.t ->
+    keep:(Ident.tvar -> bool) ->
+    root:Ident.tvar ->
+    atom StratSynth.PreFormula.formula ->
+    (atom StratSynth.PreFormula.formula * (Ident.tvar * term) list) option
 
   val eval_term : (Ident.tvar, domain) Map.Poly.t -> term -> domain
   val term_of_term : term -> Logic.term
@@ -683,15 +766,15 @@ struct
           if A.holds model'' f then (model'', var_moved) else (model, [])
         with exn when not (Common.Timer.is_async exn) -> (model, [])
 
-  (* [cav24_regroup ~real ~exi_senv ~solve_labels ~model ~pure ~result_of
-     ~consts groups]: the guard seam's [Cav24_sound] step, applied to the groups
+  (* [mkdeterm_regroup ~real ~exi_senv ~solve_labels ~model ~pure ~result_of
+     ~consts groups]: the guard seam's [Mk_determinize] step, applied to the groups
      [guard_terms] receives (each opponent key's copies as
      [(copy, point, body)], two or more per key).  Per key its distinct
      selected bodies are ordered -- bodies over the parameters first, then
      by the number of copies that selected them, then by first occurrence
      -- and every copy is offered each body's value at its point; the
      copies with two or more distinct offered values are the chain nodes of
-     [Cav24Guards.determinize], over [pure] with every variable but those
+     [MkDetermGuards.determinize], over [pure] with every variable but those
      nodes' results ([result_of]) at its value in [model].  Each node then
      takes the body the run chose, and a copy with one offered value keeps
      its own.  With [assign_all] (the [Labels_regions] arm) the copies are
@@ -718,13 +801,13 @@ struct
      and a [`Value] result is a fresh name).
      Guarantees: the same keys and copies, each copy's body one of its key's
      selected bodies, and at the points the bodies' values a winning choice
-     of [pure] ([Cav24Guards.determinize]'s contract), the nullary unknown
+     of [pure] ([MkDetermGuards.determinize]'s contract), the nullary unknown
      of every node's result (if any) defined as the node's value; when the
      step does not apply, or [determinize] answers [Error], the groups
      unchanged and nothing moved, with one note saying why.  The validity
      check [guard_terms] makes afterwards is unchanged.  Asks [solve_labels]
      at most once and Z3 never. *)
-  let cav24_regroup ?(assign_all = false) ~real ~exi_senv ~solve_labels ~model
+  let mkdeterm_regroup ?(assign_all = false) ~real ~exi_senv ~solve_labels ~model
       ~pure ~result_of ~consts groups =
     let open LogicOld in
     let note what = [ (Ident.Tvar "cav24", what) ] in
@@ -827,14 +910,14 @@ struct
         let nodes =
           List.map chain ~f:(fun (k, offered) ->
               {
-                Cav24Guards.result = Map.Poly.find_exn result_of k;
+                MkDetermGuards.result = Map.Poly.find_exn result_of k;
                 options = List.map offered ~f:snd;
               })
         in
         match
           if List.is_empty nodes then Ok []
           else
-            Cav24Guards.determinize ~solve:solve_labels ~sort:A.sort ~phi nodes
+            MkDetermGuards.determinize ~solve:solve_labels ~sort:A.sort ~phi nodes
         with
         | Error reason -> unchanged (reason ^ "; groups unchanged")
         | Ok idx ->
@@ -927,24 +1010,24 @@ struct
   let max_region_projections = 64
 
   (* [region_guards ~exi_senv ~valid ~model ~pure ~copies groups sol]: the
-     guard seam's [Cav24_sound] step with [refine_labels = Labels_regions],
-     after [cav24_regroup ~assign_all:true] has assigned each grouped copy
+     guard seam's [Mk_determinize] step with [refine_labels = Labels_regions],
+     after [mkdeterm_regroup ~assign_all:true] has assigned each grouped copy
      a body.  [copies] lists every key copy of the problem whose body is a
      term, as [(copy, args, result, body)] -- its argument terms, its result
      variable in [pure], and its assigned (grouped) or selected body as a
      function of the parameters; a pinned copy is not listed.  For each key
      of [groups] whose copies play two or more distinct bodies, every copy's
-     label region ([Cav24Regions.label_region]) is computed over the
+     label region ([MkDetermRegions.label_region]) is computed over the
      symbolic play [pure /\ result_i = body_i(args_i)] at the model with
      every grouped result at the value its body gives at its point; the
      body's guard is the disjunction of its copies' regions, and the first
-     order ([Cav24Regions.choose]) whose decision list meets the point
+     order ([MkDetermRegions.choose]) whose decision list meets the point
      condition is that key's definition for every copy.
 
      Assumes: [sol] is checked valid (the ungrouped selection), [model]
      satisfies [pure], no copy's argument mentions a grouped copy's result,
      and every grouped body's value at its copy's point is a winning value
-     ([cav24_regroup]'s contract).
+     ([mkdeterm_regroup]'s contract).
      Guarantees: the returned solution is [sol] (physically) or [sol] with
      every copy of each region-combined key set to [y = d(params)], [d] an
      [ite] of the key's bodies under quantifier-free guards over its
@@ -955,7 +1038,7 @@ struct
      key considered.  Preserves: asks [valid] at most once, and Z3
      otherwise only through the projection's model extension.  [moved] is
      [guard_terms]': per key, the nullary unknowns whose value
-     [cav24_regroup] moved with a copy's, set when the key combines. *)
+     [mkdeterm_regroup] moved with a copy's, set when the key combines. *)
   let region_guards ?(moved = Map.Poly.empty) ~exi_senv ~valid ~model ~pure
       ~copies groups sol =
     let open LogicOld in
@@ -1029,7 +1112,7 @@ struct
                 try Stdlib.(t1 = t2)
                 with exn when not (Common.Timer.is_async exn) -> false
               in
-              (* the distinct bodies in [cav24_regroup]'s preference order:
+              (* the distinct bodies in [mkdeterm_regroup]'s preference order:
                  bodies over the parameters first, then by the number of
                  copies playing them, then by first occurrence *)
               let classes =
@@ -1058,7 +1141,7 @@ struct
                   match Map.Poly.find args_of k with
                   | None -> None
                   | Some args ->
-                      Cav24Regions.label_region ~env:env' ~psi ~xs ~args
+                      MkDetermRegions.label_region ~env:env' ~psi ~xs ~args
                 in
                 let branches =
                   List.map classes ~f:(fun (b, ks) ->
@@ -1076,7 +1159,7 @@ struct
                           ( List.map args ~f:(Evaluator.eval_term ~env:env'),
                             snd (Map.Poly.find_exn values k) ))
                     in
-                    match Cav24Regions.choose ~xs ~copies:copies_at branches with
+                    match MkDetermRegions.choose ~xs ~copies:copies_at branches with
                     | None ->
                         ( combined,
                           note o
@@ -1149,7 +1232,8 @@ struct
         (sol, groups, [ note (Ident.Tvar "cav24") ("failed (" ^ Exn.to_string exn ^ "); separation") ])
 
   let solve ?origin_of ?labels ?(label_regions = false) ?(prefer_bound = false)
-      ?(report = fun _ -> ()) ?check ?snap ?(pinned = fun _ -> None)
+      ?(project_max = 0) ?(report = fun _ -> ()) ?check ?snap
+      ?(pinned = fun _ -> None)
       ?(eq_result = false) ?joint pfwcsp shape =
     (* [joint]: the observers leave the keys (they are not selected and do
        not keep a key's result from moving), each gets the definition [true]
@@ -1368,11 +1452,60 @@ struct
        weakened formula after every step, as in the published pass.  The
        flag says whether a key's term came from a bound, which is when the
        pass can differ from [`Midpoint]. *)
+    (* With [project_max > 0], a key whose term mentions a variable its
+       arguments do not determine is offered the term selected from the
+       weakened formula with the variables connected to its result projected
+       out at the current model ([A.project_cone]); a term over the
+       arguments alone is used, and the projected variables not [fixed] (the
+       snapped ones, and the results and argument variables of the keys
+       already given a term in this pass) are re-evaluated at the moved
+       model, last projected first, so that the model follows the projection
+       back to the variables it eliminated.  The selection's contract is not
+       claimed for the moved model -- a fixed variable keeps its value, and
+       the residue disjunct taken over the integers may change -- so a later
+       key may be selected against a model that no longer satisfies [f];
+       that only changes which candidate is proposed, since every solution
+       is checked valid before it is used, exactly as without the offer.
+       Counts for the trace: offers tried, used, refused by the bound,
+       failed. *)
+    let proj_tried = ref 0 and proj_used = ref 0 in
+    let proj_over = ref 0 and proj_failed = ref 0 in
+    let project_offer model ~fixed ~s ~arg_vars =
+      let mem l x = List.mem l x ~equal:Ident.tvar_equal in
+      let keep x = Ident.tvar_equal x s || mem arg_vars x || mem snapped x in
+      incr proj_tried;
+      match
+        match A.project_cone ~max:project_max model ~keep ~root:s f with
+        | None -> `Over
+        | Some (fp, steps) -> `Offer (A.select model s fp, steps)
+      with
+      | exception exn when not (Common.Timer.is_async exn) ->
+          incr proj_failed;
+          None
+      | `Over ->
+          incr proj_over;
+          None
+      | `Offer (t, steps) ->
+          if
+            Set.for_all (Logic.Term.fvs_of (A.term_of_term t)) ~f:(mem arg_vars)
+          then (
+            incr proj_used;
+            let model =
+              Map.Poly.set model ~key:s ~data:(A.eval_term model t)
+            in
+            let model =
+              List.fold_right steps ~init:model ~f:(fun (x, tx) m ->
+                  if mem fixed x then m
+                  else Map.Poly.set m ~key:x ~data:(A.eval_term m tx))
+            in
+            Some (t, model))
+          else None
+    in
     let pass policy =
-      List.fold_map (List.zip_exn shape.keys modes) ~init:(model, false)
-        ~f:(fun (model, bounded) (_, mode) ->
+      List.fold_map (List.zip_exn shape.keys modes) ~init:(model, false, snapped)
+        ~f:(fun (model, bounded, fixed) (_, mode) ->
           match mode with
-          | `Value _ -> ((model, bounded), None)
+          | `Value _ -> ((model, bounded, fixed), None)
           | `Select (s, invs) ->
               let t, from_bound =
                 if List.mem snapped s ~equal:Ident.tvar_equal then
@@ -1395,9 +1528,16 @@ struct
                   ~f:(List.mem arg_vars ~equal:Ident.tvar_equal)
               then
                 ( ( Map.Poly.set model ~key:s ~data:(A.eval_term model t),
-                    bounded || from_bound ),
+                    bounded || from_bound,
+                    (s :: arg_vars) @ fixed ),
                   Some t )
-              else ((model, bounded), None))
+              else if project_max <= 0 then ((model, bounded, fixed), None)
+              else
+                match project_offer model ~fixed ~s ~arg_vars with
+                | Some (t, model) ->
+                    ((model, bounded, (s :: arg_vars) @ fixed), Some t)
+                | None -> ((model, bounded, fixed), None))
+      |> fun ((model, bounded, _), terms) -> ((model, bounded), terms)
     in
     (* the model the pass starts from: a model of [f] (the decrease
        included), after the snapping *)
@@ -1483,6 +1623,12 @@ struct
           let sol = sol_of model terms in
           (model, terms, sol, valid_solution pfwcsp sol)
     in
+    if !proj_tried > 0 then
+      report
+        (sprintf
+           "projection offers: %d tried, %d used, %d over the bound %d, %d \
+            failed"
+           !proj_tried !proj_used !proj_over project_max !proj_failed);
     (* for the trace: what became of each key whose arguments needed
        inverting *)
     let inverted =
@@ -1566,7 +1712,7 @@ struct
                          | `Value z -> z )))
               in
               let groups, notes, moved =
-                cav24_regroup ~assign_all:label_regions ~real ~exi_senv
+                mkdeterm_regroup ~assign_all:label_regions ~real ~exi_senv
                   ~solve_labels ~model ~pure ~result_of ~consts:shape.consts
                   groups
               in
@@ -1612,6 +1758,11 @@ module SkolemSelectLRA = SkolemSelect (struct
 
   let sort = Logic.RealTerm.SReal
   let to_value q = Value.Real q
+
+  let project_cone ~max model ~keep ~root f =
+    project_cone ~select:StratSynth.LRA.select
+      ~subst:(fun _ x t a -> StratSynth.LRA.subst_atom x t a)
+      ~term_of_atom:StratSynth.LRA.term_of_atom ~max model ~keep ~root f
   let const_of = StratSynth.RTerm.of_q
 
   let select_snapped model x f ~existing =
@@ -1643,6 +1794,11 @@ module SkolemSelectLIA = SkolemSelect (struct
 
   let sort = Logic.IntTerm.SInt
   let to_value z = Value.Int z
+
+  let project_cone ~max model ~keep ~root f =
+    project_cone ~select:StratSynth.LIA.select
+      ~subst:StratSynth.LIA.subst_atom_at_model
+      ~term_of_atom:StratSynth.LIA.term_of_atom ~max model ~keep ~root f
   let const_of z = (Affine.of_z z, Z.one, Z.zero)
 
   (* no snapping over the integers: [snap_model] then moves nothing *)
@@ -1693,7 +1849,11 @@ module InitialAtomRows = struct
   (* the last call's counts, for a census line only: keys with no
      argument, atoms over their results, literals to make true, models
      asked, models found, new value tuples, rows kept *)
-  let last_counts = Array.create ~len:7 0
+  let last_counts_key =
+    Domain.DLS.new_key ~split_from_parent:Array.copy (fun () ->
+        Array.create ~len:7 0)
+
+  let last_counts () = Domain.DLS.get last_counts_key
 
   (* is the literal [a] (positive when [pos]) an equation? *)
   let is_eq ~pos a =
@@ -1711,6 +1871,7 @@ module InitialAtomRows = struct
         ~f:(fun ((_, args, _), _) -> List.is_empty args)
     in
     let nullary = List.map nullary ~f:snd and others = List.map others ~f:snd in
+    let last_counts = last_counts () in
     Array.fill last_counts ~pos:0 ~len:7 0;
     last_counts.(0) <- List.length nullary;
     if List.is_empty nullary || max_rows <= 0 then []
@@ -1934,6 +2095,368 @@ let solve_constants ?check ?(atom_rows = 0) ?rows_out pfwcsp shape =
   | _ -> ());
   (sol, [], [])
 
+(* Sort separation, for [solve_sorted].  A quantifier-free formula over
+   integer and real variables is sort-separated when no atom mentions
+   variables of both sorts and no atom contains a conversion between sorts
+   ([to_real], [to_int], [is_int], or a bit-vector conversion).  Each atom is
+   then an integer atom, a real atom, or ground.  [atom_sorts a] is the pair
+   (mentions an integer variable, mentions a real variable); [atom_cast a]
+   whether [a] contains a conversion. *)
+let atom_sorts atom =
+  Set.fold (LogicOld.Atom.term_sort_env_of atom) ~init:(false, false)
+    ~f:(fun (i, r) (_, s) ->
+      ( i || Stdlib.(s = LogicOld.T_int.SInt),
+        r || Stdlib.(s = LogicOld.T_real.SReal) ))
+
+let atom_cast atom =
+  Set.exists (LogicOld.Atom.funsyms_of atom) ~f:(function
+    | LogicOld.T_irb.(IntToReal | RealToInt | IntToBV _ | BVToInt _) -> true
+    | _ -> false)
+  || Set.exists (LogicOld.Atom.predsyms_of atom) ~f:(function
+       | LogicOld.T_irb.IsInt -> true
+       | _ -> false)
+
+let sort_separated phi =
+  let pos, neg = LogicOld.Formula.atoms_of phi in
+  Set.for_all (Set.union pos neg) ~f:(fun a ->
+      (not (atom_cast a))
+      &&
+      match atom_sorts a with
+      | true, true -> false
+      | _ -> true)
+
+let rec pre_quantifier_free = function
+  | StratSynth.PreFormula.Atom _ -> true
+  | And l | Or l -> List.for_all l ~f:pre_quantifier_free
+  | Bind _ -> false
+
+(* The counts of one sorted selection, for a census line: key copies, the
+   pinned ones among them, the keys given a term over their parameters by
+   the result sort, and the keys given a constant. *)
+type sorted_counts = {
+  sc_keys : int;
+  sc_pinned : int;
+  sc_int_terms : int;
+  sc_real_terms : int;
+  sc_constants : int;
+}
+
+(* [solve_sorted ?check ?pinned ?eq_result ?div_inverse pfwcsp shape]:
+   model-guided selection carried across integer and real arguments, for a
+   problem of the selection's shape whose universals and key parameters are
+   integers and reals together.
+
+   It is [SkolemSelect.solve]'s pass with the sort handled per key and per
+   argument.  The weakened formula [W] ([shape.pure] with the result
+   equations of the [`Value] keys and, under [eq_result], of the keys whose
+   result is not a movable variable) must be sort-separated (above).  One Z3
+   model [M] of [W] is asked, with each pinned key's definition at its
+   application conjoined for the model only.  Then each [`Select] key, in
+   order, with result variable [s] of sort [rho]: [W] projected at the
+   current model onto [rho] -- every atom of the other sort, and every ground
+   atom, replaced by its truth value at the model -- is read by [rho]'s
+   theory ([StratSynth.LIA] or [StratSynth.LRA]), [s] gets the term that
+   theory's model-guided selection returns (Farzan and Kincaid, "Linear
+   Arithmetic Satisfiability via Strategy Improvement", IJCAI 2016), and the
+   model is moved to [M[s := t(M)]].  By sort separation an atom of the other
+   sort does not mention [s], so substituting [t] for [s] leaves it with the
+   value that replaced it, and the selection's contract on the projection
+   ([M |= W|rho,M [s := t]]) gives [M |= W[s := t]]: the moved model is a
+   model of [W] again, and the next key starts from one.  Each argument is
+   inverted in its own sort ([inverse_of_arg]); a term is kept only when
+   every variable it mentions is determined by some argument, and an
+   argument that determines no variable of the term may have any shape (on
+   the graph point the inverses give back the model's values, so the
+   function returns [t(M)], all [W] demands of the key).  A key whose term
+   is not kept, and a [`Value] key, is the constant function of its result's
+   value at the final model; a pinned key gets its definition.  On a
+   sort-separated formula a term for an integer result mentions integer
+   variables only and one for a real result real variables only.
+
+   [div_inverse] (default [false]) lets an integer argument [c*x + k] with
+   [|c| >= 2] determine [x] by [(p - k) div c] ([inverse_of_arg]).  The guard,
+   snapping, bound-preferring, projection and label extras of the one-sort
+   route are not applied here.
+
+   Contract: as [SkolemSelect.solve]'s -- a solution is returned only when
+   every formula with it substituted is valid by a Z3 check made here
+   ([valid_solution], and [check] when given), and each function is total and
+   single-valued ([y = e] with [e] built from sums, constant multiples,
+   [div] by a non-zero constant and constants), so kind [FN] holds.  It
+   proposes the opponent's terms only, so it cannot change a verdict.
+   [Shape_mismatch] with the reason when a sort other than integer or real
+   occurs, [W] is not sort-separated ("a cast or an atom of both sorts"), a
+   projection is outside its theory, Z3 gives no model, or the check fails;
+   the caller then falls back to the constants route.  Also returned: a
+   trace line per key whose arguments needed inverting, and the counts. *)
+let solve_sorted ?check ?(pinned = fun _ -> None) ?(eq_result = false)
+    ?(div_inverse = false) pfwcsp shape =
+  let open LogicOld in
+  let exi_senv = PCSP.Problem.senv_of pfwcsp in
+  let is_real s = Stdlib.(s = Logic.RealTerm.SReal) in
+  let numeric s = Stdlib.(s = Logic.IntTerm.SInt) || is_real s in
+  if
+    not
+      (List.for_all shape.vars ~f:(snd >> numeric)
+      && Map.Poly.for_all exi_senv
+           ~f:(Logic.Sort.args_of >> List.for_all ~f:numeric))
+  then raise (Shape_mismatch "a sort other than integer or real");
+  let sorts_of key =
+    match List.rev (Logic.Sort.args_of (Map.Poly.find_exn exi_senv key)) with
+    | res :: rev_params -> (List.rev rev_params, res)
+    | [] -> raise (Shape_mismatch "a function sort with no result")
+  in
+  let taken =
+    let names = List.map shape.vars ~f:fst in
+    fun v -> List.mem names v ~equal:Ident.tvar_equal
+  in
+  let occurs_in_key s (_, args, r) =
+    List.exists (r :: args) ~f:(fun t -> Set.mem (Term.tvs_of t) s)
+  in
+  (* the per-key modes of [SkolemSelect.solve], each [`Select] carrying its
+     result variable and sort and, per argument, the variable it determines
+     with its inverse ([None]: it determines none) *)
+  let eq_defs = ref [] in
+  let modes =
+    List.mapi shape.keys ~f:(fun j (k, args, r) ->
+        let param_sorts, res = sorts_of k in
+        if List.length args <> List.length param_sorts then
+          raise (Shape_mismatch "a key applied to the wrong arity");
+        let invs =
+          List.map (List.zip_exn args param_sorts) ~f:(fun (a, srt) ->
+              match inverse_of_arg ~div_inverse ~real:(is_real srt) a with
+              | Some (Some inv) -> Some inv
+              | Some None | None -> None)
+        in
+        let fresh prefix = Ident.mk_fresh_tvar_avoiding ~prefix ~taken () in
+        if Option.is_some (pinned k) then `Value (fresh "sel_val", res)
+        else
+          match r with
+          | Term.Var (s, _, _)
+            when (not
+                    (List.exists args ~f:(fun t -> Set.mem (Term.tvs_of t) s)))
+                 && not
+                      (List.existsi shape.keys ~f:(fun i k ->
+                           i <> j && occurs_in_key s k)) ->
+              `Select (s, res, invs)
+          | _ when eq_result ->
+              let z = fresh "sel_res" in
+              eq_defs := (z, res, r) :: !eq_defs;
+              `Select (z, res, invs)
+          | _ -> `Value (fresh "sel_val", res))
+  in
+  let old = Logic.ExtTerm.to_old_sort in
+  let pure =
+    Evaluator.simplify
+    @@ Formula.and_of
+         (shape.pure
+          :: List.map !eq_defs ~f:(fun (z, res, r) ->
+                 Formula.eq (Term.mk_var z (old res)) r)
+         @ List.filter_map (List.zip_exn shape.keys modes) ~f:(function
+             | (_, _, r), `Value (z, res) ->
+                 Some (Formula.eq (Term.mk_var z (old res)) r)
+             | _, `Select _ -> None))
+  in
+  if not (sort_separated pure) then
+    raise (Shape_mismatch "a cast or an atom of both sorts");
+  let senv =
+    shape.vars
+    @ List.map !eq_defs ~f:(fun (z, res, _) -> (z, res))
+    @ List.filter_map modes ~f:(function
+        | `Value (z, res) -> Some (z, res)
+        | `Select _ -> None)
+  in
+  let sort_of x =
+    match List.Assoc.find senv x ~equal:Ident.tvar_equal with
+    | Some s -> s
+    | None -> raise (Shape_mismatch "a variable with no sort")
+  in
+  (* the pinned keys' definitions at their applications, for the model only *)
+  let hints =
+    List.filter_map shape.keys ~f:(fun (k, args, r) ->
+        Option.map (pinned k) ~f:(fun lam ->
+            Logic.ExtTerm.to_old_fml Map.Poly.empty (Map.Poly.of_alist_exn senv)
+            @@ Logic.Term.beta_reduction
+                 (Logic.Term.mk_apps lam
+                    (List.map (args @ [ r ]) ~f:Logic.ExtTerm.of_old_term))))
+  in
+  let model =
+    let phi = Formula.and_of (pure :: hints) in
+    match
+      Z3Smt.Z3interface.check_sat
+        ~timeout:(Some select_check_timeout_ms)
+        ~id:None (LogicOld.get_fenv ()) [ phi ]
+    with
+    | `Sat model -> (
+        let m =
+          LogicOld.model_subst ~target:(Formula.term_sort_env_of phi) model
+        in
+        try
+          List.fold senv ~init:Map.Poly.empty ~f:(fun env (x, s) ->
+              let v =
+                match Map.Poly.find m x with
+                | Some t -> Some (Evaluator.eval_term t)
+                | None -> None
+              in
+              let v =
+                if is_real s then
+                  Value.Real
+                    (match v with Some v -> Value.cast_real_of v | None -> Q.zero)
+                else
+                  match v with
+                  | Some (Value.Int n) -> Value.Int n
+                  | None -> Value.Int Z.zero
+                  | Some _ ->
+                      raise (Shape_mismatch "a non-integer value of an integer")
+              in
+              Map.Poly.set env ~key:x ~data:v)
+        with
+        | Shape_mismatch _ as e -> raise e
+        | exn when not (Common.Timer.is_async exn) ->
+            raise (Shape_mismatch "a model value not read"))
+    | _ -> raise (Shape_mismatch "no model")
+  in
+  (* [W] projected at [env] onto the sort [real]: atoms of the other sort and
+     ground atoms replaced by their truth values *)
+  let project ~real env =
+    let phi =
+      Evaluator.simplify
+      @@ Formula.map_atom pure ~f:(fun atom ->
+          let i, r = atom_sorts atom in
+          if (if real then r else i) then Formula.mk_atom atom
+          else if Evaluator.eval_atom ~env atom then Formula.mk_true ()
+          else Formula.mk_false ())
+    in
+    Logic.ExtTerm.of_old_formula phi
+  in
+  let int_model env =
+    Map.Poly.filter_map env ~f:(function Value.Int n -> Some n | _ -> None)
+  in
+  let real_model env =
+    Map.Poly.filter_map env ~f:(function Value.Real q -> Some q | _ -> None)
+  in
+  (* [select_in ~real env s]: the term [rho]'s selection gives for [s] on the
+     projection at [env], with its value there *)
+  let select_in ~real env s =
+    let fp = project ~real env in
+    if real then
+      match StratSynth.LRA.formula_of_term_with_constants fp with
+      | Some f when pre_quantifier_free f ->
+          let m = real_model env in
+          let t = StratSynth.LRA.select m s f in
+          (StratSynth.LRA.term_of_term t, Value.Real (StratSynth.LRA.eval_term m t))
+      | _ -> raise (Shape_mismatch "a real projection outside the theory")
+    else
+      match StratSynth.LIA.formula_of_term_with_constants fp with
+      | exception StratSynth.LIA.Too_many_residues _ ->
+          raise (Shape_mismatch "an integer projection outside the theory")
+      | Some f when pre_quantifier_free f ->
+          let m = int_model env in
+          let t = StratSynth.LIA.select m s f in
+          (StratSynth.LIA.term_of_term t, Value.Int (StratSynth.LIA.eval_term m t))
+      | _ -> raise (Shape_mismatch "an integer projection outside the theory")
+  in
+  let model, terms =
+    List.fold_map modes ~init:model ~f:(fun env mode ->
+        match mode with
+        | `Value _ -> (env, None)
+        | `Select (s, res, invs) ->
+            let t, v = select_in ~real:(is_real res) env s in
+            let arg_vars = List.filter_map invs ~f:(Option.map ~f:fst) in
+            if
+              Set.for_all (Logic.Term.fvs_of t)
+                ~f:(List.mem arg_vars ~equal:Ident.tvar_equal)
+            then (Map.Poly.set env ~key:s ~data:v, Some t)
+            else (env, None))
+  in
+  let value x =
+    match Map.Poly.find model x with
+    | Some (Value.Real q) -> Logic.RealTerm.mk_real q
+    | Some (Value.Int n) ->
+        if is_real (sort_of x) then Logic.RealTerm.mk_real (Q.of_bigint n)
+        else Logic.IntTerm.mk_int n
+    | _ -> raise (Shape_mismatch "a value missing from the model")
+  in
+  let fn_of key body_of =
+    let params =
+      Logic.mk_fresh_sort_env_list
+        (Logic.Sort.args_of (Map.Poly.find_exn exi_senv key))
+    in
+    let xs, (y, res) =
+      match List.rev params with
+      | yr :: rev -> (List.rev_map rev ~f:fst, yr)
+      | [] -> raise (Shape_mismatch "a function sort with no result")
+    in
+    Logic.Term.mk_lambda params
+    @@ Logic.Term.mk_apps (Logic.ExtTerm.mk_eq res)
+         [ Logic.Term.mk_var y; body_of xs ]
+  in
+  let body_of mode t xs =
+    match (mode, t) with
+    | `Select (_, _, invs), Some t ->
+        let ren =
+          List.fold (List.zip_exn invs xs) ~init:Map.Poly.empty
+            ~f:(fun ren (inv, x) ->
+              match inv with
+              | None -> ren
+              | Some (v, inv) ->
+                  if Map.Poly.mem ren v then ren
+                  else Map.Poly.set ren ~key:v ~data:(inv x))
+        in
+        Logic.Term.subst ren t
+    | `Select (s, _, _), None -> value s
+    | `Value (z, _), _ -> value z
+  in
+  let sol =
+    List.map shape.consts ~f:(fun (k, s) -> (k, fn_of k (fun _ -> value s)))
+    @ List.map3_exn shape.keys modes terms ~f:(fun (k, _, _) mode t ->
+        match pinned k with
+        | Some lam -> (k, lam)
+        | None -> (k, fn_of k (body_of mode t)))
+    |> Map.Poly.of_alist_exn
+  in
+  if
+    not
+      (valid_solution pfwcsp sol
+      && match check with None -> true | Some check -> check sol)
+  then raise (Shape_mismatch "the substituted problem not checked valid");
+  let term_keys =
+    List.filter_map (List.zip_exn modes terms) ~f:(function
+      | `Select (_, res, _), Some t when not (Set.is_empty (Logic.Term.fvs_of t))
+        ->
+          Some (is_real res)
+      | _ -> None)
+  in
+  let real_terms = List.count term_keys ~f:Fn.id in
+  let int_terms = List.length term_keys - real_terms in
+  let n_pinned = List.count shape.keys ~f:(fun (k, _, _) -> Option.is_some (pinned k)) in
+  let counts =
+    {
+      sc_keys = List.length shape.keys;
+      sc_pinned = n_pinned;
+      sc_int_terms = int_terms;
+      sc_real_terms = real_terms;
+      sc_constants = List.length shape.keys - n_pinned - int_terms - real_terms;
+    }
+  in
+  let inverted =
+    List.filter_map (List.zip_exn (List.zip_exn shape.keys modes) terms)
+      ~f:(fun (((k, args, _), mode), t) ->
+        match mode with
+        | `Select _ when not (List.for_all args ~f:Term.is_var) ->
+            Some
+              ( k,
+                match t with
+                | Some t when not (Set.is_empty (Logic.Term.fvs_of t)) ->
+                    "inverted (sorted); a term over its parameters"
+                | Some _ -> "inverted (sorted); the selected term is a constant"
+                | None ->
+                    "inverted (sorted); the selected term mentions a variable \
+                     no argument determines, so a constant" )
+        | _ -> None)
+  in
+  (sol, inverted, counts)
+
 (* [solve ?origin_of ?prefer_bound ?report pfwcsp] is the solution
    described above, or [Shape_mismatch] with the reason it does not apply,
    together with a line for each key whose arguments were inverted saying
@@ -1948,7 +2471,11 @@ let solve_constants ?check ?(atom_rows = 0) ?rows_out pfwcsp shape =
    selection otherwise; the selection's contract holds for every candidate,
    so the argument above is unchanged, and only which valid solution is
    proposed differs.  An opponent's winning move is often an extreme one,
-   which the midpoint of constant bounds never is.  [report] receives one
+   which the midpoint of constant bounds never is.  [project_max] (default
+   [0], off) bounds the projection offered to a key whose selected term
+   mentions a variable its arguments do not determine (see [pass] in
+   [SkolemSelect.solve]); it too only changes which candidate is checked.
+   [report] receives one
    line saying which selection was used (tracing only).  [check], when
    given, is conjoined with the validity check at every place a solution is
    checked; it exists so that a test can make a candidate fail the check,
@@ -1960,9 +2487,19 @@ let solve_constants ?check ?(atom_rows = 0) ?rows_out pfwcsp shape =
    terms' values, or to the simplest rational, wherever the weakened formula
    still holds ([snap_model]); over the integers nothing is moved.  The theory is the
    sort of the universals, and [SkolemSelect.solve] refuses a problem whose
-   universals and unknowns are not all of that sort. *)
-let solve ?origin_of ?labels ?label_regions ?prefer_bound ?(report = fun _ -> ())
-    ?check ?snap ?pinned ?eq_result ?(mixed_sorts = false) ?atom_rows ?rows_out
+   universals and unknowns are not all of that sort.  With [mixed_sorts], a
+   problem whose universals and keys are integers and reals together goes,
+   when [mixed_terms] (default [false]) is set and no [joint] demand is
+   given, first to [solve_sorted] ([div_inverse] passed on), and on its
+   refusal or with [mixed_terms] off to [solve_constants], which declines a
+   [pinned] or [joint] problem.  Under the environment variable
+   [COAR_MUSTRAT_LIFTED_CENSUS] each sorted attempt prints one stderr line
+   [mustrat-sorted: keys=K pinned=P terms=T int_terms=I real_terms=R
+   constants=C refused=-], or [mustrat-sorted: keys=K refused=REASON]. *)
+let solve ?origin_of ?labels ?label_regions ?prefer_bound ?project_max
+    ?(report = fun _ -> ())
+    ?check ?snap ?pinned ?eq_result ?(mixed_sorts = false)
+    ?(mixed_terms = false) ?div_inverse ?atom_rows ?rows_out
     ?joint pfwcsp =
   let shape = skolem_shape_of pfwcsp in
   let sorts =
@@ -1972,6 +2509,39 @@ let solve ?origin_of ?labels ?label_regions ?prefer_bound ?(report = fun _ -> ()
   in
   let has s = List.exists sorts ~f:(fun s' -> Stdlib.(s = s')) in
   if mixed_sorts && has Logic.IntTerm.SInt && has Logic.RealTerm.SReal then (
+    let census = Option.is_some (Sys.getenv "COAR_MUSTRAT_LIFTED_CENSUS") in
+    let refused reason =
+      if census then
+        eprintf "mustrat-sorted: keys=%d refused=%s\n%!"
+          (List.length shape.keys) reason;
+      None
+    in
+    let sorted =
+      if not mixed_terms then None
+      else if Option.is_some joint then refused "a joint demand"
+      else
+        match solve_sorted ?check ?pinned ?eq_result ?div_inverse pfwcsp shape with
+        | exception Shape_mismatch reason -> refused reason
+        | exception exn when not (Common.Timer.is_async exn) ->
+            refused ("an exception: " ^ Exn.to_string exn)
+        | sol, inverted, c ->
+            if census then
+              eprintf
+                "mustrat-sorted: keys=%d pinned=%d terms=%d int_terms=%d \
+                 real_terms=%d constants=%d refused=-\n%!"
+                c.sc_keys c.sc_pinned
+                (c.sc_int_terms + c.sc_real_terms)
+                c.sc_int_terms c.sc_real_terms c.sc_constants;
+            report
+              (sprintf
+                 "integer and real together; sorted selection (%d integer and \
+                  %d real term(s))"
+                 c.sc_int_terms c.sc_real_terms);
+            Some (sol, inverted, [])
+    in
+    match sorted with
+    | Some answer -> answer
+    | None ->
     report "integer and real together; constants from one model";
     if Option.is_some pinned then
       raise (Shape_mismatch "pinned keys with integer and real together");
@@ -1981,8 +2551,10 @@ let solve ?origin_of ?labels ?label_regions ?prefer_bound ?(report = fun _ -> ()
   else
   match shape.vars with
   | (_, s) :: _ when Stdlib.(s = Logic.RealTerm.SReal) ->
-      SkolemSelectLRA.solve ?origin_of ?labels ?label_regions ?prefer_bound ~report
+      SkolemSelectLRA.solve ?origin_of ?labels ?label_regions ?prefer_bound
+        ?project_max ~report
         ?check ?snap ?pinned ?eq_result ?joint pfwcsp shape
   | _ ->
-      SkolemSelectLIA.solve ?origin_of ?labels ?label_regions ?prefer_bound ~report
+      SkolemSelectLIA.solve ?origin_of ?labels ?label_regions ?prefer_bound
+        ?project_max ~report
         ?check ?snap ?pinned ?eq_result ?joint pfwcsp shape

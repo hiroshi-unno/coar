@@ -400,6 +400,8 @@ module Make
   let last_cert : Templ.kind_cert_templ option ref = ref None
   let reads_generated_qualifiers () = true
 
+  let reads_learned_qualifiers () = true
+
   let kind_cert_template () = Option.map !last_cert ~f:List.return
 
   let gen_template ~ucore:_ (hspace : HypSpace.hspace) =

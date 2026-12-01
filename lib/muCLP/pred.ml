@@ -11,10 +11,20 @@ type t = {
   arg_original_names :
     Ident.tvar list (* List of variable names before renaming *);
   body : Formula.t;
+  candidates : Formula.t list;
+      (* atoms over the names of [args] that the input declared as candidates
+         for the predicate's solution: hints for a solver's hypothesis space,
+         never constraints, so a predicate with them has the same solutions as
+         without.  An atom may mention only names of [args] (a universally
+         quantified function threaded through every predicate is one of them);
+         a step that renames or removes a parameter leaves the atoms alone, and
+         a reader keeps only the atoms over the parameters it finds
+         ([MuVal.DeclaredCandidates]).  [[]] for every predicate whose input
+         declared none. *)
 }
 
-let make kind name args ?(arg_original_names = []) body =
-  { kind; name; args; arg_original_names; body }
+let make kind name args ?(arg_original_names = []) ?(candidates = []) body =
+  { kind; name; args; arg_original_names; body; candidates }
 
 let map f pred = { pred with body = f pred.body }
 let map_list f = List.map ~f:(map f)

@@ -3,7 +3,7 @@
 # - coar (with its direct LLVM frontend), its-conversion, llvm2kittel, the new Ptr2Arr and clang 19.1.7 available
 # - For termCOMP, the `solver` command can be used to invoke MuVal for (non-)termination verification
 
-# - In the referenced `cav21ae_dt/Dockerfile`, llvm-3.6.2 was built from source code, but using a prebuilt binary also seems to be fine.
+# - In the referenced `artifacts/cav21ae_dt/Dockerfile`, llvm-3.6.2 was built from source code, but using a prebuilt binary also seems to be fine.
 
 FROM ubuntu:18.04 AS llvm2kittel-builder
 

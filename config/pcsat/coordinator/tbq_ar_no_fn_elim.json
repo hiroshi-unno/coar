@@ -41,5 +41,10 @@
         "Filename",
         "./config/pcsat/rl/disable.json"
     ],
-    "eliminate_fn_preds": false
+    "eliminate_fn_preds": false,
+    "zero_unknown": {
+        "pins": {
+            "law_relations": true
+        }
+    }
 }

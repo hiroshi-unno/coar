@@ -190,6 +190,17 @@ let fresh_supply names =
     in
     draw ()
 
+(* [rename_formals params raw body]: [body] with each binder [x] of [params]
+   renamed to [raw x], in every name space the binder occupies (a raw
+   variable; a nullary predicate when [x] is Boolean; a callable of [x]'s
+   exact signature when [x] is a function).  Assumes [raw] maps every name of
+   [params] and that no name in [raw]'s range occurs in [body].  Total on
+   every formula: a body that is the single atom [t = true] for a Boolean
+   term [t] -- a quantified [select] of a Boolean array, [(forall ((i Int))
+   (select b i))] -- is renamed like any other; wrapped with
+   [T_bool.of_formula] it had become the bare term [t], whose unwrapping
+   failed an assertion, and the whole rewrite was declined as "not
+   rewritten". *)
 let rename_formals params raw body =
   let bools, calls = List.fold params
       ~init:(Map.Poly.empty, Map.Poly.empty)
@@ -197,8 +208,7 @@ let rename_formals params raw body =
         let y = Map.Poly.find_exn raw x in
         ((if Term.is_bool_sort sort then Map.Poly.set bools ~key:x ~data:y else bools),
          if Sort.is_arrow sort then Map.Poly.set calls ~key:(x, sort) ~data:y else calls)) in
-  T_bool.let_formula
-    (Formula.alpha_rename_term_vars raw bools calls (T_bool.of_formula body))
+  Formula.alpha_rename_vars raw bools calls body
 
 (* the conjuncts after the one-point rule for array equations and the
    skolemisation of top-level existentials, with the substitutions made and
@@ -511,22 +521,57 @@ let rewrite_case_with_taken taken conjs =
 
 let rewrite_case conjs = rewrite_case_with_taken Set.Poly.empty conjs
 
+(* The case split of [rewrite]: each top-level conjunct is either kept whole
+   ([`Keep c]) or, when it is a disjunction one of whose disjuncts defines an
+   array, split into its disjuncts ([`Split ds], at least two of them).
+   [has_array_def] is asked once per conjunct, in conjunct order. *)
+let split_conjuncts conjs =
+  List.map conjs ~f:(fun c ->
+      let ds = Formula.disjuncts_list_of c in
+      if List.length ds > 1 && List.exists ds ~f:has_array_def then `Split ds
+      else `Keep c)
+
+(* The number of cases [split_conjuncts] yields -- the product of the split
+   conjuncts' disjunct counts -- if it is at most [limit], and [None]
+   otherwise.  The product saturates: it stops growing once past [limit], so
+   it neither overflows nor costs more than one multiplication per conjunct. *)
+let count_cases_upto limit split =
+  List.fold split ~init:(Some 1) ~f:(fun acc s ->
+      match (acc, s) with
+      | None, _ -> None
+      | Some n, `Keep _ -> Some n
+      | Some n, `Split ds ->
+          let n = n * List.length ds in
+          if n > limit then None else Some n)
+
+(* All cases, as conjunct lists: one disjunct chosen per split conjunct, the
+   kept conjuncts in place, conjunct order preserved; the cases are ordered
+   lexicographically by the disjunct chosen in each split conjunct, the
+   earliest split conjunct most significant.  Builds the full product, so it
+   is called only after [count_cases_upto] has bounded its size. *)
+let build_cases split =
+  List.fold split ~init:[ [] ] ~f:(fun acc s ->
+      match s with
+      | `Split ds ->
+          List.concat_map acc ~f:(fun case ->
+              List.map ds ~f:(fun d -> case @ [ d ]))
+      | `Keep c -> List.map acc ~f:(fun case -> case @ [ c ]))
+
 let rewrite (psi : Formula.t) : (t, string) Result.t =
   try
     let taken = Formula.names_spelled_in psi in
     let psi = prepare psi in
-    let conjs = Formula.conjuncts_list_of psi in
-    let cases =
-      List.fold conjs ~init:[ [] ] ~f:(fun acc c ->
-          let ds = Formula.disjuncts_list_of c in
-          if List.length ds > 1 && List.exists ds ~f:has_array_def then
-            List.concat_map acc ~f:(fun case ->
-                List.map ds ~f:(fun d -> case @ [ d ]))
-          else List.map acc ~f:(fun case -> case @ [ c ]))
-    in
-    if List.length cases > max_cases then Error "too many cases"
-    else
-      let cases = List.map cases ~f:(rewrite_case_with_taken taken) in
+    let split = split_conjuncts (Formula.conjuncts_list_of psi) in
+    (* The count is decided before any case is built: a split over
+       [max_cases] is refused at the cost of one multiplication per conjunct,
+       where building the product first and measuring it afterwards had cost
+       up to hundreds of thousands of case lists per call. *)
+    match count_cases_upto max_cases split with
+    | None -> Error "too many cases"
+    | Some _ ->
+      let cases =
+        List.map (build_cases split) ~f:(rewrite_case_with_taken taken)
+      in
       if List.for_all cases ~f:(fun c -> List.is_empty c.elims) then
         Error "no array eliminated"
       else

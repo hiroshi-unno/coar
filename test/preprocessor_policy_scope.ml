@@ -59,6 +59,7 @@ let snapshot () =
     ("fruitless", bool !(PE.condense_fruitless_memo));
     ("fruitless-min", Int.to_string !(PE.condense_fruitless_min_checks));
     ("private-copies", bool !(PE.condense_private_copies));
+    ("canonical-names", bool !(PE.condense_canonical_names));
     ("merge-gate", Int.to_string !(PE.merge_pattern_gate));
     ( "skip-spent",
       bool !(PCSatCommon.SeqInstantiation.skip_spent_budget_searches) );

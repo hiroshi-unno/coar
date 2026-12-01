@@ -686,35 +686,13 @@ let collapse_bounded cl =
 let read_only_arrays cl =
   let elim cl (x, s) =
     match s with
-    | T_array.SArray (si, se) -> (
-        let reads = ref [] in
-        let read_of i =
-          match
-            List.find !reads ~f:(fun (i', _) -> Stdlib.( = ) i i')
-          with
-          | Some (_, v) -> v
-          | None ->
-              let v = Ident.mk_fresh_tvar () in
-              reads := !reads @ [ (i, v) ];
-              v
-        in
-        let map_t =
-          Term.map_term_no_binders ~f:(function
-            | Term.FunApp (T_array.ASelect _, [ Term.Var (x', _, _); i ], _)
-              when Ident.tvar_equal x x' && not (Set.mem (Term.tvs_of i) x) ->
-                Term.mk_var (read_of i) se
-            | t -> t)
-        in
-        let map_f = Formula.map_term_no_binders ~f:(function
-            | Term.FunApp (T_array.ASelect _, [ Term.Var (x', _, _); i ], _)
-              when Ident.tvar_equal x x' && not (Set.mem (Term.tvs_of i) x) ->
-                Term.mk_var (read_of i) se
-            | t -> t)
-        in
-        let constr = map_f cl.constr in
-        let prems =
-          List.map cl.prems ~f:(fun p ->
-              { p with guard = map_f p.guard; args = List.map p.args ~f:map_t })
+    | T_array.SArray (_, se) ->
+        let (constr, prems), rs =
+          ReadOnlyArrays.replace_reads x se (fun map_t map_f ->
+              ( map_f cl.constr,
+                List.map cl.prems ~f:(fun p ->
+                    { p with guard = map_f p.guard; args = List.map p.args ~f:map_t })
+              ))
         in
         let still =
           Set.mem (Formula.tvs_of constr) x
@@ -725,15 +703,6 @@ let read_only_arrays cl =
         if still then None
         else
           let () = Common.PhaseTime.event_here "uchc-fire-read-only-array" in
-          let rs = !reads in
-          let ack =
-            List.concat_mapi rs ~f:(fun k (ik, vk) ->
-                List.filteri rs ~f:(fun l _ -> l > k)
-                |> List.map ~f:(fun (il, vl) ->
-                    Formula.mk_imply (Formula.eq ik il)
-                      (Formula.eq (Term.mk_var vk se) (Term.mk_var vl se))))
-          in
-          ignore si;
           Some
             {
               ex =
@@ -742,9 +711,9 @@ let read_only_arrays cl =
                       List.map rs ~f:(fun (_, v) -> (v, se))
                     else [ (y, s') ]);
               univ = cl.univ;
-              constr = Formula.and_of (constr :: ack);
+              constr = Formula.and_of (constr :: ReadOnlyArrays.ackermann se rs);
               prems;
-            })
+            }
     | _ -> None
   in
   let rec loop cl =
@@ -3682,8 +3651,9 @@ let add_seed_lemmas ~print st =
    variables, renamed to [q]'s parameters.  A transition [sum b' = sum b + 1]
    thus gives the direction [sum b] on both sides.  With
    [uchc_shifted_directions], also through a premise whose arguments are
-   shifted by the clause's own quantified variables ([shift_of] below).
-   Normalised so that the first coefficient is [1] or [-1].  The result only
+   shifted by the clause's own quantified variables ([shift_of] below), and
+   with [uchc_clause_shifted_directions] through one change of variables
+   for the whole clause ([clause_shift_of] below).  Normalised so that the first coefficient is [1] or [-1].  The result only
    offers faces to a template search, so any set of directions is sound. *)
 (* The most directions [real_directions] pairs under
    [uchc_direction_pair_sums]: the sums grow quadratically, and each is a
@@ -3770,6 +3740,22 @@ let real_directions ~config st q =
          parameters: the stepmother's [sum a <= 1] at [P(x + a)] is [sum y -
          sum x <= 1], which offers [sum y] for [P] and [sum x] for the
          clause's predicate.  Off without [uchc_shifted_directions]. *)
+      (* [change_vars picks m]: the monomials [m] with each [w] of [picks]
+         replaced by [(y - rest) / c], in order; sound as a reading of [m]
+         over [y] when no [rest] holds a later [w] (or the change is
+         otherwise invertible, as [shift_of]'s per-argument one is) *)
+      let change_vars picks m =
+        List.fold picks ~init:m ~f:(fun m (y, w, c, rest) ->
+            match Map.Poly.find m w with
+            | None -> m
+            | Some k ->
+                let r = Q.(k / c) in
+                let m = Map.Poly.set (Map.Poly.remove m w) ~key:y ~data:r in
+                Map.Poly.fold rest ~init:m ~f:(fun ~key ~data m ->
+                    Map.Poly.update m key ~f:(function
+                      | None -> Q.(neg r * data)
+                      | Some c' -> Q.(c' - (r * data)))))
+      in
       let shift_of cl pm =
         let args = pm.args in
         if
@@ -3798,8 +3784,16 @@ let real_directions ~config st q =
                     | _ -> None)
           in
           let reals =
-            List.filter (List.zip_exn indexed pr'.params) ~f:(fun (_, (_, s)) ->
-                Term.is_real_sort s)
+            List.filter (List.zip_exn indexed pr'.params)
+              ~f:(fun ((_, t), (_, s)) ->
+                Term.is_real_sort s
+                (* with [uchc_clause_shifted_directions], a constant argument
+                   is left out: it fixes the premise's parameter, has no
+                   variable to change, and the others' change stays a
+                   bijection without it *)
+                && not
+                     (config.Config.uchc_clause_shifted_directions
+                     && Set.is_empty (Term.tvs_of t)))
           in
           let picks = List.map reals ~f:(fun (it, _) -> pick it) in
           if List.is_empty reals || not (List.for_all picks ~f:Option.is_some)
@@ -3813,21 +3807,85 @@ let real_directions ~config st q =
                 ~f:(fun i ((_, (qi, _)), (w, c, rest)) ->
                   (Ident.Tvar (sprintf "#shifted_arg%d" i), qi, w, c, rest))
             in
-            let sub m =
-              List.fold picks ~init:m ~f:(fun m (y, _, w, c, rest) ->
-                  match Map.Poly.find m w with
-                  | None -> m
-                  | Some k ->
-                      let r = Q.(k / c) in
-                      let m =
-                        Map.Poly.set (Map.Poly.remove m w) ~key:y ~data:r
-                      in
-                      Map.Poly.fold rest ~init:m ~f:(fun ~key ~data m ->
-                          Map.Poly.update m key ~f:(function
-                            | None -> Q.(neg r * data)
-                            | Some c' -> Q.(c' - (r * data)))))
+            let sub =
+              change_vars
+                (List.map picks ~f:(fun (y, _, w, c, rest) -> (y, w, c, rest)))
             in
+            (* counted for a firing census: a premise read only because a
+               constant argument was left out *)
+            if List.length reals < List.count pr'.params ~f:(fun (_, s) ->
+                   Term.is_real_sort s)
+            then
+              Common.PhaseTime.with_phase "uchc-fire-shift-constant-skip"
+                (fun () -> ());
             Some (List.map picks ~f:(fun (y, qi, _, _, _) -> (y, qi)), sub)
+      in
+      (* [clause_shift_of cl] (with [uchc_clause_shifted_directions]): the
+         change of variables of [shift_of] made once for the whole clause.
+         A quantified variable [w] of [cl] is picked when it occurs in some
+         premise argument, every premise argument it occurs in is one same
+         linear term [t = c w + r] ([c <> 0], the same monomials) at one
+         same position [i] of premises over one same predicate [p'] whose
+         [i]-th parameter is real, and [r] holds no quantified variable of
+         [cl]; then [w := (y_w - r) / c] with [y_w] fresh.  Since every [r]
+         is free of the picked variables, the change is a bijection between
+         the picked [w] and the [y] at fixed other variables, so a
+         comparison of the clause is the same comparison over [y] and the
+         rest; [y_w] stands for [p']'s [i]-th parameter in every premise
+         where [w] occurs.  The result: the pairs [(y_w, (p', q_i))] and
+         the map on monomials, or [None] when nothing is picked.
+         Deterministic: [w] in the clause's quantifier order. *)
+      let clause_shift_of cl =
+        let quant = List.map (cl.ex @ cl.univ) ~f:fst in
+        let is_quant x = List.exists quant ~f:(Ident.tvar_equal x) in
+        let picks =
+          List.filter_map quant ~f:(fun w ->
+              let sites =
+                List.concat_map cl.prems ~f:(fun pm ->
+                    List.filter_mapi pm.args ~f:(fun i t ->
+                        if Set.mem (Term.tvs_of t) w then Some (pm.pvar, i, t)
+                        else None))
+              in
+              match sites with
+              | [] -> None
+              | (pv, i, t) :: _ -> (
+                  match mono_of t with
+                  | None -> None
+                  | Some m -> (
+                      match Map.Poly.find m w with
+                      | Some c when Q.(c <> zero) ->
+                          let rest = Map.Poly.remove m w in
+                          let same (pv', i', t') =
+                            Ident.pvar_equal pv pv' && i = i'
+                            &&
+                            match mono_of t' with
+                            | Some m' -> Map.Poly.equal Q.equal m m'
+                            | None -> false
+                          in
+                          let pr' = Map.Poly.find_exn st.preds pv in
+                          let qi, s = List.nth_exn pr'.params i in
+                          if
+                            Term.is_real_sort s
+                            && (not
+                                  (List.exists (Map.Poly.keys rest)
+                                     ~f:is_quant))
+                            && List.for_all sites ~f:same
+                          then Some (w, c, rest, pv, qi)
+                          else None
+                      | _ -> None)))
+        in
+        if List.is_empty picks then None
+        else
+          let picks =
+            (* local monomial keys that never enter a formula *)
+            List.mapi picks ~f:(fun j (w, c, rest, pv, qi) ->
+                (Ident.Tvar (sprintf "#clause_shifted_arg%d" j), w, c, rest, pv, qi))
+          in
+          Some
+            ( List.map picks ~f:(fun (y, _, _, _, pv, qi) -> (y, (pv, qi))),
+              change_vars
+                (List.map picks ~f:(fun (y, w, c, rest, _, _) -> (y, w, c, rest)))
+            )
       in
       let shifted = config.Config.uchc_shifted_directions in
       let diffs phi =
@@ -3874,47 +3932,68 @@ let real_directions ~config st q =
               List.iter rens ~f:(fun ren ->
                   if not (List.is_empty ren) then List.iter es ~f:(part ren));
               let before = List.length !dirs in
+              let own = Ident.pvar_equal p q in
+              (* every comparison of [cl] read through the change [sub]:
+                 with [own], over [q]'s parameters (the clause's own); and
+                 over the parameters [ys] names for [q]'s premises *)
+              let read_through ~ys sub =
+                List.iter es ~f:(fun e ->
+                    match mono_of e with
+                    | None -> ()
+                    | Some m ->
+                        let m = sub m in
+                        let keep f =
+                          Map.Poly.fold m ~init:Map.Poly.empty
+                            ~f:(fun ~key ~data acc ->
+                              if Q.(data = zero) then acc
+                              else
+                                match f key with
+                                | Some k -> Map.Poly.set acc ~key:k ~data
+                                | None -> acc)
+                        in
+                        if own then
+                          add
+                            (keep (fun x ->
+                                 if
+                                   List.exists real_params ~f:(fun (y, _) ->
+                                       Ident.tvar_equal x y)
+                                 then Some x
+                                 else None));
+                        if not (List.is_empty ys) then
+                          add
+                            (keep (fun x ->
+                                 List.Assoc.find ys ~equal:Ident.tvar_equal x)))
+              in
               if shifted then
                 List.iter cl.prems ~f:(fun pm ->
-                    let own = Ident.pvar_equal p q in
                     if own || Ident.pvar_equal pm.pvar q then
                       match shift_of cl pm with
                       | None -> ()
                       | Some (ys, sub) ->
-                          List.iter es ~f:(fun e ->
-                              match mono_of e with
-                              | None -> ()
-                              | Some m ->
-                                  let m = sub m in
-                                  let keep f =
-                                    Map.Poly.fold m ~init:Map.Poly.empty
-                                      ~f:(fun ~key ~data acc ->
-                                        if Q.(data = zero) then acc
-                                        else
-                                          match f key with
-                                          | Some k ->
-                                              Map.Poly.set acc ~key:k ~data
-                                          | None -> acc)
-                                  in
-                                  if own then
-                                    add
-                                      (keep (fun x ->
-                                           if
-                                             List.exists real_params
-                                               ~f:(fun (y, _) ->
-                                                 Ident.tvar_equal x y)
-                                           then Some x
-                                           else None));
-                                  if Ident.pvar_equal pm.pvar q then
-                                    add
-                                      (keep (fun x ->
-                                           List.Assoc.find ys
-                                             ~equal:Ident.tvar_equal x))));
+                          read_through
+                            ~ys:
+                              (if Ident.pvar_equal pm.pvar q then ys else [])
+                            sub);
               (* counted for a firing census: a direction only the shifted
                  reading offers *)
               if List.length !dirs > before then
                 Common.PhaseTime.with_phase "uchc-fire-shifted-direction"
-                  (fun () -> ())));
+                  (fun () -> ());
+              let before = List.length !dirs in
+              if shifted && config.Config.uchc_clause_shifted_directions then (
+                match clause_shift_of cl with
+                | None -> ()
+                | Some (ys, sub) ->
+                    let ys =
+                      List.filter_map ys ~f:(fun (y, (pv, qi)) ->
+                          if Ident.pvar_equal pv q then Some (y, qi) else None)
+                    in
+                    if own || not (List.is_empty ys) then read_through ~ys sub);
+              (* counted for a firing census: a direction only the
+                 clause-wide change offers *)
+              if List.length !dirs > before then
+                Common.PhaseTime.with_phase
+                  "uchc-fire-clause-shifted-direction" (fun () -> ())));
       (* With [uchc_direction_pair_sums]: the sum of every two directions
          read above whose supports are disjoint, when at most
          [max_pair_sum_bases] distinct directions were read.  A face over a
@@ -7169,6 +7248,136 @@ let rank_feedback_set verts succ arity =
       then f
       else f')
 
+(* [rank_certificate_check ~num ~d preds goal cert]: an independent check of a
+   ranked certificate (Definition of the ranked certificate above, conditions
+   (C1) and (C2)), built from the certificate alone: [cert] gives, for each
+   ranked predicate [P] (the set [F]), its region [R_P] as a formula over
+   [P]'s parameters and, for each of the [d] components, its list of lower
+   bounds as terms over the same parameters.  Nothing of the search is used:
+   no template, no learned constraint, no least-rank instantiation and no
+   quantifier elimination by renaming.  Each condition is stated as written,
+   [forall x, n. W_P(x, n) => Unf_Dec(n)(P, x)] and [Unf_Mem(goal, ())], the
+   unfolding's [forall z] kept as a quantifier, and its negation is asked of
+   a solver context of its own (a fresh one), so that no state of the
+   search's contexts enters the answer.  Guarantees: [`Valid] only when the
+   solver answered unsat for the negated condition; [`Invalid] only when it
+   answered sat; [`Unknown] otherwise, including a predicate outside [F] met
+   twice on one unfolding path (then [F] does not meet every cycle, and the
+   unfolding would not be finite) and a ranked predicate the system does not
+   define.  Pre: [cert]'s formulas and terms mention only their predicate's
+   parameters.  With [COAR_UCHC_RANK_CERT_DIR=dir] each question is also
+   written to [dir/cert_<pid>_<k>_<condition>.smt2] with its answer, for a
+   replay under another solver. *)
+let rank_certificate_check ~num ~d preds goal cert =
+  let name = Ident.name_of_pvar in
+  let sort = rank_sort num in
+  let zero = rank_const num 0 and one = rank_const num 1 in
+  let find_cert q = List.Assoc.find cert q ~equal:Ident.pvar_equal in
+  let exception Not_finite of string in
+  (* [R_Q(t)] and the lower bounds of [Q] at [t] *)
+  let at q ts =
+    match (find_cert q, Map.Poly.find preds q) with
+    | Some (reg, bnds), Some pr ->
+        let sub = subst_params pr ts in
+        (Formula.subst sub reg, List.map bnds ~f:(List.map ~f:(Term.subst sub)))
+    | _ -> raise (Not_finite ("no certificate entry for " ^ name q))
+  in
+  let geq_all n ls = List.map ls ~f:(fun l -> Formula.geq n l) in
+  (* [Unf_T(q, ts)], [path] the predicates being unfolded above *)
+  let rec unf ~target ~path q ts =
+    match Map.Poly.find preds q with
+    | None -> raise (Not_finite ("undefined predicate " ^ name q))
+    | Some pr ->
+        let sub = subst_params pr ts in
+        Formula.or_of
+          (Array.to_list pr.clauses
+          |> List.filter ~f:(fun cl -> List.is_empty cl.ex)
+          |> List.map ~f:(fun cl ->
+              (* the clause's [z] renamed apart, so that no variable of
+                 [ts] is captured by its quantifier *)
+              let univ', ren = freshen cl.univ in
+              let s =
+                Map.Poly.merge_skewed ren sub ~combine:(fun ~key:_ a _ -> a)
+              in
+              Formula.mk_forall_if_bounded univ'
+                (Formula.and_of
+                   (Formula.subst s cl.constr
+                   :: List.map cl.prems ~f:(fun pm ->
+                       Formula.mk_imply (Formula.subst s pm.guard)
+                         (prem ~target ~path:(q :: path) pm.pvar
+                            (List.map pm.args ~f:(Term.subst s))))))))
+  and prem ~target ~path q ts =
+    if Option.is_some (find_cert q) then target q ts
+    else if List.mem path q ~equal:Ident.pvar_equal then
+      raise (Not_finite ("a cycle outside the ranked set through " ^ name q))
+    else unf ~target ~path q ts
+  in
+  let ask label phi =
+    let check () =
+      Query.check_raw ~fresh_solver:true ~guard:false ~timeout_ms:30_000
+        ~fenv:(fenv ()) phi
+    in
+    let answer =
+      match Sys.getenv "COAR_UCHC_RANK_CERT_DIR" with
+      | None -> check ()
+      | Some dir ->
+          Z3Smt.Z3interface.with_query_dump
+            (sprintf "%s/cert_%d_%s" dir
+               (Pid.to_int (Core_unix.getpid ()))
+               (String.map label ~f:(fun c ->
+                    if Char.is_alphanum c then c else '_')))
+            check
+    in
+    match answer with
+    | `Unsat -> (label, `Valid)
+    | `Sat _ -> (label, `Invalid)
+    | `Unknown msg -> (label, `Unknown msg)
+    | `Timeout -> (label, `Unknown "timeout")
+  in
+  let guarded label f =
+    match f () with
+    | phi -> ask label phi
+    | exception Not_finite msg -> (label, `Unknown msg)
+  in
+  let c1 =
+    List.map cert ~f:(fun (p, _) ->
+        guarded (name p ^ " (C1)") (fun () ->
+            let pr = Map.Poly.find_exn preds p in
+            let xs = Term.of_sort_env pr.params in
+            let ns =
+              List.init d ~f:(fun _ -> Term.mk_var (Ident.mk_fresh_tvar ()) sort)
+            in
+            let reg, bnds = at p xs in
+            let w =
+              Formula.and_of
+                (reg
+                :: List.concat
+                     (List.mapi ns ~f:(fun e n ->
+                          Formula.geq n zero :: geq_all n (List.nth_exn bnds e))))
+            in
+            let dec q ts =
+              let reg, bnds = at q ts in
+              Formula.mk_and reg
+                (Formula.or_of
+                   (List.init d ~f:(fun k ->
+                        let nk = rank_sub num (List.nth_exn ns k) one in
+                        Formula.and_of
+                          (List.concat
+                             (List.init k ~f:(fun e ->
+                                  geq_all (List.nth_exn ns e) (List.nth_exn bnds e)))
+                          @ (Formula.geq nk zero :: geq_all nk (List.nth_exn bnds k))))))
+            in
+            (* the negation of (C1): a state and rank vector in [W_P] at which
+               [P]'s unfolding fails *)
+            Formula.mk_and w (Formula.mk_neg (unf ~target:dec ~path:[] p xs))))
+  in
+  let c2 =
+    guarded "goal (C2)" (fun () ->
+        Formula.mk_neg
+          (unf ~target:(fun q ts -> fst (at q ts)) ~path:[] goal []))
+  in
+  c2 :: c1
+
 (* [rank_refute ~print ~templates preds goal]: [true] when a ranked certificate (above)
    is found and checked for the system [preds] with goal [goal]; then the goal
    is in the least solution over the standard structure.  [false] when the
@@ -7179,8 +7388,11 @@ let rank_feedback_set verts succ arity =
    [rank_templates_of] reads them.  [ladder]: the coefficient boxes
    [-b, b] searched in turn, each with its own round cap and the learned
    constraints carried over; empty means the one box [rank_coeff_bound]
-   (the search without a ladder); a non-positive [b] declines. *)
-let rank_refute ~print ~templates ?(ladder = []) preds goal =
+   (the search without a ladder); a non-positive [b] declines.
+   [check_certificate]: a certificate is also put to
+   [rank_certificate_check], and one it finds invalid is not taken. *)
+let rank_refute ~print ~templates ?(ladder = []) ?(check_certificate = false)
+    preds goal =
   Common.PhaseTime.with_phase "uchc-rank-refute" @@ fun () ->
   Common.PhaseTime.event_here "uchc-reach-rank-refute";
   let name = Ident.name_of_pvar in
@@ -7794,6 +8006,55 @@ let rank_refute ~print ~templates ?(ladder = []) preds goal =
                 (* the answer rests on this check alone: every negated
                    condition, instantiated, asked again in a context of its
                    own *)
+                (* with [check_certificate], the certificate read off the
+                   candidate (each region and lower bound with the
+                   coefficients substituted) is checked again by
+                   [rank_certificate_check], which builds the conditions from
+                   it alone; a condition it finds invalid refuses the
+                   certificate, one it cannot decide is reported unchecked
+                   and refuses nothing *)
+                let independent () =
+                  if not check_certificate then true
+                  else
+                    let cert =
+                      List.map fpreds ~f:(fun pr ->
+                          let xs = Term.of_sort_env pr.params in
+                          ( pr.name,
+                            ( Evaluator.simplify
+                                (Formula.subst a0 (region pr.name xs)),
+                              List.init d ~f:(fun e ->
+                                  List.map (bounds_at pr.name xs e) ~f:(fun t ->
+                                      Evaluator.simplify_term (Term.subst a0 t)))
+                            ) ))
+                    in
+                    let results =
+                      Common.PhaseTime.with_phase "uchc-rank-cert-check"
+                        (fun () -> rank_certificate_check ~num ~d preds goal cert)
+                    in
+                    List.iter results ~f:(fun (who, res) ->
+                        eprintf "[rank-cert-check] %s %s: %s\n%!" trace_tmpl who
+                          (match res with
+                          | `Valid -> "valid"
+                          | `Invalid -> "INVALID"
+                          | `Unknown msg -> "unchecked (" ^ msg ^ ")"));
+                    let count p = List.count results ~f:(fun (_, r) -> p r) in
+                    let nvalid =
+                      count (function `Valid -> true | _ -> false)
+                    and ninvalid =
+                      count (function `Invalid -> true | _ -> false)
+                    in
+                    eprintf
+                      "[rank-cert-check] %s %s: %d valid, %d invalid, %d \
+                       unchecked of %d conditions\n%!"
+                      trace_tmpl
+                      (if ninvalid > 0 then "FAILED"
+                       else if nvalid = List.length results then "PASS"
+                       else "UNCHECKED")
+                      nvalid ninvalid
+                      (List.length results - nvalid - ninvalid)
+                      (List.length results);
+                    ninvalid = 0
+                in
                 if
                   List.for_all negs ~f:(fun (_, neg) ->
                       Option.is_none
@@ -7802,6 +8063,7 @@ let rank_refute ~print ~templates ?(ladder = []) preds goal =
                              sat ~isolated:true ~timeout_ms:(left_ms ())
                                ~print
                                (Evaluator.simplify (Formula.subst a0 neg)))))
+                  && independent ()
                 then (
                   print
                   @@ lazy
@@ -8167,7 +8429,9 @@ let solve_system_in ~config ~print preds goal =
               Ident.with_replayed_fresh_names ~scope (fun () ->
                   rank_refute ~print
                     ~templates:config.Config.uchc_rank_templates
-                    ~ladder:config.Config.uchc_rank_coeff_ladder st.preds goal)
+                    ~ladder:config.Config.uchc_rank_coeff_ladder
+                    ~check_certificate:config.Config.uchc_rank_check_certificate
+                    st.preds goal)
           | None -> false
         then raise Refuted;
         Interpolation.Unwinding.Refined k

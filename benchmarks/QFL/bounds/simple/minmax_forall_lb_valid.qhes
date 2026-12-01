@@ -1,0 +1,5 @@
+// max(y, 1 - y) <= 1 for every y in [0, 1], and X = 1: the bound holds.  Under the universal the maximum is split
+// into its two arguments, both bounded by 1 on the interval, which is exact there.
+forall (y : real). y >= 0.0 /\ y <= 1.0 => X 0.0 >= max y (1.0 - y)
+s.t.
+X (x : real) : real =mu 1.0;

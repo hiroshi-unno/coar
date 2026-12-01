@@ -16,7 +16,8 @@
    printed after the verdict line under [report_counterexample]), and
    [unknown] otherwise, as it is for a problem with an integrable unknown or
    under a placement option that assumes something of the program (see the
-   comments at those branches). *)
+   comments at those branches).  A file from which no problem is generated
+   is refused with an error naming why, never answered ([with_property]). *)
 
 open Core
 open Common
@@ -73,7 +74,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       | None -> Ok None
       | Some path -> (
           let open Or_error.Monad_infix in
-          Or_error.try_with (fun () -> Yojson.Safe.from_file path)
+          Common.Util.or_error_try_with_sync (fun () -> Yojson.Safe.from_file path)
           >>= function
           | `List [ `String "MuCyc"; r ] -> (
               match MuCyc.Config.of_yojson r with
@@ -279,8 +280,8 @@ module Make (Config : Config.ConfigType) : SolverType = struct
 
   (* Under [toplevel_failure_run], a failing run of the top level of
      [program] alone ([ConcreteEval.toplevel_failure]: an [assert] that fails,
-     or a [Division_by_zero] that escapes, while the top-level items are
-     evaluated) that violates the assertion named [info], as the lines
+     or a [Division_by_zero] or a [Random.int] bound's [Invalid_argument]
+     that escapes, while the top-level items are evaluated) that violates the assertion named [info], as the lines
      [report_counterexample] prints, or [None].  It violates [info] when the
      item that failed starts before the assertion's own item: an assertion
      problem carries the constraints of the items before it and not of those
@@ -290,6 +291,12 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      [find_violation] refuses: the mode changes what an assertion's result
      means, and this run reaches no result.  The evaluation is memoised per
      program: one evaluation answers every assertion. *)
+  (* whether the concrete runs read every external of unknown meaning as a
+     pure function, as the constraint generator does under this setting *)
+  let all_pure =
+    Stdlib.( = ) config.cgen_config.external_determinism
+      Ast.Rtype.External_determinism.Pure
+
   let toplevel_runs = ref None (* global-ok: cleared with [runs] for each file, and keyed by the program physically; one file is solved at a time in one domain *)
 
   let toplevel_run info program =
@@ -300,7 +307,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         | Some (p, found) when phys_equal p program -> found
         | _ ->
             let found =
-              match ConcreteEval.toplevel_failure ~program with
+              match ConcreteEval.toplevel_failure ~all_pure ~program with
               | Error why ->
                   Debug.print
                   @@ lazy
@@ -346,7 +353,9 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      leaves the answer [unknown].  The integer constants of [refutation] (the
      solver's evidence for [unsat], when it kept one) are tried first as the
      values of integer arguments: an order only, every input so built being
-     checked and run as any other. *)
+     checked and run as any other; so are the constants at which a library
+     function the program calls changes behaviour out of the enumeration's
+     reach ([ConcreteEval.library_seeds]). *)
   let failing_run ?(closed_only = false) info ~preds ~copreds ~refutation =
     if
       config.cgen_config.enable_temp_eff
@@ -361,9 +370,14 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       | None -> (
         match (!Cgen.typed_program, Hashtbl.find Cgen.assertion_specs info) with
         | Some program, Some (tvar, rty) -> (
-            let seeds = ConcreteEval.seeds_of_refutation refutation in
+            let refuting = ConcreteEval.seeds_of_refutation refutation in
+            let library =
+              List.filter (ConcreteEval.library_seeds program) ~f:(fun n ->
+                  not (List.mem refuting n ~equal:Z.equal))
+            in
+            let seeds = refuting @ library in
             match
-              ConcreteEval.find_violation ~seeds ~closed_only ~program
+              ConcreteEval.find_violation ~seeds ~closed_only ~all_pure ~program
                 ~fname:(Ident.name_of_tvar tvar) ~rty ()
             with
             | Error why ->
@@ -375,14 +389,16 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 @@ lazy
                      (sprintf
                         "[rcaml:run] %s : %s after %d input(s) (%d of them \
-                         from %d seed(s) of a refutation payload %s), %d \
-                         run(s) (%d dropped for a candidate function argument \
-                         that broke its contract), %d step(s)"
+                         from %d seed(s) of a refutation payload %s and %d \
+                         of the library's bounds), %d run(s) (%d dropped for \
+                         a candidate function argument that broke its \
+                         contract), %d step(s)"
                         info
                         (if Option.is_some s.found then "a failing run"
                          else "no failing run")
-                        s.inputs s.seeded (List.length seeds)
+                        s.inputs s.seeded (List.length refuting)
                         (PCSP.Problem.str_of_refutation_kind refutation)
+                        (List.length library)
                         s.runs s.broken
                         s.steps);
                 Option.map s.found ~f:ConcreteEval.lines_of_run)
@@ -432,7 +448,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       match (!Cgen.typed_program, Hashtbl.find Cgen.assertion_specs info) with
       | Some program, Some (tvar, rty) when states_termination rty -> (
           match
-            ConcreteEval.find_violation ~lasso:admitted_external ~program
+            ConcreteEval.find_violation ~lasso:admitted_external ~all_pure ~program
               ~fname:(Ident.name_of_tvar tvar) ~rty ()
           with
           | Error why ->
@@ -456,7 +472,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                      the independent check; a witness the check rejects
                      decides nothing, and solving proceeds as without it *)
                   match
-                    ConcreteEval.check_lasso ~lasso:admitted_external ~program
+                    ConcreteEval.check_lasso ~lasso:admitted_external ~all_pure ~program
                       ~fname:(Ident.name_of_tvar tvar) ~rty w
                   with
                   | Ok () ->
@@ -962,7 +978,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      inside it), the child is killed and reaped on the way out rather than
      left computing beside the rest of the run. *)
   let shared_attempt gen =
-    let records = ref [] and count = ref None in
+    let records = ref [] and count = ref None and assumptions = ref [] in
     (try
        Out_channel.flush stdout;
        Out_channel.flush stderr;
@@ -982,6 +998,9 @@ module Make (Config : Config.ConfigType) : SolverType = struct
               in
               Rtype.shared_instances := Some (Hashtbl.create (module String));
               Rtype.shared_instance_reuses := 0;
+              (* the assumptions go to this process's parent with the
+                 answers, which states them only if it reports them *)
+              Cgen.defer_assumptions := true;
               (match gen () with
               | Error _ -> ()
               | Ok _ when !Rtype.shared_instance_reuses = 0 ->
@@ -990,6 +1009,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                      ordinary run (see [Rtype.shared_instance_reuses]) *)
                   send `Unshared
               | Ok problems ->
+                  send (`Assumptions (Cgen.assumptions ()));
                   send (`Count (List.length problems));
                   List.iteri problems ~f:(fun i ((_, ptype) as problem) ->
                       match ptype with
@@ -1056,8 +1076,14 @@ module Make (Config : Config.ConfigType) : SolverType = struct
            let rec read () =
              match
                (Stdlib.Marshal.from_channel ic
-                 : [ `Count of int | `Answer of int * string * int | `Unshared ])
+                 : [ `Count of int
+                   | `Answer of int * string * int
+                   | `Unshared
+                   | `Assumptions of string list ])
              with
+             | `Assumptions ls ->
+                 assumptions := ls;
+                 read ()
              | `Unshared ->
                  Debug.print
                  @@ lazy
@@ -1076,7 +1102,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      with exn_ when not (Timer.is_async exn_) ->
        Debug.print
        @@ lazy ("[shared instances] attempt skipped: " ^ Exn.to_string exn_));
-    (!count, List.rev !records)
+    (!count, List.rev !records, !assumptions)
 
   (* [race_shared gen]: the shared-instance attempt raced, in a forked copy
      of this process ([PCSatCommon.ParallelRace]), against the ordinary run
@@ -1092,7 +1118,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      seconds and never delays the ordinary run.
 
      Contract.
-     - [`Won answers] is returned only in the copy, and only when the shared
+     - [`Won (answers, assumptions)] (the attempt's [assumption:] lines) is returned only in the copy, and only when the shared
        generation made [n > 0] problems and every one of them is an assertion
        answered by an answer that stands ([shared_answer_stands]); [answers]
        lists them in order as [(position, assertion, iterations)].  The copy
@@ -1130,9 +1156,10 @@ module Make (Config : Config.ConfigType) : SolverType = struct
              thread can receive.  Behind [shared_attempt]'s fork every inner
              race has ended before its child reports, and the answers reach
              the copy as plain records. *)
-          let n_shared, answers = shared_attempt gen in
+          let n_shared, answers, assumptions = shared_attempt gen in
           match n_shared with
-          | Some n when n > 0 && n = List.length answers -> Some answers
+          | Some n when n > 0 && n = List.length answers ->
+              Some (answers, assumptions)
           | _ ->
               (* for the run to carry over the answers found *)
               let send r =
@@ -1233,7 +1260,11 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       loop 0 [] problems
     in
     match race_shared gen with
-    | `Won answers ->
+    | `Won (answers, assumptions) ->
+        (* this copy reports the attempt's answers, so it states the
+           attempt's assumptions; the process it was copied from, whose
+           generation deferred its own, exits without printing *)
+        Cgen.print_assumptions assumptions;
         Debug.print
         @@ lazy
              (sprintf "[shared instances] the raced attempt answered all %d"
@@ -1249,9 +1280,17 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             | `Count n -> count := Some n
             | `Answer r -> answers := r :: !answers)
         in
+        (* This generation's assumptions are printed after [finish], which
+           returns only when this process reports the run (the copy, if it
+           won, has the run and states its own), so the shared standard
+           error carries them once; a generation or a solve left by an
+           exception still states the ones it made. *)
+        Cgen.defer_assumptions := true;
         Timer.protect
           ~finally:(fun () ->
             PCSatCommon.ParallelRace.finish t;
+            Cgen.defer_assumptions := false;
+            Cgen.print_assumptions (Cgen.assumptions ());
             try Core_unix.close rd
             with exn_ when not (Timer.is_async exn_) -> ())
           (fun () ->
@@ -1263,7 +1302,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                   carried !answers i
                 else None))
     | `Not_started -> (
-        let n_shared, answers = shared_attempt gen in
+        let n_shared, answers, assumptions = shared_attempt gen in
         Debug.print
         @@ lazy
              (sprintf "[shared instances] %d of %s problem(s) answered"
@@ -1271,6 +1310,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 (Option.value_map n_shared ~default:"?" ~f:Int.to_string));
         match n_shared with
         | Some n when n > 0 && n = List.length answers ->
+            Cgen.print_assumptions assumptions;
             Ok (List.init n ~f:(fun i -> (None, Option.value_exn (carried answers i))))
         | _ ->
             gen () >>= fun problems ->
@@ -1280,13 +1320,51 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             plain_loop problems ~answers_for:(fun i ->
                 if same_count then carried answers i else None))
 
+  (* [with_property ~filename gen]: [gen] when it generates at least one
+     problem, and otherwise an error that says why the file has nothing to
+     check.
+
+     Contract: a file from which the generator makes no problem is refused
+     with that error (the run exits non-zero with the reason on standard
+     error) rather than answered.  Before, such a file printed no line and
+     exited 0, which a harness counting answers could not tell from a run
+     that never started; it is neither [unknown] nor a verdict, since no
+     question was asked.  The generator makes problems only from the
+     property annotations [[@@@assert]] (or [[@@@check]]), [[@@@property]]
+     and [[@@@chc]] -- an [[@@@rtype]] or [[@@@types]] annotation states an
+     assumed type, not a property -- and from the [assert]s of [main] only
+     under [check_main_asserts], which is off by default: a program whose
+     property is only its [main]'s [assert]s (a relational benchmark among
+     them) yields nothing under the default.
+     [[@@@check_toplevel]] and [[@@@check_ltl]] are EffCaml's annotations,
+     from which RCaml makes no problem.  A non-empty generation is passed on
+     unchanged, so no answer of a file that states a property moves. *)
+  let with_property ~filename gen () =
+    let open Or_error.Monad_infix in
+    gen () >>= function
+    | [] ->
+        Or_error.error_string
+        @@ sprintf
+             "RCaml: no property to check in %s: the file has no [@@@assert], \
+              [@@@check], [@@@property] or [@@@chc] annotation, and the \
+              asserts of main are checked only with the RCaml option \
+              check_main_asserts = true (off in this configuration; on in \
+              config/solver/rcaml_mucyc_relational.json); [@@@check_toplevel] \
+              and [@@@check_ltl] are EffCaml's annotations \
+              (config/solver/effcaml.json)"
+             filename
+    | problems -> Ok problems
+
   let solutions_of_ml_string ~filename text =
     FrontendGate.protect (fun () ->
         Hashtbl.clear runs;
         Hash_set.clear (unfolding_refuted ());
         toplevel_runs := None;
         let open Or_error.Monad_infix in
-        let gen () = Cgen.from_ml_string config.cgen_config ~filename text in
+        let gen =
+          with_property ~filename (fun () ->
+              Cgen.from_ml_string config.cgen_config ~filename text)
+        in
         if config.merge_instantiation_copies then
           solve_shared_first ~gen >>| List.map ~f:snd
         else gen () >>= main_loop [])
@@ -1299,7 +1377,10 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         match snd (Filename.split_extension filename) with
         | Some "ml" ->
             let open Or_error.Monad_infix in
-            let gen () = Cgen.from_ml_file config.cgen_config filename in
+            let gen =
+              with_property ~filename (fun () ->
+                  Cgen.from_ml_file config.cgen_config filename)
+            in
             if config.merge_instantiation_copies then
               solve_shared_first ~gen >>| fun answered ->
               List.iteri answered ~f:(fun i (problem, sol) ->

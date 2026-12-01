@@ -286,7 +286,7 @@ let selects_terms = function Terms_select _ -> true | Terms_pcsat -> false
     terms), the ungrouped solution is used unchanged.  The strategy check is
     unchanged, so this changes which strategy is proposed and never how an
     answer is decided.
-    [Cav24_sound]: before the copies are combined as under [Separation], the
+    [Mk_determinize]: before the copies are combined as under [Separation], the
     term each copy takes is re-decided by the determinization of Murphy and
     Kincaid (CAV 2024, Section 6): the copies whose key has two or more
     selected terms are ordered into a chain, each offered every term of its
@@ -300,14 +300,25 @@ let selects_terms = function Terms_select _ -> true | Terms_pcsat -> false
     winning choice of the play, so the copies then combine as under
     [Separation] -- one term for a key whose copies all chose it, otherwise
     the separation guards -- with the same validity check.  When the
-    system has more than [Cav24Guards.max_branches] term combinations, when
+    system has more than [MkDetermGuards.max_branches] term combinations, when
     the engine gives no solution, or when a copy's argument point or a
     term's value cannot be read, the selection's own terms are combined as
-    under [Separation]. *)
-type refine_guards = Unguarded | Separation | Cav24_sound [@@deriving yojson]
+    under [Separation].
+    The value was spelled [Cav24_sound] before; that spelling is still read
+    as [Mk_determinize] (the reader below), and only the new one is
+    written. *)
+type refine_guards = Unguarded | Separation | Mk_determinize [@@deriving yojson]
+
+(* The reader of [refine_guards]: the derived one, plus the former spelling
+   ["Cav24_sound"] of [Mk_determinize], so a configuration written before the
+   rename loads to the same record.  Every other input goes to the derived
+   reader unchanged. *)
+let refine_guards_of_yojson = function
+  | `List [ `String "Cav24_sound" ] -> Ok Mk_determinize
+  | json -> refine_guards_of_yojson json
 
 (** The engine that solves the losing relations of [refine_guards =
-    Cav24_sound]; read only there.  [Labels_forward]: forward propagation
+    Mk_determinize]; read only there.  [Labels_forward]: forward propagation
     over the recursion-free system, the least solution (each relation the
     exact set of positions where every remaining choice loses), computed by
     substitution.  [Labels_spacer]: the CHC solver of
@@ -453,6 +464,14 @@ type shape_floor =
   | Next_shape_once
       (** as [Next_shape], but a key's shape is stepped beyond at most once in
           a solve; after that its shapes are kept as fitted ([Last_shape]) *)
+  | Next_shape_later_once
+      (** as [Next_shape_once], but a key's first stored ranking in a solve
+          is kept as fitted even when its template grew: the step is taken
+          only on a later ranking of the key (one stored after an earlier
+          one), and at most once per key.  A first ranking's growth
+          happened from the configured start, before the key had any floor;
+          the step is reserved for a key whose template still had to grow
+          from a floor it already carried. *)
   | Next_shape_past_coeff of int
       (** as [Last_shape], except one growth step ([Diagonal]'s) beyond it
           when some ranking component of that ranking has a coefficient mass
@@ -549,7 +568,11 @@ type t = {
           Every such set gives an encoding with the same solution, so this
           moves which ranking functions are searched for, never a verdict *)
   automaton : LTS.Problem.automaton;
-      [@default { LTS.Problem.route = LTS.Problem.Universal_deterministic }]
+      [@default
+        {
+          LTS.Problem.default_automaton with
+          route = LTS.Problem.Universal_deterministic;
+        }]
       (** how [-p ltsmucal] reduces a linear-time property ([(ltl ...)], or
           [(automaton ... accepts)] with a nondeterministic automaton) to a
           product with an automaton; MuVal's field of the same name, with a
@@ -631,6 +654,28 @@ type t = {
           elimination in a fraction of the time (summed over the runs of the
           inputs it was built for, about a fourteenth), and no verdict was
           seen to change. *)
+  refine_prune_key_disconnected : bool; [@default false]
+      (** After [refine_inline_segments] has inlined a counter-play's
+          clauses, and before [refine_preprocessor] runs on them, drop from
+          each clause's body every block of predicate-free conjuncts that
+          shares no variable with the clause's predicate atoms, its head or
+          the rest of its body, once that block's existential closure (a
+          closed sentence) is decided true; a clause with such a block
+          decided false is dropped whole, being valid.  Exact in meaning:
+          [forall X. (B /\ D) => H] with [D] over variables of its own is
+          [(exists Y. D) => forall X'. (B => H)], so it is [forall X'. (B =>
+          H)] when the sentence holds in every model and valid when it holds
+          in none.  A block is decided by one satisfiability question to Z3,
+          asked once per distinct block up to the renaming of its variables;
+          a block that is quantified, applies a function variable, may not
+          return, or is satisfiable but has an interpretation-dependent term
+          is left in place.  Acts only where inlining acted.  Why: a
+          counter-play's clauses are built once per path through its
+          derivation, so a derivation that shares its steps yields one copy
+          of a key-free branch per path; on one game a round's query clause
+          held 102,944 inlined conjuncts of which 9 were connected to the
+          key atoms, and preprocessing the rest took 540-870 s to return the
+          clauses an earlier round had returned. *)
   determinize : bool; [@default false]
   lra_virtual_terms : bool; [@default false]
       (** Play the real strategy game of [-p smt] with Loos-Weispfenning
@@ -931,7 +976,7 @@ type t = {
           one resets the count, but none follows once the side is skipped).
           [None] re-asks after every lost check.  Exact for the verdict, as
           [freed_reask_timeout] is. *)
-  chain_pair_region_multiphase_depth : int; [@default 2]
+  chain_pair_region_multiphase_depth : int; [@default 4]
       (** Read only with [resynthesise_wf_rankings] and the regions of
           [generalise_chain_pairs] or [chain_pair_regions_by_mbp].  A region
           with no linear ranking is dropped; with this above 1, such a region
@@ -949,7 +994,15 @@ type t = {
           instance of the ranking template (one piece, a trivially true
           discriminator), well-founded for any coefficients, and an answer
           still comes only from a won strategy check.  At 1 (or below), as
-          before the field existed. *)
+          before the field existed.  Why 4 and not 2: over a corpus of 569
+          strategy-synthesis and termination inputs, depth 4 decided two
+          termination inputs in under a second each (in every one of six
+          runs) that depth 2 decided in none of six within 300 s, and no
+          input that depth 2 decides was confirmed lost.  The extra cost
+          falls only on a region with no linear ranking and no nested one of
+          a smaller depth: depths are tried from 2 upward and the first
+          found is kept, so at most two more linear programs per such
+          region. *)
   chain_pair_lex_candidate_depth : int; [@default 3]
       (** Read only with [resynthesise_wf_rankings].  When a ranking key's
           copy is re-synthesised as one well-founded relation (over its
@@ -1018,6 +1071,19 @@ type t = {
           from the 68 (511 qualifiers) answered nothing in 40 s, and from the
           7 (44 qualifiers) answered in 1.7 s.  Off, the projection is stated
           as it comes. *)
+  chain_pair_region_eq_before_value : bool; [@default false]
+      (** Read only with the regions of [generalise_chain_pairs] or
+          [chain_pair_regions_by_mbp].  On, the
+          projection that makes a region eliminates a variable whose theory
+          rule failed through an affine equation that solves for it, when the
+          projected literals hold one, before falling back to the variable's
+          model value.  The region is then exact in the directions that
+          equation reaches.  Off, every such variable takes its model value:
+          a clause-local copy of a state variable that occurs in a nonlinear
+          update pins the state variable to one value, and a ranking that
+          only bounds the pinned variable then passes for the region (on a
+          loop with a degree-5 update the re-synthesis ranked one ground step
+          per round). *)
   chain_pair_region_window_min_pairs : int; [@default 0]
       (** Read only with [chain_pair_region_window] above 0.  Above 0, the
           window is applied to a play only when the play asks more than this
@@ -1125,6 +1191,25 @@ type t = {
           construction, where the 3 regions alone take one question per
           level.  The candidate is checked against every region and pair as
           before.  Off, every pair is read. *)
+  chain_pair_lex_candidate_cert_suffix : bool; [@default true]
+      (** Read only with [chain_pair_lex_candidate_depth] above 0 and
+          [chain_pair_region_multiphase_depth] above 1, when some of a key's
+          regions hold a multiphase certificate, some hold none, and no
+          certificate alone is accepted.  Before the lexicographic candidate,
+          offer one whose components are a lexicographic prefix built over
+          the regions without a certificate and the ground pairs no region
+          holds at, followed by one certificate's components (shortest
+          segment first); it is accepted only when it contains every region,
+          certified or not, and every pair, and then every region is asked
+          of it.  Without it, the lexicographic candidate is built over the
+          uncertified regions and every pair outside them, so the points of
+          the certified regions enter its rows and its constants are fitted
+          to them: on a loop with a branch needing a nested ranking, each
+          refinement offered the same order with a constant two larger and
+          the next play went past it.  Soundness is that of
+          [chain_pair_region_multiphase_depth]: the candidate is an instance
+          of the ranking template, well-founded for any components.  Off, as
+          before the field existed. *)
   chain_pair_lex_candidate_linear_above : int option; [@default Some 3]
       (** Read only with [chain_pair_lex_candidate_depth] above 0, and only
           when [chain_pair_lex_candidate_linear] is off.  [Some b]: when one
@@ -1304,6 +1389,52 @@ type t = {
           every non-empty piece and is smaller.  Soundness is that of
           [chain_pair_lex_candidate_sign_cells]: the offered order is still
           checked to contain every region and pair. *)
+  chain_pair_lex_candidate_nested : bool; [@default true]
+      (** Read only with [chain_pair_lex_candidate_depth] above 0.  Before
+          the lexicographic linear construction (and so before the
+          two-piece one), ask for a lexicographic-nested ranking
+          ([RankingCheck.lex_nested_ranking]): each update family of the
+          regions (the regions whose affine hull is or implies one affine
+          update of the state) gets one role word over the components --
+          non-increasing, decreasing by 1 less the sum of a set of earlier
+          decreasing components, or unconstrained -- asked as one linear
+          query over the generators of the family's closed convex hull.  A
+          multiphase loop such as [x' = x + y, y' = y + z, z' = z - 1] has
+          such a ranking and no lexicographic linear one.  Soundness is that
+          of [chain_pair_lex_candidate_depth]: the offered order is
+          [template_order] on the components, which is well-founded, and it
+          is offered only when it is proved to contain every region and
+          pair.  When it gives nothing, or its order is rejected, the
+          lexicographic linear construction and the later ones are asked as
+          without the field, so the field changes which candidate is offered
+          first and adds none the check would not accept. *)
+  chain_pair_lex_candidate_nested_p_after_n : bool; [@default true]
+      (** Read only with [chain_pair_lex_candidate_nested].  Let a
+          non-increasing component follow a decreasing one in a family's role
+          word (the words [{P, N}* N U*] instead of [P* N* U*]).  The two
+          branches [x' = x + z, z' = z - 1] and [x' = x + y, y' = y - 1]
+          under [x >= 1] are ranked by [(z + 1, y + 1, x)] only that way: [y
+          + 1] passes on the first branch after [z + 1] decreased.  Soundness
+          is unchanged: a pair of a region with such a word is still inside
+          [template_order] on the components (the least decreasing component
+          that is non-negative is preceded by no unconstrained one), and the
+          offered order is checked to contain every region and pair. *)
+  chain_pair_lex_candidate_nested_clauses : bool; [@default true]
+      (** Read only with [chain_pair_lex_candidate_nested].  Ask the nested
+          question first with each region's transition polyhedron added: the
+          clause instances of the play segment the region was read from,
+          their disjunctions resolved to the disjunct the play took and
+          every variable but the two visits' states projected away exactly
+          over the rationals, rather than at the play's point by model-based
+          projection.  The regions of a loop read near a play's points give
+          a hull that a ranking can fit while missing the loop's other
+          pairs, so the next play refutes it; one fitted to the transition
+          polyhedra ranks every pair of the step.  When that question gives
+          nothing, or its order is rejected, the question over the regions
+          alone is asked as without the field.  Soundness is that of
+          [chain_pair_lex_candidate_nested]: adding sets to the question
+          only removes solutions, and the offered order is checked to
+          contain every region and pair. *)
   bound_last_refinement : bool; [@default false]
       (** Ask the last form of a ranking refinement -- the one with disjoined
           [DWF] pieces, reached when the re-synthesis attempts over the
@@ -1345,12 +1476,12 @@ type t = {
   refine_guards : refine_guards; [@default Separation]
       (** Read only under [Terms_select]; see [refine_guards]. *)
   refine_labels : refine_labels; [@default Labels_forward]
-      (** Read only under [refine_guards = Cav24_sound]; see
+      (** Read only under [refine_guards = Mk_determinize]; see
           [refine_labels]. *)
   refine_labels_spacer_solver : PCSPSolver.Config.t ext_file;
       [@default Common.Util.ExtFile.Filename "./config/solver/spacer_sol.json"]
       (** The CHC solver of [refine_labels = Labels_spacer]; loaded only when
-          [refine_guards = Cav24_sound] and [refine_labels = Labels_spacer],
+          [refine_guards = Mk_determinize] and [refine_labels = Labels_spacer],
           and read only there. *)
   refine_counter_play : refine_counter_play; [@default Lifted_free_goal]
       (** See [refine_counter_play]. *)
@@ -1371,6 +1502,26 @@ type t = {
           sent the constraint solver a problem it did not answer in 98 s.  It
           only proposes the opponent's terms, so no answer rule is added.  Off,
           such a refinement always goes to the constraint solver. *)
+  select_skolem_mixed_terms : bool; [@default false]
+      (** Read only where [select_skolem_mixed_sorts] answers a refinement
+          (and not for a joint demand).  Before the constants, try terms over
+          the state: when the weakened formula is sort-separated (no atom
+          mentions an integer and a real variable together, and none holds a
+          conversion between them), each key whose result is a variable gets
+          the term model-guided selection gives in the theory of its result's
+          sort, over the formula with every atom of the other sort replaced by
+          its truth value at the current model, and the key's arguments are
+          inverted each in its own sort; a key with pinned definitions keeps
+          them.  Used only when every formula with the solution substituted
+          checks valid; any refusal falls back to the constants exactly as
+          with the field off.  It only proposes the opponent's terms, so no
+          answer rule is added. *)
+  select_skolem_div_inverse : bool; [@default false]
+      (** Read only under [select_skolem_mixed_terms].  Also invert an integer
+          key argument [c*x + k] with [|c| >= 2], by [(p - k) div c]: exact on
+          the argument's image for every rounding mode, and total, so the
+          function stays single-valued.  Off, such an argument determines no
+          variable, as on the one-sort route. *)
   select_initial_atom_rows : bool; [@default false]
       (** Read only where [select_skolem_mixed_sorts] answers a refinement.
           Besides the one model's constants, offer more initial values of the
@@ -1521,6 +1672,107 @@ type t = {
           that shares nothing with the one before.  The solver may return a
           different play than the unseeded search would, so the trajectory
           can change; an extra play never decides an answer. *)
+  accelerate_check_loops : bool; [@default true]
+      (** On by default; [false] asks every check as it is, and with it turns
+          off the fields below that are read only under this one.  Ask
+          the strategy check's solver the check with the acceleration
+          of each convex translation self-loop added: for a clause
+          [P(xs) <= g(xs) /\ P(xs + d)] (distinct integer variables [xs], a
+          constant vector [d] other than zero, [g] a conjunction of linear
+          equations and inequalities over [xs], after dropping each other
+          conjunct that Z3 shows those imply) the clause
+          [P(xs) <= k >= 1 /\ g(xs) /\ g(xs + (k-1)*d) /\ P(xs + k*d)].  Each
+          added clause is a consequence of its loop (an affine guard that
+          holds at both ends of a translation holds at every point between),
+          so the asked system has exactly the check's models and its answer
+          decides the same question; what changes is that a refutation in
+          which the loop runs [m] times needs one step, so a check whose
+          every refutation runs a loop [2^31] times can be refuted at all.
+          A win is read as before.  A refutation whose derivation holds an
+          acceleration step of [k >= 2] is not a play of the check's own
+          clauses, so the check itself is asked for a play at the same
+          budget; when it gives none the refutation is read without a
+          derivation: a side without a strategy unknown is refuted as by any
+          derivation-less [unsat], a side with one passes the turn without a
+          refinement.  A refutation
+          without such a step is read as before.  Applies to every ask of
+          the check's main solver (the in-process ask, a continued or
+          re-checking copy, the bounded and ranking probes); the ground
+          split, the extra plays and the backup solver ask the check as it
+          is. *)
+  accelerate_check_loops_extended : bool; [@default true]
+      (** Read only with [accelerate_check_loops]; on by default.  Also
+          accelerate the loops reached by unfolding and normalising the
+          check's clauses:
+          the clausal form of each formula of at most 64 clauses is read,
+          a cycle of at most three clauses through a predicate's strongly
+          connected component is unfolded into one clause (a second premise
+          of the component resolved with a clause of its predicate that has
+          none), a disjunctive guard is split, an equation defining a
+          variable outside the head or fixing a head variable to a constant
+          is substituted, and the result, when it is a translation self-loop
+          whose guard is linear up to conjuncts (and premises) over the
+          arguments the loop does not change, gets the acceleration with
+          those conjuncts and premises kept once.  Every step maps a
+          consequence of the check to one, so the asked system still has
+          exactly the check's models.  A derivation through such a loop's
+          acceleration with any [k] is not a play of the check's clauses
+          (the unfolded nodes are skipped), and is read as one with an
+          acceleration step of [k >= 2] above.  Decided from the formulas'
+          shapes; no solver is asked. *)
+  accelerate_check_nonconstant_steps : bool; [@default true]
+      (** Read only with [accelerate_check_loops_extended]; on by default.  Also
+          accelerate an unfolded loop whose step is not a constant translation:
+          a head argument the guard fixes to a constant is substituted on both
+          sides of its step first (so a frame argument the guard pins counts as
+          unchanged), and then a loop that translates some arguments by
+          constants and resets each other one to an affine function of the
+          translated and unchanged arguments, or replaces each other one by a
+          value that occurs nowhere else in the clause (a havoc), gets its
+          closed form with [k >= 2]: for resets the guard asked at the first
+          state, after one step and after [k - 1] steps (the state is affine in
+          the step count from the first step on); for havocs the guard at the
+          first state and its projection onto the translated arguments, computed
+          exactly by eliminating the havocked arguments, at the second and the
+          [k]-th state.  Each added clause is a consequence of its loop, so the
+          asked system keeps exactly the check's models.  A loop mixing resets
+          and havocs, a reset reading a reset argument, and a projection the
+          elimination cannot compute exactly are declined.  A refutation through
+          such a step is read as one through an acceleration step of [k >= 2];
+          it is never written out. *)
+  accelerate_check_expand_bound : int; [@default 0]
+      (** Read only with [accelerate_check_loops]; [0] (the default) is
+          off.  A refutation through acceleration steps is written out
+          before the check itself is re-asked: each acceleration step of an
+          exact loop (one clause of the check) deriving [P(a)] from
+          [P(a + k*d)] becomes the [k] instances of that clause between the
+          two, so the result is a derivation of the check's own clauses (the
+          step's guard holds at both ends of the segment and is linear in
+          the moving arguments, so it holds at every state between) and is
+          read as a play: the run refines from it as from any refutation.
+          Declined, falling back to the re-ask, when more than this many
+          steps would be written in all, or when a step is of a loop that
+          is not exact. *)
+  accelerate_vertex_reading : bool; [@default true]
+      (** Read only with [accelerate_check_loops]; on by default.  A refutation
+          through acceleration steps that [accelerate_check_expand_bound] did
+          not write out is read as a play in its vertex form before the check
+          itself is re-asked: each acceleration step of an exact loop deriving
+          [P(a)] from [P(a + k*d)] with [k >= 4] becomes the loop's clause at
+          the segment's two ends (deriving [P(a)] from [P(a + d)] and [P(a +
+          (k-1)*d)] from [P(a + k*d)]) joined by one ground step [P(a + (k-1)*d)
+          => P(a + d)], a consequence of the check (the [k - 2] loop steps
+          between derive it); a smaller [k] is written out in full.  Every state
+          the result visits is one the written-out play visits, in the same
+          order, so the pairs and decisions a refinement reads off it are pairs
+          and decisions of a play of the check: the extreme points of the
+          segment, which for a single linear ranking (a convex relation) and an
+          affine term stand for the whole segment.  A ranking key whose current
+          ranking is not such a conjunction of linear (in)equalities is then
+          never kept unchanged on the strength of those pairs alone (they need
+          not stand for the segment); it is refined.  Declined, falling back to
+          the re-ask, on a step of a loop that is not exact (unfolded, reset or
+          havoc loops). *)
   carry_lemmas_across_rungs : bool; [@default true]
       (** Seed a strategy check asked in this process with the lemmas Spacer
           learned in the previous in-process ask of the same check that ran
@@ -1596,6 +1848,33 @@ type t = {
           A timeout is never a verdict and the turn order is no answer rule,
           so this changes when and whether a run answers, not which rule an
           answer rests on. *)
+  own_ranking_repair : bool; [@default false]
+      (** Off by default.  The strategy check's loop acceleration and the
+          reading of an accelerated refutation at its vertex copies refine the
+          opponent inside the procedure itself, and with both on this repair
+          decided no verdict on the default portfolio's corpus of
+          integer-transition-system and fixpoint-logic inputs: where it acted,
+          both values gave the same answer on every input that answered, at a
+          cost of up to twice the time on some inputs and a few seconds saved
+          on others.  It is also a step outside the strategy-iteration
+          procedure, whose progress argument does not cover it.  [true] turns
+          on what follows.
+          When the checked side has lost its check, the counter-play taught the
+          opponent nothing new (its refinement is unchanged or fails), and the
+          checked side has ranking keys: ask the same check once more with
+          those keys kept as predicates defined by their current rankings, so
+          that a counter-play that wins only by a step the checked side's own
+          ranking does not cover ends in a ranking atom at that step; refine
+          the checked side's rankings from that play (the ranking joined with
+          the new piece, as for any refinement) and check the same side
+          again.  Without it, such a play ends at a clause the empty or
+          partial ranking folded into a fact, which holds no visit pair, so
+          no refinement reaches the ranking and the turn passes to an
+          opponent whose own check may be a play too long for the backend
+          (a loop bounded by 2^31 steps).  Neither value adds an answer
+          rule: answers still come only from checks that returned, and the
+          joined ranking goes through the same well-foundedness guards as
+          any other. *)
   empty_strategy_chc_solver : PCSPSolver.Config.t ext_file option;
       [@default None]
       (** The solver for the strategy check when the checked side has no
@@ -1722,6 +2001,26 @@ type t = {
           question as with the field off and only its size changes.  The
           strategy check decides every answer either way.  Off, the
           whole-clause substitution, as before the field existed. *)
+  bind_term_alternatives : bool; [@default false]
+      (** Read only with [miniscope_term_alternatives] (and so
+          [name_term_alternatives]), where the one-point rule places a key.
+          Off, a key (or unit) of [k] terms placed at a subformula [s] becomes
+          [k] copies of [s], each with the key's results replaced by one
+          term; keys placed at nested subformulas multiply, so a box of [n]
+          two-term keys whose results meet in one subformula gives [2^n]
+          copies.  On, it becomes one node binding the results, the
+          disjunction over its rows of [s] with the row substituted, and a key
+          placed above wraps that node instead of copying it; naming gives
+          such a node one fresh predicate [N] defined by [N(z) \/ s] and the
+          node [not N(z)[row_1] \/ .. \/ not N(z)[row_k]], so nested keys cost
+          the sum of their term counts in atoms and one definition each.
+          Where the naming conditions fail (an alternative with a positive
+          predicate atom, or copies small enough that naming does not pay),
+          the node is copied as with the field off.  Exact either way (the
+          node denotes the copies' disjunction; [N := not s] and the
+          definition's monotonicity argument hold as for the copies' names),
+          so the check decides the same question.  The copy-blind encoding
+          never receives such a node: it places its own trees with copies. *)
   select_prefer_bound : bool; [@default true]
       (** Read only when [refine_terms] is [Terms_select].  The published
           model-guided selection over the reals takes the midpoint of the
@@ -1738,6 +2037,23 @@ type t = {
           ends, which [refine_guards = Separation] then combines.  The strategy check
           is unchanged, so this changes which strategy is proposed and never
           how an answer is decided. *)
+  select_project_undetermined : int; [@default 64]
+      (** Read only when [refine_terms] is [Terms_select]; [0] is off.  When
+          the selection's term for a key mentions a variable the key's
+          arguments do not determine, the key's function is a constant (the
+          model's value).  With a bound [n > 0], the variables connected to
+          the key's result through atoms of the weakened formula, other than
+          the result and the argument-determined variables, are projected out
+          at the current model (model-based projection, one variable at a
+          time, each replaced by the selection's own term for it), and the
+          result is selected again from the projected formula; a term over
+          the arguments alone is then used, and the projected variables are
+          re-evaluated at the moved model in reverse order.  Skipped, as with
+          the field off, when more than [n] variables would be projected:
+          the projection costs about [n] substitutions over the formula per
+          key, so the default [64] bounds the pass at 64 substitutions per
+          key.  Only which candidate is proposed changes: every solution is
+          checked valid as with the field off before it is used. *)
   relative_completeness : relative_completeness_mode; [@default Rc_off]
       (** See [relative_completeness_mode].  Refused together with
           [skolem_term_window], which drops terms and so would undo an offer.
@@ -2532,7 +2848,7 @@ let instantiate_ext_files cfg =
     Preprocessing.Preprocessor.Config.load_ext_file cfg.refine_preprocessor
     >>= fun refine_preprocessor ->
     (match (cfg.refine_guards, cfg.refine_labels) with
-    | Cav24_sound, Labels_spacer ->
+    | Mk_determinize, Labels_spacer ->
         PCSPSolver.Config.load_ext_file cfg.refine_labels_spacer_solver
     | _ -> Ok cfg.refine_labels_spacer_solver)
     >>= fun refine_labels_spacer_solver ->

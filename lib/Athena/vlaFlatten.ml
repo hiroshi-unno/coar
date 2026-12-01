@@ -301,20 +301,55 @@ let rewrite_text text ast ~ids =
     Buffer.add_string buf (slice text ~from:last ~upto:(String.length text));
     Some (Buffer.contents buf, List.map plans ~f:(fun (c, _) -> c.name))
 
+type outcome =
+  | Flattened of string list  (** the arrays rewritten *)
+  | Unchanged
+      (** no array qualifies, or a header is included by a relative name *)
+  | Unreadable of string
+      (** clang could not read the program; the reason, from clang's first error
+          line when it printed one *)
+
+(* clang 16 and later make three things errors by default that C89 allowed
+   and GCC still accepts with a warning: a call of an undeclared function, a
+   declaration with no type (implicit [int]), and an [int] used as a pointer.
+   Benchmark programs often call [__VERIFIER_nondet_int] with no declaration,
+   and Frama-C reads such a program; so the pass reads them as warnings
+   ([-w] then silences them) rather than leaving the program unread. *)
+let lenient_flags =
+  [
+    "-Wno-error=implicit-function-declaration";
+    "-Wno-error=implicit-int";
+    "-Wno-error=int-conversion";
+  ]
+
+(* clang's first line that reports an error, without its file prefix *)
+let first_error text =
+  String.split_lines text
+  |> List.find_map ~f:(fun line ->
+      match String.substr_index line ~pattern:"error: " with
+      | Some i -> Some (String.drop_prefix line i)
+      | None -> None)
+
 (* The program [src] with its qualifying arrays flattened, written to
-   [dir/out] (a name relative to [dir]); [Some names] when it rewrote any,
-   [None] when the program is left as it is: no array qualifies, clang
-   could not read it, or it includes a header by a relative name, which the
-   copy in [dir] would not find.  [clang args] reads the program as the
-   later steps do. *)
+   [dir/out] (a name relative to [dir]): [Flattened names] when it rewrote
+   any, [Unchanged] when no array qualifies or the program includes a header
+   by a relative name (which the copy in [dir] would not find), and
+   [Unreadable reason] when clang could not read it, so that the caller can
+   say why a variable-length array was left for Frama-C, which refuses one
+   on an inner dimension.  [clang args] reads the program as the later steps
+   do, with [lenient_flags] added. *)
 let run ~clang ~args ~dir ~src ~out =
   let text = In_channel.read_all src in
   if
     (not (String.is_substring text ~substring:"["))
     || String.is_substring text ~substring:"#include \""
-  then None
+  then Unchanged
   else
     let ast_file = Filename.concat dir (out ^ ".ast.json") in
+    let err_file = Filename.concat dir (out ^ ".ast.err") in
+    let remove file =
+      try Core_unix.unlink file with Core_unix.Unix_error _ -> ()
+    in
     (* [spawn_session] does not search PATH *)
     let clang =
       if String.mem clang '/' then clang
@@ -329,24 +364,39 @@ let run ~clang ~args ~dir ~src ~out =
     in
     let pid =
       Process.spawn_session clang
-        ([ "-fsyntax-only"; "-w"; "-Xclang"; "-ast-dump=json" ] @ args @ [ src ])
-        ~stdout:ast_file
+        ([ "-fsyntax-only"; "-w" ] @ lenient_flags
+        @ [ "-Xclang"; "-ast-dump=json" ]
+        @ args @ [ src ])
+        ~stdout:ast_file ~stderr:err_file
     in
-    match Process.wait pid with
+    let status = Process.wait pid in
+    let errors = try In_channel.read_all err_file with Sys_error _ -> "" in
+    remove err_file;
+    match status with
     | Caml_unix.WEXITED 0 -> (
         let ast =
-          try Some (Yojson.Safe.from_file ast_file)
-          with Yojson.Json_error _ | Sys_error _ -> None
+          try Ok (Yojson.Safe.from_file ast_file)
+          with Yojson.Json_error m | Sys_error m -> Error m
         in
-        (try Core_unix.unlink ast_file with Core_unix.Unix_error _ -> ());
-        match
-          Option.bind ast ~f:(fun ast ->
-              rewrite_text text ast ~ids:(in_main ~main:src ast))
-        with
-        | Some (rewritten, names) ->
-            Out_channel.write_all (Filename.concat dir out) ~data:rewritten;
-            Some names
-        | None -> None)
-    | _ ->
-        (try Core_unix.unlink ast_file with Core_unix.Unix_error _ -> ());
-        None
+        remove ast_file;
+        match ast with
+        | Error m -> Unreadable ("clang's syntax tree could not be read: " ^ m)
+        | Ok ast -> (
+            match rewrite_text text ast ~ids:(in_main ~main:src ast) with
+            | Some (rewritten, names) ->
+                Out_channel.write_all (Filename.concat dir out) ~data:rewritten;
+                Flattened names
+            | None -> Unchanged))
+    | status ->
+        remove ast_file;
+        Unreadable
+          (match first_error errors with
+          | Some e -> e
+          | None -> (
+              match status with
+              | Caml_unix.WEXITED n ->
+                  Printf.sprintf "clang exited with status %d" n
+              | Caml_unix.WSIGNALED n ->
+                  Printf.sprintf "clang was killed by signal %d" n
+              | Caml_unix.WSTOPPED n ->
+                  Printf.sprintf "clang was stopped by signal %d" n))

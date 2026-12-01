@@ -1,0 +1,14 @@
+# A query with one bound per post-condition, written in-house from Kazuki Watanabe's hand-written QFL problem
+# MultiplePostConditions/rw8_maxub by its structure: one loop, a tick for each constant reward, a nondeterministic
+# choice for max (min against a lower bound), a diverging branch for missing probability mass, and the
+# post-expectation and the bound as vectors (one query per index, as the QFL problem's lists are read).
+real x;
+real y;
+
+x := 4;
+y := 0;
+while (x >= 2) {
+	{ tick(1); { x := x - 1 } [2/3] { x := x + 1 } } [] { x := 0 }
+}
+
+?Ert[[not (x >= 2)] * ([y <= 10] * ([x = 0] * (10 - y) + [not (x = 0)] * ([x = 1] * y)))] <= 16

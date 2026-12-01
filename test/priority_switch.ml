@@ -41,6 +41,14 @@
       every closed walk up to length 6 is refuted exactly when it is under
       the plain loop levels.
 
+   9. [loop_levels_self_loops_root = Root_raised_unless_nested_raised]: on
+      check 8's input (no nested head is raised) it gives [Root_raised]'s
+      priorities; on a nest Q > R > S whose middle head R calls itself and
+      shares its node with S, R is raised, so the outermost head Q keeps its
+      level as under [Root_kept], and Q is below [Root_raised]'s; every closed
+      walk up to length 6 is refuted exactly when it is under the plain loop
+      levels.
+
    Exit status 0 when every check holds.  Run from the repository root. *)
 open Core
 open Ast
@@ -62,14 +70,25 @@ R (i: int) (j: int): bool =mu (j >= 10 /\ Q (i + 1) 0) \/ (j < 10 /\ R i (j + 1)
 P (x: int): bool =mu x <= 0 \/ P (x - 1);
 |}
 
+(* for check 9: the middle loop R also calls itself and shares its node with
+   the innermost loop S *)
+let text9 =
+  {|Q 0 0 0
+s.t.
+Q (i: int) (j: int) (k: int): bool =mu i >= 10 \/ (j < 0 /\ Q (i + 1) j k) \/ (j >= 0 /\ R i 0 0);
+R (i: int) (j: int) (k: int): bool =mu (j >= 10 /\ Q (i + 1) 0 0) \/ (j < 10 /\ k < 0 /\ R i (j + 1) k) \/ (j < 10 /\ k >= 0 /\ S i j 0);
+S (i: int) (j: int) (k: int): bool =mu (k >= 10 /\ R i (j + 1) 0) \/ (k < 10 /\ S i j (k + 1));
+|}
+
 let failures = ref 0
 
 let check what ok =
   printf "%s: %s\n" (if ok then "ok" else "FAILED") what;
   if not ok then incr failures
 
-let reduce_map ?(loop_levels_self_loops = false) ~loop_levels ~loop_levels_from
-    muclp =
+let reduce_map ?(loop_levels_self_loops = false)
+    ?(loop_levels_self_loops_root = MuCLP.Reducer.Config.Root_raised)
+    ~loop_levels ~loop_levels_from muclp =
   let module R = MuCLP.Reducer.Make (struct
     let config =
       MuCLP.Reducer.Config.
@@ -86,6 +105,7 @@ let reduce_map ?(loop_levels_self_loops = false) ~loop_levels ~loop_levels_from
                 loop_levels_packed = true;
                 loop_levels_per_node = false;
                 loop_levels_self_loops;
+                loop_levels_self_loops_root;
                 loop_levels_from;
               };
         }
@@ -323,6 +343,58 @@ let () =
            && List.for_all walks ~f:(fun w ->
                   Bool.equal (refutes (initial nwf) w)
                     (refutes (initial nwf_p) w))));
+  (* 9. [Root_raised_unless_nested_raised]: the outermost head is raised
+     exactly when no nested head is *)
+  let muclp9 =
+    match MuCLP.Util.from_string ~print:(fun _ -> ()) text9 with
+    | Ok muclp -> muclp
+    | Error e -> failwith (Error.to_string_hum e)
+  in
+  let with_root root muclp =
+    families
+      (reduce_map ~loop_levels_self_loops:true
+         ~loop_levels_self_loops_root:root ~loop_levels:true
+         ~loop_levels_from:Reduction muclp)
+  in
+  let pris fams = List.map [ "Q"; "R"; "S" ] ~f:(pri fams) in
+  let unl8 =
+    with_root MuCLP.Reducer.Config.Root_raised_unless_nested_raised muclp8
+  in
+  check "self_loops_root unless nested: no nested head raised -> Root_raised's \
+         priorities"
+    (Stdlib.( = )
+       (List.map [ "Q"; "R"; "P" ] ~f:(pri unl8))
+       (List.map [ "Q"; "R"; "P" ] ~f:(pri selfl)));
+  let plain9 = reduce ~loop_levels:true ~loop_levels_from:Reduction muclp9 in
+  let raised9 = with_root MuCLP.Reducer.Config.Root_raised muclp9 in
+  let kept9 = with_root MuCLP.Reducer.Config.Root_kept muclp9 in
+  let unl9 =
+    with_root MuCLP.Reducer.Config.Root_raised_unless_nested_raised muclp9
+  in
+  let q_below a b =
+    match (pri a "Q", pri b "Q") with
+    | Some (p, _), Some (p', _) -> p < p'
+    | _ -> false
+  in
+  check "self_loops_root unless nested: R raised -> Q kept (Root_kept's \
+         priorities), below Root_raised's Q"
+    (Stdlib.( = ) (pris unl9) (pris kept9)
+    && (not (Stdlib.( = ) (pris unl9) (pris raised9)))
+    && q_below unl9 raised9
+    && List.for_all [ "Q"; "R"; "S" ] ~f:(fun n ->
+           Option.is_some (pri unl9 n)));
+  check "self_loops_root unless nested: every closed walk up to length 6 is \
+         refuted exactly when it is under the plain loop levels"
+    (List.for_all [ (unl9, plain9); (raised9, plain9); (kept9, plain9) ]
+       ~f:(fun (cand, base) ->
+         List.equal String.equal (Map.Poly.keys cand) (Map.Poly.keys base)
+         && Map.Poly.for_alli cand ~f:(fun ~key ~data:((nwf, _) as fam) ->
+                let nwf_p, _ = Map.Poly.find_exn base key in
+                let walks = closed_walks (List.map (snd fam) ~f:snd) 6 in
+                (not (List.is_empty walks))
+                && List.for_all walks ~f:(fun w ->
+                       Bool.equal (refutes (initial nwf) w)
+                         (refutes (initial nwf_p) w)))));
   if !failures > 0 then (
     printf "%d check(s) failed\n" !failures;
     exit 1)

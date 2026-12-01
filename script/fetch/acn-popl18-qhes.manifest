@@ -1,5 +1,5 @@
-# acn-popl18-qhes: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.7.16 (branch benchauto-1122).
+# acn-popl18-qhes: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.7.16.
 gen_lexrsm_qhes.py	benchmarks/QFL/termination/acn-popl18/ForExperiments/aaron2.qhes	0c46fa12ea5d30cd7969bccca6928ded43939d62246aead808cc067f7f321c66
 gen_lexrsm_qhes.py	benchmarks/QFL/termination/acn-popl18/ForExperiments/alain.qhes	5b750cd9c5bfd93c5126dd620df25baeab928c1457bc4ec98d7592022d5fb2e7
 gen_lexrsm_qhes.py	benchmarks/QFL/termination/acn-popl18/ForExperiments/ax.qhes	dad8183d3da8be7f7ca02b0e48de288330f7cc75cf754912be37a8bfa95ea0b4

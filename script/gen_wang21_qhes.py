@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Translate the benchmark programs of Wang, Sun, Fu, Chatterjee and Goharshady, "Quantitative Analysis of
 Assertion Violations in Probabilistic Programs", PLDI 2021 (https://doi.org/10.1145/3453483.3454102), into stochastic
-Horn questions: benchmarks/QFL/stochastic_horn/wang21/*.qhes, for `-p qfl -c config/solver/mucyc_stochastic_horn.json`.
+Horn questions: benchmarks/QFL/bounds/wang21/*.qhes, for `-p qfl -c config/solver/mucyc_stochastic_horn.json`.
 
 Input: the programs of the paper's replication package ("Replication Package for Article: Quantitative Analysis of
 Assertion Violations in Probabilistic Programs", https://doi.org/10.1145/3410310; the authors' files are under the MIT
@@ -58,8 +58,8 @@ from math import comb, log10
 
 sys.set_int_max_str_digits(0)
 
-SRC = "benchmarks/QFL/stochastic_horn/wang21-src/Benchmarks"
-OUT = "benchmarks/QFL/stochastic_horn/wang21"
+SRC = "benchmarks/QFL/bounds/wang21-src/Benchmarks"
+OUT = "benchmarks/QFL/bounds/wang21"
 EXACT_LIMIT = 10000  # decimal digits of numerator plus denominator for an exact-value pair
 CITE = ("Wang, Sun, Fu, Chatterjee and Goharshady, Quantitative Analysis of Assertion Violations in Probabilistic\n"
         "   Programs, PLDI 2021, https://doi.org/10.1145/3453483.3454102")

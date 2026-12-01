@@ -256,6 +256,15 @@ and int_cmp_vars_of_formula = function
   | LetFormula (_, _, t, phi, _) ->
       Set.union (int_cmp_vars_of_term t) (int_cmp_vars_of_formula phi)
 
+(* [has_int_comparison qfl query]: some body, query argument or query bound
+   compares integers over a variable, so the narrow and the wide readings of
+   [relaxers] give different relaxed problems (a guess by shape: [true] when
+   the two may differ, [false] only when they cannot) *)
+let has_int_comparison (qfl : Problem.t) (query : Problem.check) =
+  let compares t = not (Set.is_empty (int_cmp_vars_of_term t)) in
+  List.exists qfl.preds ~f:(fun (pred : Pred.t) -> compares pred.body)
+  || List.exists (query.bound :: query.args) ~f:compares
+
 (* [relax_to_reals qfl query] is [Ok] of the relaxed problem and query, the
    input itself when it has no integer sort, or [Error] of the reason the
    relaxation would not be sound; see the comment above [Not_relaxable].

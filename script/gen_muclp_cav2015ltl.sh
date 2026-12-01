@@ -66,8 +66,7 @@ awk -F'\t' 'NF == 3 && $2 != "TIMEOUT" && $2 != "REFUSED"' "$work/rows" | sort >
 awk -F'\t' '$2 == "TIMEOUT" || $2 == "REFUSED"' "$work/rows" | sort > "$OUT/REFUSED.tsv"
 [ -s "$OUT/REFUSED.tsv" ] || rm -f "$OUT/REFUSED.tsv"
 { echo "# muCLP encodings of benchmarks/C/ltl/cav2015ltl/res2012, CoAR's C LTL frontend (script/gen_muclp_cav2015ltl.sh)"
-  echo "# date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "# coar commit: $(git rev-parse HEAD 2>/dev/null || echo unknown); main.exe md5 $(md5sum < "$BIN" | cut -d' ' -f1)"
+  echo "# regenerate: script/fetch_benchmarks.sh ${FETCH_ENTRY:-<the entry that runs script/gen_muclp_cav2015ltl.sh>}"
   echo "# command: main.exe -c ./config/solver/printer.json -p cltl <source>"
   echo "# source_path	sha256_source	sha256_output"
   cat "$work/body"; } > "$OUT/MANIFEST.tsv"
@@ -77,7 +76,8 @@ echo "$OUT: $(wc -l < "$work/body") muCLP encodings written, $nref sources not e
 { cut -f1,3 "$work/body"; [ -f "$OUT/REFUSED.tsv" ] && cut -f1,2 "$OUT/REFUSED.tsv"; } | sort > "$work/results"
 if [ -n "${PIN_WRITE:-}" ]; then
   { echo "# outputs of script/gen_muclp_cav2015ltl.sh, pinned: source_path<TAB>sha256 of the output, or REFUSED or TIMEOUT"
-    echo "# from CoAR $(git rev-parse --short=10 HEAD 2>/dev/null)${PIN_NOTE:+, $PIN_NOTE}"
+    echo "# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it"
+    [ -n "${PIN_NOTE:-}" ] && echo "# note: $PIN_NOTE"
     cat "$work/results"; } > "$PIN_WRITE"
   echo "wrote the pin $PIN_WRITE ($(wc -l < "$work/results") sources)"
 fi

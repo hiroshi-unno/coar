@@ -10,5 +10,11 @@
             "fn_skolem": true,
             "wf_goals": true
         }
-    ]
+    ],
+    "argument_reduction": {
+        "split_constant_params": [
+            "Constant_split",
+            {}
+        ]
+    }
 }

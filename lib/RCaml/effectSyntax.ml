@@ -38,7 +38,8 @@
    pattern is returned physically unchanged, so a program written against the
    declared interface is translated exactly as before.
 
-   What the rewrite cannot represent it refuses with [Failure], naming the
+   What the rewrite cannot represent it refuses ([Common.Refusal.Refused],
+   which the command line prints as one line, never as a backtrace), naming the
    construct and its location, rather than dropping it: [Effect.Shallow],
    [discontinue] (the handler calculus has no rule for resuming a
    continuation with an exception), exception cases beside effect cases,
@@ -55,11 +56,14 @@
 
 open Parsetree
 
+(* a refusal of the input: every caller names a construct of the source
+   program that the translation does not represent *)
 let fail loc fmt =
   Format.kasprintf
     (fun msg ->
-      failwith
-      @@ Format.asprintf "[native effects] %a: %s" Location.print_loc loc msg)
+      raise
+      @@ Common.Refusal.Refused
+           (Format.asprintf "[native effects] %a: %s" Location.print_loc loc msg))
     fmt
 
 (* the path of a long identifier with a leading [Stdlib] removed *)

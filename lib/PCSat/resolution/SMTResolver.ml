@@ -349,6 +349,35 @@ module Config = struct
             reaches an array of the program keeps the larger bound.  It changes
             which examples are derived and nothing else, so it cannot bear on
             the soundness of a verdict. *)
+    problem_clause_ground_initial_states : bool; [@default true]
+        (** On a problem every unknown of which takes only scalar arguments
+            and whose facts are all GROUND -- every clause with a
+            head atom and no body atom names one tuple, so the program starts
+            from one state per fact, and at least one fact has an argument, so
+            that a problem whose facts are all nullary (a transition system's
+            start predicate, every variable drawn from a nondeterministic
+            value) does not pass vacuously ([ScalarArgs.facts_are_ground],
+            decided once from the problem's clauses) -- the two cuts above step aside for
+            the forward run from those states: the scalar pre-check of
+            [problem_clause_structured_args_only] does not switch the site off,
+            and a decided GROUND POSITIVE example is resolved through the
+            self-loop clauses every round, outside the depth bound, while
+            negative and parametric sources keep it.  The shape it is for: a
+            loop counted down from a constant before the rest of the program,
+            where the counterexamples supply the one initial tuple and nothing
+            past it, and the refutation needs the state the loop exits in and
+            the program run on from there: with the site off, or with the
+            countdown stopped at depth 2, that state is reached only as fast
+            as the counterexamples happen to return each step.  A ground
+            positive yields at most one resolvent per clause per round, a
+            concrete next state, so the per-round growth the depth bound was
+            built against -- negatives unrolled backwards and regions pushed
+            on from every example ever returned -- is not admitted through
+            the self-loops.  On a problem with a non-ground fact, with only
+            nullary facts, or with an
+            unknown that takes a structured argument, nothing changes.  It changes which examples are derived and nothing else,
+            so it cannot bear on the soundness of a verdict.  [false]: the two
+            cuts act as written. *)
     eager_positive_examples : eager_positive_examples; [@default No_forward_chaining]
         (** whether and how positive examples are derived forwards from the
             clauses (see [eager_positive_examples]) *)
@@ -573,6 +602,46 @@ module Config = struct
             10 s, so the only positive example was the initial state and
             every candidate of the loop invariant was fitted to it alone.
             false: the question is asked as it is. *)
+    acquire_set_aside_pointwise_definitions : bool; [@default true]
+        (** the derivation of an example ([acquire_papp]) sets aside, before
+            asking, every conjunct [x = s] of its question whose variable [x]
+            neither [s], the rest of the question nor the atom mentions (the
+            one-point rule: [exists x. x = s /\ C] is [C] when [C] does not
+            mention [x], in every model, whatever the sort of [x]; it is the
+            form [x = lambda t. B] a pointwise definition of an array takes
+            in the question before its encoding into Z3).  Contract: the
+            question with the conjunct removed has the same answer and, over
+            the variables it keeps, the same models, in every model of the
+            theory; the atom does not mention [x], so the example and its
+            condition are the ones a model of the whole question gives.
+            Why: on the TLA+ EWD840 liveness problem every slow example
+            derivation (56 of 56 dumped questions of 5 s or more) asked such
+            a definition beside one or two small conjuncts; the solver did
+            not answer within 10 s in the run, and alone it gave up after
+            79 s, while each conjunct alone was answered in 0.16 s and
+            0.01 s.  On by default, being exact in every model.
+            false: the question is asked as it is. *)
+    acquire_set_aside_forall_definitions : bool; [@default false]
+        (** with [acquire_set_aside_pointwise_definitions], also every
+            conjunct [forall t. B] that only defines an array the rest of
+            the question and the atom never mention: [t] an integer, the
+            array [x : Int -> E] read in [B] only at [t], and [B] satisfiable
+            at every [t] by some value of the read -- for [E = Bool],
+            [B[true] \/ B[false]] is shown valid (by evaluation, else by the
+            solver within [resolution_query_timeout]); for any [E], [B] is an
+            equation between the read and a term without it.  Contract, in
+            the full-function-space reading of arrays only (an array is any
+            function of its indices, as a lambda term denotes one): [exists
+            x. forall t. B] holds at every value of the other variables,
+            witnessed by [x = lambda t. ite B[true] true false] (resp. the
+            equation's other side), so the question with the conjunct
+            removed has the same answer.  Off by default: a model of the
+            theory of arrays need not hold that function as an array, so
+            under the reading that a question is satisfiable when it is in
+            every model of the theory the removal is not exact, and an
+            example derived through it could take part in a refutation that
+            is not sound in that reading.
+            false: such a conjunct is kept. *)
     refutation_resolvent_order : resolvent_order; [@default Set_order]
         (** the order the refutation's resolvents are tried in (see
             [resolvent_order]) *)

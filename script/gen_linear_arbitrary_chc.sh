@@ -320,7 +320,8 @@ echo "$OUT: $(grep -c -E $'\taccepted(-discharged|-literal-reading)?\t' "$M") fi
 
 if [ -n "${PIN_WRITE:-}" ]; then
   { echo "# SeaHorn outputs of script/gen_linear_arbitrary_chc.sh, pinned: upstream_path<TAB>sha256 of the output"
-    echo "# from the run of $(sed -n 's/^# date: //p' "$M"), $IMAGE, SEA_FLAGS=$SEA_FLAGS"
+    echo "# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it"
+    echo "# image $IMAGE, SEA_FLAGS=$SEA_FLAGS"
     awk -F'\t' '$9 != "-" { print $1 "\t" $9 }' "$body"; } > "$PIN_WRITE"
   echo "wrote the pin $PIN_WRITE ($(grep -vc '^#' "$PIN_WRITE") outputs)"
 fi

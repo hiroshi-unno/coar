@@ -180,15 +180,14 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             files := !files @ [ file ]);
         f !files)
 
-  (* [with_child cin f]: run [f], registering the process that writes [cin]
+  (* [with_child child f]: run [f], registering [child]
      (from [Common.Util.Command.read_process]) as this call's HorSat2 while
      [f] runs; if [f] raises (a timeout included), kill it first, so the
      wait that follows the read does not block until a HorSat2 whose answer
      nobody reads finishes on its own.  The registration ends before [f]'s
      caller reaps the process, so a registered pid is never a reused one. *)
-  let with_child cin f =
+  let with_child child f =
     let self = Pid.to_int @@ Core_unix.getpid () in
-    let child = Pid.of_int (Caml_unix.process_in_pid cin) in
     let entry = (self, child) in
     let unregister () =
       update_atomic live_children
@@ -333,14 +332,15 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                 let cmd = if config.noce then cmd ^ "-noce " else cmd in
                 let cmd = if config.merge then cmd ^ "-merge " else cmd in
                 let cmd = if config.gfp then cmd ^ "-gfp " else cmd in
+                let cmd = if config.lazy_ then cmd ^ "-lazy " else cmd in
                 let cmd =
                   cmd ^ Stdlib.Filename.quote filename ^ " 2>"
                   ^ Stdlib.Filename.quote errfile
                 in
                 let oom_before = cgroup_oom_kills () in
                 let (s0, s1, s2), status =
-                  Common.Util.Command.read_process cmd ~f:(fun cin ->
-                      with_child cin @@ fun () ->
+                  Common.Util.Command.read_process cmd ~f:(fun child cin ->
+                      with_child child @@ fun () ->
                       let s0 =
                         ignore (In_channel.input_line cin);
                         ignore (In_channel.input_line cin);

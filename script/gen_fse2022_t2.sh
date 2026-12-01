@@ -37,8 +37,9 @@ set -u
 OUT=${1:-benchmarks/LTS/termination/fse2022_llvm2lts}
 SETS=${SETS:-C C_Mod C_BV}
 SUB=benchmarks/upstream/fse2022-termination/benchmark
-[ -d "$SUB/loop" ] || { echo "gen_fse2022_t2: no $SUB/loop (git submodule update --init benchmarks/upstream/fse2022-termination)" >&2; exit 1; }
+[ -n "${GEN_CHECK_ONLY:-}" ] || [ -d "$SUB/loop" ] || { echo "gen_fse2022_t2: no $SUB/loop (git submodule update --init benchmarks/upstream/fse2022-termination)" >&2; exit 1; }
 IMAGE=${IMAGE:-}
+# GEN_CHECK_ONLY=1 (gen_termcomp_t2.sh's check mode, set by set) needs neither the submodule nor an image.
 rc_all=0
 # wrap_form: named so that the sets keep the form their pins were written in (see gen_termcomp_t2.sh).
 for set in $SETS; do
@@ -59,6 +60,6 @@ for set in $SETS; do
   rc=$?
   [ $rc -eq 0 ] || { echo "gen_fse2022_t2: set $set ended with status $rc" >&2; [ $rc_all -ne 0 ] || rc_all=$rc; }
   [ $rc -eq 1 ] && exit 1   # a failure before or during the run, not a pin difference: the next set would fail alike
-  [ -n "$IMAGE" ] || IMAGE="coar_athena_t2:$(git rev-parse --short=10 HEAD)"
+  [ -n "$IMAGE" ] || [ -n "${GEN_CHECK_ONLY:-}" ] || IMAGE="coar_athena_t2:$(git rev-parse --short=10 HEAD)"
 done
 exit $rc_all

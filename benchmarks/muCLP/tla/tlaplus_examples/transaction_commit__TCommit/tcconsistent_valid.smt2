@@ -1,0 +1,73 @@
+; The problem "TCConsistent" of the TLA+ specification benchmarks/TLA/tlaplus-examples/transaction_commit__TCommit/TCommit.tla,
+; as the TLA+ frontend builds it (main.exe -p tla), in the SMT-LIB2 fixpoint form.
+(set-logic ALL)
+(declare-fun Inv ((Array Int Bool) (Array Int Bool) (Array Int Int)) Bool)
+(declare-fun nu () Bool)
+(assert (forall ((RM (Array Int Bool)))
+  (=> true
+      (Inv RM
+           RM
+           (lambda ((tla_rm__1__6 Int)) (ite (select RM tla_rm__1__6) 0 0))))))
+(assert (and nu
+     (forall ((RM (Array Int Bool))
+              (rmState__dom (Array Int Bool))
+              (rmState__map (Array Int Int)))
+       (= (Inv RM rmState__dom rmState__map)
+          (and (forall ((tla_rm1__8 Int))
+                 (=> (and true (= (select RM tla_rm1__8) true))
+                     (forall ((tla_rm2__9 Int))
+                       (=> (and true (= (select RM tla_rm2__9) true))
+                           (not (and (= (select rmState__map tla_rm1__8) 3)
+                                     (= (select rmState__map tla_rm2__9) 2)))))))
+               (Inv RM rmState__dom rmState__map)
+               (forall ((tla_rm__2__1 Int))
+                 (=> (and (and true (= (select RM tla_rm__2__1) true))
+                          (= (select rmState__map tla_rm__2__1) 0))
+                     (Inv RM
+                          rmState__dom
+                          (ite (select rmState__dom tla_rm__2__1)
+                               (store rmState__map tla_rm__2__1 1)
+                               rmState__map))))
+               (forall ((tla_rm__2__2 Int))
+                 (=> (and (and true (= (select RM tla_rm__2__2) true))
+                          (= (select rmState__map tla_rm__2__2) 1)
+                          (forall ((tla_rm__3__3 Int))
+                            (=> (and true (= (select RM tla_rm__3__3) true))
+                                (or (= (select rmState__map tla_rm__3__3) 1)
+                                    (= (select rmState__map tla_rm__3__3) 2)))))
+                     (Inv RM
+                          rmState__dom
+                          (ite (select rmState__dom tla_rm__2__2)
+                               (store rmState__map tla_rm__2__2 2)
+                               rmState__map))))
+               (forall ((tla_rm__2__4 Int))
+                 (=> (and (and true (= (select RM tla_rm__2__4) true))
+                          (or (= (select rmState__map tla_rm__2__4) 0)
+                              (= (select rmState__map tla_rm__2__4) 1))
+                          (forall ((tla_rm__4__5 Int))
+                            (=> (and true (= (select RM tla_rm__4__5) true))
+                                (not (= (select rmState__map tla_rm__4__5) 2)))))
+                     (Inv RM
+                          rmState__dom
+                          (ite (select rmState__dom tla_rm__2__4)
+                               (store rmState__map tla_rm__2__4 3)
+                               rmState__map)))))))))
+(set-info :candidates (Inv ((RM (Array Int Bool)) (rmState__dom (Array Int Bool)) (rmState__map (Array Int Int))) ((forall ((tla_z__7 Int))
+  (=> true
+      (and (=> (= (select rmState__dom tla_z__7) true)
+               (= (select RM tla_z__7) true))
+           (=> (= (select RM tla_z__7) true)
+               (= (select rmState__dom tla_z__7) true))))) (forall ((tla_z__7 Int))
+  (=> (and true (= (select RM tla_z__7) true))
+      (or (= (select rmState__map tla_z__7) 0)
+          (= (select rmState__map tla_z__7) 1)
+          (= (select rmState__map tla_z__7) 2)
+          (= (select rmState__map tla_z__7) 3)))) (forall ((tla_z__7 Int))
+  (=> (not (= (select rmState__dom tla_z__7) true))
+      (= (select rmState__map tla_z__7) 0))) (forall ((tla_rm1__8 Int))
+  (=> (and true (= (select RM tla_rm1__8) true))
+      (forall ((tla_rm2__9 Int))
+        (=> (and true (= (select RM tla_rm2__9) true))
+            (not (and (= (select rmState__map tla_rm1__8) 3)
+                      (= (select rmState__map tla_rm2__9) 2))))))))))
+(check-sat)

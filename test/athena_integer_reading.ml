@@ -28,7 +28,9 @@ let cases =
     ("Llvm2lts", "Mathematical", Some "Wraps", "Wrapping/Wraps");
     ("Direct", "Mathematical", Some "Wraps", "Wrapping/Wraps");
     ("Direct", "Mathematical", Some "Arbitrary_value", "Mathematical/Arbitrary_value");
-    ("Llvm2lts", "Mathematical", Some "Arbitrary_value", "refused");
+    ("Llvm2lts", "Mathematical", Some "Arbitrary_value", "Mathematical/Arbitrary_value");
+    ("Llvm2lts", "Wrapping", Some "Arbitrary_value", "Wrapping/Arbitrary_value");
+    ("Llvm2lts", "Unbounded", Some "Arbitrary_value", "refused");
     ("Llvm2lts", "Modulo", Some "Wraps", "Modulo/Wraps");
     ("Llvm2lts", "Bit_vector", Some "Wraps", "Bit_vector/Wraps");
     ("Llvm2lts", "Auto", Some "Wraps", "refused");

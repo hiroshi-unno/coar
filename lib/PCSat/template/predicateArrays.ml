@@ -336,9 +336,9 @@ module Config = struct
        index a function of the arguments of the clause's unknowns, as in every
        program translated to a transition system.  A predicate with no cell
        path is left exactly as under [Cells_regardless] by both other
-       settings.  [Cells_regardless] (the default): nothing changes.  [Defer_cells]: start from the cell-free template and get the
+       settings.  [Cells_regardless]: nothing changes.  [Defer_cells]: start from the cell-free template and get the
        cells after [plain_first]'s [failures] growth failures (1 under
-       [Off]), as [plain_first = All] does for every predicate.  [Withhold_cells]: the
+       [Off]), as [plain_first = All] does for every predicate.  [Withhold_cells] (the default): the
        cell-free template throughout.
 
        Why: on a C program translated to a transition system over a memory
@@ -350,9 +350,18 @@ module Config = struct
        197 s).  Both settings change only the hypothesis space and its order,
        so neither can bear on the soundness of a verdict; [Withhold_cells] can
        lose an answer that needs a universal although no clause reads at an
-       out-of-scope index. *)
+       out-of-scope index.
+
+       Why [Withhold_cells] is the default: on the array and sequence
+       constraint problems where the check acts, the cell-free template found
+       the invariant at once on inputs the celled one answered only now and
+       then within two minutes (one in 2 of 12 runs, another in 4 of 12, both
+       12 of 12 without cells, over four semantically identical builds), and
+       no input where it acts showed a loss.  [Defer_cells] was
+       not chosen: under it one input that is bimodal under the celled
+       template was answered in 1 run of 8 against 6 of 8. *)
     without_out_of_scope_index : cells_without_out_of_scope_index;
-        [@default Cells_regardless]
+        [@default Withhold_cells]
   }
   [@@deriving yojson]
 
@@ -984,6 +993,56 @@ module Config = struct
         than the one before, so a file that answered within its first few
         epochs at one or two disjuncts can take longer (a 2 s answer took 10
         and 26 s in two runs). *)
+    restart_ladder_max_rung : int option; [@default Some 2]
+    (** With [restart_ladder] on: [Some m] (m >= 1) caps the ladder's rung, so
+        a restart that the ladder decides starts at init.nd + min(r(p), m) - 1
+        disjuncts; [None] leaves the ruler sequence uncapped.  Default
+        [Some 2]: restarts alternate between the configured disjunct count
+        and one more.  Why: in a census of the default configurations the
+        epochs started at rung 3 and above answered none of the files where
+        the restart fired and took about an eighth of the traced epoch time,
+        while epochs at rungs 1 and 2 answered; capped at 2, an A/B over the
+        229 files where the ladder fired answered two files 3 of 3 times that
+        the uncapped ladder answered once in 3, answered several others
+        faster, and answered no file fewer times, and the one input known to
+        have needed an epoch started at six disjuncts (a relational
+        invariant over seven variables) answers with both settings in a few
+        seconds without a start above three.  The cost: an invariant that needs more
+        disjuncts than [init.nd + m - 1] at the start of an epoch is reached
+        only by growth within an epoch, never by the ladder.  Only the
+        starting count of later epochs changes (the ladder position still
+        advances, the growth steps and the hypothesis space of each shape are
+        unchanged), so the cap cannot make an answer wrong.  With the
+        phase-time report on, [synthesis/restart-ladder-capped] counts the
+        restarts the cap changed. *)
+    negated_clause_holes : int; [@default 0]
+    (** Conjoin [n] clauses to the non-ucore template:
+        [P := T /\ ~(H_1 \/ .. \/ H_n)], each [H_i] a fresh qualifier hole
+        over the same qualifiers as [T]'s holes.  A hole is the conjunction of
+        the qualifiers its keys select ([k > 0] the qualifier, [k < 0] its
+        negation), so [~H_i] is the disjunction of the opposite literals: a
+        clause.  The qualifier [false] is among the qualifiers, so selecting it
+        positively makes [H_i] false and the clause [true]: every member of
+        [T]'s space is a member of this one, and the template states a
+        conjunction of [n] clauses beside [T]'s disjunctive normal form.  An
+        invariant that is a conjunction of two-literal clauses over boolean
+        and arithmetic atoms needs exponentially many disjuncts in disjunctive
+        normal form (three such clauses with two boolean guards: six) and [n]
+        holes here.  The clause count does not grow; [0] is the template
+        without clauses.  Only the hypothesis space changes, so no verdict
+        can become wrong. *)
+    negated_clause_holes_need_wf : bool; [@default false]
+    (** With [negated_clause_holes > 0]: conjoin the clause holes only in a
+        problem that has a well-founded unknown.  Why: the invariants the
+        clauses are for come from termination-sensitive relational problems,
+        where the invariant must carry the guarded facts the ranking function
+        reads ([b \/ x >= low] for a copy's flag [b]), and those problems have
+        a well-founded unknown.  On relational safety problems without one
+        the clauses only enlarge every candidate query: measured, invariants
+        over two flags and ten integers answered in 24-40 s without the
+        clauses and not within 120 s with one.  A gate on the problem's
+        shape: only which hypothesis space is offered changes, so no verdict
+        can become wrong. *)
     grow_keeping_disjuncts : bool; [@default false]
     (** Grow the non-ucore template by keeping its built disjuncts.  Off, every
        build draws every hole afresh.  On, a build whose inputs are the last
@@ -1133,6 +1192,10 @@ module type ArgType = sig
 
   (* the problem's clauses, for [loop_rate_terms] *)
   val problem_clauses : ClauseOld.t list Lazy.t
+
+  (* whether some unknown of the problem is well-founded, for
+     [negated_clause_holes_need_wf] *)
+  val problem_has_wf : bool Lazy.t
 
   (* whether a sequence parameter gets cells as an array does, and whether a
      sequence's cells include the sentinel at index -1 (false when
@@ -2157,6 +2220,7 @@ let with_cell_guard_disjuncts ?(bound_terms = []) ?hidden ~print ~int_params
         coeffs_bounds = Formula.mk_and acc.coeffs_bounds guard.coeffs_bounds;
         consts_bounds = Formula.mk_and acc.consts_bounds guard.consts_bounds;
         quals_bounds = Formula.mk_and acc.quals_bounds guard.quals_bounds;
+        single_term_atoms = acc.single_term_atoms || guard.single_term_atoms;
       })
 
 (* Whether the cell-free space at shape [p] is contained in the one at shape
@@ -2642,8 +2706,13 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
               (String.concat_map_set ~sep:", " extra ~f:Formula.str_of));
       { hspace with quals = Set.union hspace.quals extra }
     in
-    (* UNREACHABLE BY DEFAULT (extra_quals.seq_decomposition).  Normalised as
-       the qualifiers above are; the phase-time event counts the templates it
+    (* UNREACHABLE BY DEFAULT (extra_quals.seq_decomposition),
+       and only by default: the synthesizer configurations
+       config/pcsat/synthesizer/tbq_ar_cellguard_wide_step_preimages.json and
+       its _wf_split variant set it to 32, so it runs under
+       config/solver/pcsat_thrust.json and under config/solver/muval_tla.json
+       and pcsat_muval_tla.json with their dbg_ twins.  Normalised as the
+       qualifiers above are; the phase-time event counts the templates it
        acts on, so a census can say where the option fires. *)
     let hspace =
       if config.extra_quals.seq_decomposition <= 0 then hspace
@@ -2687,9 +2756,9 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
                 (String.concat_map_set ~sep:", " extra ~f:Term.str_of));
         { hspace with terms = Set.union hspace.terms extra }
     in
-    (* UNREACHABLE BY DEFAULT (clause_affine_quals).  Over [x1 ... xn],
-       renamed onto this template's parameters by position, normalised as the
-       qualifiers above are. *)
+    (* UNREACHABLE BY DEFAULT (datatype_size_terms).  The size of every
+       parameter of an inductive datatype sort as a term, and the parity of
+       each size as a qualifier. *)
     let hspace =
       if not config.datatype_size_terms then hspace
       else
@@ -2789,6 +2858,15 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
             quals = Set.union hspace.quals (Set.Poly.of_list guards);
           }
     in
+    (* UNREACHABLE BY DEFAULT (clause_affine_quals), and only by default: the
+       same two synthesizer configurations as [seq_decomposition] above set it
+       to 32, so it runs under config/solver/pcsat_thrust.json and under
+       muval_tla.json and pcsat_muval_tla.json with their dbg_ twins.  The
+       hull is computed once per problem over all clauses; its equalities are
+       over [x1 ... xn], renamed onto this template's parameters by position
+       (a simultaneous substitution, so a parameter already named [xi] is not
+       captured), normalised as the qualifiers above are, and the first
+       [clause_affine_quals] of them in the hull's order are kept. *)
     let hspace =
       if config.clause_affine_quals <= 0 then hspace
       else
@@ -2959,6 +3037,8 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
       r
 
   let reads_generated_qualifiers () = true
+
+  let reads_learned_qualifiers () = true
 
   let kind_cert_template () = None
 
@@ -3731,11 +3811,11 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
     let fresh_template () =
       let template =
         match ucore with
-        | Some (shp, eq_atom, only_bools, no_core) ->
+        | Some (shp, eq_atom, only_bools, bounds_with_core_extension) ->
             (* the coefficient bound is not hard, so it is asserted only for
                an unknown of fewer arguments than the solver's limit *)
             let single_term_atoms =
-              no_core
+              bounds_with_core_extension
               && List.length (params_of ()) < Templ.soft_bounds_arity_limit
             in
             Templ.gen_dnf ~print:Debug.print ~hidden ~eq_atom ~single_term_atoms
@@ -3924,6 +4004,8 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
                     Formula.mk_and t'.consts_bounds delta.consts_bounds;
                   quals_bounds =
                     Formula.mk_and t'.quals_bounds delta.quals_bounds;
+                  single_term_atoms =
+                    t'.single_term_atoms || delta.single_term_atoms;
                 }
             in
             retained_template := Some (key, !param.nd, t);
@@ -3940,6 +4022,51 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
             let t = fresh_template () in
             retained_template := Some (key, !param.nd, t);
             t
+    in
+    let template =
+      let n =
+        if
+          config.negated_clause_holes > 0
+          && config.negated_clause_holes_need_wf
+          && not (Lazy.force Arg.problem_has_wf)
+        then (
+          Common.PhaseTime.event "synthesis/negated-clause-holes/gated";
+          0)
+        else config.negated_clause_holes
+      in
+      if n <= 0 || Option.is_some ucore || not (List.is_empty index_binds)
+      then template
+      else (
+        Common.PhaseTime.event "synthesis/negated-clause-holes";
+        let (clauses : Templ.templ_pred) =
+          Templ.gen_dnf ~print:Debug.print ~hidden ~eq_atom:false
+            ~br_bools:false ~only_bools:false
+            {
+              consts = [];
+              terms = [];
+              quals = Set.to_list (Set.add hspace.quals (Formula.mk_false ()));
+              shp = List.init n ~f:(fun _ -> 0);
+              ubc = None;
+              ubd = None;
+              s = Set.Poly.empty;
+            }
+            { bec = None } gen_params
+        in
+        {
+          Templ.templ_params =
+            Map.force_merge template.templ_params clauses.templ_params;
+          hole_quals_map = template.hole_quals_map @ clauses.hole_quals_map;
+          pred =
+            Formula.and_of [ template.pred; Formula.mk_neg clauses.pred ];
+          coeffs_bounds =
+            Formula.mk_and template.coeffs_bounds clauses.coeffs_bounds;
+          consts_bounds =
+            Formula.mk_and template.consts_bounds clauses.consts_bounds;
+          quals_bounds =
+            Formula.mk_and template.quals_bounds clauses.quals_bounds;
+          single_term_atoms =
+            template.single_term_atoms || clauses.single_term_atoms;
+        })
     in
     Debug.print
     @@ lazy
@@ -4004,7 +4131,14 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
     ( (DisjQPA, tmpl),
       (if Formula.is_true template.coeffs_bounds then []
        else
-         [ (false, Coeff, Logic.ExtTerm.of_old_formula template.coeffs_bounds) ])
+         [
+           ( false,
+             (* chain atoms mean the summed ones only under this bound, so
+                the caller extends a core by it ([Function.with_atom_bounds]) *)
+             (if template.single_term_atoms then BoundOfSingleTermAtoms Coeff
+              else Coeff),
+             Logic.ExtTerm.of_old_formula template.coeffs_bounds );
+         ])
       @ (if Formula.is_true template.consts_bounds then []
          else
            [
@@ -4311,7 +4445,8 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
 
   (* Contract: with [restart_ladder] off, exactly the restart action (the
      shape becomes [init]).  On, see [restart_ladder]: [init] after an epoch
-     that grew, [init] with init.nd + ruler p - 1 disjuncts (p advanced) after
+     that grew, [init] with init.nd + ruler p - 1 disjuncts (p advanced; the
+     ruler value capped at [restart_ladder_max_rung] when that is set) after
      one that did not -- and after every epoch when
      [restart_ladder_after_growth] is on as well.  With the phase-time report on it counts
      [synthesis/restart/nd=K] for a restart to K disjuncts and
@@ -4332,7 +4467,16 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
         if grew then
           Common.PhaseTime.event "synthesis/restart-ladder-after-growth";
         incr ladder_pos;
-        let nd = init.nd + ruler !ladder_pos - 1 in
+        let rung = ruler !ladder_pos in
+        let rung =
+          match config.restart_ladder_max_rung with
+          | Some m when rung > m ->
+              (* the act counter of [restart_ladder_max_rung] *)
+              Common.PhaseTime.event "synthesis/restart-ladder-capped";
+              max 1 m
+          | _ -> rung
+        in
+        let nd = init.nd + rung - 1 in
         Debug.print
         @@ lazy
              (sprintf "************* restart ladder: %s at %d disjuncts"

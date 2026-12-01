@@ -8,14 +8,20 @@
    [division] is how [/] is read in a file with a [BUCHI] line
    ([Problem.division]; a file without one is T2's, whose [/] truncates).
    [blocks] is how a block's commands are read ([Problem.block_reading]): a
-   file defaults to the reading the user chose for the files they name
-   ([Problem.file_block_reading], sequential unless chosen otherwise), and a
-   string to the sequential one, since the strings read here are what
-   CoAR's own translators write for T2's reading.  A syntax error becomes an
+   file and a string default to the sequential reading; a frontend whose
+   configuration chooses another reading passes it explicitly.  Strings
+   produced by CoAR's own translators therefore keep T2's sequential reading,
+   while independent frontend calls cannot exchange a process-global mode.
+   [fold_wraps] (default true) folds, under the mathematical reading, each
+   range reduction a C-to-T2 converter wrote as a two-sided diamond of
+   guards into one assignment ([Problem.fold_wrap_diamonds]); the result has
+   the same runs projected on the other locations and variables, so a
+   caller whose property may name a location or a variable of the diamond
+   (a mu-calculus or relational formula) passes false.
+   A syntax error becomes an
    [Error] carrying the source position. *)
 open Core
 open Common.Util
-open Common.Combinator
 
 (* the grammar's two instances, one per reading *)
 module Mathematical_parser = T2Parser.Make (struct
@@ -33,7 +39,7 @@ module Bit_vector_parser = T2Parser.Make (struct
 end)
 
 let parse_from_lexbuf ?(division = Problem.Exact) ?(blocks = Problem.Sequential)
-    ~integers lexbuf =
+    ?(fold_wraps = true) ~integers lexbuf =
   Stdlib.Mutex.protect grammar_state_lock (fun () ->
       Problem.division := division;
       let main, is_syntax_error =
@@ -46,7 +52,12 @@ let parse_from_lexbuf ?(division = Problem.Exact) ?(blocks = Problem.Sequential)
               function Bit_vector_parser.Error -> true | _ -> false )
       in
       try
-        Ok (Problem.typeinf ~integers @@ main T2Lexer.token lexbuf blocks)
+        let lts = Problem.typeinf ~integers @@ main T2Lexer.token lexbuf blocks in
+        Ok
+          (match integers with
+          | Ast.IntegerReading.Mathematical when fold_wraps ->
+              fst (Problem.fold_wrap_diamonds lts)
+          | _ -> lts)
       with
       | exn when is_syntax_error exn ->
           Result.fail
@@ -66,11 +77,71 @@ let parse_from_lexbuf ?(division = Problem.Exact) ?(blocks = Problem.Sequential)
                   (LexingHelper.get_position_string lexbuf)
                   error))
 
-let from_file ?division ?(blocks = !Problem.file_block_reading) ~integers
-    filename =
-  In_channel.with_file filename ~f:(fun channel ->
-      parse_from_lexbuf ?division ~blocks ~integers
-        (Lexing.from_channel channel))
+(* The draws of width-typed variables under the integer reading.
 
-let from_string ?division ?(blocks = Problem.Sequential) ~integers =
-  Lexing.from_string >> parse_from_lexbuf ?division ~blocks ~integers
+   A T2 file translated from C (llvm2kittel's, llvm2lts') writes every input
+   of the program as an unbounded [nondet ()], and under the integer reading
+   a value of an n-bit variable is its in-range signed representative, the
+   integer in [-2^(n-1), 2^(n-1)) with the program's n bits (the contract of
+   the grammar's width operators).  An unbounded draw breaks that contract:
+   a 32-bit [n := nondet ()] could hold 2^31, which the C program's [int n]
+   never does.  So a draw assigned to a variable whose width the file
+   determines ([Problem.determined_widths], read from the bit-vector reading
+   of the same text) draws exactly the signed n-bit values
+   ([Problem.confine_draws]), as the C semantics of an input confines it to
+   its type's range.  A variable whose width the file does not determine
+   keeps its unbounded draw: a file with no width operator and no [TYPE] line
+   is an integer program, and none of its variables is bounded.
+
+   The bit-vector reading is a second parse of the text, made only when the
+   text holds a width operator or a [TYPE] line (no width can be determined
+   otherwise) and the integer reading has an unsized draw.  A text the
+   bit-vector grammar refuses determines no width, so its draws stay
+   unbounded, as before this bound existed. *)
+let width_keywords = [ "sign_extend"; "zero_extend"; "extract"; "bv2real"; "TYPE" ]
+
+let confine_draws ?(division = Problem.Exact) ~blocks ~integers text lts =
+  match integers with
+  | Ast.IntegerReading.Bit_vector _ -> lts
+  | Ast.IntegerReading.Mathematical ->
+      let has_unsized_draw =
+        let (_, _, _, _, trans, _) : Problem.lts = lts in
+        let rec draw = function
+          | Problem.Subst (_, Ast.LogicOld.Term.Var (x, _, _)) ->
+              let n = Ast.Ident.name_of_tvar x in
+              String.is_prefix n ~prefix:Problem.nondet_prefix
+              && not (String.mem n '_')
+          | Problem.Seq (c1, c2) | Problem.Choice (c1, c2) -> draw c1 || draw c2
+          | _ -> false
+        in
+        List.exists trans ~f:(fun (_, c, _) -> draw c)
+      in
+      if
+        (not has_unsized_draw)
+        || not
+             (List.exists width_keywords ~f:(fun substring ->
+                  String.is_substring text ~substring))
+      then lts
+      else
+        let widths =
+          try
+            Stdlib.Mutex.protect grammar_state_lock (fun () ->
+                Problem.division := division;
+                Problem.determined_widths
+                  (Bit_vector_parser.main T2Lexer.token
+                     (Lexing.from_string text) blocks))
+          with exn_ when not (Common.Timer.is_async exn_) -> Map.Poly.empty
+        in
+        Problem.confine_draws widths lts
+
+let from_string ?division ?(blocks = Problem.Sequential) ?fold_wraps ~integers
+    text =
+  Result.map
+    (parse_from_lexbuf ?division ~blocks ?fold_wraps ~integers
+       (Lexing.from_string text))
+    ~f:(confine_draws ?division ~blocks ~integers text)
+
+let from_file ?division ?(blocks = Problem.Sequential) ?fold_wraps ~integers
+    filename =
+  from_string ?division ~blocks ?fold_wraps ~integers
+    (In_channel.read_all filename)

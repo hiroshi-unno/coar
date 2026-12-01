@@ -75,6 +75,13 @@ let inline_consts (pgcl : Program.t) : Program.t =
               value = Term.subst defs bound.value;
             }
       | Omega o -> Omega { o with ovalue = Term.subst defs o.ovalue }
+      | Dist d ->
+          Dist
+            {
+              cells =
+                List.map d.cells ~f:(fun (p, c) -> (p, Formula.subst defs c));
+              spec = Formula.subst defs d.spec;
+            }
     in
     {
       pgcl with
@@ -439,7 +446,9 @@ let elaborate ~print (pgcl : Program.t) : Program.t =
   in
   (* --- statements, with the atoms known to hold at each point --- *)
   let rec assigned_vars : Statement.t -> Ident.tvar Set.Poly.t = function
-    | ASSIGN (x, _) | UNIFORM (x, _, _) | SAMPLE (x, _, _) -> Set.Poly.singleton x
+    | ASSIGN (x, _) | UNIFORM (x, _, _) | SAMPLE (x, _, _) | CHOOSE (x, _, _, _)
+      ->
+        Set.Poly.singleton x
     | s ->
         Set.Poly.union_list
           (List.map (Statement.get_inner_statements s) ~f:assigned_vars)
@@ -509,6 +518,19 @@ let elaborate ~print (pgcl : Program.t) : Program.t =
         let lo = exact_term ~what:"the lower end of a uniform draw" ~facts lo in
         let hi = exact_term ~what:"the upper end of a uniform draw" ~facts hi in
         (UNIFORM (x, lo, hi), kill (Set.Poly.singleton x) facts)
+    | CHOOSE (x, lo, hi, angelic) ->
+        (* the choice ranges over a real interval, so the variable is a real
+           one; a choice among integers is a nondeterministic choice between
+           assignments *)
+        (match Map.Poly.find senv x with
+        | Some T_real.SReal -> ()
+        | _ ->
+            Common.Refusal.refuse
+              "the variable %s chosen from an interval is not declared real"
+              (Ident.name_of_tvar x));
+        let lo = exact_term ~what:"the lower end of a chosen interval" ~facts lo in
+        let hi = exact_term ~what:"the upper end of a chosen interval" ~facts hi in
+        (CHOOSE (x, lo, hi, angelic), kill (Set.Poly.singleton x) facts)
   in
   let query : Query.t =
     let exact_term = exact_term ~facts:[] in
@@ -523,6 +545,47 @@ let elaborate ~print (pgcl : Program.t) : Program.t =
             value = exact_term ~what:"the bound" b.value;
           }
     | Omega o -> Omega { o with ovalue = exact_term ~what:"the bound" o.ovalue }
+    | Dist d ->
+        (* the cells are conditions on a final state, read as an event is;
+           the constraint is over the cells' names, which are probabilities
+           (reals), whatever the program declares under the same names *)
+        let names = List.map d.cells ~f:fst in
+        (match List.find_a_dup names ~compare:Ident.tvar_compare with
+        | Some p ->
+            Common.Refusal.refuse "the cell %s is named twice"
+              (Ident.name_of_tvar p)
+        | None -> ());
+        let cells =
+          List.map d.cells ~f:(fun (p, c) ->
+              (p, exact_formula ~what:"the cell" ~facts:[] c))
+        in
+        let spec =
+          match
+            attempt (fun () ->
+                Typeinf.typeinf_formula ~print ~default:(Some T_real.SReal)
+                  ~senv:
+                    (Map.Poly.of_alist_exn
+                       (List.map names ~f:(fun p -> (p, T_real.SReal))))
+                  d.spec)
+          with
+          | Some spec -> spec
+          | None ->
+              Common.Refusal.refuse
+                "the constraint %s of a distribution query is not a formula \
+                 over the cells' probabilities"
+                (Formula.str_of d.spec)
+        in
+        (match
+           Set.find (Formula.fvs_of spec) ~f:(fun v ->
+               not (List.mem names v ~equal:Ident.tvar_equal))
+         with
+        | Some v ->
+            Common.Refusal.refuse
+              "the constraint of a distribution query mentions %s, which names \
+               no cell"
+              (Ident.name_of_tvar v)
+        | None -> ());
+        Dist { cells; spec }
   in
   { pgcl with stmts = fst (stmt [] pgcl.stmts); query }
 
@@ -615,9 +678,115 @@ let validate ~print (pgcl : Program.t) =
   in
   walk pgcl.stmts
 
-(* [parse_from_lexbuf ~print lexbuf] reads a pGCL file and returns one
-   program per query, in the order written, each with its constants inlined,
-   [elaborate]d, [validate]d and with [others] empty.
+(* --- vectors ---
+   A vector [(e1, ..., en)] may stand wherever a number does in an
+   assignment, a choice weight, a tick, a sample's parameter, an interval's
+   end, a constant's definition, a post-expectation and a bound (not in a
+   condition).  A program with vectors denotes one program per index of its
+   shape, as a [.qhes] problem with lists does ([QFL.Vectors]): [?Ex[(f1,
+   f2)] <= (b1, b2)] is the two queries [?Ex[f1] <= b1] and [?Ex[f2] <= b2],
+   each answered on its own.  A bound required under every scheduler, for a
+   vector of upper (or of lower) bounds, is the same as each component under
+   every scheduler, so nothing is lost by the split; the order is the one the
+   bound checker reuses certificates in (its Pareto cache). *)
+(* [expand_vectors pgcl]: the programs [pgcl] denotes, one per index of its
+   shape (see above), grouped by how they are translated: one group of all
+   of them when the vectors stand only in a bound query's post-expectation
+   and bound (the programs then differ only there, and
+   [vector_problems_of_bound] may translate them as one program with a
+   vector of post-expectations), and one group per program otherwise (a
+   vector in an assignment, a choice weight, a tick, a sample, an interval
+   or a constant makes a different program per index); [[[pgcl]]] when it
+   has no vector.  The programs, concatenated, are in index order.
+   [others] is read as it is (call it on a program [Program.split]
+   returned). *)
+let expand_vectors (pgcl : Program.t) : Program.t list list =
+  let open QFL.Vectors in
+  let formula_leaf what phi =
+    match shape_of_formula phi with
+    | Leaf -> Leaf
+    | Node _ ->
+        Common.Refusal.refuse "a vector in %s %s" what (Formula.str_of phi)
+  in
+  let rec stmt_shape : Statement.t -> shape = function
+    | IF (c, a, b) ->
+        ignore (formula_leaf "the condition" c : shape);
+        merge_shape (stmt_shape a) (stmt_shape b)
+    | WHILE (c, b) ->
+        ignore (formula_leaf "the loop guard" c : shape);
+        stmt_shape b
+    | LOOP (_, b) -> stmt_shape b
+    | ASSIGN (_, t) | TICK t -> shape_of_term t
+    | COMPOUND (a, b) | NDCHOICE (a, b) -> merge_shape (stmt_shape a) (stmt_shape b)
+    | CHOICE (p, a, b) ->
+        merge_shape (shape_of_term p) (merge_shape (stmt_shape a) (stmt_shape b))
+    | SAMPLE (_, _, ts) ->
+        List.fold ts ~init:Leaf ~f:(fun acc t -> merge_shape acc (shape_of_term t))
+    | OBSERVE c -> formula_leaf "the observed condition" c
+    | SKIP | EVENT _ -> Leaf
+    | UNIFORM (_, lo, hi) | CHOOSE (_, lo, hi, _) ->
+        merge_shape (shape_of_term lo) (shape_of_term hi)
+  in
+  let query_shape : Query.t -> shape = function
+    | Expectation e -> shape_of_term e
+    | Probability c -> formula_leaf "the event" c
+    | Bound b -> merge_shape (shape_of_term b.post) (shape_of_term b.value)
+    | Omega o -> shape_of_term o.ovalue
+    | Dist d ->
+        List.iter d.cells ~f:(fun (_, c) ->
+            ignore (formula_leaf "the cell" c : shape));
+        formula_leaf "the constraint" d.spec
+  in
+  let program_shape =
+    List.fold pgcl.consts ~init:(stmt_shape pgcl.stmts) ~f:(fun acc (_, _, t) ->
+        merge_shape acc (shape_of_term t))
+  in
+  let shape = merge_shape program_shape (query_shape pgcl.query) in
+  let shared =
+    (match program_shape with Leaf -> true | Node _ -> false)
+    && match pgcl.query with Bound _ -> true | _ -> false
+  in
+  match shape with
+  | Leaf -> [ [ pgcl ] ]
+  | Node _ ->
+      let programs =
+      List.map (index_paths shape) ~f:(fun path ->
+          let sel = select path in
+          let rec stmt : Statement.t -> Statement.t = function
+            | IF (c, a, b) -> IF (c, stmt a, stmt b)
+            | WHILE (c, b) -> WHILE (c, stmt b)
+            | LOOP (n, b) -> LOOP (n, stmt b)
+            | ASSIGN (x, t) -> ASSIGN (x, sel t)
+            | TICK t -> TICK (sel t)
+            | COMPOUND (a, b) -> COMPOUND (stmt a, stmt b)
+            | NDCHOICE (a, b) -> NDCHOICE (stmt a, stmt b)
+            | CHOICE (p, a, b) -> CHOICE (sel p, stmt a, stmt b)
+            | SAMPLE (x, d, ts) -> SAMPLE (x, d, List.map ts ~f:sel)
+            | (OBSERVE _ | SKIP | EVENT _) as s -> s
+            | UNIFORM (x, lo, hi) -> UNIFORM (x, sel lo, sel hi)
+            | CHOOSE (x, lo, hi, a) -> CHOOSE (x, sel lo, sel hi, a)
+          in
+          let query : Query.t =
+            match pgcl.query with
+            | Expectation e -> Expectation (sel e)
+            | Bound b -> Bound { b with post = sel b.post; value = sel b.value }
+            | Omega o -> Omega { o with ovalue = sel o.ovalue }
+            | (Probability _ | Dist _) as q -> q
+          in
+          {
+            pgcl with
+            consts = List.map pgcl.consts ~f:(fun (v, s, t) -> (v, s, sel t));
+            stmts = stmt pgcl.stmts;
+            query;
+          })
+      in
+      if shared then [ programs ] else List.map programs ~f:List.return
+
+(* [parse_groups_from_lexbuf ~print lexbuf] reads a pGCL file and returns one
+   program per query (one per index of a query with vectors), in the order
+   written, grouped as [expand_vectors] groups them, each with its constants
+   inlined, [elaborate]d, [validate]d and with [others] empty;
+   [parse_from_lexbuf] is the same programs ungrouped.
 
    Each query is elaborated on its own program, never through the first
    one's: [inline_consts], [elaborate] and [validate] read [query] only, so a
@@ -632,43 +801,49 @@ let validate ~print (pgcl : Program.t) =
    ticks unread.
 
    Returns [Error] on a syntax error; a refusal or an ill-typed query raises,
-   as for a single query.  Guarantees a non-empty list. *)
-let parse_from_lexbuf ~print lexbuf : Program.t list Or_error.t =
+   as for a single query.  Guarantees a non-empty list of non-empty
+   groups. *)
+let parse_groups_from_lexbuf ~print lexbuf : Program.t list list Or_error.t =
   try
     print @@ lazy "Parsing pGCL...";
-    let pgcl =
-      Parser.toplevel Lexer.main lexbuf |> fun pgcl ->
-      { pgcl with consts = Program.typeinf_consts ~print pgcl }
-    in
+    let pgcl = Parser.toplevel Lexer.main lexbuf in
     print
     @@ lazy
          (sprintf "*********** pGCL Parsing Result ************\n%s"
             (Program.str_of pgcl));
+    (* one program per query, then one per index of its vectors; the
+       constants are typed after the expansion, which takes the vectors out
+       of their definitions *)
     Ok
-      (List.map (Program.split pgcl) ~f:(fun pgcl ->
-           let pgcl = elaborate ~print @@ inline_consts pgcl in
-           validate ~print pgcl;
-           pgcl))
+      (List.concat_map (Program.split pgcl) ~f:expand_vectors
+      |> List.map ~f:(List.map ~f:(fun (pgcl : Program.t) ->
+             let pgcl = { pgcl with consts = Program.typeinf_consts ~print pgcl } in
+             let pgcl = elaborate ~print @@ inline_consts pgcl in
+             validate ~print pgcl;
+             pgcl)))
   with
   | Parser.Error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error"
               (LexingHelper.get_position_string lexbuf))
   | Lexer.SyntaxError error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error: %s"
               (LexingHelper.get_position_string lexbuf)
               error)
 
-let from_file ~print filename =
+let parse_from_lexbuf ~print lexbuf =
+  Or_error.map (parse_groups_from_lexbuf ~print lexbuf) ~f:List.concat
+
+(* [groups_from_file ~print filename]: the programs of [from_file], grouped
+   as [expand_vectors] groups them (one group per query without a vector) *)
+let groups_from_file ~print filename =
   In_channel.with_file filename ~f:(fun channel ->
-      parse_from_lexbuf ~print (Lexing.from_channel channel))
+      parse_groups_from_lexbuf ~print (Lexing.from_channel channel))
+
+let from_file ~print filename = Or_error.map (groups_from_file ~print filename) ~f:List.concat
 
 let from_string ~print = Lexing.from_string >> parse_from_lexbuf ~print
 
@@ -686,15 +861,11 @@ let parse_expr_from_lexbuf ~print lexbuf =
     Ok expr
   with
   | Parser.Error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error"
               (LexingHelper.get_position_string lexbuf))
   | Lexer.SyntaxError error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error: %s"
@@ -1029,8 +1200,97 @@ let against_infinite_error ~print (pgcl : Program.t) ~above ~value qf =
           ( T_bool.mk_if_then_else erroneous (T_real.rzero ()) (plus_one qf),
             plus_one value )
 
-let problem_of_bound ~print (pgcl : Program.t) (bound : Query.bound) =
+(* [bound_problem_of pgcl bound ~kind ~antecedent ~post_preds ~wpt
+   ~typed_value]: the QFL problem of a bound query once its weakest
+   preexpectation [wpt] is built: the query's head function (an entry function
+   of its own when [wpt.qf] is not an application of a function of the system),
+   the query over the variables it reads, with [typed_value] as its bound, and
+   the rewrites of [Reduce].  [post_preds] are the post-expectation functions
+   [wpt] applies; [kind] and [antecedent] are [reduce_conditional]'s.
+   [bound] is read only for [finite] and [strict]. *)
+let bound_problem_of (pgcl : Program.t) (bound : Query.bound) ~kind ~antecedent
+    ~post_preds ~(wpt : EquationSystem.t) ~typed_value =
   let open QFL in
+  (* The query form asks about ONE function applied to arguments, and the
+     preexpectation need not have that shape: a choice or a conditional
+     before the first loop gives a weighted sum or an [ite] of applications.
+     Such an expression is given a function of its own, defined to be it; the
+     definition is not recursive, so its least fixpoint is the expression, and
+     its parameters are the program variables it mentions.  This used to
+     raise "missing predicate for query".  A sample before the first loop
+     gives a sampling binder ([draw_normal (lam x. F x) ...], [unif ...]),
+     which is also an application of a function variable but not of a
+     function of the system: taken as the head, its lambda became a query
+     argument applying [F], and the query was refused as a comparison
+     between fixpoints.  So only an equation's function is a head. *)
+  let is_function fvar =
+    PredSet.exists (fun (p : QFL.Pred.t) -> Ident.tvar_equal p.name fvar)
+      wpt.equations
+    || List.exists post_preds ~f:(fun (p : QFL.Pred.t) ->
+           Ident.tvar_equal p.name fvar)
+  in
+  let entry_pred, name', args' =
+    match wpt.qf with
+    | FunApp (FVar (fvar, _, _), args, _) when is_function fvar ->
+        (None, fvar, args)
+    | qf ->
+        let name = Ident.mk_fresh_tvar () in
+        let params =
+          let fvs = Term.fvs_of qf in
+          List.filter (Program.sort_env_list_of_decls pgcl) ~f:(fun (x, _) ->
+              Set.mem fvs x)
+        in
+        ( Some (QFL.Pred.make Predicate.Mu name params qf),
+          name,
+          List.map params ~f:(fun (x, s) -> Term.mk_var x s) )
+  in
+  let query =
+    (* the antecedent's variables are quantified with the rest; it has none
+       unless the program has [observe] *)
+    let query_params =
+      used_query_vars (Program.sort_env_list_of_decls pgcl)
+        (Option.value_map antecedent ~default:args' ~f:(fun fml ->
+             T_bool.of_formula fml :: args'))
+        typed_value
+    in
+    let left =
+      match (nonnegative_query_domain pgcl query_params, antecedent) with
+      | None, None -> None
+      | Some fml, None | None, Some fml -> Some fml
+      | Some domain, Some feasible -> Some (Formula.and_of [ domain; feasible ])
+    in
+    if bound.finite then
+      Problem.Finite { params = query_params; left; name = name'; args = args' }
+    else
+      Problem.Check
+        {
+          eparams = [];
+          econstr = Formula.mk_true ();
+          params = query_params;
+          left;
+          kind = qfl_kind_of_pgcl_bound_kind kind;
+          name = name';
+          args = args';
+          bound = typed_value;
+          strict = bound.strict;
+        }
+  in
+  (* [Reduce.reduce] removes what the reduction adds over a hand-written
+     problem for the same program (a flag or a constant carried as an
+     argument, the query's range written as a branch, arguments no equation
+     reads); each of its rewrites keeps the query's value *)
+  Reduce.reduce
+    Problem.
+      {
+        preds =
+          List.map
+            (Option.to_list entry_pred @ post_preds
+            @ PredSet.to_list wpt.equations)
+            ~f:(add_nat_arg_constrs pgcl);
+        query;
+      }
+
+let problem_of_bound ~print (pgcl : Program.t) (bound : Query.bound) =
   (* a finiteness query is the upper bound [Problem.Finite] states, on
      [wp] or [ert] alone: with [observe] the expectation is a quotient whose
      finiteness is not that of one least fixpoint, and with a choice weight
@@ -1080,8 +1340,9 @@ let problem_of_bound ~print (pgcl : Program.t) (bound : Query.bound) =
                  ~f:T_num.mk_nmul))
     | _ -> None
   in
-  (* a nondeterministic choice is demonic against a lower bound and angelic
-     against an upper one, read on the reduced bound (a cwlp bound's
+  (* a nondeterministic choice is resolved against the bound, [min] against
+     a lower bound and [max] against an upper one, so that the bound is
+     claimed for every scheduler; read on the reduced bound (a cwlp bound's
      direction is flipped with its post) *)
   let nd = match (kind : Query.bound_kind) with Lower -> `Min | Upper -> `Max in
   let post_preds, wpt =
@@ -1108,84 +1369,123 @@ let problem_of_bound ~print (pgcl : Program.t) (bound : Query.bound) =
     | `Plus_infinity -> shifted ~above:true
     | `Minus_infinity -> shifted ~above:false
   in
-  (* The query form asks about ONE function applied to arguments, and the
-     preexpectation need not have that shape: a choice or a conditional
-     before the first loop gives a weighted sum or an [ite] of applications.
-     Such an expression is given a function of its own, defined to be it; the
-     definition is not recursive, so its least fixpoint is the expression, and
-     its parameters are the program variables it mentions.  This used to
-     raise "missing predicate for query".  A sample before the first loop
-     gives a sampling binder ([draw_normal (lam x. F x) ...], [unif ...]),
-     which is also an application of a function variable but not of a
-     function of the system: taken as the head, its lambda became a query
-     argument applying [F], and the query was refused as a comparison
-     between fixpoints.  So only an equation's function is a head. *)
-  let is_function fvar =
-    PredSet.exists (fun (p : QFL.Pred.t) -> Ident.tvar_equal p.name fvar)
-      wpt.equations
-    || List.exists post_preds ~f:(fun (p : QFL.Pred.t) ->
-           Ident.tvar_equal p.name fvar)
-  in
-  let entry_pred, name', args' =
-    match wpt.qf with
-    | FunApp (FVar (fvar, _, _), args, _) when is_function fvar ->
-        (None, fvar, args)
-    | qf ->
-        let name = Ident.mk_fresh_tvar () in
-        let params =
-          let fvs = Term.fvs_of qf in
-          List.filter (Program.sort_env_list_of_decls pgcl) ~f:(fun (x, _) ->
-              Set.mem fvs x)
-        in
-        ( Some (QFL.Pred.make Predicate.Mu name params qf),
-          name,
-          List.map params ~f:(fun (x, s) -> Term.mk_var x s) )
-  in
-  let query =
-    (* the antecedent's variables are quantified with the rest; it has none
-       unless the program has [observe] *)
-    let query_params =
-      used_query_vars (Program.sort_env_list_of_decls pgcl)
-        (Option.value_map antecedent ~default:args' ~f:(fun fml ->
-             T_bool.of_formula fml :: args'))
-        value
-    in
-    let left =
-      match (nonnegative_query_domain pgcl query_params, antecedent) with
-      | None, None -> None
-      | Some fml, None | None, Some fml -> Some fml
-      | Some domain, Some feasible -> Some (Formula.and_of [ domain; feasible ])
-    in
-    if bound.finite then
-      Problem.Finite { params = query_params; left; name = name'; args = args' }
-    else
-      Problem.Check
-        {
-          eparams = [];
-          econstr = Formula.mk_true ();
-          params = query_params;
-          left;
-          kind = qfl_kind_of_pgcl_bound_kind kind;
-          name = name';
-          args = args';
-          bound = typeinf_term ~print pgcl value;
-          strict = bound.strict;
-        }
-  in
-  (* [Reduce.reduce] removes what the reduction adds over a hand-written
-     problem for the same program (a flag or a constant carried as an
-     argument, the query's range written as a branch, arguments no equation
-     reads); each of its rewrites keeps the query's value *)
-  Reduce.reduce
-    Problem.
-      {
-        preds =
-          List.map
-            (Option.to_list entry_pred @ post_preds
-            @ PredSet.to_list wpt.equations)
-            ~f:(add_nat_arg_constrs pgcl);
-        query;
-      }
+  bound_problem_of pgcl bound ~kind ~antecedent ~post_preds ~wpt
+    ~typed_value:(typeinf_term ~print pgcl value)
+
+(* --- a vector of post-expectations on one program ---
+   [vector_problems_of_bound ~print pgcls]: the QFL problems of the
+   components [pgcls] of one bound query whose vectors stand only in the
+   post-expectation and the bound ([expand_vectors] groups such components),
+   translated as ONE program: one system of equations, a post-expectation
+   function whose body is the vector [(g1, ..., gn)] of the components'
+   post-expectations, and the bound [(b1, ..., bn)]; the problems returned
+   are that problem's components ([QFL.Problem.components]), the [i]-th
+   taking the [i]-th element of both vectors.
+
+   Contract.  Requires [pgcls] to be the components of one query in order
+   (as [expand_vectors] returns them).  Returns [None], and the caller
+   translates each component on its own ([problem_of_bound]), unless
+   [pgcls] has two or more programs, each asks a bound query of the same
+   kind, strictness and transformer, not a finiteness query, with
+   transformer [ert], [cwp] or [r2] (a [cwlp] bound and a [cwp] bound under
+   [observe] put the bound's value into the reduced program, as the value of
+   a blocked run, and a moment bound has one post-expectation function per
+   moment), on a program without [observe] and without a choice weight over
+   program variables (whose error value is shifted by the bound), and the
+   programs are the same apart from the query.  Otherwise it returns [Some]
+   of exactly [List.length pgcls] problems whose systems print alike except
+   for bodies and the bound, the vector form [QFL.Qhes.vector_of] prints as
+   one system with a post-expectation returning a vector.
+
+   Why the [i]-th problem has the [i]-th component's answer.  Before the
+   rewrites of [Reduce], the [i]-th component of the vector problem is the
+   problem [problem_of_bound] builds for the [i]-th program with its
+   post-expectation given a function of its own (which it does for a program
+   with a loop, and which changes no value for one without: a non-recursive
+   function's least solution is its body): the weakest preexpectation reads
+   the query only through the transformer, the post-expectation's function
+   (applied, not looked into), the value of a blocked run and the error value,
+   and the last two are the same for every component here; its query
+   quantifies the variables any component's arguments or bound mention, a
+   superset of the [i]-th's, and the extra variables occur in neither the
+   query's application nor its bound, and their domain (the non-negative
+   values, for a [nat]) is non-empty, so the universal claim is the same.
+   Each rewrite of [Reduce] then acts on all components at once, and on each
+   it is an instance of the same exact rewrite: a vector is closed when every
+   component is, a guard is decided by the same evaluation in every
+   component, a position read in no component is read in none of them, a
+   candidate set closed under the applications of all components is closed
+   under those of each (any closed candidate set gives an exact
+   specialisation, the header's argument), and a query guard is lifted against
+   a vector bound only when every component's bound is satisfied.  So the
+   [i]-th component's value at the query is the [i]-th program's.  What is
+   lost is only reduction: an argument read in one component's
+   post-expectation stays in every component (the per-component translation
+   dropped it where its post was a constant, so the [n] systems differed and
+   could be printed only as [n] queries of separate systems). *)
+let vector_problems_of_bound ~print (pgcls : Program.t list) =
+  let open QFL in
+  match pgcls with
+  | [] | [ _ ] -> None
+  | p1 :: _ -> (
+      match Option.all (List.map pgcls ~f:(fun (p : Program.t) -> Query.bound_of p.query)) with
+      | None -> None
+      | Some bounds ->
+          let b1 = List.hd_exn bounds in
+          let shared_program (p : Program.t) =
+            String.equal (Program.str_of { p with query = p1.query }) (Program.str_of p1)
+          in
+          let same_query (b : Query.bound) =
+            Stdlib.(
+              b.kind = b1.kind && b.strict = b1.strict
+              && b.transformer = b1.transformer && b.finite = b1.finite)
+          in
+          let transformer_ok =
+            match b1.transformer with
+            | Ert | Cwp | R2 -> true
+            | Cwlp | Moment _ -> false
+          in
+          if
+            b1.finite || (not transformer_ok)
+            || has_observe p1.stmts || has_state_weight p1.stmts
+            || not (List.for_all bounds ~f:same_query && List.for_all pgcls ~f:shared_program)
+          then None
+          else
+            let parts =
+              List.map2_exn pgcls bounds ~f:(fun p b ->
+                  let post, fail, kind, value, antecedent = reduce_conditional ~print p b in
+                  (* no [observe] and no [cwlp]: no blocked-run value and no
+                     feasibility antecedent *)
+                  assert (Option.is_none fail && Option.is_none antecedent);
+                  (typeinf_term ~print p post, typeinf_term ~print p value, kind))
+            in
+            let kind = (fun (_, _, k) -> k) (List.hd_exn parts) in
+            let vector ts = T_tuple.mk_tuple_cons (List.map ts ~f:Term.sort_of) ts in
+            let posts = vector (List.map parts ~f:(fun (g, _, _) -> g)) in
+            let values = vector (List.map parts ~f:(fun (_, b, _) -> b)) in
+            (* [post_predicate_of_query], with the components' bodies typed
+               one by one above *)
+            let post_pred, post_app =
+              let name = Ident.mk_fresh_tvar () in
+              let params = Program.sort_env_list_of_decls p1 in
+              ( Pred.make Predicate.Mu name params posts,
+                Term.mk_fvar_app name (List.map params ~f:snd) T_real.SReal
+                  (List.map params ~f:(fun (x, s) -> Term.mk_var x s)) )
+            in
+            let err =
+              match error_value ~transformer:b1.transformer b1.kind with
+              | `Finite v -> Some v
+              | _ -> None
+            in
+            let ert = Stdlib.(b1.transformer = Ert) in
+            let nd = match (kind : Query.bound_kind) with Lower -> `Min | Upper -> `Max in
+            let wpt = wpt_of ~print ~share:true ~ert ~f:post_app ?err ~nd p1 in
+            let problems =
+              Problem.components
+                (bound_problem_of p1 b1 ~kind ~antecedent:None
+                   ~post_preds:[ post_pred ] ~wpt ~typed_value:values)
+            in
+            if List.length problems = List.length pgcls then Some problems else None)
 
 (* [omega_problem_of pgcl o]: the QFL problem of an [?Omega] query, by the
    syntactic translation against Spot's deterministic parity automaton of the
@@ -1236,7 +1536,7 @@ let omega_problem_of ?(omega_translation = Syntactic)
     | OBSERVE _ ->
         Common.Refusal.refuse
           "observe has no meaning for the probability of an omega-regular property"
-    | NDCHOICE _ ->
+    | NDCHOICE _ | CHOOSE _ ->
         (* the translation is of a Markov chain: a nondeterministic choice
            needs a scheduler, which the omega-regular procedure has not *)
         Common.Refusal.refuse
@@ -1322,10 +1622,123 @@ let omega_problem_of ?(omega_translation = Syntactic)
           };
     }
 
+(* [dist_problem_of ~print pgcl d]: the QFL distribution query of a
+   [?Dist[p1: c1, ..., pn: cn] spec] query, [dist (F args) ensures (p1 : real)
+   ... (pn : real) -> (spec)].  The post-expectation is the cell label
+   [if c1 then @1 else if c2 then @2 ... else 0], [@i] a variable that the
+   checker instantiates with the i-th component of a weight vector [w], so
+   that the least solution at the initial state is [sup_sigma w . P^sigma],
+   the supremum over the schedulers of the weighted cell probabilities (a
+   nondeterministic choice is resolved by [max], [x := demonic(a, b)] by
+   [sup]).  Ticks cost nothing here.  Refused: [observe] (the paper's
+   posterior is the unconditioned distribution of final states), a choice
+   weight over program variables (a run reaching a weight outside [0, 1] has
+   no probability), an angelic choice (the query is about every scheduler),
+   and an initial state that is not fixed: the checker evaluates the bound at
+   one state, so every variable the program reads must be assigned before it
+   is read.  The constraint is taken as written; the checker's procedure is
+   sound when the set it defines in [[0, 1]^n] is convex (IJCAI 2026, Lemma 1
+   and the vertex test), which is not checked here. *)
+let dist_problem_of ~print (pgcl : Program.t) (d : Query.dist) =
+  let open QFL in
+  if has_observe pgcl.stmts then
+    Common.Refusal.refuse
+      "a distribution query on a program with observe is not reduced: the \
+       distribution asked for is that of the final states, unconditioned";
+  if has_state_weight pgcl.stmts then
+    Common.Refusal.refuse
+      "a distribution query on a program with a choice weight over program \
+       variables is not reduced: a run reaching a weight outside [0, 1] has \
+       no probability";
+  let rec has_angelic (stmt : Statement.t) =
+    (match stmt with CHOOSE (_, _, _, true) -> true | _ -> false)
+    || List.exists (Statement.get_inner_statements stmt) ~f:has_angelic
+  in
+  if has_angelic pgcl.stmts then
+    Common.Refusal.refuse
+      "a distribution query on a program with an angelic choice is not \
+       reduced: the query is about every scheduler";
+  let label i = Term.mk_var (Ident.Tvar (sprintf "@%d" (i + 1))) T_real.SReal in
+  let post =
+    List.fold_right
+      (List.mapi d.cells ~f:(fun i (_, c) -> (i, c)))
+      ~init:(T_real.rzero ())
+      ~f:(fun (i, c) rest ->
+        T_bool.mk_if_then_else (T_bool.of_formula c) (label i) rest)
+  in
+  let post_preds, wpt =
+    if has_loop pgcl.stmts then
+      let post_pred, post_app = post_predicate_of_query pgcl post in
+      ([ post_pred ], wpt_of ~print ~share:true ~f:post_app ~nd:`Max pgcl)
+    else ([], wpt_of ~print ~share:true ~f:post ~nd:`Max pgcl)
+  in
+  let is_function fvar =
+    PredSet.exists (fun (p : Pred.t) -> Ident.tvar_equal p.name fvar)
+      wpt.equations
+    || List.exists post_preds ~f:(fun (p : Pred.t) ->
+           Ident.tvar_equal p.name fvar)
+  in
+  let labels = List.mapi d.cells ~f:(fun i _ -> Ident.Tvar (sprintf "@%d" (i + 1))) in
+  (* the free variables of a term, a binder's own variable excluded
+     ([Term.fvs_of] does not subtract an array lambda's, the representation
+     of [sup w. F]) *)
+  let rec free = function
+    | Term.Var (x, _, _) -> Set.Poly.singleton x
+    | FunApp (T_array.ALambda ((x, _), _), ts, _) ->
+        Set.remove (Set.Poly.union_list (List.map ts ~f:free)) x
+    | FunApp (T_bool.Formula phi, [], _) ->
+        Set.Poly.union_list (List.map (Set.to_list (Formula.terms_of phi)) ~f:free)
+    | FunApp (_, ts, _) -> Set.Poly.union_list (List.map ts ~f:free)
+    | LetTerm (x, _, def, body, _) -> Set.union (free def) (Set.remove (free body) x)
+  in
+  let unassigned qf =
+    Set.filter (free qf) ~f:(fun v ->
+        not (List.mem labels v ~equal:Ident.tvar_equal))
+  in
+  (* the head: an equation's function applied to the initial state, or a
+     function of its own defined to be the preexpectation (with no
+     parameter: the initial state is fixed) *)
+  let entry_pred, name, args =
+    match wpt.qf with
+    | FunApp (FVar (fvar, _, _), args, _) when is_function fvar -> (None, fvar, args)
+    | qf ->
+        let name = Ident.mk_fresh_tvar () in
+        (Some (Pred.make Predicate.Mu name [] qf), name, [])
+  in
+  (match
+     Set.to_list
+       (Set.Poly.union_list
+          (List.map args ~f:unassigned
+          @ (Option.to_list entry_pred |> List.map ~f:(fun (p : Pred.t) -> unassigned p.body)
+            )))
+   with
+  | [] -> ()
+  | v :: _ ->
+      Common.Refusal.refuse
+        "a distribution query is about one initial state, and the program \
+         reads %s before assigning it"
+        (Ident.name_of_tvar v));
+  Problem.
+    {
+      preds =
+        List.map
+          (Option.to_list entry_pred @ post_preds @ PredSet.to_list wpt.equations)
+          ~f:(add_nat_arg_constrs pgcl);
+      query =
+        DistCheck
+          {
+            name;
+            args;
+            params = List.map d.cells ~f:(fun (p, _) -> (p, T_real.SReal));
+            bound = d.spec;
+          };
+    }
+
 let problem_of ?omega_translation ?omega_mode ~print (pgcl : Program.t) =
   match pgcl.query with
   | Omega o ->
       Some (omega_problem_of ?omega_translation ?omega_mode ~print pgcl o)
+  | Dist d -> Some (dist_problem_of ~print pgcl d)
   | _ -> (
   match Query.bound_of pgcl.query with
   | Some bound -> Some (problem_of_bound ~print pgcl bound)
@@ -1345,6 +1758,7 @@ let printable_problem_of ?omega_translation ?omega_mode ~print
   match pgcl.query with
   | Omega o ->
       (omega_problem_of ?omega_translation ?omega_mode ~print pgcl o, None)
+  | Dist d -> (dist_problem_of ~print pgcl d, None)
   | _ ->
   match Query.bound_of pgcl.query with
   | Some bound -> (problem_of_bound ~print pgcl bound, None)
@@ -1366,3 +1780,27 @@ let printable_problem_of ?omega_translation ?omega_mode ~print
               lower bound 0, holds of every QFL problem and makes the file \n\
               readable, nothing more."
              (Query.describe pgcl.query)) )
+
+(* [problems_of ~print groups]: [problem_of] of every program of [groups]
+   (as [groups_from_file] returns them), in order, paired with its program;
+   the components of a query with a vector of post-expectations are
+   translated as one program when [vector_problems_of_bound] allows it, and
+   one by one otherwise.  Either way the [i]-th problem has the [i]-th
+   program's answer. *)
+let problems_of ?omega_translation ?omega_mode ~print groups =
+  List.concat_map groups ~f:(fun group ->
+      match vector_problems_of_bound ~print group with
+      | Some problems -> List.zip_exn group (List.map problems ~f:Option.some)
+      | None ->
+          List.map group ~f:(fun p ->
+              (p, problem_of ?omega_translation ?omega_mode ~print p)))
+
+(* [printable_problems_of ~print groups]: [printable_problem_of] of every
+   program of [groups], in order, grouped as [problems_of] groups them *)
+let printable_problems_of ?omega_translation ?omega_mode ~print groups =
+  List.concat_map groups ~f:(fun group ->
+      match vector_problems_of_bound ~print group with
+      | Some problems -> List.map problems ~f:(fun qfl -> (qfl, None))
+      | None ->
+          List.map group
+            ~f:(printable_problem_of ?omega_translation ?omega_mode ~print))

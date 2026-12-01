@@ -10,13 +10,28 @@
    the same query.  Compared through [Term.str_of], after two identifications
    the printed syntax forces: a nullary function, which the reader takes as a
    variable, is read as the application it is, and the variable of a binder
-   ([unif r. F], [sup z. F], [rnd z in [a, b] ~ p. F], [draw z ~ D. F]), which the reader
+   ([unif r. F], [sup z. F], [inf z in [a, b]. F], [rnd z in [a, b] ~ p. F],
+   [draw z ~ D. F]), which the reader
    renames apart, is numbered by first occurrence.  An absent antecedent of a quantified query equals [true].
    The comparison is up to a renaming of the declared names (the functions,
    their parameters and the query's quantified variables), which the printer
    renames where the reader could not read them as they are; a set of
    controls, run first, checks that it identifies a renaming and still tells
-   two different problems apart.
+   two different problems apart.  The problem read back must also print as
+   the same text: [str_of (read (str_of p)) = str_of p], although the reader
+   renames every binder's variable apart at each read.
+
+   An input with several problems (several queries, or a problem with
+   vectors) is also printed as the one text the printer backend writes for it
+   ([QFL.Qhes.str_of_list]), which must read back as as many problems, each
+   the same as the one given up to the equations its query does not reach
+   (one text holds one system of equations for all its queries), and print
+   again as the same text; two controls (vector components that name their
+   function alike, and two queries of one system) run first, and three of the
+   text's form: problems that differ only in bodies and the bound, whether
+   their functions are named alike or apart, are printed as one query with
+   vectors, and problems that differ elsewhere as several queries.  Its
+   outcomes are counted on a line of their own.
 
    Outcomes, kept apart: [ok] (read back as the same problem), [declined] (the
    reduction or the printer refuses the input, with its message), [MISMATCH]
@@ -27,7 +42,8 @@
      dune build test/qfl_print_round_trip.exe
      ./_build/default/test/qfl_print_round_trip.exe [--dump DIR] [FILE|DIR ...]
    With no argument it reads benchmarks/QFL, benchmarks/pGCL and
-   benchmarks/SGCL; [--dump DIR] also writes each printed problem to DIR. *)
+   benchmarks/SGCL; [--dump DIR] also writes each printed problem to DIR (and
+   an input's problems as one text to [<input>_all.qhes]). *)
 
 open Core
 open Common.Ext
@@ -121,11 +137,13 @@ let canon (qfl : QFL.Problem.t) =
           (formulas ~env p.arg_constrs)
           (term ~env p.body))
   in
-  (* variables of the binders [unif], [sup], [rnd] and [draw], which the
+  (* variables of the binders [unif], [sup], [inf], [rnd] and [draw], which the
      reader renames apart, numbered by first occurrence; the function symbols
-     a draw is built from ([draw_geometric], ...) are names, not variables *)
+     a draw is built from ([draw_geometric], ...) are names, not variables; a
+     new binder's prefix must be added here (script/check_qfl_binder_prefixes.sh
+     compares this list with the prefixes the reader under lib/QFL renames with) *)
   let tbl = Hashtbl.create (module String) in
-  let re = Str.regexp "\\(unif\\|sup\\|rnd\\|draw\\)_[A-Za-z0-9_'#]*" in
+  let re = Str.regexp "\\(unif\\|sup\\|inf\\|rnd\\|draw\\)_[A-Za-z0-9_'#]*" in
   Str.global_substitute re
     (fun s ->
       let v = Str.matched_string s in
@@ -148,7 +166,9 @@ let dump file i text =
         String.map file ~f:(fun c -> if Char.is_alphanum c || Char.equal c '-' then c else '_')
       in
       Out_channel.write_all
-        (Filename.concat dir (sprintf "%s%s.qhes" slug (if i = 0 then "" else sprintf "_%d" i)))
+        (Filename.concat dir
+           (sprintf "%s%s.qhes" slug
+              (if i = 0 then "" else if i < 0 then "_all" else sprintf "_%d" i)))
         ~data:text)
 
 let check_problem file i (qfl : QFL.Problem.t) =
@@ -159,12 +179,20 @@ let check_problem file i (qfl : QFL.Problem.t) =
   | text -> (
       dump file i text;
       match QFL.Util.from_string ~print text with
-      | Ok [ qfl' ] ->
+      | Ok [ qfl' ] -> (
           let a = canon qfl and b = canon qfl' in
-          if String.equal a b then incr ok
-          else (
+          if not (String.equal a b) then (
             incr mismatches;
             printf "MISMATCH %s: read back as a different problem\n--- built\n%s\n--- read back\n%s\n" file a b)
+          else
+            match QFL.Qhes.str_of qfl' with
+            | again when String.equal text again -> incr ok
+            | again ->
+                incr mismatches;
+                printf "MISMATCH %s: printed again as another text\n--- printed\n%s\n--- printed again\n%s\n" file text again
+            | exception exn ->
+                incr mismatches;
+                printf "MISMATCH %s: not printed again: %s\n" file (Exn.to_string exn))
       | Ok l ->
           incr mismatches;
           printf "MISMATCH %s: read back as %d problems\n" file (List.length l)
@@ -175,15 +203,84 @@ let check_problem file i (qfl : QFL.Problem.t) =
           incr mismatches;
           printf "MISMATCH %s: not read back: %s\n%s\n" file (Exn.to_string exn) text)
 
+(* the problem with only the equations its query reaches (through the
+   query's function, the functions its bound applies, and the functions the
+   reached equations' bodies and certificates apply), in their order *)
+let restrict (qfl : QFL.Problem.t) =
+  let funs_of_term t =
+    Set.union (Term.fvs_of t)
+      (Set.Poly.filter_map (Term.fvar_apps_of t) ~f:(function
+        | Term.FunApp (FVar (f, _, _), _, _) -> Some f
+        | _ -> None))
+  in
+  let roots =
+    match qfl.query with
+    | Check c -> Set.add (funs_of_term c.bound) c.name
+    | Finite f -> Set.Poly.singleton f.name
+    | DistCheck d -> Set.Poly.singleton d.name
+  in
+  let rec close reached =
+    let reached' =
+      List.fold qfl.preds ~init:reached ~f:(fun acc (p : QFL.Pred.t) ->
+          if Set.mem reached p.name then
+            Set.union acc
+              (Set.union (funs_of_term p.body)
+                 (Option.value_map p.cert ~default:Set.Poly.empty ~f:funs_of_term))
+          else acc)
+    in
+    if Set.length reached' = Set.length reached then reached else close reached'
+  in
+  let reached = close roots in
+  { qfl with preds = List.filter qfl.preds ~f:(fun p -> Set.mem reached p.name) }
+
+(* Several problems of one input (its queries, or the components of a problem
+   with vectors) printed as one text ([QFL.Qhes.str_of_list], what the printer
+   backend writes): read back, it must give as many problems, the [i]-th the
+   [i]-th given up to the equations its query does not reach (the text holds
+   one system for all its queries), and printing them again must give the
+   same text. *)
+let lists_ok = ref 0
+let lists_declined = ref 0
+let lists_mismatches = ref 0
+
+let check_list file (problems : QFL.Problem.t list) =
+  match QFL.Qhes.str_of_list problems with
+  | exception Common.Refusal.Refused msg ->
+      incr lists_declined;
+      printf "declined %s as one text: the printer refuses: %s\n" file msg
+  | text -> (
+      dump file (-1) text;
+      let mismatch what =
+        incr lists_mismatches;
+        printf "MISMATCH %s as one text: %s\n%s\n" file what text
+      in
+      match QFL.Util.from_string ~print text with
+      | Ok back when List.length back = List.length problems -> (
+          let differ =
+            List.filter_mapi (List.zip_exn problems back) ~f:(fun i (a, b) ->
+                let a = canon (restrict a) and b = canon (restrict b) in
+                if String.equal a b then None
+                else Some (sprintf "problem %d read back as a different problem\n--- built\n%s\n--- read back\n%s" (i + 1) a b))
+          in
+          match (differ, QFL.Qhes.str_of_list back) with
+          | [], again when String.equal text again -> incr lists_ok
+          | [], again -> mismatch (sprintf "printed again as another text:\n%s" again)
+          | d :: _, _ -> mismatch d
+          | exception exn -> mismatch ("not printed again: " ^ Exn.to_string exn))
+      | Ok back -> mismatch (sprintf "read back as %d problems, not %d" (List.length back) (List.length problems))
+      | Error e -> mismatch ("not read back: " ^ Error.to_string_hum e)
+      | exception exn -> mismatch ("not read back: " ^ Exn.to_string exn))
+
 let problems_of file =
   match snd (Filename.split_extension file) with
   | Some "qhes" -> Some (fun () -> QFL.Util.from_file ~print file |> Or_error.ok_exn)
   | Some "pgcl" ->
       Some
         (fun () ->
-          PGCL.Util.from_file ~print file
+          PGCL.Util.groups_from_file ~print file
           |> Or_error.ok_exn
-          |> List.map ~f:(fun pgcl -> fst (PGCL.Util.printable_problem_of ~print pgcl)))
+          |> PGCL.Util.printable_problems_of ~print
+          |> List.map ~f:fst)
   | Some "sgcl" ->
       Some
         (fun () ->
@@ -196,7 +293,9 @@ let check_file file =
   | None -> ()
   | Some build -> (
       match build () with
-      | problems -> List.iteri problems ~f:(check_problem file)
+      | problems ->
+          List.iteri problems ~f:(check_problem file);
+          if List.length problems > 1 then check_list file problems
       | exception Common.Refusal.Refused msg ->
           incr declined;
           printf "declined %s: the reduction refuses: %s\n" file msg
@@ -276,7 +375,108 @@ let controls () =
         what (if same then "equal" else "different") a b);
   printf "controls: %d of %d hold\n" (List.length checks - List.length failed)
     (List.length checks);
-  if not (List.is_empty failed) then exit 1
+  if not (List.is_empty failed) then exit 1;
+  (* the components of a problem with vectors name their function alike with
+     different bodies, so as one text they must be renamed apart; and two
+     queries of one system must share it *)
+  List.iter
+    [
+      ( "vector components",
+        "forall (x : real). F x <= [2.0; 3.0]\nwhere\n\
+         F (x : real) : real =mu if x >= 1.0 then [1.0; 2.0] else F (x + 1.0);\n",
+        2 );
+      ( "two queries of one system",
+        "F 0.0 <= 2.0; F 1.0 <= 3.0\nwhere\n\
+         F (x : real) : real =mu if x >= 1.0 then 1.0 else F (x + 1.0);\n",
+        2 );
+    ]
+    ~f:(fun (what, text, n) ->
+      let before = !lists_ok in
+      (match QFL.Util.from_string ~print text with
+      | Ok l when List.length l = n -> check_list ("control: " ^ what) l
+      | _ -> ());
+      if !lists_ok = before then (
+        printf "CONTROL FAILED (%s as one text)\n" what;
+        exit 1));
+  lists_ok := 0;
+  printf "controls as one text: 2 of 2 hold\n";
+  (* the form of the one text: problems that share their system of equations
+     except in bodies and the bound (vector components, or problems that name
+     their functions apart, as the pGCL frontend's components do) are printed
+     as one query with vectors, [<= [b1; b2]] and a body [[e1; e2]] (the
+     whole body of each component an element, so a guard that differs is a
+     body that differs); problems that differ elsewhere (here the fixpoint of
+     the equation) as several queries *)
+  let one text =
+    match QFL.Util.from_string ~print text with
+    | Ok [ q ] -> q
+    | _ -> failwith ("a control problem was not read: " ^ text)
+  in
+  let fun_problem ?(f = "F") ?(fix = "mu") ~value ~bound () =
+    one
+      (sprintf
+         "forall (x : real). %s x <= %s\nwhere\n\
+          %s (x : real) : real =%s if x >= 1.0 then %s else %s (x + 1.0);\n"
+         f bound f fix value f)
+  in
+  let vector_text text =
+    String.is_substring text ~substring:"<= [2.0; 3.0]"
+    && String.is_substring text ~substring:"=mu\n  [(if x >= 1.0 then 1.0 else"
+    && not (String.is_substring text ~substring:"// component")
+  in
+  let forms =
+    [
+      ( "vector components as a vector",
+        (match
+           QFL.Util.from_string ~print
+             "forall (x : real). F x <= [2.0; 3.0]\nwhere\n\
+              F (x : real) : real =mu if x >= 1.0 then [1.0; 2.0] else F (x + 1.0);\n"
+         with
+        | Ok l -> l
+        | Error e -> failwith (Error.to_string_hum e)),
+        vector_text );
+      ( "components with functions named apart as a vector",
+        [
+          fun_problem ~value:"1.0" ~bound:"2.0" ();
+          fun_problem ~f:"G" ~value:"2.0" ~bound:"3.0" ();
+        ],
+        vector_text );
+      ( "problems that differ in a fixpoint as several queries",
+        [
+          fun_problem ~value:"1.0" ~bound:"2.0" ();
+          fun_problem ~f:"G" ~fix:"nu" ~value:"2.0" ~bound:"3.0" ();
+        ],
+        fun text -> String.is_substring text ~substring:"// component 2 of 2" );
+    ]
+  in
+  List.iter forms ~f:(fun (what, problems, form) ->
+      let before = !lists_ok in
+      check_list ("control: " ^ what) problems;
+      let text =
+        try QFL.Qhes.str_of_list problems
+        with exn when not (Common.Timer.is_async exn) -> ""
+      in
+      if !lists_ok = before || not (form text) then (
+        printf "CONTROL FAILED (%s)\n%s\n" what text;
+        exit 1));
+  lists_ok := 0;
+  printf "controls of the one text's form: %d of %d hold\n" (List.length forms)
+    (List.length forms);
+  (* binders whose variables the reader renames apart at each read, nested
+     under one name and named like the equation's parameter, so the printer
+     must name them apart without capture, and must print the problem read
+     back as the same text *)
+  let ok_before = !ok and mismatches_before = !mismatches in
+  check_problem "control: binders" 0
+    (read
+       "F 0.0 <= 5.0\nwhere\n\
+        F (r : real) : real =mu (unif r. (unif r. (r + (sup z. (inf z in [0.0, 1.0]. \
+        (rnd z in [0.0, 1.0] ~ (1.0). (draw z ~ geometric(0.5). (z + r))))))));\n");
+  if !ok = ok_before || !mismatches <> mismatches_before then (
+    printf "CONTROL FAILED (binders printed again as the same text)\n";
+    exit 1);
+  ok := ok_before;
+  printf "controls with binders: 1 of 1 hold\n"
 
 let rec walk path =
   if Sys_unix.is_directory_exn path then
@@ -299,6 +499,8 @@ let () =
   in
   controls ();
   List.iter paths ~f:walk;
-  printf "qfl print round trip: %d ok, %d declined, %d mismatches\nDONE\n" !ok
+  printf "qfl print round trip: %d ok, %d declined, %d mismatches\n" !ok
     !declined !mismatches;
-  if !mismatches > 0 then exit 1
+  printf "as one text (inputs with several problems): %d ok, %d declined, %d mismatches\nDONE\n"
+    !lists_ok !lists_declined !lists_mismatches;
+  if !mismatches > 0 || !lists_mismatches > 0 then exit 1

@@ -99,6 +99,20 @@ type st = {
   atm_ops : string list;  (** the ATM slots, in declaration order *)
   atp_ops : string list;  (** the ATP slots, in declaration order *)
   n_params : string -> int;  (** an operation's parameter count, 0 for [()] *)
+  coerce_branches : bool;
+      (** whether a branch of [if] whose computation type differs from the
+          [if]'s is coerced to it ([if_]) *)
+  answer_coercion : bool;
+      (** coerce a handler clause's answer to the handled construct's answer
+          type ([answer_thunk]); off: the clause's thunk is built at the
+          answer type's signature with no coercion of the value *)
+  narrowed_body : bool;
+      (** translating the body of a recursive function whose signature was
+          narrowed ([narrowed_sig]): a handling construct whose final answer
+          cannot be coerced to its own type, where the two value sorts
+          differ in their slots, is refused instead of left uncoerced
+          ([handle]), because the narrowing read the final answer at the
+          handled computation's value sort *)
 }
 
 type ctx = { h : (string * Epcf.v) list; k : Epcf.v }
@@ -382,6 +396,74 @@ and coerce_body st (c1 : Sort.c) (c2 : Sort.c) (call : Epcf.c)
   | false, true ->
       refuse "[O25] a function with an impure latent effect used as a pure one"
 
+(* The answer coercions ([st.answer_coercion]).  The effect analysis relates
+   the answer types of a handling construct to their uses by subtyping, not
+   by equality, so a value returned at one of them can have a function sort
+   whose latent signature is smaller (or pure where the use is impure) than
+   the sort it is used at.  Two places matter:
+   - the final answer: the handled computation's final answer type [C_fin]
+     against the handling construct's own type, the type of its position.
+     A state-passing handler [match_with b () h s] is the case: [C_fin]'s
+     value is [bool -> (bool * bool)] with an empty signature (what the
+     return clause and the clauses of the performed operations give), while
+     the construct is applied to the state where every operation the
+     enclosing function performs may be performed, so the call passes those
+     handlers to a function that takes none, an ill-sorted recursion scheme;
+   - a clause body against the answer type it returns at: an ATM clause's
+     body at [C_fin], the return clause's at [C_ini].
+   Each is wrapped by [[own <: exp]] of the supplementary Fig. 7 ([coerce_c],
+   [coerce_body]: arrows contravariantly in the argument, the handlers
+   restricted to the smaller signature by [restrict]).  The analysis gives
+   an ATM clause its own answer type and links it to [C_fin] only through
+   the operation's performs, so the clause of an operation the handled
+   computation never performs (a forwarding clause [Raise -> perform Raise]
+   beside a body that only reads the state) can have an impure answer where
+   [C_fin] is pure; no subtyping derivation gives that coercion, the clause
+   never runs, and its thunk is left as built without the option.  Every
+   coercion inserted prints one line on standard error. *)
+
+(* [final_answer_coerced st ~c_fin ~own_ty]: whether [handle] builds the
+   coercion of a handling construct's final answer, of computation type
+   [c_fin], to the construct's own type [own_ty]: the option is on, the
+   shapes differ, and the coercion is not one of an impure final answer to a
+   pure position, which no subtyping gives.  Decided from the sorts alone, so
+   the narrowing ([bound_sort]) and the translation ([handle]) read the same
+   answer.  The coercion so decided can still be refused while it is built
+   (an arrow whose latent effects do not relate); [handle] says what follows
+   then. *)
+let final_answer_coerced st ~(c_fin : Sort.c) ~(own_ty : Sort.c) =
+  st.answer_coercion
+  && (not (same_shape_c st c_fin own_ty))
+  && (pure_c c_fin || not (pure_c own_ty))
+
+(* [try_answer_coercion st ~own ~exp ~what f]: [f ()] (a translation that
+   coerces [own] to [exp]), or [None] when the coercion is refused because
+   [own <: exp] does not hold (see above), so the caller keeps its
+   uncoerced translation. *)
+let try_answer_coercion st ~(own : Sort.c) ~(exp : Sort.c) ~what f =
+  if (not st.answer_coercion) || same_shape_c st own exp then None
+  else
+    match f () with
+    | r ->
+        eprintf "[O25] answer coercion at %s: %s <: %s\n%!" what
+          (Term.str_of_triple own) (Term.str_of_triple exp);
+        Some r
+    | exception Refused _ -> None
+
+(* [answer_thunk st c ~own ~exp ~what]: the thunk of the clause body [c],
+   whose own computation type is [own], as a thunk of the answer type [exp]
+   it returns at; without a coercion (option off, equal shapes, or not
+   derivable) the thunk built at [exp]'s signature with the value uncoerced.
+   Assumes [own <: exp] where the coercion is built; guarantees a thunk of
+   [exp]'s image with [c]'s behaviour. *)
+let answer_thunk st c ~(own : Sort.c) ~(exp : Sort.c) ~what =
+  match
+    try_answer_coercion st ~own ~exp ~what (fun () ->
+        coerce_c st own exp (thunk st c ~pure:(pure_c own) ~sg:own.op_sig))
+  with
+  | Some v -> v
+  | None -> thunk st c ~pure:(pure_c own) ~sg:exp.op_sig
+
 (** {2 Values} *)
 
 let var st x (info : var_info) =
@@ -501,14 +583,46 @@ let share st (ctx : ctx) f =
       let kk = st.fresh "kk" in
       Epcf.Let (kk, Epcf.Ret k, f { ctx with k = Epcf.Var kk })
 
-let if_ st _m v c1 c2 =
+(* [if V then M1 else M2]: both branches under the [if]'s context.  The
+   effect typing gives each branch a computation type [C_i] below the
+   [if]'s [C] by subsumption, not equal to it: a pure branch beside an
+   operation call, or one whose initial answer type is the continuation's
+   while the other's final answer is a handler's, as under an
+   answer-modifying handler ([C = A1 => A2] with [A1] and [A2] of different
+   shapes).  (HT_Emb) alone places a pure branch at [A1 => A1]; the image of
+   the subsumption [C_i <: C] is the coercion [[C_i <: C]] of the paper's
+   supplementary Fig. 7 ([coerce_body]), applied to the branch's thunk when
+   [coerce_branches] holds and [C_i] and [C] differ in shape.  Without it the
+   two branches return answer thunks of different arities (one taking a
+   handler the other does not) and the recursion scheme is ill-sorted.
+   Contract: with equal shapes, or with [coerce_branches] off, the image is
+   the one without coercions; with a coercion, the branch's image is the
+   figure's [[C_i <: C]]e applied to its thunk, which assumes [C_i <: C]
+   (the typing's subsumption); a branch whose purity as translated differs
+   from its type's (an unsolved effect read as pure) is left uncoerced. *)
+let if_ st (m : comp) v c1 c2 =
   let own = c1.own && c2.own in
+  let branch c (mi : comp) ctx =
+    if
+      own || (not st.coerce_branches)
+      || (not (Bool.equal c.own (pure_c mi.ty)))
+      || same_shape_c st mi.ty m.ty
+    then
+      at st c ~pure:own ctx
+    else
+      coerce_body st mi.ty m.ty
+        (Epcf.Ret (thunk st c ~pure:c.own ~sg:mi.ty.op_sig))
+        ctx.h ctx.k
+  in
+  let m1, m2 =
+    match m.desc with If (_, m1, m2) -> (m1, m2) | _ -> assert false
+  in
   {
     own;
     tr =
       (fun ctx ->
         share st ctx (fun ctx ->
-            Epcf.If (v, at st c1 ~pure:own ctx, at st c2 ~pure:own ctx)));
+            Epcf.If (v, branch c1 m1 ctx, branch c2 m2 ctx)));
   }
 
 let assert_ _st _m v =
@@ -557,20 +671,29 @@ let clause_params st (cl : clause) =
    a TR clause woven with the outer handlers, or, for an ATP operation
    without a clause, the outer handler itself; the return clause is the
    continuation, a thunk of [C_ini].  The result, a thunk of [C_fin], is
-   applied to the outer handlers restricted to [C_fin]'s signature. *)
+   applied to the outer handlers restricted to [C_fin]'s signature, and,
+   under [st.answer_coercion], coerced to the construct's own type. *)
 let handle st (m : comp) (h : handler) ~ret ~clauses c_body =
   let body = match m.desc with Handle (_, body) -> body | _ -> assert false in
   let x_r, m_r = h.ret in
-  let own =
+  let own_fin =
     match body.ty.cont_eff with
     | Sort.Eff (_, c_fin) -> pure_c c_fin
     | _ -> pure_c m_r.ty
   in
-  let sg_ini, sg_fin =
+  let c_ini, c_fin =
     match body.ty.cont_eff with
-    | Sort.Eff (c_ini, c_fin) -> (c_ini.op_sig, c_fin.op_sig)
-    | _ -> (m.ty.op_sig, m.ty.op_sig)
+    | Sort.Eff (c_ini, c_fin) -> (c_ini, c_fin)
+    | _ -> (m.ty, m.ty)
   in
+  let sg_ini = c_ini.op_sig in
+  (* the final answer coerced to the construct's own type [m.ty] (see the
+     answer coercions above), decided from the sorts before any context
+     exists: not where an impure final answer meets a pure position, which no
+     subtyping gives (the construct's own purity is then [C_fin]'s, as
+     without the option) *)
+  let coerce_fin = final_answer_coerced st ~c_fin ~own_ty:m.ty in
+  let own = if coerce_fin then pure_c m.ty else own_fin in
   let clause_of op =
     List.find_mapi h.clauses ~f:(fun i cl ->
         if String.equal cl.op op then Some (cl, List.nth_exn clauses i) else None)
@@ -638,7 +761,8 @@ let handle st (m : comp) (h : handler) ~ret ~clauses c_body =
                             ( k_i,
                               Epcf.Ret wrapper,
                               Epcf.Ret
-                                (thunk st c ~pure:(pure_c cl.body.ty) ~sg:sg_fin) )))
+                                (answer_thunk st c ~own:cl.body.ty ~exp:c_fin
+                                   ~what:("the clause of " ^ op)) )))
                   )
               | Clause_TR | Clause_FWD ->
                   refuse "[O25] the ATM operation %s handled by a TR clause" op)
@@ -661,16 +785,42 @@ let handle st (m : comp) (h : handler) ~ret ~clauses c_body =
       let hb = List.map body_atp ~f:(fun _ -> st.fresh "h") in
       let_bound "r"
         (Epcf.lams (x :: hb)
-           (Epcf.Ret (thunk st c_r ~pure:(pure_c m_r.ty) ~sg:sg_ini)))
+           (Epcf.Ret
+              (answer_thunk st c_r ~own:m_r.ty ~exp:c_ini
+                 ~what:"the return clause")))
     in
     let e_body = at st c_body ~pure:false { h = w_atm @ w_atp; k = ret_v } in
-    let t = st.fresh "t" in
-    let core =
+    let uncoerced () =
+      let t = st.fresh "t" in
       Epcf.Let
         ( t,
           e_body,
-          apps st (Epcf.Var t) (restrict st ctx.h sg_fin @ [ k_for st ctx sg_fin ])
+          apps st (Epcf.Var t)
+            (restrict st ctx.h c_fin.op_sig @ [ k_for st ctx c_fin.op_sig ])
         )
+    in
+    let core =
+      if not coerce_fin then uncoerced ()
+      else (
+        match coerce_body st c_fin m.ty e_body ctx.h ctx.k with
+        | e ->
+            eprintf "[O25] answer coercion at the final answer: %s <: %s\n%!"
+              (Term.str_of_triple c_fin) (Term.str_of_triple m.ty);
+            e
+        | exception Refused _
+          when st.narrowed_body
+               && not (same_shape st c_fin.val_type m.ty.val_type) ->
+            (* in a narrowed body the narrowing read this construct's answer
+               at [C_fin]'s value sort ([bound_sort]); left uncoerced, the
+               answer takes [C_fin]'s slots while its uses pass those of the
+               construct's own sort, so the arguments shift position and a
+               failing handler of a dropped slot can land where the answer
+               applies it *)
+            refuse
+              "[O25] the final answer of a handling construct in a narrowed \
+               body cannot be coerced to the construct's own type (%s <: %s)"
+              (Term.str_of_triple c_fin) (Term.str_of_triple m.ty)
+        | exception Refused _ when Bool.equal own own_fin -> uncoerced ())
     in
     List.fold !binds ~init:core ~f:(fun acc (x, v) -> Epcf.Let (x, Epcf.Ret v, acc))
   in
@@ -678,3 +828,241 @@ let handle st (m : comp) (h : handler) ~ret ~clauses c_body =
 
 let rand _ _ _ = refuse "[O25] rand has no rule"
 let event _ _ _ = refuse "[O25] events have no rule"
+
+(** {2 Narrowing a recursive function's signature} *)
+
+(* The effect analysis may give a recursive function [g = fix g. fun x -> M]
+   a latent signature [Sigma] larger than what escapes [M]: when [g] is
+   called inside a handled computation of its own body, the call constrains
+   [g]'s signature from above by the handled computation's, and a solver that
+   assigns that upper bound puts the handled operations into [g]'s own
+   signature.  The thunk of [g] then takes the handlers of the handled
+   operations, the recursive call passes the handler's own clause closures
+   into those slots, and the closures' sorts mention [g]'s, so the
+   recursion scheme has a sort that contains itself.
+
+   Rule: let [Sigma'] be the least signature with [Sigma' <= Sigma] such that
+   [M]'s body-level nodes (those not under a nested function or inside a
+   handled computation or a clause) let at most [Sigma'] escape when [g] has
+   latent signature [Sigma'] ([escaping], iterated from [Sigma]'s ATP
+   operations).  Where [Sigma'] is strictly smaller, [g] is translated at
+   [T -> Sigma' |> U / e] instead of [T -> Sigma |> U / e]: its thunk takes
+   the slots of [Sigma'] only ([narrowed_thunk]), and every use of [g]
+   reads its own sort narrowed ([narrow_own]), so the coercion of a use
+   ([var], [coerce]) restricts the position's handlers to [Sigma'], the
+   signature coercion [[Sigma' <: Sigma_use]] of the supplementary Fig. 7.
+   [M] itself is translated as typed, at [Sigma], with the slots of
+   [Sigma \ Sigma'] filled by a handler that fails ([dummy_handler]).
+   Claim: a slot outside [Sigma'] is never applied, because every body-level
+   use of the context's handlers either performs an operation of [Sigma'],
+   restricts them to a callee's own signature (within [Sigma'] by the
+   definition of [escaping]) or to a handling construct's final answer and
+   outward clauses (also within [Sigma']).  The claim holds when the source
+   is typed by the effect system of Kawamata, Unno, Sekiyama and Terauchi
+   (OOPSLA 2025) and two conditions hold, both enforced here:
+   (N) every ATP operation of [Sigma] stays in [Sigma'] ([narrowed_sig]
+   starts its iteration from them), so the thunk's continuation and the
+   ATM handlers passed unwrapped see the same TR clauses as [M]'s image
+   expects; without it a use of [g] at an impure position would need TR
+   clauses [Sigma'] does not supply;
+   (S) a body-level variable bound to a handling construct is read at the
+   final answer's value sort only where that answer is coerced to the
+   construct's own type or the two sorts have equal slots ([bound_sort]),
+   and in the narrowed body a coercion so relied on that cannot be built is
+   a refusal ([handle]); otherwise the answer takes the narrow sort's slots
+   while its uses pass the wide sort's, the arguments shift, and a failing
+   handler can land in a slot the answer applies.
+   Were a dummy applied anyway, the failure makes the scheme reject rather
+   than accept, so it cannot turn an unsafe program safe. *)
+
+(* the set of operations a signature lists *)
+let ops_set (o : Sort.o) = String.Set.of_list (ops_of_sig o)
+
+(* [escaping st ~self ~self_sort env m]: the operations that may escape the
+   body-level nodes of [m] (see above), when the recursive variable [self]
+   has the own sort [self_sort].  [env] maps an intermediate variable bound
+   at the body level to its function sort, for a call's head (the
+   elaboration binds every callee to a variable first) and a curried call's
+   later stages.  Where a callee's own sort is not known the node's own
+   signature is taken, which is sound (the analysis's) and only less
+   precise. *)
+let rec escaping st ~self ~self_sort env (m : comp) : String.Set.t =
+  let go = escaping st ~self ~self_sort in
+  match m.desc with
+  | Return _ | Assert _ | Fail | Rand _ | Event _ -> String.Set.empty
+  | Let (b, m1, m2) ->
+      let env =
+        match bound_sort st ~self ~self_sort env m1 with
+        | Some s -> (b.var, s) :: env
+        | None -> env
+      in
+      Set.union (go env m1) (go env m2)
+  | If (_, m1, m2) -> Set.union (go env m1) (go env m2)
+  | Op (o, _, _) -> String.Set.singleton o
+  | App (Fun (_, body), _) -> ops_set body.ty.op_sig
+  | App (v, _) -> (
+      match value_sort ~self ~self_sort env v with
+      | Some (Sort.SArrow (_, c)) -> ops_set c.op_sig
+      | _ -> ops_set m.ty.op_sig)
+  | Handle (h, body) ->
+      let fin =
+        match body.ty.cont_eff with
+        | Sort.Eff (_, c_fin) -> ops_set c_fin.op_sig
+        | _ -> ops_set m.ty.op_sig
+      in
+      let outward =
+        List.filter_map h.clauses ~f:(fun cl ->
+            match cl.kind with
+            | Clause_TR | Clause_FWD -> Some (ops_set cl.body.ty.op_sig)
+            | Clause_ATM -> None)
+      in
+      let forwarded =
+        List.filter (sig_atp st body.ty.op_sig) ~f:(fun op ->
+            not (List.exists h.clauses ~f:(fun cl -> String.equal cl.op op)))
+      in
+      List.fold (String.Set.of_list forwarded :: outward) ~init:fin
+        ~f:Set.union
+
+(* the own sort of a value in callee position, if known *)
+and value_sort ~self ~self_sort env (v : value) : Sort.t option =
+  match v with
+  | Var (x, _) when Ident.tvar_equal x self -> Some self_sort
+  | Var (x, info) -> (
+      match List.Assoc.find env x ~equal:Ident.tvar_equal with
+      | Some s -> Some s
+      | None -> (
+          match (info.own, info.at) with
+          | Some s, _ -> Some s
+          | None, Some c -> Some c.val_type
+          | None, None -> None))
+  | Fun _ | Const _ | Tuple _ -> None
+
+(* the function sort of the value a body-level [let] binds *)
+and bound_sort st ~self ~self_sort env (m : comp) : Sort.t option =
+  match m.desc with
+  | Return v -> value_sort ~self ~self_sort env v
+  | App (v, _) -> (
+      match value_sort ~self ~self_sort env v with
+      | Some (Sort.SArrow (_, c)) -> Some c.val_type
+      | _ -> None)
+  | Handle (_, body) -> (
+      (* the answer a handling construct produces has the value sort of its
+         final computation type; the binder's own sort may be the wider sort
+         of the position that uses it, which would let the handled
+         operations escape through the call of the answer.  That narrower
+         sort is the image's only where [handle] coerces the final answer to
+         the construct's own type, or where the two value sorts have equal
+         slots; elsewhere the answer's image takes the construct's own
+         slots, so [None] lets [value_sort] read the binder's own sort.
+         A coercion decided here but refused while built is a refusal in a
+         narrowed body ([handle]). *)
+      match body.ty.cont_eff with
+      | Sort.Eff (_, c_fin)
+        when final_answer_coerced st ~c_fin ~own_ty:m.ty
+             || same_shape st c_fin.val_type m.ty.val_type ->
+          Some c_fin.val_type
+      | _ -> None)
+  | _ -> None
+
+(* [narrowed_sig st ~self fsort body]: [Some sigma'] when the least
+   signature of the rule above that holds every ATP operation of [fsort]'s
+   latent signature (condition (N) above, by construction) is strictly
+   smaller than that latent signature ([fsort] is the recursive function's
+   own sort, [fun x -> body]), [None] otherwise, and [None] when that
+   signature is not closed or an escaping operation is outside it (an
+   annotation this rule does not read).  Guarantees of [Some sigma']:
+   [sigma'] lists a subset of the latent signature's entries, unchanged,
+   holds all its ATP operations, and contains every operation [escaping]
+   finds when [self] has latent signature [sigma']. *)
+let narrowed_sig st ~self (fsort : Sort.t) (body : comp) : Sort.o option =
+  match fsort with
+  | Sort.SArrow (a, ({ op_sig = Sort.OpSig (map, None); _ } as c)) ->
+      let full = String.Set.of_list (List.map map ~f:fst) in
+      let sig_of ops =
+        Sort.OpSig (List.filter map ~f:(fun (op, _) -> Set.mem ops op), None)
+      in
+      let rec lfp cur =
+        let self_sort = Sort.SArrow (a, { c with op_sig = sig_of cur }) in
+        let next = Set.union cur (escaping st ~self ~self_sort [] body) in
+        if not (Set.is_subset next ~of_:full) then None
+        else if Set.equal next cur then Some cur
+        else lfp next
+      in
+      let atp = String.Set.of_list (List.filter st.atp_ops ~f:(Set.mem full)) in
+      Option.bind (lfp atp) ~f:(fun least ->
+          if Set.length least < Set.length full then Some (sig_of least)
+          else None)
+  | _ -> None
+
+(* [narrow_own ~self sg m]: [m] with every occurrence of the variable [self]
+   reading its own sort's latent signature as [sg] *)
+let rec narrow_own_value ~self sg (v : value) : value =
+  match v with
+  | Var (x, ({ own = Some (Sort.SArrow (a, c)); _ } as info))
+    when Ident.tvar_equal x self ->
+      Var (x, { info with own = Some (Sort.SArrow (a, { c with op_sig = sg })) })
+  | Var _ | Const _ -> v
+  | Fun (b, m) -> Fun (b, narrow_own ~self sg m)
+  | Tuple vs -> Tuple (List.map vs ~f:(narrow_own_value ~self sg))
+
+and narrow_own ~self sg (m : comp) : comp =
+  let v = narrow_own_value ~self sg and c = narrow_own ~self sg in
+  let desc =
+    match m.desc with
+    | Return x -> Return (v x)
+    | Let (b, m1, m2) -> Let (b, c m1, c m2)
+    | App (x, y) -> App (v x, v y)
+    | If (x, m1, m2) -> If (v x, c m1, c m2)
+    | Assert x -> Assert (v x)
+    | Op (o, xs, k) -> Op (o, List.map xs ~f:v, k)
+    | Handle (h, body) ->
+        Handle
+          ( {
+              ret = (fst h.ret, c (snd h.ret));
+              clauses =
+                List.map h.clauses ~f:(fun cl -> { cl with body = c cl.body });
+            },
+            c body )
+    | (Fail | Rand _ | Event _) as d -> d
+  in
+  { m with desc }
+
+(* a handler for [op] that fails: the image of a slot of the larger
+   signature that, by the claim above, is never applied *)
+let dummy_handler st op =
+  let xs = List.init (max 1 (st.n_params op)) ~f:(fun _ -> st.fresh "x") in
+  let ks = if mem_op st.atm_ops op then [ st.fresh "k" ] else [] in
+  Epcf.lams (xs @ ks) Epcf.Fail
+
+(* [narrowed_thunk st c ~pure ~sg ~small]: the thunk of the body [c] of
+   signature [sg] as a thunk of the smaller signature [small]: it takes
+   [small]'s slots and a continuation taking [small]'s TR clauses, and runs
+   [c] with [sg]'s slots, those outside [small] filled by [dummy_handler],
+   and the continuation adapted to take [sg]'s TR clauses (dropping those
+   [small] lacks).  [small] as [narrowed_sig] returns it holds every ATP
+   operation of [sg], so the adaptation is the identity there and the ATM
+   handlers of [small], passed to [c] unwrapped, call their continuations
+   with the TR clauses [c]'s image expects *)
+let narrowed_thunk st c ~pure ~(sg : Sort.o) ~(small : Sort.o) =
+  let hs = fresh_hs st small in
+  let k = st.fresh "k" in
+  let h =
+    List.map (sig_slots st sg) ~f:(fun op ->
+        match List.Assoc.find hs op ~equal:String.equal with
+        | Some x -> (op, Epcf.Var x)
+        | None -> (op, dummy_handler st op))
+  in
+  let big = sig_atp st sg and sm = sig_atp st small in
+  let k' =
+    if pure || List.equal String.equal big sm then Epcf.Var k
+    else
+      let y = st.fresh "y" in
+      let hb = List.map big ~f:(fun o -> (o, st.fresh "h")) in
+      Epcf.lams
+        (y :: List.map hb ~f:snd)
+        (apps st (Epcf.Var k)
+           (Epcf.Var y
+           :: List.map sm ~f:(fun o ->
+               Epcf.Var (List.Assoc.find_exn hb o ~equal:String.equal))))
+  in
+  Epcf.lams (List.map hs ~f:snd @ [ k ]) (at st c ~pure { h; k = k' })

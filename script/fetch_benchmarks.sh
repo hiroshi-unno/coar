@@ -43,6 +43,19 @@
 # submodule checks the submodule out first (git submodule update --init, which needs the network
 # unless the submodule's store is already in .git/modules).
 #
+# A generated corpus (KIND=generate) is looked up first in the local generation cache of script/gen_cache.py
+# (untracked, one per machine: $COAR_GEN_CACHE, else ~/.cache/coar/gen_cache; COAR_GEN_CACHE=off turns it off), under
+# the key of everything gen_inputs lists: the generator and every script or configuration it names (transitively),
+# each word of its arguments that is a file, a directory or a fetch entry (by content, or by the entry's pins), the
+# submodule's gitlink, every file script/fetch/NAME.* other than the manifest, notes and aliases (a pin or source list
+# whose name a generator builds from a variable), main.exe's content when a generator names it, and the checkout's
+# tree and diff when a generator runs Docker.  A hit copies the earlier output instead of running the generator; it is
+# then checked, against its manifest, or for a corpus without one by the generator's own check against its pin
+# (GEN_CHECK_ONLY=1, where the generator has that mode), and a hit that fails is removed, generated afresh and its
+# cache entry replaced.  A generation that passed the manifest check fills the cache.  An external tool that the
+# generator does not pin in its own text is not in the key, so for a corpus without a manifest or a pin check, a tool
+# upgrade needs COAR_GEN_CACHE=off (or the entry removed from the cache) to be seen.
+#
 # WHY THE SMT-LIB LOGICS ARE HERE.  They were nine git submodules of
 # clc-gitlab.cs.uiowa.edu:2443 from 2020 until 2026-09-14.  None was ever checked out, the port
 # stopped answering, and SMT-LIB itself moved: smt-lib.org now names Zenodo (releases from 2023
@@ -80,8 +93,9 @@ SVCOMP_SPARSE="/c/termination-*/ /c/eca-rers2018/"
 # Sets DEST, URL (or SUB), KIND, NOTE and, where it is pinned, SHA256 (of the downloaded archive),
 # RANGE (the byte range of URL that is the archive, when it is one member of a larger one), COMMIT and SPARSE (of a git source read without a submodule; for KIND git_blobs, COMMIT may list several), MANIFEST and PATCH, and for a generated corpus
 # GEN, the script that writes DEST (called with GENARGS before DEST when one generator serves several entries).
+# BESIDE, a glob, marks a corpus whose files sit beside tracked ones in DEST (see present and verify_manifest).
 entry() {
-  DEST=""; URL=""; SUB=""; KIND=""; NOTE=""; SHA256=""; RANGE=""; COMMIT=""; SPARSE=""; MANIFEST=""; PATCH=""; MD5=""; SIZE=""; GEN=""; GENARGS=""; LOCAL_ZIP=""
+  DEST=""; URL=""; SUB=""; KIND=""; NOTE=""; SHA256=""; RANGE=""; COMMIT=""; SPARSE=""; MANIFEST=""; PATCH=""; MD5=""; SIZE=""; GEN=""; GENARGS=""; LOCAL_ZIP=""; BESIDE=""
   DSPREFIX=""; DSTAKE=""; DSGZIP=""; SUBSPARSE=""
   case $1 in
   QF_*)
@@ -362,7 +376,7 @@ entry() {
     # questions.  The ACM Digital Library refuses automated clients and the zip is 8.6 GB (a VM image and a copy of CVX,
     # whose licence forbids redistribution, besides the programs), so the zip is downloaded by hand from the DOI's page
     # and only the listed members are extracted from it; WANG21_ZIP names it when it is not at the default path.
-    DEST="benchmarks/QFL/stochastic_horn/wang21-src"
+    DEST="benchmarks/QFL/bounds/wang21-src"
     URL="https://dl.acm.org/do/10.1145/3410310/full/"
     LOCAL_ZIP="${WANG21_ZIP:-$HOME/Downloads/pldi21main-p645-p-artifact-accepted.zip}"
     SIZE=8559887668
@@ -594,6 +608,27 @@ entry() {
     MANIFEST="$MANIFESTS/$1.manifest"
     PATCH="$MANIFESTS/$1.patch"
     NOTE="ADTRem IJCAR 2020 benchmarks (169 problems), the authors' archive, and two hinted copies"
+    ;;
+  verimap-predicate-pairing)
+    # The relational verification problems of De Angelis, Fioravanti, Pettorossi and Proietti, as the authors' own
+    # VeriMAP translation writes them: the CHCsBPP archive of the predicate-pairing page (Predicate Pairing for Program
+    # Verification, TPLP 2018) holds, for each of the paper's 163 problems, the clauses VeriMAP generated from a pair of
+    # programs and a relational property, before the transformation, in Prolog and in Z3's fixedpoint format
+    # (declare-rel, rule, query), which CoAR's SMT-LIB reader takes.  All 163 are placed in tplp2018/ under upstream's
+    # names with the extension .smt2; two of them, INJ/product and MON/barthe2 of the authors' SAS 2016 suite, are also
+    # placed at the top under those names.  A further file is this repository's own: a copy of MON/barthe2 that the
+    # patch changes to enter both copies of the loop at an arbitrary start (i, x) they share, with i >= 0, instead of
+    # upstream's i = x = 0.  The page states no licence, so the files are fetched rather than shipped.  The GitHub
+    # Pages repository is pinned at a commit and the archive by its checksum.
+    DEST="benchmarks/CHC/relational/VeriMAPRel"
+    URL="https://raw.githubusercontent.com/chc-lab/chc-lab.github.io/b2b37c1a8b3605f1135c3d9deb7ab47ff7fda107/archive/predicate-pairing/CHCsBPP.tar.bz2"
+    SHA256=6b35406b95486b3509e79a948c7d3152377c5348a325176b3e613fdfa5b00d1a
+    KIND=tgz_manifest
+    MANIFEST="$MANIFESTS/$1.manifest"
+    PATCH="$MANIFESTS/$1.patch"
+    # The placed files are the only *.smt2 there and in tplp2018/.
+    BESIDE='*.smt2'
+    NOTE="VeriMAP's CHCs of the 163 relational problems of the TPLP 2018 CHCsBPP archive (tplp2018/), two of them also under their SAS 2016 names (INJ/product, MON/barthe2), and a patched copy of MON/barthe2 with a generalised start"
     ;;
   cav2015ltl)
     # The LTL benchmarks of Dietsch, Heizmann, Langenfeld and Podelski, Fairness Modulo Theory, CAV
@@ -867,6 +902,131 @@ entry() {
     GEN=script/gen_hors_aaai2025.sh
     NOTE="HOSAT/AAAI2025 as recursion schemes, generated by main.exe's printer (HOMCSat's reduction)"
     ;;
+  popl2014-games-uchc-printed)
+    # The UCHC form of each one-kind game of benchmarks/muCLP/popl2014_games (Beyene, Chaudhuri, Popeea and
+    # Rybalchenko, POPL 2014, Table 1; written here as muCLP, tracked), as main.exe's Printer prints it under
+    # muclp_format UCHC (script/gen_popl14_uchc_printed.sh: three comment lines naming the paper and the source, the
+    # expected verdict, then the printer's output), so that the muCLP file is the single source of this form; the
+    # Buchi and parity games mix least and greatest fixpoints and the printer refuses them.  The manifest pins the 6
+    # outputs; they are the files the repository tracked until 2026-11-25, which a printer of that day reproduced byte
+    # for byte.  They are the only UCHC form of these games:
+    # the hand-written encoding the repository also tracked was removed once the printed form answered every game it did.
+    # Needs main.exe built.
+    DEST="benchmarks/UCHC/popl2014_games_from_muclp"
+    KIND=generate
+    GEN=script/gen_popl14_uchc_printed.sh
+    MANIFEST="$MANIFESTS/$1.manifest"
+    NOTE="POPL 2014 games as UCHC, printed by main.exe's Printer (muclp_format UCHC) from benchmarks/muCLP/popl2014_games"
+    ;;
+  chc-relational-cav2017)
+    # The CHC form of each relational verification program of benchmarks/OCaml/relational/cav2017 (Unno, Torii and
+    # Sakamoto, Automating Induction for Solving Horn Clauses, CAV 2017; tracked as OCaml), as CoAR's RCaml frontend
+    # reduces it (script/gen_chc_relational_cav2017.sh: four comment lines naming the paper, the source and the
+    # command, then what main.exe's SMT-LIB2 printer writes for the clauses RCaml's relational route solves), so that
+    # the OCaml program is the single source of this form.  The manifest pins the outputs and, by their absence, the
+    # programs the frontend does not reduce to clauses.  Needs main.exe built.
+    DEST="benchmarks/CHC/relational/cav2017"
+    KIND=generate
+    GEN=script/gen_chc_relational_cav2017.sh
+    MANIFEST="$MANIFESTS/$1.manifest"
+    # The generated <stem>.smt2 sit beside the tracked hand conversions <stem>.ml.smt2 kept while the two forms
+    # solve differently; the BESIDE glob names the generated files only.
+    BESIDE='*.smt2'
+    NOTE="CAV 2017 relational programs as CHC, printed by main.exe's printer (-p ml) from benchmarks/OCaml/relational/cav2017"
+    ;;
+  qfl-exponential-walks)
+    # The QFL twins (-p qfl) of the pGCL programs of benchmarks/pGCL/bounds/exponential_walks (in-house, tracked), as
+    # CoAR's pGCL frontend reduces them: each program's leading comment, then what main.exe -c ./config/solver/printer.json
+    # -p pgcl prints (script/gen_qhes_from_pgcl.sh), compared with script/fetch/qfl-exponential-walks.pinned.  It
+    # replaces the 90 .qhes files the repository tracked under the same path, written by hand beside the programs.
+    # Needs main.exe built.
+    DEST="benchmarks/QFL/bounds/exponential_walks"
+    KIND=generate
+    GEN=script/gen_qhes_from_pgcl.sh
+    GENARGS="--pin script/fetch/qfl-exponential-walks.pinned benchmarks/pGCL/bounds/exponential_walks"
+    NOTE="pGCL/bounds/exponential_walks as QFL problems, generated by main.exe's printer (-p pgcl)"
+    ;;
+  qfl-assertion-violation-walks)
+    # The QFL problems (-p qfl) of the integer pGCL programs of benchmarks/pGCL/bounds/assertion_violation_walks (the
+    # four listed programs of Abate, Edwards, Giacobbe, Punchihewa and Roy, LMCS 2026, written as pGCL here, tracked),
+    # as CoAR's pGCL frontend reduces them (script/gen_qhes_from_pgcl.sh), compared with
+    # script/fetch/qfl-assertion-violation-walks.pinned.  It replaces the 28 .qhes files the repository tracked under
+    # the same path, written by hand over real arguments.  Needs main.exe built.
+    DEST="benchmarks/QFL/bounds/assertion_violation_walks"
+    KIND=generate
+    GEN=script/gen_qhes_from_pgcl.sh
+    GENARGS="--pin script/fetch/qfl-assertion-violation-walks.pinned benchmarks/pGCL/bounds/assertion_violation_walks"
+    NOTE="pGCL/bounds/assertion_violation_walks as QFL problems, generated by main.exe's printer (-p pgcl)"
+    ;;
+  qfl-omega-regular-walks)
+    # The QFL twins (-p qfl) of the pGCL programs of benchmarks/pGCL/bounds/omega_regular_walks (re-encoded from the
+    # equations of Abate, Giacobbe and Roy, CAV 2025; tracked), as CoAR's pGCL frontend reduces them: each program's
+    # leading comment, then what main.exe -c ./config/solver/printer.json -p pgcl prints (script/gen_qhes_from_pgcl.sh),
+    # compared with script/fetch/qfl-omega-regular-walks.pinned.  It replaces the 60 .qhes files over real arguments
+    # the repository tracked under the same path.  Needs main.exe built.
+    DEST="benchmarks/QFL/bounds/omega_regular_walks"
+    KIND=generate
+    GEN=script/gen_qhes_from_pgcl.sh
+    GENARGS="--pin script/fetch/qfl-omega-regular-walks.pinned benchmarks/pGCL/bounds/omega_regular_walks"
+    NOTE="pGCL/bounds/omega_regular_walks as QFL problems, generated by main.exe's printer (-p pgcl)"
+    ;;
+  qfl-pareto-caching)
+    # The QFL problems (-p qfl) of the pGCL programs of benchmarks/pGCL/bounds/pareto_caching (written in-house from the
+    # hand-written .qhes of benchmarks/QFL/bounds/pareto_caching, a set of Kazuki Watanabe's, tracked), as CoAR's pGCL
+    # frontend reduces them: each program's leading comment, then what main.exe -c ./config/solver/printer.json -p pgcl
+    # prints (script/gen_qhes_from_pgcl.sh), compared with script/fetch/qfl-pareto-caching.pinned.
+    # script/fetch/qfl-pareto-caching.queries lists the programs (all of them, no query appended: each states its own),
+    # whose generated problems replace the hand-written .qhes of the same path.  The hand files no program reproduces
+    # (several loops, a flag-based exit, nullary functions) stay beside DEST, so DEST is a subdirectory: a stem is the
+    # program's path with `/` read as `_`.  Needs main.exe built.
+    DEST="benchmarks/QFL/bounds/pareto_caching/from_pgcl"
+    KIND=generate
+    GEN=script/gen_qhes_from_pgcl.sh
+    GENARGS="--pin script/fetch/qfl-pareto-caching.pinned --queries script/fetch/qfl-pareto-caching.queries benchmarks/pGCL/bounds/pareto_caching"
+    NOTE="pGCL/bounds/pareto_caching as QFL problems, generated by main.exe's printer (-p pgcl)"
+    ;;
+  qfl-diabolo)
+    # The QFL problems (-p qfl) of the Diabolo programs of the submodule benchmarks/SGCL/bounds/diabolo (Zaiser, Murawski
+    # and Ong, POPL 2025), as CoAR's SGCL frontend reduces them: each program with the bound of
+    # script/fetch/qfl-diabolo.queries appended (the programs state none), printed by main.exe -c
+    # ./config/solver/printer.json -p sgcl (script/gen_qhes_from_pgcl.sh), compared with script/fetch/qfl-diabolo.pinned.
+    # It replaces the 46 .qhes files the repository tracked under the same path, written by hand from the same
+    # programs.  Needs main.exe built.
+    DEST="benchmarks/QFL/bounds/diabolo"
+    SUB="benchmarks/SGCL/bounds/diabolo"
+    KIND=generate
+    GEN=script/gen_qhes_from_pgcl.sh
+    GENARGS="--pin script/fetch/qfl-diabolo.pinned --queries script/fetch/qfl-diabolo.queries benchmarks/SGCL/bounds/diabolo/benchmarks"
+    NOTE="Diabolo's SGCL programs with a bound each, as QFL problems, generated by main.exe's printer (-p sgcl)"
+    ;;
+  qfl-non-polynomial-certificates)
+    # The QFL problems (-p qfl) of the listed pGCL programs of benchmarks/pGCL/bounds/non_polynomial_certificates (the
+    # examples of Chatterjee et al. CAV 2022, Feng et al. OOPSLA 2023 and Hark et al. POPL 2020 written as pGCL from the
+    # papers, tracked), as CoAR's pGCL frontend reduces them: each program's leading comment, then what main.exe -c
+    # ./config/solver/printer.json -p pgcl prints (script/gen_qhes_from_pgcl.sh), compared with
+    # script/fetch/qfl-non-polynomial-certificates.pinned.  script/fetch/qfl-non-polynomial-certificates.queries lists
+    # the programs, with no query appended (each states its own): those whose generated problem asks what a hand-written
+    # .qhes of benchmarks/QFL/bounds/non_polynomial_certificates asked, which it replaces.  The hand files that stay
+    # beside DEST are the ones no listed program reproduces.  Needs main.exe built.
+    DEST="benchmarks/QFL/bounds/non_polynomial_certificates/from_pgcl"
+    KIND=generate
+    GEN=script/gen_qhes_from_pgcl.sh
+    GENARGS="--pin script/fetch/qfl-non-polynomial-certificates.pinned --queries script/fetch/qfl-non-polynomial-certificates.queries benchmarks/pGCL/bounds/non_polynomial_certificates"
+    NOTE="pGCL/bounds/non_polynomial_certificates (listed programs) as QFL problems, generated by main.exe's printer (-p pgcl)"
+    ;;
+  qfl-uniform-sampling)
+    # The QFL problems (-p qfl) of the listed pGCL programs of benchmarks/pGCL/bounds/uniform_sampling (figures of
+    # Chatterjee et al. CAV 2022 and Example 25 of Feng et al. OOPSLA 2023, written as pGCL from the papers, tracked),
+    # as CoAR's pGCL frontend reduces them (script/gen_qhes_from_pgcl.sh), compared with
+    # script/fetch/qfl-uniform-sampling.pinned.  script/fetch/qfl-uniform-sampling.queries lists the programs, with no
+    # query appended: those whose generated problem asks what a hand-written .qhes of
+    # benchmarks/QFL/bounds/uniform_sampling asked, which it replaces.  Needs main.exe built.
+    DEST="benchmarks/QFL/bounds/uniform_sampling/from_pgcl"
+    KIND=generate
+    GEN=script/gen_qhes_from_pgcl.sh
+    GENARGS="--pin script/fetch/qfl-uniform-sampling.pinned --queries script/fetch/qfl-uniform-sampling.queries benchmarks/pGCL/bounds/uniform_sampling"
+    NOTE="pGCL/bounds/uniform_sampling (listed programs) as QFL problems, generated by main.exe's printer (-p pgcl)"
+    ;;
   muclp-requested)
     # The muCLP encodings of the C LTL programs of benchmarks/C/ltl/requested, written by CoAR's C LTL frontend
     # (main.exe -c ./config/solver/printer.json -p cltl) and compared with a pinned list of their checksums, so a
@@ -971,9 +1131,10 @@ entry() {
     # Every program of termcomp-t2, fse2022-t2, cav2018term-t2 and fse2026-t2 as a muCLP problem by the Athena route's
     # direct translation, which keeps calls as calls (a least-fixpoint termination predicate and a greatest-fixpoint
     # return-value predicate per function), so a program has a muCLP form beside its T2 form, and a muCLP form alone
-    # where llvm2lts refuses a recursion other than a tail call (a T2 file has no call stack).  termcomp, cav2018term
-    # and fse2026 under termCOMP's C reading, fse2022 under its C, C_Mod and C_BV readings (C_BV's problems are over
-    # bit-vector sorts).  script/gen_direct_muclp.sh names the programs and the fields; DEST(/<set>)/MANIFEST.tsv
+    # where llvm2lts refuses a recursion other than a tail call (a T2 file has no call stack).  termcomp and fse2026
+    # under termCOMP's C reading, cav2018term with every value from outside the program unbounded (as its T2 form, for
+    # the comparison it serves), fse2022 under its C, C_Mod and C_BV readings (C_BV's problems are over bit-vector
+    # sorts).  script/gen_direct_muclp.sh names the programs and the fields; DEST(/<set>)/MANIFEST.tsv
     # lists every program with its outcome (a refusal with main.exe's reason), compared with
     # script/fetch/<name>.pinned and script/fetch/fse2022-direct-muclp.<set>.pinned.  Solve with -p muclp.  Needs
     # Docker and an 8 GB image, so it is not in `materialised`.
@@ -1028,6 +1189,24 @@ entry() {
     MANIFEST="$MANIFESTS/$1.manifest"
     NOTE="AAAI 2023 games (Cinderella-Stepmother, Nim), generated by script/gen_aaai23_games.py"
     ;;
+  polynomial-reach-games-muclp | polynomial-reach-games-uchc)
+    # The polynomial reachability games of Chatterjee, Kafshdar Goharshady, Karrabi, Seeliger and Zikelic, Automated
+    # Approach for Solving Infinite-state Polynomial Reachability Games, IJCAI 2026 (Cinderella-Stepmother at five
+    # capacities with the classical and the non-linear pour, the faulty mixing robot under two readings), written from
+    # the paper's text as muCLP and as universal CHC by script/gen_polynomial_reach_games.py (the paper ships no files;
+    # the generator's docstring states every choice the text leaves open).  One entry per form, since an entry owns one
+    # directory: the manifest's extra-file check and the generation cache both read DEST only.  Each manifest pins the
+    # 12 outputs; they are the files the repository tracked until 2026-11-25.  Needs python3 only, so both are in
+    # `materialised`.
+    case $1 in
+    polynomial-reach-games-muclp) DEST="benchmarks/muCLP/polynomial_reach_games"; GENARGS="--hes" ;;
+    polynomial-reach-games-uchc) DEST="benchmarks/UCHC/polynomial_reach_games"; GENARGS="--uchc" ;;
+    esac
+    KIND=generate
+    GEN=script/gen_polynomial_reach_games.py
+    MANIFEST="$MANIFESTS/$1.manifest"
+    NOTE="IJCAI 2026 polynomial reachability games (${GENARGS#--} form), generated by script/gen_polynomial_reach_games.py"
+    ;;
   popl14-games)
     # The nine games of Table 1 of Beyene, Chaudhuri, Popeea and Rybalchenko, A constraint-based approach to solving
     # games on infinite graphs, POPL 2014, rebuilt from the authors' ConSynth inputs (ehsf/popl14/old/g1..g9 of the
@@ -1046,7 +1225,8 @@ entry() {
     ;;
   cav2018term-t2)
     # The C termination programs of cav2018term (above) as T2 transition systems, translated by CoAR's Athena route as
-    # for termcomp-t2 and under the same reading (integers without a range), by script/gen_cav2018term_t2.sh, which
+    # for termcomp-t2 with integers without a range but every value from outside the program unbounded (nondet_range
+    # Unconstrained, the reading of the llvm2kittel files it replaces), by script/gen_cav2018term_t2.sh, which
     # materialises and verifies cav2018term first.  DEST/MANIFEST.tsv records the CoAR commit, the image and every
     # tool's version and each program's outcome; every output is compared with script/fetch/cav2018term-t2.pinned.
     # It replaces the T2 files the repository tracked under benchmarks/LTS/cav2018term, written by llvm2kittel in 2020
@@ -1059,8 +1239,8 @@ entry() {
     ;;
   aeval-nonterm-t2 | anant-dynamite-t2 | svcomp-nonterm-t2 | rers2018-icse23-t2)
     # The C non-termination programs of aeval-nonterm and anant-dynamite (above) as T2 transition systems, translated
-    # by CoAR's Athena route as for cav2018term-t2 and under the same reading (integers without a range,
-    # nondeterministic values unbounded), by script/gen_c_nonterm_t2.sh, which materialises and verifies the C
+    # by CoAR's Athena route as for termcomp-t2 and under the same reading (integers without a range, a value from
+    # outside the program of its C type's range), by script/gen_c_nonterm_t2.sh, which materialises and verifies the C
     # programs first.  DEST/MANIFEST.tsv records the CoAR commit, the image and every tool's version and each
     # program's outcome; every output is compared with script/fetch/<target>.pinned.  Needs Docker and an 8 GB image,
     # so it is not in `materialised`.
@@ -1305,6 +1485,25 @@ entry() {
       NOTE="-p ltsmucal specifications for the cav2015ltl corpus (script/gen_cav2015ltl_mucal.py)" ;;
     esac ;;
   # --- end: converted sets of the probabilistic corpora, and cav2015ltl's mu-calculus specifications ---
+  c-concurrency-ll | llvm-simple-ll)
+    # LLVM IR compiled from the repository's own C reproducers, which sit beside it (and, for six LLVM termination
+    # files, in benchmarks/C/termination/simple), by script/gen_ll_from_c.sh with one clang 19 pinned as a Docker image
+    # (script/fetch/clang19.Dockerfile: Ubuntu 24.04 by digest, packages from Ubuntu's snapshot archive at a fixed date),
+    # so the manifest pins each output's sha256 byte for byte.  The tree tracked these .ll until 2026-11-26; a
+    # regeneration with that compiler differs from every tracked copy in debug metadata only (producer string, source
+    # directory, header checksums), never in an instruction.  The hand-written IR of benchmarks/LLVM (no C source) stays
+    # tracked.  Needs Docker, so it is not in `materialised`.
+    KIND=generate
+    GEN=script/gen_ll_from_c.sh
+    MANIFEST="$MANIFESTS/$1.manifest"
+    GENARGS=$MANIFEST
+    BESIDE='*.ll'
+    case $1 in
+    c-concurrency-ll) DEST=benchmarks/C/concurrency
+      NOTE="C/concurrency reproducers as LLVM IR (clang 19, -m32)" ;;
+    llvm-simple-ll) DEST=benchmarks/LLVM
+      NOTE="LLVM/{safety,termination}/simple reproducers as LLVM IR (clang 19)" ;;
+    esac ;;
   *) return 1 ;;
   esac
   return 0
@@ -1319,7 +1518,9 @@ MATERIALISED="$MATERIALISED dqpfwcsp-rule"
 # --- end: GenSys games and Lustre realizability contracts ---
 MATERIALISED="$MATERIALISED aeval-nonterm"
 MATERIALISED="$MATERIALISED aaai23-games"
+MATERIALISED="$MATERIALISED polynomial-reach-games-muclp polynomial-reach-games-uchc"
 MATERIALISED="$MATERIALISED t2-cav13ctl"
+MATERIALISED="$MATERIALISED verimap-predicate-pairing"
 ALL=""
 ALL="$ALL $SMTLIB_LOGICS"
 ALL="$ALL adtrem"
@@ -1346,6 +1547,15 @@ ALL="$ALL anant-dynamite-t2"
 ALL="$ALL svcomp-nonterm-t2"
 ALL="$ALL rers2018-icse23-t2"
 ALL="$ALL hors-aaai2025"
+ALL="$ALL popl2014-games-uchc-printed"
+ALL="$ALL chc-relational-cav2017"
+ALL="$ALL qfl-exponential-walks"
+ALL="$ALL qfl-assertion-violation-walks"
+ALL="$ALL qfl-omega-regular-walks"
+ALL="$ALL qfl-pareto-caching"
+ALL="$ALL qfl-diabolo"
+ALL="$ALL qfl-non-polynomial-certificates"
+ALL="$ALL qfl-uniform-sampling"
 ALL="$ALL muclp-cav2015ltl"
 ALL="$ALL rcaml-dq"
 ALL="$ALL popl14-games"
@@ -1359,6 +1569,8 @@ ALL="$ALL dqbf-sic"
 ALL="$ALL synthetic-qbf"
 ALL="$ALL $MATERIALISED"
 ALL="$ALL svcomp-nonterm"
+ALL="$ALL c-concurrency-ll"
+ALL="$ALL llvm-simple-ll"
 ALL="$ALL rers2018-icse23"
 ALL="$ALL pric3-cav20"
 ALL="$ALL qvbs-mdp"
@@ -1399,6 +1611,29 @@ ALL="$ALL qvbs-mdp-qhes"
 ALL="$ALL cav2015ltl-mucal"
 ALL="${ALL# }"
 
+# Whether the corpus of the last entry call is placed: DEST holds something, or, for a corpus placed beside tracked
+# files (BESIDE), every manifest destination exists.
+present() {
+  if [ -n "$BESIDE" ]; then
+    [ -n "$MANIFEST" ] && [ -f "$MANIFEST" ] || return 1
+    local dst
+    while IFS=$'\t' read -r _ dst _; do [ -e "$dst" ] || return 1; done < <(manifest_lines)
+    return 0
+  fi
+  [ -d "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ]
+}
+
+# The files of DEST that verify_manifest and the file count weigh: every file and link but NOTES.md, and for a BESIDE
+# corpus only the untracked files matching its glob.
+dest_files() {
+  if [ -n "$BESIDE" ]; then
+    comm -23 <(find "$DEST" \( -type f -o -type l \) -name "$BESIDE" | LC_ALL=C sort) \
+             <(git ls-files -- "$DEST" | LC_ALL=C sort)
+  else
+    find "$DEST" \( -type f -o -type l \) ! -path "$DEST/NOTES.md" | LC_ALL=C sort
+  fi
+}
+
 usage() {
   echo "usage: $0 [--verify] [name ...]"
   echo "  names: $ALL"
@@ -1408,8 +1643,8 @@ usage() {
   printf "  %-16s %-42s %s\n" NAME DESTINATION STATE
   for n in $ALL; do
     entry "$n"
-    if [ -d "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ]; then
-      st="present ($(find "$DEST" -type f -o -type l | wc -l) files)"
+    if present; then
+      st="present ($(dest_files | wc -l) files)"
     else st="absent"; fi
     printf "  %-16s %-42s %s\n" "$n" "$DEST" "$st"
   done
@@ -1419,6 +1654,81 @@ need() {
   command -v "$1" >/dev/null 2>&1 && return 0
   echo "  MISSING TOOL: $1 is needed for this corpus" >&2
   return 1
+}
+
+# The inputs of the generated corpus NAME, for script/gen_cache.py: one `kind<TAB>name<TAB>hash` line per input whose
+# change can change the output.  Assumes entry NAME has been called.  Read from the repository root; prints nothing
+# that depends on the machine, the date or an output, so two checkouts with the same inputs print the same text.
+gen_inputs() {
+  local n=$1 w s f todo="" seen=" " stems="" uses_main=0 uses_docker=0 bin
+  printf 'format\tfetch_benchmarks.sh generate 1\n'
+  printf 'entry\t%s\t%s\n' "$n" "$DEST"
+  printf 'args\t%s\n' "$GENARGS"
+  [ -z "$SUB" ] || printf 'submodule\t%s\t%s\n' "$SUB" "$(git ls-tree HEAD "$SUB" | awk '{print $3}')"
+  todo=$GEN
+  for w in $GENARGS; do
+    if [ -f "$w" ]; then todo="$todo $w"
+    elif [ -d "$w" ] && [ -n "$(git ls-files -- "$w" | head -1)" ]; then
+      # a tracked directory, by the content of its tracked files; an untracked one is a corpus some fetch entry
+      # places, whose pins are its `source` line, and hashing it would make the key depend on whether it is placed
+      printf 'dir\t%s\t%s\n' "$w" "$(git ls-files -z -- "$w" | LC_ALL=C sort -z | xargs -0 -r sha256sum |
+        sha256sum | cut -d' ' -f1)"
+    fi
+    # a word naming fetch entries (convert.sh's first argument is a comma-separated list): what pins each
+    for s in ${w//,/ }; do
+      ( entry "$s" 2>/dev/null || exit 1
+        printf 'source\t%s\t%s' "$s" "$(printf '%s|' "$KIND" "$URL" "$SUB" "$COMMIT" "$SHA256" "$RANGE" "$SPARSE" "$MD5" "$SIZE" "$GEN" "$GENARGS" |
+          sha256sum | cut -d' ' -f1)"
+        for f in "$MANIFEST" "$PATCH"; do [ -n "$f" ] && [ -f "$f" ] && printf '\t%s' "$(sha256sum < "$f" | cut -d' ' -f1)"; done
+        [ -z "$SUB" ] || printf '\t%s' "$(git ls-tree HEAD "$SUB" | awk '{print $3}')"
+        echo ) || true
+    done
+  done
+  # the generator and every file of script/ or config/ that a scanned file names, and the sibling modules a Python
+  # script imports, transitively
+  while [ -n "$todo" ]; do
+    set -- $todo; f=$1; shift; todo="$*"
+    case $seen in *" $f "*) continue ;; esac
+    seen="$seen$f "
+    # this script is the driver, not a generator: what it pins for a source is the `source` line above
+    [ "$f" = script/fetch_benchmarks.sh ] && continue
+    printf 'file\t%s\t%s\n' "$f" "$(sha256sum < "$f" | cut -d' ' -f1)"
+    grep -q 'main\.exe' "$f" && uses_main=1
+    grep -qi 'docker' "$f" && uses_docker=1
+    for w in $(grep -oE '(script|config)/[A-Za-z0-9_./-]*[A-Za-z0-9_]' "$f" | LC_ALL=C sort -u); do
+      if [ -f "$w" ]; then todo="$todo $w"
+      # a name cut short at a variable, as in script/fetch/termcomp-t2.$group.pinned: its stem, for the files below
+      else case $w in "$MANIFESTS"/?*) stems="$stems $w" ;; esac
+      fi
+    done
+    case $f in *.py)
+      for w in $(sed -nE 's/^(from|import) +([A-Za-z0-9_]+).*/\2/p' "$f" | LC_ALL=C sort -u); do
+        [ -f "$(dirname "$f")/$w.py" ] && todo="$todo $(dirname "$f")/$w.py"
+      done ;;
+    esac
+  done
+  # every file of script/fetch/ named for this entry (NAME.*) or for a stem a scanned file names (STEM.*): a generator
+  # often builds such a name from a variable (script/fetch/muclp-$WHICH.pinned, .pairs, .sources, .versions, or
+  # script/fetch/termcomp-t2.$group.pinned), which the scan above cannot see, so without these lines an edited pin or
+  # source list still hit the outputs of the old one.  Hashed, not scanned: a pin lists source paths, not generator
+  # code.  Left out: the manifest, the notes and the aliases, which this script reads after the corpus is placed and no
+  # generator reads; a hit is checked against the manifest instead (generate arm below).  A file already listed is not
+  # listed again, so a set whose files were all named keeps its key.
+  for f in $(for s in "$MANIFESTS/$n" $stems; do printf '%s\n' "$s".*; done | LC_ALL=C sort -u); do
+    [ -f "$f" ] || continue
+    case $f in *.manifest | *.notes.md | *.aliases) continue ;; esac
+    case $seen in *" $f "*) continue ;; esac
+    seen="$seen$f "
+    printf 'file\t%s\t%s\n' "$f" "$(sha256sum < "$f" | cut -d' ' -f1)"
+  done
+  if [ $uses_main = 1 ]; then
+    bin=${BIN:-./_build/default/main.exe}
+    printf 'binary\tmain.exe\t%s\n' "$([ -f "$bin" ] && sha256sum < "$bin" | cut -d' ' -f1 || echo absent)"
+  fi
+  if [ $uses_docker = 1 ]; then
+    # the image is built from this checkout: its whole tracked tree and its uncommitted changes
+    printf 'checkout\t%s\t%s\n' "$(git rev-parse HEAD^{tree})" "$(git diff HEAD | sha256sum | cut -d' ' -f1)"
+  fi
 }
 
 # Copies script/fetch/<name>.notes.md, when there is one, to DEST/NOTES.md, unless it is already there
@@ -1460,8 +1770,7 @@ verify_manifest() {
   local n bad extra
   n=$(manifest_lines | wc -l)
   bad=$(manifest_lines | awk -F'\t' '{print $3 "  " $2}' | sha256sum --quiet -c - 2>&1 | grep -c 'FAILED')
-  extra=$(comm -13 <(manifest_lines | cut -f2 | LC_ALL=C sort) \
-                   <(find "$DEST" \( -type f -o -type l \) ! -path "$DEST/NOTES.md" | LC_ALL=C sort) | wc -l)
+  extra=$(comm -13 <(manifest_lines | cut -f2 | LC_ALL=C sort) <(dest_files) | wc -l)
   echo "   verified $((n - bad)) of $n files against $MANIFEST; $extra files not in it"
   [ "$bad" -eq 0 ] && [ "$extra" -eq 0 ]
 }
@@ -1535,8 +1844,8 @@ fetch_one() {
   n="$1"
   if ! entry "$n"; then echo "unknown name: $n" >&2; return 1; fi
   echo "== $n  ($NOTE)"
-  if [ -d "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ]; then
-    echo "   already present at $DEST -- left alone.  Delete it first to refetch."
+  if present; then
+    echo "   already present at $DEST -- left alone.  Delete it first to refetch${BESIDE:+ (its untracked $BESIDE files)}."
     install_notes "$n"
     place_aliases "$n"
     return
@@ -1546,7 +1855,8 @@ fetch_one() {
   tgz) need tar || return 1; need curl || return 1 ;;
   zip_manifest) need unzip || return 1; need curl || return 1 ;;
   local_zip_manifest) need unzip || return 1 ;;
-  tgz_manifest) need tar || return 1; need curl || return 1; need patch || return 1 ;;
+  tgz_manifest) need tar || return 1; need curl || return 1; need patch || return 1
+    case $URL in *.bz2) need bzip2 || return 1 ;; esac ;;
   copy_patch) need patch || return 1 ;;
   git_sparse_patch) need git || return 1; [ -z "$PATCH" ] || need patch || return 1 ;;
   git_blobs) need git || return 1 ;;
@@ -1592,7 +1902,8 @@ fetch_one() {
     done || { echo "   FAILED to place the files" >&2; return 1; } ;;
   tgz_manifest)
     download "$tmp/archive" || return 1
-    mkdir -p "$tmp/x" && tar -xzf "$tmp/archive" -C "$tmp/x" || { echo "   FAILED to unpack" >&2; return 1; }
+    # tar -xf detects the compression from the archive itself: gzip for most entries, bzip2 for one.
+    mkdir -p "$tmp/x" && tar -xf "$tmp/archive" -C "$tmp/x" || { echo "   FAILED to unpack" >&2; return 1; }
     manifest_lines | while IFS=$'\t' read -r src dst _; do
       mkdir -p "$(dirname "$dst")" && cp "$tmp/x/$src" "$dst" || exit 1
     done || { echo "   FAILED to place the files" >&2; return 1; }
@@ -1660,9 +1971,37 @@ fetch_one() {
       echo "   FAILED to stream or extract $URL" >&2; rm -rf "$DEST.partial"; return 1
     fi ;;
   generate)
-    if [ -n "$SUB" ]; then ensure_submodule || return 1; fi
-    # GENARGS (unquoted: words) selects what one generator writes, for a generator shared by several entries
-    "$GEN" $GENARGS "$DEST" || { echo "   FAILED to generate $DEST" >&2; return 1; } ;;
+    # the generation cache first (see the header); a hit is checked before it is used, and again against the
+    # manifest below like a generation (not for a BESIDE corpus: the cache stores and restores a whole DEST, which here holds tracked files too)
+    gen_cached=0 gen_replace=
+    if [ -z "$BESIDE" ] && [ "${COAR_GEN_CACHE:-}" != off ] && command -v python3 >/dev/null 2>&1; then
+      gen_inputs "$n" >"$tmp/gen_inputs.tsv" &&
+        python3 -I script/gen_cache.py get "$n" "$tmp/gen_inputs.tsv" "$DEST" && gen_cached=1
+      # A hit is checked before it is used: against the manifest when there is one, else by the generator's own
+      # check of a placed output against its pin (GEN_CHECK_ONLY=1, for a generator that has that mode).  A refused
+      # hit is removed and the set generated afresh, so a manifest edited since the entry was stored (the manifest is
+      # not in the key) regenerates instead of failing.
+      if [ $gen_cached = 1 ]; then
+        if [ -n "$MANIFEST" ]; then
+          verify_manifest || gen_cached=refused
+        elif grep -q 'GEN_CHECK_ONLY' "$GEN"; then
+          GEN_CHECK_ONLY=1 FETCH_ENTRY=$n "$GEN" $GENARGS "$DEST" || gen_cached=refused
+        else
+          echo "   (no manifest, and $GEN has no GEN_CHECK_ONLY mode: the cached output is not re-checked)"
+        fi
+        if [ $gen_cached = refused ]; then
+          echo "   gen_cache: the hit is refused (it fails its check above); generating afresh" >&2
+          rm -rf "$DEST" || return 1
+          gen_cached=0 gen_replace=--replace
+        fi
+      fi
+    fi
+    if [ $gen_cached = 0 ]; then
+      if [ -n "$SUB" ]; then ensure_submodule || return 1; fi
+      # GENARGS (unquoted: words) selects what one generator writes, for a generator shared by several entries;
+      # FETCH_ENTRY lets a generator name, in what it writes, the entry that regenerates it
+      FETCH_ENTRY=$n "$GEN" $GENARGS "$DEST" || { echo "   FAILED to generate $DEST" >&2; return 1; }
+    fi ;;
   gbd_manifest)
     # One download per file; URL is a printf pattern taking the GBD hash.  The sha256 check after the
     # patch is what decides; the hash in the URL only selects the file.
@@ -1690,8 +2029,12 @@ fetch_one() {
     return ;;
   esac
   install_notes "$n" || return 1
-  echo "   $DEST: $(find "$DEST" \( -type f -o -type l \) ! -path "$DEST/NOTES.md" | wc -l) files"
+  echo "   $DEST: $(dest_files | wc -l) files"
   verify_manifest || return 1
+  if [ "$KIND" = generate ] && [ "${gen_cached:-1}" = 0 ] && [ -s "$tmp/gen_inputs.tsv" ]; then
+    python3 -I script/gen_cache.py put "$n" "$tmp/gen_inputs.tsv" "$DEST" --note "script/fetch_benchmarks.sh $n at $(git rev-parse --short=10 HEAD)" ${gen_replace:-} ||
+      echo "   (the generation cache was not filled)" >&2
+  fi
   place_aliases "$n"
 }
 

@@ -1,0 +1,15 @@
+[
+    "RCaml",
+    {
+        "solver": [
+            "Filename",
+            "./config/solver/pcsat_rcaml.json"
+        ],
+        "cgen_config": {
+            "external_calls": [
+                "External_refused"
+            ]
+        },
+        "verbose": false
+    }
+]

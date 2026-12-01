@@ -1,5 +1,5 @@
 # outputs of script/gen_muclp_cav2015ltl.sh, pinned: source_path<TAB>sha256 of the output, or REFUSED or TIMEOUT
-# from CoAR develop 3ad8c75625 (branch benchconv-1111 scripts), frontend of develop 3ad8c75625 (main.exe md5 2aa9e963)
+# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it
 benchmarks/C/ltl/cav2015ltl/res2012/P14/Problem14_prop_000.c	57daaba4e94f14b616c34dc00c78f7b4da16e1b1b2ec954ddce359c7310bef66
 benchmarks/C/ltl/cav2015ltl/res2012/P14/Problem14_prop_001.c	d8a5bfa4da871fa54cba41512a75d098296de0e07559751bc339e831fb2f8b79
 benchmarks/C/ltl/cav2015ltl/res2012/P14/Problem14_prop_002.c	666ca90373ce2d1bd7c2d5d2fd5e84eaa00efe840fe4235bc05d14d4c91900d9

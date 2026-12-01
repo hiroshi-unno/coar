@@ -504,6 +504,47 @@ type candidates = {
           clause hands on, which that clause states as a premise; with the
           two atoms placed by hand the file answered (sat in 160 s) and
           without them it did not (300 s, 1 run each). [0]: none *)
+  single_index_clauses : int; [@default 0]
+      (** offer at most this many single-index clauses
+          ([HoudiniCandidates.single_index_clauses]): disjunctions of two or
+          three literals over the cells of the unknown's arrays at one
+          universally quantified integer index [r] and over its scalars,
+          [forall r. l1(r) /\ l2 => l3(r)] -- the per-index facts of a
+          protocol over a set of processes ([Prepared(r) in msgs =>
+          rmState[r] /= working]), whose literals read two different cells at
+          one index, which no other family states. Their constants are the
+          integer literals of the problem's clauses in a value position (at
+          most eight), their datatype indices the constructors the clauses
+          apply to an open integer and the closed constructor terms the
+          clauses mention. The bound is a count of atoms: generation stops
+          there, the smaller shapes first. On its own quota, after every
+          other family, so the atoms the other families keep are those they
+          keep with it off. Under a two-round pre-pass
+          ([inclusions.second_round]) it is offered with the inclusions, in
+          round 2 only, so round 1 asks exactly the questions it asks with
+          the family off: offered in one round, its 1,024 quantified atoms
+          were hypotheses of every question, and inputs answered from the
+          declared atoms alone in under a second took 4-200 s. Offered only
+          to an unknown the input declares candidate atoms for: the family
+          strengthens a declared invariant, and on an undeclared false one
+          (an invariance control) its round only delays the refutation. Candidates only: kept when the fixed point proves
+          them, reported after the ordinary check against every clause, so
+          the family can cost questions and never make an answer wrong. Why:
+          two-phase commit's consistency is inductive only with seven such
+          facts beside its typing, none of which another family generated.
+          [0]: none *)
+  parity_atoms : int; [@default 24]
+      (** offer at most this many parity atoms [t mod 2 = 0], [t mod 2 = 1]
+          for [t] a reached integer term or the sum of two distinct ones
+          ([HoudiniCandidates.parity_atoms]), and only when the problem's
+          clauses take a remainder or a quotient by 2, so an input that never
+          asks about parity is offered nothing: the invariant of a loop that
+          moves two counters by even total steps chosen by the parity of their
+          sum ([(x + y) mod 2 = 0]), which no linear family states. Single
+          terms first, then the pairs in order. On its own quota, after every
+          other family, so the atoms the other families keep are those they
+          keep with it off. Candidates only, so the family can cost questions
+          and never make an answer wrong. [0]: none *)
   drop_premise_atoms : bool; [@default true]
       (** leave out of the pre-pass's candidates a generated atom that every
           clause applying the unknown already has as a premise at each
@@ -944,10 +985,79 @@ type questions = {
           form asked on the way is never read as one of the question. The fixed
           point is unchanged whenever every question decides; what changes is
           how many questions it takes. *)
+  reread_after_drops : bool; [@default false]
+      (** in the pre-pass's fixed point, when every clause has at most one
+          head atom: a clause whose head unknown also occurs in its body
+          reads that body again from the atoms still held each time an atom
+          of the head unknown has been dropped (by a countermodel of the
+          conjunction question, by a countermodel of an atom's question, or
+          by an atom's own question), before its next question; and each
+          clause reads its body from the atoms held when it starts, not from
+          those held when the pass started.  Exact: the body is read from a
+          set that contains the largest inductive subset of the candidate
+          atoms, which keeps every atom of that subset and lets a
+          countermodel drop only atoms outside it, and a pass that drops
+          nothing reads one set throughout (the argument written at the
+          pass's re-reading after its fact clauses).  Why: a transition
+          clause asked 231 atoms one by one, each with the 586 atoms the pass
+          started with in its body, after its conjunction questions had
+          dropped 354 of them; the pass took 233 s and the next one, reading
+          the 232 left, proved them in 7.5 s.  [false]: the body is read at
+          the pass's start (and after its fact clauses) only *)
+  reread_after_drops_geometric : bool; [@default false]
+      (** the re-reading of [reread_after_drops], made only when it has
+          halved what the body holds: on (alone or with
+          [reread_after_drops]) the pre-pass's fixed point re-reads at the
+          same two places, under the same shape condition (every clause has
+          at most one head atom), but a clause reads its body again at its
+          start only when the held atoms of some unknown of its body have
+          fallen to at most half of that unknown's atoms in the set the body
+          was last read from, and before a question only when the held atoms
+          of its head unknown have fallen to at most half of that count.
+          Exact for the reason [reread_after_drops] is: the argument needs
+          only that the body is read from some held set containing the
+          largest inductive subset of the candidate atoms, and every set this
+          reads from is such a set, the last one read as well as a newer one;
+          which of them is read changes the questions' cost, never the fixed
+          point.  Each re-reading at least halves one unknown's count against
+          the set it replaces, so a pass re-reads at most about
+          [log2 n + 1] times per unknown of [n] atoms, where
+          [reread_after_drops] re-reads once per drop.  Why: re-reading after
+          every drop rebuilt a clause's body and restarted the work its
+          questions share 34 times in one clause of 114 atoms, taking that
+          Houdini run from 6.2 s to 87.4 s, while the one re-reading that
+          made a 586-atom body into a 232-atom one is what decided another
+          file.  [false]: [reread_after_drops] decides alone *)
+  bisect_undecided_conjunction : bool; [@default false]
+      (** with [questions.drop_by_model], a conjunction question that comes
+          back undecided is split into two halves asked in turn, recursively
+          ([HoudiniByModel.run]'s [bisect]), instead of sending every atom it
+          held to its own question.  Exact: a proof of a half proves each of
+          its atoms' questions, and a countermodel of any half is a model of
+          the clause's body that drops only atoms false in it.  At most
+          [2n - 1] questions for [n] atoms no countermodel splits.  Why: an
+          undecided conjunction of 2956 atoms left its clause to 2956 per-atom
+          questions of about 1.2 s each.  [false]: stop at the undecided
+          question *)
   drop_by_model : drop_by_model;
       [@default
         Common.Util.config_default drop_by_model_of_yojson
           {|["Drop_by_model", {}]|}]
+  merge_universal_heads : bool; [@default true]
+      (** with [questions.drop_by_model], the conjunction question's head
+          asks the held atoms that are universals over one list of bound
+          sorts as one universal ([ByModel.merge_universals]): [forall x. A /\
+          forall y. B] is asked as [forall x. (A /\ B[x/y])], skipping an atom
+          in which a bound name of the group is free or whose bound names
+          repeat.  Exact: the two heads are equivalent over any domains, so a
+          proof of one proves the other, and a countermodel of one is a
+          countermodel of the other, judged against the original atoms; the
+          per-atom questions are unchanged.  Why: the negated conjunction is a
+          disjunction of one existential per quantified atom, and the solver
+          instantiates every universal of the body with each one's witness;
+          with several hundred universal atoms a conjunction question ran out
+          of its budget undecided, where a merged head has one existential per
+          bound sort list.  [false]: one conjunct per held atom *)
   skip_clause_after_timeout : bool; [@default false]
       (** in each pass of the pre-pass's fixed point, once a question about a
           clause has run out of its budget (a timeout, or a forked copy killed
@@ -1209,6 +1319,27 @@ type t = {
           process stops the loop itself; on three Thrust inputs whose copy was
           refused for memory, the in-process fixed point was still open at
           95-185 s of a 300 s run.  Off by default *)
+  beside_other_kinds : bool; [@default false]
+      (** run the pre-pass also on a problem with an unknown of another kind
+          than the ordinary one (a well-founded or a functional unknown), over
+          the ordinary unknowns alone, and use its fixed point to strengthen
+          the loop's candidates instead of answering with it.  Acts only when
+          every clause has at most one head atom and no unknown of another
+          kind occurs in a clause body.  Then the fixed point [I] (each
+          ordinary unknown's conjunction of the atoms it kept, every one
+          proved, none kept undecided) satisfies [body[I] => head[I]] for
+          every clause whose head is ordinary, and every later candidate
+          [s] is validated as [s /\ I] on the ordinary unknowns ([s] on the
+          others).  Sound: what is validated is an ordinary candidate, checked
+          against the clauses as they are, so an answer is one the loop could
+          give; a counterexample is an instance of a clause, a constraint of
+          every solution.  Loses no solution: if [s] is a solution, so is
+          [s /\ I] (a body only gains conjuncts; an ordinary head gets [I] from
+          [body[I]]; a head of another kind and a goal are as under [s]).
+          Under [schedule = Parallel _], the copy that found a non-trivial
+          [I] takes the run over (the loop restarts in it with [I]), and in
+          the process it is installed before the loop.  [false]: no fixed
+          point is computed when any unknown is not ordinary, as before *)
   feedback_counterexamples : bool; [@default false]
       (** when the pre-pass's fixed point is not a solution, add the
           counterexamples of its failed final check to the examples, as the

@@ -11,6 +11,10 @@
                 "Filename",
                 "./config/solver/dbg_optpcsat_nc_pcsat_improver.json"
             ]
-        }
+        },
+        "order1_backend": [
+            "Filename",
+            "./config/solver/dbg_muval.json"
+        ]
     }
 ]

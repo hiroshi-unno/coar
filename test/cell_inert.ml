@@ -86,6 +86,7 @@ let template ?cut ~cells params quals =
         let problem_formulas = lazy []
         let declared_atoms = lazy []
         let problem_clauses = lazy []
+        let problem_has_wf = lazy false
         let sequence_cells = true
         let sequence_sentinel_cell = true
         let hidden_positions () = []
@@ -215,13 +216,44 @@ let () =
 (* (3) the table a predicate's rows live in *)
 let () =
   let p = Ident.Pvar "P" in
+  let named_like_old_internal_key = Ident.Pvar "P#cells" in
   let key = PCSatCommon.CellArray.table_key in
   check "(3) no cells: the ordinary table"
-    (Ident.pvar_equal (key ~celled_examples:1 ~celled:false p) p);
+    (PCSatCommon.CellArray.equal_table_key
+       (key ~celled_examples:1 ~celled:false p)
+       (PCSatCommon.CellArray.ordinary_table_key p));
   check "(3) cells: the extended table"
-    (not (Ident.pvar_equal (key ~celled_examples:1 ~celled:true p) p));
+    (not
+       (PCSatCommon.CellArray.equal_table_key
+          (key ~celled_examples:1 ~celled:true p)
+          (PCSatCommon.CellArray.ordinary_table_key p)));
   check "(3) celled examples off: the ordinary table"
-    (Ident.pvar_equal (key ~celled_examples:0 ~celled:true p) p)
+    (PCSatCommon.CellArray.equal_table_key
+       (key ~celled_examples:0 ~celled:true p)
+       (PCSatCommon.CellArray.ordinary_table_key p));
+  check "(3) a celled P does not alias an ordinary P#cells"
+    (not
+       (PCSatCommon.CellArray.equal_table_key
+          (key ~celled_examples:1 ~celled:true p)
+          (PCSatCommon.CellArray.ordinary_table_key named_like_old_internal_key)));
+  check "(3) the same view has a stable key"
+    (PCSatCommon.CellArray.equal_table_key
+       (key ~celled_examples:1 ~celled:true p)
+       (key ~celled_examples:1 ~celled:true p));
+  let tables = PCSatCommon.TruthTable.create () in
+  let celled =
+    PCSatCommon.TruthTable.get_table_by_key tables
+      (key ~celled_examples:1 ~celled:true p)
+  in
+  let ordinary_named_like_old_key =
+    PCSatCommon.TruthTable.get_table tables named_like_old_internal_key
+  in
+  check "(3) distinct keys create distinct mutable tables"
+    (not (phys_equal celled ordinary_named_like_old_key));
+  check "(3) repeated lookup returns the same mutable table"
+    (phys_equal celled
+       (PCSatCommon.TruthTable.get_table_by_key tables
+          (key ~celled_examples:1 ~celled:true p)))
 
 let () =
   printf "cell inert: %d ok, %d violations\n" !ok !bad;

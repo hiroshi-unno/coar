@@ -162,6 +162,7 @@ type simplifier_policy = {
   binders_outer_first : bool;
   evaluate_sequences : bool;
   skip_settled_bv_eval : bool;
+  bool_ite_connectives : bool;
 }
 
 let simplifier_policy_key =
@@ -292,6 +293,65 @@ let normal_forms_on () = policy_or simplify_normal_forms (fun p -> p.normal_form
    solver domain exists. *)
 let merge_binders_outer_first = Atomic.make false
 
+(* Boolean conditionals as connectives.  A Boolean-sorted [ite] stays a term
+   inside an atom ([true = ite c a b]), which the clause transformations, the
+   qualifier extraction and the predicate eliminator read as one opaque
+   literal.  Such conditionals come from lifting a comparison over an integer
+   [ite] and, above all, from a frontend's encoding of an unsigned comparison
+   over unbounded integers: LLVM's [x <u y] on two's-complement values is
+   written [ite (x >= 0) (ite (y >= 0) (x < y) true) (ite (y < 0) (x < y)
+   false)], a case split on the operands' signs whose cases each qualify the
+   same comparison.  With this switch on, [simplify_term] rewrites
+   (1) a Boolean [ite] with one constant branch into a connective:
+       [ite c a false] to [c /\ a], [ite c a true] to [not c \/ a],
+       [ite c true b] to [c \/ b], [ite c false b] to [not c /\ b];
+   (2) a Boolean [ite] whose condition and branches are formulas without a
+       conditional, and whose two branches share an atom (the sign split's
+       shape), into [(c /\ a) \/ (not c /\ b)].
+   So the unsigned comparison becomes the linear disjunction
+   [(x >= 0 /\ (y < 0 \/ x < y)) \/ (x < 0 /\ y < 0 /\ x < y)], and where an
+   operand's sign is known (a constant, or a parameter fixed by a constant)
+   the sign test folds first and one comparison and one sign test remain.
+   Contract: each rewrite replaces a Boolean term by one equal to it in every
+   model ([ite c a b] is [(c /\ a) \/ (not c /\ b)] for Boolean [a], [b]), so
+   the output is equivalent to the input.  Rule (1) never grows a term; rule
+   (2) duplicates the condition, an atom, once, and is kept off branches that
+   share no atom, where it only multiplies the clauses a CNF transformation
+   builds.  Off by default: it changes the simplifier's output on every
+   Boolean conditional, and whether the shape helps the consumers is decided
+   by measuring answers.  Process-wide once on, written before any solver
+   domain exists. *)
+let simplify_bool_ite_connectives = Atomic.make false (* global-ok: a process-wide configuration switch, set once before any solver domain exists *)
+
+let bool_ite_connectives_on () =
+  policy_or simplify_bool_ite_connectives (fun p -> p.bool_ite_connectives)
+
+(* Whether [simplify_term] rewrites the Boolean conditional [ite c a b] (its
+   parts simplified) into a connective under [bool_ite_connectives_on]: rule
+   (1) when a branch is a Boolean constant (which makes the conditional
+   Boolean), rule (2) when the condition and both branches are formulas with
+   no conditional inside and the two branches share an atom. *)
+let bool_ite_as_connective c a b =
+  T_bool.is_true a || T_bool.is_false a || T_bool.is_true b
+  || T_bool.is_false b
+  || T_bool.is_formula c && T_bool.is_formula a && T_bool.is_formula b
+     &&
+     let ite_free t =
+       not
+         (Set.exists (Term.funsyms_of t) ~f:(function
+           | T_bool.IfThenElse -> true
+           | _ -> false))
+     in
+     ite_free c && ite_free a && ite_free b
+     &&
+     let atoms t =
+       let pos, neg =
+         Formula.atoms_of ~nrec:true (Formula.of_bool_term t)
+       in
+       Set.union pos neg
+     in
+     not (Set.is_empty (Set.inter (atoms a) (atoms b)))
+
 let binders_outer_first_on () =
   policy_or merge_binders_outer_first (fun p -> p.binders_outer_first)
 
@@ -376,16 +436,33 @@ let sharing_terms () =
   | Some (_, enabled) -> enabled
   | None -> Atomic.get share_simplify_terms
 
-(* [equal_terms t1 t2] is [Stdlib.(t1 = t2)].  With [share_simplify_terms]
-   set it answers [true] at once for two physically equal nodes, at the root
-   and at every pair of children it compares, and compares the rest field by
-   field as [Stdlib.( = )] does; otherwise it is [Stdlib.( = )] itself.  The
-   two agree on every term without a functional value or a NaN float in it
-   (none is built by the term constructors).  Why: [Stdlib.( = )] never
-   short-circuits on physical equality, so comparing two operands that share
-   a subterm (the simplifier's rule [t - t = 0] on a hash expression whose
-   operands are one physical value) walked the shared part once per path to
-   it, exponentially often on a DAG. *)
+(* Polymorphic equality raises when a value contains Base's [Set.Poly] or
+   [Map.Poly], because their comparator is a closure.  Sort polymorphism puts
+   such a set inside [Sort.SPoly], hence inside otherwise ordinary terms.
+   Physical equality is always sufficient; a failed structural comparison is
+   only a reason to decline an optional simplification. *)
+let safe_structural_equal x y =
+  phys_equal x y
+  || try Stdlib.(x = y) with Invalid_argument _ -> false
+
+let equal_sorts s1 s2 =
+  phys_equal s1 s2
+  || try
+       Sexp.equal
+         (Datatype.structural_sort_key s1)
+         (Datatype.structural_sort_key s2)
+     with exn when not (Common.Timer.is_async exn) -> false
+
+(* [equal_terms t1 t2] is structural equality where polymorphic equality is
+   defined.  A polymorphic sort contains a [Set.Poly] comparator closure, so
+   on that shape it compares variables and let sorts by structural sort keys
+   and conservatively declines unsupported closure-bearing symbols.  With
+   [share_simplify_terms] set it also answers [true] at once for two physically
+   equal nodes, at the root and at every pair of children it compares.  Why:
+   [Stdlib.( = )] never short-circuits on physical equality, so comparing two
+   operands that share a subterm (the simplifier's rule [t - t = 0] on a hash
+   expression whose operands are one physical value) walked the shared part
+   once per path to it, exponentially often on a DAG. *)
 let equal_terms_shared (t1 : Term.t) (t2 : Term.t) =
   (* the answer for each pair of nodes with arguments compared, by physical
      identity of both ([PhysMemo], one entry per left node): a pair met
@@ -400,29 +477,57 @@ let equal_terms_shared (t1 : Term.t) (t2 : Term.t) =
     phys_equal t1 t2
     ||
     match (t1, t2) with
-    | FunApp (_, [], _), _ | _, FunApp (_, [], _) -> Stdlib.(t1 = t2)
+    | Var (x1, s1, i1), Var (x2, s2, i2) ->
+        Ident.tvar_equal x1 x2 && equal_sorts s1 s2
+        && safe_structural_equal i1 i2
+    | FunApp (_, [], _), _ | _, FunApp (_, [], _) ->
+        safe_structural_equal t1 t2
     | FunApp (f1, ts1, i1), FunApp (f2, ts2, i2) -> (
         let tbl = Lazy.force tbl in
         match PhysMemo.find tbl t1 t2 () with
         | Some b -> b
         | None ->
             let b =
-              Stdlib.(f1 = f2) && List.equal eq ts1 ts2 && Stdlib.(i1 = i2)
+              safe_structural_equal f1 f2 && List.equal eq ts1 ts2
+              && safe_structural_equal i1 i2
             in
             PhysMemo.store tbl t1 t2 () b;
             b)
     | LetTerm (x1, s1, d1, b1, i1), LetTerm (x2, s2, d2, b2, i2) ->
-        Stdlib.(x1 = x2)
-        && Stdlib.(s1 = s2)
+        Ident.tvar_equal x1 x2
+        && equal_sorts s1 s2
         && eq d1 d2 && eq b1 b2
-        && Stdlib.(i1 = i2)
-    | _ -> Stdlib.(t1 = t2)
+        && safe_structural_equal i1 i2
+    | _ -> safe_structural_equal t1 t2
   in
   eq t1 t2
 
 let equal_terms t1 t2 =
   if sharing_terms () then equal_terms_shared t1 t2
-  else Stdlib.(t1 = t2)
+  else
+    try Stdlib.(t1 = t2)
+    with Invalid_argument _ -> equal_terms_shared t1 t2
+
+(* [constructor_cycle s t]: [t] is an application of a constructor of an
+   inductive datatype one of whose arguments is [s] itself (by [equal_terms])
+   or, recursively, such an application -- [s] is a proper subterm of [t]
+   along a path of constructors of inductive datatypes only, as [x2] is in
+   [cons x0 x2] or in [cons a (cons b x2)].
+
+   Contract: when it holds, [s = t] is false and [s != t] true in every model
+   of the datatype theory, whatever [s] denotes: the values of an inductive
+   datatype are finite constructor trees, so no value equals a constructor
+   tree that properly contains it (acyclicity, an axiom of the SMT-LIB theory
+   of datatypes).  A path through a selector, a defined function or any other
+   symbol is not followed ([x = tl (cons a x)] holds), and a codatatype's
+   constructor is not either (a cyclic value [x = cons a x] exists there).
+   Terminates: the recursion descends into proper subterms of [t]. *)
+let rec constructor_cycle (s : Term.t) (t : Term.t) =
+  match t with
+  | Term.FunApp (T_dt.DTCons (_, _, dt), (_ :: _ as args), _)
+    when Datatype.is_dt dt ->
+      List.exists args ~f:(fun a -> equal_terms a s || constructor_cycle s a)
+  | _ -> false
 
 let simplify_scope : simplify_tables option Stdlib.Domain.DLS.key =
   Stdlib.Domain.DLS.new_key (fun () -> None)
@@ -437,9 +542,9 @@ let with_shared_simplify_scope f =
       Stdlib.Domain.DLS.set simplify_scope
         (Some
            {
-             pos = PhysFml.create 1024;
-             neg = PhysFml.create 1024;
-             terms = PhysTerm.create 1024;
+             pos = PhysFml.create 16;
+             neg = PhysFml.create 16;
+             terms = PhysTerm.create 16;
            });
       Exn.protect ~f ~finally:(fun () ->
           Stdlib.Domain.DLS.set simplify_scope None)
@@ -1018,7 +1123,7 @@ let rec alpha_equiv t1 t2 =
   match (t1, t2) with
   | ( Term.FunApp (T_array.ALambda ((x1, s1), se1), [ b1 ], _),
       Term.FunApp (T_array.ALambda ((x2, s2), se2), [ b2 ], _) ) ->
-      Stdlib.(s1 = s2 && se1 = se2)
+      equal_sorts s1 s2 && equal_sorts se1 se2
       && (if Ident.tvar_equal x1 x2 then alpha_equiv b1 b2
           else
             let index = fresh_array_index t1 t2 in
@@ -1026,10 +1131,18 @@ let rec alpha_equiv t1 t2 =
               (rename_array_index (x1, s1) index b1)
               (rename_array_index (x2, s2) index b2))
   | Term.FunApp (f1, ts1, _), Term.FunApp (f2, ts2, _) ->
-      Stdlib.(f1 = f2)
+      safe_structural_equal f1 f2
       && List.length ts1 = List.length ts2
       && List.for_all2_exn ts1 ts2 ~f:alpha_equiv
-  | _ -> Stdlib.(t1 = t2)
+  | (Term.Var (x1, s1, i1), Term.Var (x2, s2, i2)) ->
+      Ident.tvar_equal x1 x2 && equal_sorts s1 s2
+      && safe_structural_equal i1 i2
+  | ( Term.LetTerm (x1, s1, d1, b1, i1),
+      Term.LetTerm (x2, s2, d2, b2, i2) ) ->
+      Ident.tvar_equal x1 x2 && equal_sorts s1 s2
+      && alpha_equiv d1 d2 && alpha_equiv b1 b2
+      && safe_structural_equal i1 i2
+  | _ -> safe_structural_equal t1 t2
 
 (* bound on nested unfoldings of defined functions in [eval_term]: a
    definition that does not terminate on its argument ([f n = f n]) would
@@ -2156,24 +2269,63 @@ let rec elim_seq_existentials phi =
    sequence-length split. *)
 (* Does [isolate_target] also isolate the target through a conditional whose
    branches both contain it, inside [elim_onepoint_and_split_binders]?
-   Switched per process by the caller, off unless set.  The rule:
+   Off unless the active inherited one-point policy enables it; the reference
+   below is the fallback for a direct helper caller.  The rule:
    [ite c a b = r] holds exactly when [a = r] under [c] and [b = r] under
    [not c], so with [c] free of the target and the target isolated in [a] as
    [s_a] and in [b] as [s_b], it is [target = ite c s_a s_b], in every model.
    What it buys: the simplifier lifts a conditional out of a sum, so a
    variable defined as [w - (s + ite c 0 p) = 0] reaches the one-point rule as
    [ite c (w - s) (w - (p + s)) = 0], which the plain rule cannot read. *)
+type onepoint_policy = {
+  split_constructor_equations : bool;
+  onepoint_array_reads : bool;
+  contextual_ite : bool;
+  surjective_pairing : bool;
+  surjective_pairing_nested : bool;
+  lift_spine_blocks : bool;
+  isolate_through_ite : bool;
+  keep_single_cons_binders : bool;
+  split_single_cons_equations : bool;
+  constructor_point_testers : bool;
+  merge_guarded_definitions : bool;
+}
+
+let onepoint_policy_key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let configured_onepoint_policy () = Domain.DLS.get onepoint_policy_key
+let set_onepoint_policy policy = Domain.DLS.set onepoint_policy_key (Some policy)
+
+let with_onepoint_policy policy f =
+  let previous = Domain.DLS.get onepoint_policy_key in
+  Common.Timer.protect
+    ~finally:(fun () -> Domain.DLS.set onepoint_policy_key previous)
+    (fun () ->
+      Domain.DLS.set onepoint_policy_key (Some policy);
+      f ())
+
+let onepoint_choice fallback select =
+  Option.value_map (configured_onepoint_policy ()) ~default:!fallback ~f:select
+
 let isolate_through_ite = ref false
 
+let isolate_through_ite_enabled () =
+  onepoint_choice isolate_through_ite (fun p -> p.isolate_through_ite)
+
 (* Is the split of a bound variable of a single-constructor datatype into its
-   fields LEFT OUT of [elim_onepoint_and_split_binders]?  Switched per process
-   by the caller, off unless set (the split is then made, as before).  Both
+   fields LEFT OUT of [elim_onepoint_and_split_binders]?  Off unless the active
+   inherited one-point policy enables it (the split is then made, as before);
+   the reference below is the fallback for a direct helper caller.  Both
    choices are exact; what differs is what a solver can match: a premise
    [forall d. not (A d) \/ ..] is instantiated at a ground [A t], while its
    split form [forall f1 .. fn. not (A (C f1 .. fn)) \/ ..] needs a ground
    term written as [C(..)], which an obligation over a variable [t] does not
    contain; the shape proof keeps the binders whole. *)
 let keep_single_cons_binders = ref false
+
+let keep_single_cons_binders_enabled () =
+  onepoint_choice keep_single_cons_binders (fun p -> p.keep_single_cons_binders)
 
 (* A term annotated with whether the target occurs in it, children given for
    the symbols [isolate_target] descends through (the spine) and for no
@@ -2227,7 +2379,7 @@ let isolate_target ?preset ~is_target ~occurs lhs rhs =
     else
       match (lhs, kids) with
       | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], _), [ kc; ka; kb ]
-        when !isolate_through_ite && (not (occ_hit kc)) && occ_hit ka
+        when isolate_through_ite_enabled () && (not (occ_hit kc)) && occ_hit ka
              && occ_hit kb ->
           Option.map2 (go a ka rhs) (go b kb rhs) ~f:(fun sa sb ->
               T_bool.mk_if_then_else c sa sb)
@@ -2421,6 +2573,37 @@ let splittable_sort = function
    of single-constructor datatypes would otherwise unfold for ever *)
 let max_split_rounds = 8
 
+(* [single_cons_nesting_depth s]: how many rounds the single-constructor split
+   needs to take a value of sort [s] apart down to fields of no splittable
+   sort -- 0 for a sort [splittable_sort] refuses, 1 + the deepest field's
+   depth for one it accepts -- or [None] when the sorts reachable through the
+   fields lead back to one already met (a mutually recursive pair), where
+   splitting would not end.  A nest of tuples [((a, b), c)] has depth 2. *)
+let single_cons_nesting_depth sort =
+  let rec depth seen sort =
+    match splittable_sort sort with
+    | None -> Some 0
+    | Some (dt, _, fields) ->
+        let name = Datatype.name_of dt in
+        if List.mem seen name ~equal:String.equal then None
+        else
+          List.fold fields ~init:(Some 0) ~f:(fun acc field ->
+              Option.bind acc ~f:(fun d ->
+                  Option.map (depth (name :: seen) field) ~f:(Int.max d)))
+          |> Option.map ~f:(( + ) 1)
+  in
+  try depth [] sort with e when not (Common.Timer.is_async e) -> None
+
+(* the rounds that let the split reach the bottom of every sort of [senv]
+   whose nesting is finite: [max_split_rounds], or the deepest such nesting
+   when that is deeper.  A sort whose nesting does not end keeps the bound of
+   [max_split_rounds]. *)
+let split_rounds_for (senv : sort_env_list) =
+  List.fold senv ~init:max_split_rounds ~f:(fun acc (_, sort) ->
+      match single_cons_nesting_depth sort with
+      | Some d -> Int.max acc d
+      | None -> acc)
+
 (* The variables [x] of [phi] that occur as the argument of a selector,
    [sel(x)].  Collected over every term of [phi], binders' bodies included, so
    a bound variable that shares a free one's name also counts; that can only
@@ -2435,9 +2618,9 @@ let selected_vars phi =
     | t -> t);
   !acc
 
-let rec split_single_cons_binders ?(selected_only = false) changed senv body
-    round =
-  if round >= max_split_rounds then (senv, body)
+let rec split_single_cons_binders ?(selected_only = false)
+    ?(max_rounds = max_split_rounds) changed senv body round =
+  if round >= max_rounds then (senv, body)
   else
     let selected = if selected_only then selected_vars body else Set.Poly.empty in
     let occupied = ref
@@ -2468,7 +2651,7 @@ let rec split_single_cons_binders ?(selected_only = false) changed senv body
     if Map.Poly.is_empty sub then (senv, body)
     else (
       changed := true;
-      split_single_cons_binders ~selected_only changed senv'
+      split_single_cons_binders ~selected_only ~max_rounds changed senv'
         (fold_constructor_reads @@ Formula.subst sub body)
         (round + 1))
 
@@ -2480,9 +2663,11 @@ let rec split_single_cons_binders ?(selected_only = false) changed senv body
    sort is an inductive datatype with exactly one constructor [c(s1 .. sn)]
    none of whose fields has the datatype's own sort, [x] is replaced by
    [c(y1 .. yn)] over fresh [yi : si], and the fields that are themselves of
-   such a sort are split in turn, at most [max_split_rounds] levels deep (the
-   bound only matters for a mutually recursive pair of single-constructor
-   datatypes, which would otherwise unfold for ever).  Selectors applied to the
+   such a sort are split in turn, at most [max_rounds] levels deep (default
+   [max_split_rounds]; the bound only matters for a mutually recursive pair of
+   single-constructor datatypes, which would otherwise unfold for ever, and
+   [split_rounds_for senv] is a bound deep enough to reach the bottom of every
+   finite nest of [senv]'s sorts).  Selectors applied to the
    new constructor applications are then folded to the fields.  The returned
    environment is [senv] without the split variables and with the fresh ones;
    the result is EQUIVALENT to the input under the universal closure over its
@@ -2511,8 +2696,8 @@ let rec split_single_cons_binders ?(selected_only = false) changed senv body
    variables and turns its occurrences into constructor applications without
    freeing any projection.  Every split made is the same identity, so the
    result is still equivalent to the input. *)
-let split_single_cons_free_vars ?(selected_only = false) (senv : sort_env_map)
-    phi =
+let split_single_cons_free_vars ?(selected_only = false) ?max_rounds
+    (senv : sort_env_map) phi =
   (* no variable of [senv] has a splittable sort: no candidate whatever [phi]
      is, so the result is the input, decided without walking [phi] (the walks
      below read a formula whose parts are shared as a tree, most of the
@@ -2540,7 +2725,8 @@ let split_single_cons_free_vars ?(selected_only = false) (senv : sort_env_map)
     else
       let split_names = Set.Poly.of_list (List.map cands ~f:fst) in
       let senv', phi' =
-        split_single_cons_binders ~selected_only (ref false) cands phi 0
+        split_single_cons_binders ~selected_only ?max_rounds (ref false) cands
+          phi 0
       in
       let rest = Map.Poly.filter_keys senv ~f:(Fn.non (Set.mem split_names)) in
       ( Map.force_merge rest (Map.Poly.of_alist_exn senv'),
@@ -3330,29 +3516,6 @@ let dedup_ac_operands phi =
     let phi' = go phi in
     (phi', !count)
 
-type onepoint_policy = {
-  split_constructor_equations : bool;
-  onepoint_array_reads : bool;
-  contextual_ite : bool;
-  surjective_pairing : bool;
-  surjective_pairing_nested : bool;
-  lift_spine_blocks : bool;
-}
-
-let onepoint_policy_key =
-  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
-
-let configured_onepoint_policy () = Domain.DLS.get onepoint_policy_key
-let set_onepoint_policy policy = Domain.DLS.set onepoint_policy_key (Some policy)
-
-let with_onepoint_policy policy f =
-  let previous = Domain.DLS.get onepoint_policy_key in
-  Domain.DLS.set onepoint_policy_key (Some policy);
-  Exn.protect ~f ~finally:(fun () -> Domain.DLS.set onepoint_policy_key previous)
-
-let onepoint_choice fallback select =
-  Option.value_map (configured_onepoint_policy ()) ~default:!fallback ~f:select
-
 (* Is an equation between two applications of one constructor split into
    the equations of their fields, inside [elim_onepoint_and_split_binders]?
    Switched per process by the caller, off unless set. *)
@@ -3406,8 +3569,9 @@ let split_cons_equations changed phi =
 
 (* Is an equation between a term and an application of the ONLY constructor
    of an inductive datatype split into the equations of the fields, wherever
-   it is written, inside [elim_onepoint_and_split_binders]?  Switched per
-   process by the caller, off unless set.
+   it is written, inside [elim_onepoint_and_split_binders]?  Off unless the
+   active inherited one-point policy enables it; the reference below is the
+   fallback for a direct helper caller.
 
    The rule (surjective pairing, as for [surjective_pairing], but at every
    atom and whatever the fields are): for a datatype with one constructor
@@ -3420,6 +3584,10 @@ let split_cons_equations changed phi =
    [val u = e], which an arithmetic solver propagates and the case merge
    below can read. *)
 let split_single_cons_equations = ref false
+
+let split_single_cons_equations_enabled () =
+  onepoint_choice split_single_cons_equations (fun p ->
+      p.split_single_cons_equations)
 
 let split_single_cons_eqs changed phi =
   let here = ref false in
@@ -3777,8 +3945,9 @@ let array_pointwise_of_literal ~outer s sort lit =
 
 (* Is an equation between a term and a constructor application of a
    single-constructor type split into the equations of the fields, inside
-   [elim_onepoint_and_split_binders]?  Switched per process by the caller, off
-   unless set.
+   [elim_onepoint_and_split_binders]?  Off unless the active inherited
+   one-point policy enables it; the reference below is the fallback for a
+   direct helper caller.
 
    The rule (surjective pairing): for a datatype or tuple with ONE
    constructor [C], every value [u] is [C(sel_1 u, .., sel_n u)], and [C] is
@@ -3882,8 +4051,9 @@ let singleton_range_hook : (Formula.binder -> Ident.tvar -> Formula.t list -> Te
    application removed by the one-point rule even when the datatype has
    SEVERAL constructors (the tester of the constructor kept as a literal), and
    when the variable sits under nested constructors, inside
-   [elim_onepoint_and_split_binders]?  Switched per process by the caller, off
-   unless set.
+   [elim_onepoint_and_split_binders]?  Off unless the active inherited
+   one-point policy enables it; the reference below is the fallback for a
+   direct helper caller.
 
    The rule: for an inductive datatype constructor [C] with selectors
    [sel_1 .. sel_n], [u = C(t_1, .., t_n)] holds in a model exactly when
@@ -3906,6 +4076,9 @@ let singleton_range_hook : (Formula.binder -> Ident.tvar -> Formula.t list -> Te
    of its sort to instantiate it with; once it is [sel v], the solver needs
    no instance at all. *)
 let constructor_point_testers = ref false
+
+let constructor_point_testers_enabled () =
+  onepoint_choice constructor_point_testers (fun p -> p.constructor_point_testers)
 
 (* [solve_constructor_point x lhs rhs]: [Some (s, guards)] when [rhs]
    contains [x] along a path of inductive constructor applications ending at
@@ -3991,6 +4164,9 @@ let cons_point_of_literal binder senv lit =
    w = a)], and its only other occurrences are arithmetic, so the solver has
    no term to instantiate [w] at; as a conditional the variable disappears. *)
 let merge_guarded_definitions = ref false
+
+let merge_guarded_definitions_enabled () =
+  onepoint_choice merge_guarded_definitions (fun p -> p.merge_guarded_definitions)
 
 (* [lit] as a guard on one term: the term, a label naming the case (a
    constructor's name, or the printed integer literal the term is equated
@@ -4239,7 +4415,7 @@ let rec onepoint_binders ?(singleton = false) ~outer changed binder senv body =
   in
   let point =
     match point with
-    | None when !constructor_point_testers ->
+    | None when constructor_point_testers_enabled () ->
         List.find_mapi lits ~f:(fun i lit ->
             Option.bind (cons_point_of_literal binder senv lit)
               ~f:(fun (x, t, guards) ->
@@ -4250,7 +4426,7 @@ let rec onepoint_binders ?(singleton = false) ~outer changed binder senv body =
   in
   let point =
     match point with
-    | None when !merge_guarded_definitions -> (
+    | None when merge_guarded_definitions_enabled () -> (
         (* a definition whose cases mention another variable that is itself
            defined by cases in the block is not merged yet: merging
            [w = ite g (p + a) p] for [p] would put [w] under a conditional in
@@ -4502,7 +4678,7 @@ let rec onepoint_split_pass ?(singleton = false) ?(outer = Set.Poly.empty) chang
          [w] under a conditional where no equation isolates it *)
       let senv, body =
         if
-          !merge_guarded_definitions
+          merge_guarded_definitions_enabled ()
           && onepoint_choice lift_spine_blocks (fun p -> p.lift_spine_blocks)
         then
           let rec lift k senv body =
@@ -4541,7 +4717,7 @@ let rec onepoint_split_pass ?(singleton = false) ?(outer = Set.Poly.empty) chang
         else (senv, body)
       in
       let senv, body =
-        if !keep_single_cons_binders then (senv, body)
+        if keep_single_cons_binders_enabled () then (senv, body)
         else split_single_cons_binders changed senv body 0
       in
       let body =
@@ -4881,17 +5057,19 @@ and ctx_term changed ctx t =
 let max_onepoint_split_rounds = 8
 
 (* [contextual] says whether the contextual [ite] rule runs in each round;
-   [elim_onepoint_and_split_binders] reads it from the process-wide
-   [contextual_ite], and [elim_onepoint_and_split_binders_contextual] runs it
-   on one formula only, without switching it on for every other rewrite in the
-   process.  Either way the result is equivalent to [phi] in every model. *)
+   [elim_onepoint_and_split_binders] reads it from the active one-point
+   policy's [contextual_ite], and
+   [elim_onepoint_and_split_binders_contextual] runs it on one formula only,
+   without switching it on for every other rewrite in the domain.  Either way
+   the result is equivalent to [phi] in every model. *)
 let elim_onepoint_and_split_binders_with ?(singleton = false) ~contextual phi =
   let rec loop phi round =
     if round >= max_onepoint_split_rounds then phi
     else
       let changed = ref false in
       let phi' =
-        if !split_single_cons_equations then split_single_cons_eqs changed phi
+        if split_single_cons_equations_enabled () then
+          split_single_cons_eqs changed phi
         else phi
       in
       let phi' = onepoint_split_pass ~singleton changed phi' in
@@ -5531,7 +5709,8 @@ let rec eval_term ?(env = Map.Poly.empty) =
         failwith "Datatype constructor: number of terms does not match sorts";
       Value.DTCons
         ( name,
-          List.map (Datatype.params_of dt) ~f:(Term.mk_dummy >> eval_term ~env),
+          List.map (Datatype.params_of dt)
+            ~f:(Term.param_witness (eval_term ~env)),
           vs )
   | FunApp (T_irb.RealToInt, [ FunApp (T_real.Real r, [], _) ], _) ->
       Value.Int (Z.fdiv (Q.num r) (Q.den r)) (* SMT-LIB to_int is floor *)
@@ -6339,6 +6518,26 @@ and simplify_ite_parts t1' t2' t3' info =
   else if T_bool.is_false t1' then t3'
   else if Stdlib.(t2' = t3') then t2'
   else if T_bool.is_true t2' && T_bool.is_false t3' then t1'
+  else if
+    bool_ite_connectives_on ()
+    && (not (T_bool.is_false t2' && T_bool.is_true t3'))
+    && bool_ite_as_connective t1' t2' t3'
+  then (
+    (* [bool_ite_connectives_on]: [ite c a b] for Boolean [a], [b] is the
+       connective below; [c], [a], [b] are simplified, so only the node built
+       here is simplified again *)
+    Common.PhaseTime.event "simplify/bool-ite-connective";
+    let c = Formula.of_bool_term t1' in
+    let a = Formula.of_bool_term t2' in
+    let b = Formula.of_bool_term t3' in
+    simplify_term @@ T_bool.of_formula ~info
+    @@
+    if T_bool.is_false t3' then Formula.mk_and c a
+    else if T_bool.is_true t3' then Formula.mk_or (Formula.negate c) a
+    else if T_bool.is_true t2' then Formula.mk_or c b
+    else if T_bool.is_false t2' then Formula.mk_and (Formula.negate c) b
+    else
+      Formula.mk_or (Formula.mk_and c a) (Formula.mk_and (Formula.negate c) b))
   else if T_bool.is_false t2' && T_bool.is_true t3' then
     (* with [simplify_normal_forms] on, the negated condition is simplified
        (a negated quantifier pushed inward), as the next pass would; as a
@@ -7034,6 +7233,21 @@ and simplify_atom_app pred' ts' info =
         when match (seq_len_of t1, seq_len_of t2) with
              | Some n1, Some n2 -> not (Z.equal n1 n2)
              | _ -> false ->
+          Formula.mk_bool Stdlib.(psym = T_bool.Neq)
+      (* Acyclicity of inductive datatypes ([constructor_cycle]): [x = cons a
+         x] is false and [x != cons a x] true in every model.  Folded here
+         rather than left to the SMT solver because Z3 (5.1.0) does not refute
+         such an equation quickly when the question also applies a recursive
+         function to the cyclic term: each unfolding of the function at
+         [cons a x] yields an application at [x], equal to the first by the
+         equation, and the solver goes on unfolding.  A validity question that
+         constructor injectivity (below) had reduced to such a literal -- a
+         candidate's [r != l] at [r = cons i l], [l = cons a x] -- ran out of
+         every budget up to 60 s, and with the literal folded it was decided
+         in 0.02 s. *)
+      | Predicate.Psym (T_bool.(Eq | Neq) as psym), [ t1; t2 ]
+        when constructor_cycle t1 t2 || constructor_cycle t2 t1 ->
+          Common.PhaseTime.event "simplify/dt-acyclic";
           Formula.mk_bool Stdlib.(psym = T_bool.Neq)
       | Predicate.Psym (T_bool.(Eq | Neq) as psym), [ t1; t2 ]
         when Option.is_some (seq_elems_of t1) && Option.is_some (seq_elems_of t2)
@@ -7776,7 +7990,9 @@ and simplify_node ~next = function
       simplify_disj_chain (disj_leaves [] phi) [] ~next
   | Bind (binder, bounds, phi, info) ->
       simplify phi ~next:(function
-        | Bind (binder', bounds', phi'', _) when Stdlib.(binder' = binder) ->
+        | Bind (binder', bounds', phi'', _)
+          when Stdlib.(binder' = binder)
+               && bound_names_are_disjoint bounds bounds' ->
             let block =
               if binders_outer_first_on () then bounds @ bounds'
               else bounds' @ bounds
@@ -7793,6 +8009,13 @@ and simplify_node ~next = function
                  phi')
   | LetFormula (var, sort, def, body, info) as phi ->
       simplify_let_formula_arm ~neg:false phi var sort def body info ~next
+
+(* [Typeinf] represents one quantifier block as a name-keyed environment.  A
+   nested binder may deliberately shadow an outer name, but combining those two
+   binders would make one declaration overwrite the other in that environment. *)
+and bound_names_are_disjoint bounds bounds' =
+  List.for_all bounds ~f:(fun (x, _) ->
+      List.for_all bounds' ~f:(fun (y, _) -> not (Ident.tvar_equal x y)))
 
 and conj_leaves acc = function
   | Formula.BinaryOp (And, phi1, phi2, _) ->
@@ -8098,14 +8321,7 @@ let valid_check_records = Hashtbl.PolyDeep.create ()
 let valid_check_mutex = Caml_threads.Mutex.create ()
 
 let with_valid_check_records f =
-  Caml_threads.Mutex.lock valid_check_mutex;
-  match f valid_check_records with
-  | ret ->
-      Caml_threads.Mutex.unlock valid_check_mutex;
-      ret
-  | exception exn_ ->
-      Caml_threads.Mutex.unlock valid_check_mutex;
-      raise exn_
+  Stdlib.Mutex.protect valid_check_mutex (fun () -> f valid_check_records)
 
 let clean () = with_valid_check_records Hashtbl.Poly.clear
 
@@ -10046,75 +10262,102 @@ let decide_guard_over_elements ~elements c =
       T_bool.of_formula ~info (Formula.map_atom phi ~f:atom)
   | c' -> c'
 
+(* The traversal both entries below share: [unf] rewrites a term and
+   [unf_formula] a formula by unfolding the applications of [fenv]'s
+   functions along their decided guards, spending one unit of [fuel] (shared
+   by both, for one entry call) per unfolding, and raise [Unfold_stop] or
+   [Unfold_stop_at_guard] where they give up. *)
+let unfolders ~fuel ~fenv ?elements () =
+  let body_substitution_names =
+    Map.Poly.map fenv ~f:(fun (_, _, body, _, _) ->
+      lazy (scalar_substitution_scope_of body))
+  in
+  let fuel = ref fuel in
+  let has_app t = not (Set.is_empty (Term.fvar_apps_of t)) in
+  let rec unf t =
+    match t with
+    | Term.Var _ -> t
+    | LetTerm _ -> unf (Term.elim_let t)
+    | FunApp (T_bool.IfThenElse, [ c; a; b ], info) ->
+        let c' = simplify_term (unf c) in
+        let c' =
+          match elements with
+          | Some elements
+            when not (T_bool.is_true c' || T_bool.is_false c') ->
+              let d = simplify_term (decide_guard_over_elements ~elements c') in
+              (* counted only: a guard these facts decided *)
+              if T_bool.is_true d || T_bool.is_false d then
+                (Common.PhaseTime.with_phase "kfn-guard-decided" (fun () -> ());
+                 Common.PhaseTime.event "kfn-guard-decided");
+              d
+          | _ -> c'
+        in
+        if T_bool.is_true c' then unf a
+        else if T_bool.is_false c' then unf b
+        else if has_app a || has_app b then raise (Unfold_stop_at_guard c')
+        else Term.mk_fsym_app ~info T_bool.IfThenElse [ c'; a; b ]
+    | FunApp (T_bool.Formula phi, [], info) ->
+        Term.mk_fsym_app ~info (T_bool.Formula (unf_formula phi)) []
+    | FunApp (FVar (f, _, _), ts, _) -> (
+        match Map.Poly.find fenv f with
+        | None -> raise Unfold_stop
+        | Some (params, _, body, _, _) ->
+            if not (known_function_body_is_closed params body) then
+              raise Unfold_stop;
+            if !fuel <= 0 then raise Unfold_stop;
+            decr fuel;
+            let ts' = List.map ts ~f:(fun t -> simplify_term (unf t)) in
+            let sub =
+              match List.zip (List.map ~f:fst params) ts' with
+              | Ok l -> Map.Poly.of_alist_exn l
+              | Unequal_lengths -> raise Unfold_stop
+            in
+            let scope =
+              Lazy.force (Map.Poly.find_exn body_substitution_names f)
+            in
+            (* Preserve independent heads and typed shadowing; do not enter
+               legacy substitution's alpha-freshening branches. *)
+            if not (scalar_substitution_is_safe_in_scope scope sub)
+            then raise Unfold_stop;
+            unf (Term.subst sub body))
+    | FunApp (T_array.ALambda _, _, _) when has_app t -> raise Unfold_stop
+    | FunApp (fsym, ts, info) -> Term.mk_fsym_app ~info fsym (List.map ts ~f:unf)
+  and unf_formula phi =
+    Formula.map_atom phi ~f:(function
+      | Atom.App ((Predicate.Psym _ as pred), ts, info) ->
+          Formula.mk_atom (Atom.mk_app ~info pred (List.map ts ~f:unf))
+      | atom ->
+          if Set.is_empty (Atom.fvar_apps_of atom) then Formula.mk_atom atom
+          else raise Unfold_stop)
+  in
+  (unf, unf_formula)
+
 let unfold_rec_apps_why ?(fuel = 4096) ?fenv ?elements phi =
   let fenv = match fenv with Some fenv -> fenv | None -> get_fenv () in
   if Map.Poly.is_empty fenv || Set.is_empty (Formula.fvar_apps_of phi) then
     Error Stop_other
   else
-    let body_substitution_names =
-      Map.Poly.map fenv ~f:(fun (_, _, body, _, _) ->
-        lazy (scalar_substitution_scope_of body))
-    in
-    let fuel = ref fuel in
-    let has_app t = not (Set.is_empty (Term.fvar_apps_of t)) in
-    let rec unf t =
-      match t with
-      | Term.Var _ -> t
-      | LetTerm _ -> unf (Term.elim_let t)
-      | FunApp (T_bool.IfThenElse, [ c; a; b ], info) ->
-          let c' = simplify_term (unf c) in
-          let c' =
-            match elements with
-            | Some elements
-              when not (T_bool.is_true c' || T_bool.is_false c') ->
-                let d = simplify_term (decide_guard_over_elements ~elements c') in
-                (* counted only: a guard these facts decided *)
-                if T_bool.is_true d || T_bool.is_false d then
-                  (Common.PhaseTime.with_phase "kfn-guard-decided" (fun () -> ());
-                   Common.PhaseTime.event "kfn-guard-decided");
-                d
-            | _ -> c'
-          in
-          if T_bool.is_true c' then unf a
-          else if T_bool.is_false c' then unf b
-          else if has_app a || has_app b then raise (Unfold_stop_at_guard c')
-          else Term.mk_fsym_app ~info T_bool.IfThenElse [ c'; a; b ]
-      | FunApp (T_bool.Formula phi, [], info) ->
-          Term.mk_fsym_app ~info (T_bool.Formula (unf_formula phi)) []
-      | FunApp (FVar (f, _, _), ts, _) -> (
-          match Map.Poly.find fenv f with
-          | None -> raise Unfold_stop
-          | Some (params, _, body, _, _) ->
-              if not (known_function_body_is_closed params body) then
-                raise Unfold_stop;
-              if !fuel <= 0 then raise Unfold_stop;
-              decr fuel;
-              let ts' = List.map ts ~f:(fun t -> simplify_term (unf t)) in
-              let sub =
-                match List.zip (List.map ~f:fst params) ts' with
-                | Ok l -> Map.Poly.of_alist_exn l
-                | Unequal_lengths -> raise Unfold_stop
-              in
-              let scope =
-                Lazy.force (Map.Poly.find_exn body_substitution_names f)
-              in
-              (* Preserve independent heads and typed shadowing; do not enter
-                 legacy substitution's alpha-freshening branches. *)
-              if not (scalar_substitution_is_safe_in_scope scope sub)
-              then raise Unfold_stop;
-              unf (Term.subst sub body))
-      | FunApp (T_array.ALambda _, _, _) when has_app t -> raise Unfold_stop
-      | FunApp (fsym, ts, info) -> Term.mk_fsym_app ~info fsym (List.map ts ~f:unf)
-    and unf_formula phi =
-      Formula.map_atom phi ~f:(function
-        | Atom.App ((Predicate.Psym _ as pred), ts, info) ->
-            Formula.mk_atom (Atom.mk_app ~info pred (List.map ts ~f:unf))
-        | atom ->
-            if Set.is_empty (Atom.fvar_apps_of atom) then Formula.mk_atom atom
-            else raise Unfold_stop)
-    in
+    let unf_formula = snd (unfolders ~fuel ~fenv ?elements ()) in
     match simplify (unf_formula (Formula.elim_let phi)) with
     | phi' when Set.is_empty (Formula.fvar_apps_of phi') -> Ok phi'
+    | _ -> Error Stop_other
+    | exception Unfold_stop -> Error Stop_other
+    | exception Unfold_stop_at_guard c -> Error (Stop_at_guard c)
+
+(* [unfold_rec_term_why ?fuel ?fenv t] is [unfold_rec_apps_why] for a term:
+   [Ok t'] when unfolding the applications of defined functions in [t] (at
+   most [fuel] unfoldings in all) and simplifying leaves a term applying no
+   defined function, equal to [t] in every model of the definitions (each
+   step is an instance of a definition's equation); [Error] with the reason
+   otherwise.  On a ground application of a total integer function the
+   result, when [Ok], is an integer literal. *)
+let unfold_rec_term_why ?(fuel = 4096) ?fenv t =
+  let fenv = match fenv with Some fenv -> fenv | None -> get_fenv () in
+  if Map.Poly.is_empty fenv then Error Stop_other
+  else
+    let unf = fst (unfolders ~fuel ~fenv ()) in
+    match simplify_term (unf (Term.elim_let t)) with
+    | t' when Set.is_empty (Term.fvar_apps_of t') -> Ok t'
     | _ -> Error Stop_other
     | exception Unfold_stop -> Error Stop_other
     | exception Unfold_stop_at_guard c -> Error (Stop_at_guard c)
@@ -10478,40 +10721,44 @@ let abstract_seq_reads_and_functions phi =
    merge of definitions by cases and the single-constructor split of
    equations everywhere), restored afterwards whatever [f] does.  Every
    switch adds an equivalence in every model, so the rewrite stays exact.
-   The three choices shared with a configured ladder are overridden in this
-   domain's one-point policy. The remaining focused-helper references are
-   process-wide, so another domain can see those exact rewrites too. *)
+   The complete override is domain-local and inherited by child domains, so
+   overlapping rewrites cannot restore one another's choices. *)
+let current_onepoint_policy () =
+  Option.value (configured_onepoint_policy ())
+    ~default:
+      {
+        split_constructor_equations = !split_constructor_equations;
+        onepoint_array_reads = !onepoint_array_reads;
+        contextual_ite = !contextual_ite;
+        surjective_pairing = !surjective_pairing;
+        surjective_pairing_nested = !surjective_pairing_nested;
+        lift_spine_blocks = !lift_spine_blocks;
+        isolate_through_ite = !isolate_through_ite;
+        keep_single_cons_binders = !keep_single_cons_binders;
+        split_single_cons_equations = !split_single_cons_equations;
+        constructor_point_testers = !constructor_point_testers;
+        merge_guarded_definitions = !merge_guarded_definitions;
+      }
+
+let with_keep_single_cons_binders enabled f =
+  with_onepoint_policy
+    { (current_onepoint_policy ()) with keep_single_cons_binders = enabled }
+    f
+
 let with_shape_rewrites f =
-  let refs =
-    [
-      surjective_pairing;
-      surjective_pairing_nested;
-      lift_spine_blocks;
-      constructor_point_testers;
-      merge_guarded_definitions;
-      split_single_cons_equations;
-      isolate_through_ite;
-      keep_single_cons_binders;
-    ]
-  in
-  let saved = List.map refs ~f:( ! ) in
-  List.iter refs ~f:(fun r -> r := true);
-  let run () =
-    Common.Timer.protect
-      ~finally:(fun () -> List.iter2_exn refs saved ~f:( := ))
-      f
-  in
-  match configured_onepoint_policy () with
-  | None -> run ()
-  | Some policy ->
-      with_onepoint_policy
-        {
-          policy with
-          surjective_pairing = true;
-          surjective_pairing_nested = true;
-          lift_spine_blocks = true;
-        }
-        run
+  with_onepoint_policy
+    {
+      (current_onepoint_policy ()) with
+      surjective_pairing = true;
+      surjective_pairing_nested = true;
+      lift_spine_blocks = true;
+      constructor_point_testers = true;
+      merge_guarded_definitions = true;
+      split_single_cons_equations = true;
+      isolate_through_ite = true;
+      keep_single_cons_binders = true;
+    }
+    f
 
 (* [relevant_premises ~k phi]: [phi] (in negation normal form) with only some
    of its top-level disjuncts: the GOAL -- the largest disjunct that is a

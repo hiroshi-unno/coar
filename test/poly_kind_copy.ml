@@ -51,6 +51,10 @@ let config : Rtype.config =
     op_poly_bound_by_entry = false;
     generalize_nonvalue_bindings = false;
     functor_dependency_sets = Whole_signature;
+    external_determinism = Rtype.External_determinism.Oracle;
+    external_return = Rtype.External_return.May_not_return;
+    external_exceptions = Rtype.External_exceptions.No_exceptions;
+    external_calls = Rtype.External_calls.External_havoc_arguments;
   }
 
 let passed = ref 0

@@ -1,0 +1,12 @@
+/* The non-case of move_beside_stay_existential_split_valid.hes: Cinderella's
+   move is again ((move 1 \/ move 2) /\ next) \/ (stay /\ next'), but move 2
+   (pour away any amount, 0 <= q <= a) fixes no bound variable, so the
+   optimizer's one-point split must leave the existential in place (it would
+   otherwise copy the continuation for an operand that loses no variable).
+   One bucket: Stepmother pours up to 0.5, Cinderella empties it, lowers it,
+   or leaves it; emptying it each turn keeps it at most 0.5.
+   expected: valid */
+Pour (0.0)
+s.t.
+Pour (a: real): bool =nu forall (d: real). d < 0.0 \/ d > 0.5 \/ Check (a + d);
+Check (a: real): bool =nu a <= 1.0 /\ (exists (q: real). (((q = 0.0) \/ (0.0 <= q /\ q <= a)) /\ Pour q) \/ (q = a /\ Pour q));

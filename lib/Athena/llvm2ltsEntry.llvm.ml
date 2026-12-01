@@ -18,7 +18,8 @@ type answer =
    its own, which an [open] would leave the build to confuse with
    llvm2lts's *)
 let translate ?(unbounded_nondet = false) ?(nondet_any = false) ?(assume_exits = false)
-    ?(external_may_not_return = false) ?(signed_overflow_stops = false) ?(hoist = false)
+    ?(external_may_not_return = false) ?(signed_overflow_stops = false)
+    ?(signed_overflow_arbitrary = false) ?(hoist = false)
     ?(accumulator_recursion = false) ?(simplifycfg = false) ?(external_no_effect = false)
     ?(floats_havoc = false) ?(wrap_cases = false) ~data_model ~mode ~property path =
   let options =
@@ -46,6 +47,7 @@ let translate ?(unbounded_nondet = false) ?(nondet_any = false) ?(assume_exits =
       assume_exits;
       external_may_not_return;
       signed_overflow_stops;
+      signed_overflow_arbitrary;
       hoist;
       external_no_effect;
       floats_havoc;

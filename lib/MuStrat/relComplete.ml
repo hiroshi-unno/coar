@@ -191,11 +191,18 @@ module Ints = struct
     if l = 0 then [] else Array.to_list s
 
   let layers : (int * int, t array) Hashtbl.t = Hashtbl.Poly.create ()
+  let layers_lock = Stdlib.Mutex.create ()
 
   (* [layer ~arity l]: layer [l] as an array that extends layer [l - 1]'s
-     array as a prefix, each term once; layer 0 is empty. *)
+     array as a prefix, each term once; layer 0 is empty.  Construction stays
+     outside [layers_lock] because it recursively asks for the preceding
+     layer.  On a concurrent miss, the final locked lookup makes every caller
+     return the one array installed for the key. *)
   let rec layer ~arity l =
-    match Hashtbl.find layers (arity, l) with
+    match
+      Stdlib.Mutex.protect layers_lock (fun () ->
+          Hashtbl.find layers (arity, l))
+    with
     | Some a -> a
     | None ->
         let a =
@@ -219,8 +226,12 @@ module Ints = struct
             in
             Array.append prev (Array.of_list fresh)
         in
-        Hashtbl.set layers ~key:(arity, l) ~data:a;
-        a
+        Stdlib.Mutex.protect layers_lock (fun () ->
+            match Hashtbl.find layers (arity, l) with
+            | Some installed -> installed
+            | None ->
+                Hashtbl.set layers ~key:(arity, l) ~data:a;
+                a)
 end
 
 (* ------------------------------------------------------------------ *)
@@ -279,9 +290,16 @@ module Reals = struct
     else Q.zero :: xs
 
   let layers : (int * int, t array) Hashtbl.t = Hashtbl.Poly.create ()
+  let layers_lock = Stdlib.Mutex.create ()
 
+  (* As for [Ints.layer], recursive construction must remain outside the
+     cache lock; the second lookup chooses the one concurrently installed
+     value. *)
   let rec layer ~arity l =
-    match Hashtbl.find layers (arity, l) with
+    match
+      Stdlib.Mutex.protect layers_lock (fun () ->
+          Hashtbl.find layers (arity, l))
+    with
     | Some a -> a
     | None ->
         let a =
@@ -317,8 +335,12 @@ module Reals = struct
             in
             Array.append prev (Array.of_list fresh)
         in
-        Hashtbl.set layers ~key:(arity, l) ~data:a;
-        a
+        Stdlib.Mutex.protect layers_lock (fun () ->
+            match Hashtbl.find layers (arity, l) with
+            | Some installed -> installed
+            | None ->
+                Hashtbl.set layers ~key:(arity, l) ~data:a;
+                a)
 end
 
 (* ------------------------------------------------------------------ *)

@@ -9,9 +9,25 @@
             "Filename",
             "./config/pcsat/coordinator/tbq_ar_preimage_quals.json"
         ],
+        "dq_spec_solver": "./config/solver/spacer.json",
         "sol_printer": [
             "Filename",
             "./config/pcsat/sol_printer/enable.json"
-        ]
+        ],
+        "probes": {
+            "fn_assumption": {
+                "mode": [
+                    "Raced"
+                ]
+            }
+        },
+        "recursive_functions": {
+            "lemmas": {
+                "closed_form": [
+                    "Closed_form",
+                    {}
+                ]
+            }
+        }
     }
 ]

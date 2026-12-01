@@ -19,7 +19,11 @@
             on a decomposition adapted to both;
      diff   the same contract for SingleCell's projection on the same
             (phi, M), and the two coverings equivalent, with the number of
-            disjuncts each covering needed.
+            disjuncts each covering needed;
+     Z      a factor kept whole by the factoriser beside a monomial factor
+            of the level's variable: the monomial is split off, so the
+            Lazard projection does not refuse with Zero_requirement "tc",
+            and both projections meet the contract there.
    Prints one line per group and "DONE <failures> failures of <checks>
    checks"; exit status 1 if any check failed.  Build and run with
      dune build test/cad_lazard.exe && ./_build/default/test/cad_lazard.exe *)
@@ -324,6 +328,11 @@ let factor_checks () =
       ((x 0 +: x 1 +: c 1) *: ((x 0 *: x 1) -: c 2) *: (x 2 -: x 0), 3);
       ((x 0 +: x 1) *: (x 0 +: x 1) *: x 1, 2);
       ((c 4 *: x 0 *: x 0) -: (c 9 *: x 1 *: x 1 *: x 1 *: x 1), 2);
+      (* the main variable as a factor: substituted alone it is y^27, past
+         the recombination bound, unless it is split off first *)
+      (x 3 *: (x 0 +: x 1 +: x 2 +: x 3), 2);
+      (x 3 *: x 3 *: x 1 *: (x 0 +: x 1 +: x 2 +: x 3), 3);
+      (x 2 *: x 0 *: ((x 2 *: x 2) +: (x 1 *: x 0) +: c 1), 3);
     ]
   in
   List.iter
@@ -519,5 +528,46 @@ let () =
   Printf.printf "factorisation certified throughout: %b; skipped: %d\n"
     !(LazardCell.certified ())
     !skipped;
+  (* Z: a factor the factoriser gives up on.  p = x3 (x3^7 + x0 + x1 + x2 + 1)
+     has four variables; x3 is split off as a monomial factor, and the rest,
+     of degree 7 in x3, is past the Kronecker route's substituted-degree
+     bound, so it is kept whole and the result is uncertified (run last: the
+     certified flag never goes back to true).  The factor kept whole is not
+     divisible by x3, so its trailing coefficient in x3 is nonzero and the
+     Lazard cell does not refuse with Zero_requirement "tc" (it did when x3
+     was kept inside the unsplit factor); both projections meet the
+     projection contract at the same model. *)
+  (let rest = (x 3 *: x 3 *: x 3 *: x 3 *: x 3 *: x 3 *: x 3)
+              +: x 0 +: x 1 +: x 2 +: c 1 in
+   let p = x 3 *: rest in
+   let phi = Formula.atom p Formula.Gt in
+   let m = [| q 0 1; q 0 1; q 0 1; q 1 1 |] in
+   let nkeep = 3 in
+   let r = Mfactor.factors p in
+   check "Z factor kept whole" (not r.certified) (lazy (Poly.to_string p));
+   check "Z monomial split off"
+     (List.length r.factors = 2
+     && List.exists (Poly.equal (x 3)) r.factors
+     && List.exists (Poly.equal (Poly.normalize rest)) r.factors)
+     (lazy (String.concat "; " (List.map Poly.to_string r.factors)));
+   (match LazardCell.mbp ~nkeep phi m with
+    | psi ->
+        check "Z lazard model" (Formula.eval_at (Array.sub m 0 nkeep) psi)
+          (lazy (fs psi));
+        check "Z lazard implies"
+          (implies_projection ~nvars:4 ~nkeep phi psi)
+          (lazy (fs psi));
+        Printf.printf "Z (uncertified factor, Lazard projection): %s\n" (fs psi)
+    | exception LazardCell.Zero_requirement what ->
+        check "Z lazard does not refuse" false (lazy what));
+   check "Z uncertified flag" (not !(LazardCell.certified ()))
+     (lazy "certified flag still true");
+   let psi = SingleCell.mbp ~nkeep phi m in
+   check "Z fallback model" (Formula.eval_at (Array.sub m 0 nkeep) psi)
+     (lazy (fs psi));
+   check "Z fallback implies"
+     (implies_projection ~nvars:4 ~nkeep phi psi)
+     (lazy (fs psi));
+   Printf.printf "Z (uncertified factor, fallback projection): %s\n" (fs psi));
   Printf.printf "DONE %d failures of %d checks\n" !failures !checks;
   exit (if !failures = 0 then 0 else 1)

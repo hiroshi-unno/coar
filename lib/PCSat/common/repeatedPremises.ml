@@ -92,3 +92,33 @@ let strengthen (clauses : Clause.t list) : Clause.t list * stats =
       dropped = !dropped;
       unknowns = Hash_set.length touched_unknowns;
     } )
+
+(* [drops_none images]: whether [strengthen] drops no premise from the
+   clauses whose shapes [images] lists, each shape a clause's set of the
+   unknowns its premises apply paired with its head: [`Zero] (no atom),
+   [`One p] (exactly one atom, of [p]) or [`Many] (two or more).
+   Contract.  Assumes [images] holds the shape of every clause of the list
+   [strengthen] is given and no other (each shape any number of times).
+   Guarantees: [true] iff [strengthen] on that list reports [dropped = 0].
+   Why exact: [req p] and the test of each clause read only these shapes --
+   [req p] is an intersection over the clauses applying [p] in their body,
+   so a repeated shape changes nothing, and a clause loses a premise iff its
+   head is the single atom of some [p] its body does not apply and its body
+   applies an unknown of a nonempty [req p]. *)
+let drops_none
+    (images : (Ident.tvar_set * [ `Zero | `One of Ident.tvar | `Many ]) list) =
+  let req = Hashtbl.Poly.create () in
+  List.iter images ~f:(fun (ns, _) ->
+      Set.iter ns ~f:(fun p ->
+          let others = Set.remove ns p in
+          Hashtbl.update req p ~f:(function
+            | None -> others
+            | Some acc -> Set.inter acc others)));
+  not
+    (List.exists images ~f:(fun (ns, head) ->
+         match head with
+         | `One p when not (Set.mem ns p) -> (
+             match Hashtbl.find req p with
+             | None -> false
+             | Some r -> Set.exists ns ~f:(Set.mem r))
+         | `One _ | `Zero | `Many -> false))

@@ -63,11 +63,35 @@ let print_var_priority (problem : MuCLP.Problem.t) (priority : var_priority) =
       priority;
   flush stderr
 
+(* The C integer type of each declared-only function's result that the
+   companion IR file at the given path describes, (name, (kind, bits)) with kind
+   as [Ir.function_result_kind] gives it; empty without the file.  The file
+   is read in a context of its own, disposed of at once.  A file that cannot
+   be read describes nothing: every result is then read in the union of both
+   ranges, which over-approximates and keeps a NO from being answered. *)
+let declared_results ?data_model = function
+  | None -> []
+  | Some path ->
+      let ctx = Llvm.create_context () in
+      let results =
+        match Reader.read ?data_model ctx path with
+        | exception Outcome.Stop _ -> []
+        | { llmodule; _ } ->
+            Llvm.fold_left_functions
+              (fun acc fn ->
+                if Llvm.is_declaration fn then
+                  match Ir.function_result_kind fn with
+                  | Some kind -> (Llvm.value_name fn, kind) :: acc
+                  | None -> acc
+                else acc)
+              [] llmodule
+      in
+      Llvm.dispose_context ctx;
+      results
+
 let run ~property ~(config : Config.t) path =
   Reader.install_fatal_error_handler ();
   let floats = Config.floats config in
-  Scope.reset_externals
-    ~no_effect:(config.external_calls <> Config.External_refused);
   let ctx = Llvm.create_context () in
   let result =
     let data_model =
@@ -76,6 +100,10 @@ let run ~property ~(config : Config.t) path =
       | ILP32 -> Some Reader.ILP32
       | LP64 -> Some Reader.LP64
     in
+    Scope.reset_externals
+      ~declared_results:(declared_results ?data_model config.declarations_ir)
+      ~no_effect:(config.external_calls <> Config.External_refused)
+      ();
     match Reader.read ?data_model ctx path with
     | exception Outcome.Stop failure -> Error failure
     | { llmodule; _ } ->

@@ -11,7 +11,8 @@
    theorem of [FpRelaxation], each [p], so [phi], is then valid in every interpretation of
    the values SMT-LIB leaves open.  Every other outcome ([Declined]: the
    formula is outside the relaxation's fragment; [Not_proved]: some question
-   was answered otherwise, or not within [ms]) says nothing about [phi], and
+   was answered otherwise, or not within [ms] -- a real question first within
+   [nlsat_rlimit] resource units, see [decide]) says nothing about [phi], and
    in particular never that it is invalid: a model of the relaxation is not a
    floating-point execution.
 
@@ -49,15 +50,21 @@ let logic_of phi =
 
 (* [answer ~ms ~id fenv phi]: the first line [z3] prints on the
    satisfiability of [phi] within [ms] milliseconds, or why none was read;
-   [check] is the command that asks (default [(check-sat)]) *)
-let answer ?(check = "(check-sat)") ~ms ~id fenv phi =
+   [check] is the command that asks (default [(check-sat)]); with [rlimit],
+   the question also carries Z3's resource limit [(set-option :rlimit n)] *)
+let answer ?(check = "(check-sat)") ?rlimit ~ms ~id fenv phi =
   match Z3Smt.Z3interface.elimination_query_text ~id fenv [ phi ] with
   | exception e when not (Common.Timer.is_async e) -> "not printed"
   | text -> (
       let body =
         Option.value (String.chop_prefix text ~prefix:"(set-logic ALL)\n") ~default:text
       in
-      let text = sprintf "(set-logic %s)\n%s%s\n" (logic_of phi) body check in
+      let opts =
+        match rlimit with
+        | Some n -> sprintf "(set-option :rlimit %d)\n" n
+        | None -> ""
+      in
+      let text = sprintf "(set-logic %s)\n%s%s%s\n" (logic_of phi) opts body check in
       match Filename_unix.temp_file ~in_dir:"." "temp_fprelax_" ".smt2" with
       | exception e when not (Common.Timer.is_async e) -> "no temporary file"
       | file ->
@@ -90,6 +97,38 @@ let answer ?(check = "(check-sat)") ~ms ~id fenv phi =
               | [] -> "no output"
               | exception e when not (Common.Timer.is_async e) -> "no answer read"))
 
+(* The deterministic budget of a real question.  Z3's default strategy
+   for [QF_NRA] is a portfolio whose stages are cut by wall-clock limits of
+   their own, so the work it does on a question, not only its speed, depends
+   on the machine's load: on a binary32 Taylor-polynomial range property
+   (44 real variables, degree 5) its [(check-sat)] spent 2.6 million
+   resource units and 4.7 s on an idle host, and 3.3-7.4 million units,
+   23-61 s, with one [unknown], with two runnable processes per core; the
+   same question under [(check-sat-using qfnra-nlsat)] spent 2.09 million
+   units in both conditions (3.9 s idle, 15 s loaded), the count identical
+   in every run (Z3 5.1.0).  So a real question is first asked of
+   [qfnra-nlsat] under [nlsat_rlimit] units, which decides it the same way
+   whatever the load, and the wall clock ([kill_ms]) only stops a process
+   that does not reach its limit.  [nlsat_rlimit] is what that solver spends
+   in about 9 s on an idle host (0.54 million units per second on these
+   questions), so it reaches the questions the [ms] budget of 10 s reached
+   there and no further.  An answer other than [sat] or [unsat] falls back
+   to the question as it was asked before, the default strategy within
+   [ms]: a question that strategy decides is still decided; [sat] is final,
+   since [qfnra-nlsat] is complete on real arithmetic and only [unsat] is
+   read. *)
+let nlsat_rlimit = 5_000_000
+
+let decide ~ms ~kill_ms ~id fenv q =
+  if String.equal (logic_of q) "QF_NRA" then
+    match
+      answer ~check:"(check-sat-using qfnra-nlsat)" ~rlimit:nlsat_rlimit
+        ~ms:kill_ms ~id fenv q
+    with
+    | ("unsat" | "sat") as a -> a
+    | _ -> answer ~ms ~id fenv q
+  else answer ~ms ~id fenv q
+
 (* [phi] as the conjuncts whose validity is its validity: its top-level
    conjunction split, and each conjunct's leading universal binders removed
    (validity of [forall x. p] is that of [p] with [x] free); [None] when two
@@ -114,7 +153,7 @@ let pieces_of phi =
    finiteness obligation (one floating-point question without arithmetic,
    and when that is not proved one with every conjunct), then the overflow
    obligation of each rounded operation *)
-let valid_piece ~ms ~id fenv phi =
+let valid_piece ~ms ~kill_ms ~id fenv phi =
   match FpRelaxation.relax (Formula.negate phi) with
   | Error why -> Declined why
   | Ok r ->
@@ -133,7 +172,7 @@ let valid_piece ~ms ~id fenv phi =
         match r.FpRelaxation.finite_vars with
         | None -> None
         | Some q -> (
-            match answer ~ms ~id fenv q with
+            match decide ~ms ~kill_ms ~id fenv q with
             | "unsat" -> None
             | a -> (
                 match r.finite_full with
@@ -148,7 +187,7 @@ let valid_piece ~ms ~id fenv phi =
       let rec ask = function
         | [] -> Proved
         | (name, q) :: rest -> (
-            match answer ~ms ~id fenv q with
+            match decide ~ms ~kill_ms ~id fenv q with
             | "unsat" -> ask rest
             | a -> Not_proved (sprintf "%s: %s" name a))
       in
@@ -178,13 +217,14 @@ let valid_piece ~ms ~id fenv phi =
           | _ -> one_by_one ())
       | o -> o
 
-let valid ~ms ~id fenv phi =
+let valid ?kill_ms ~ms ~id fenv phi =
+  let kill_ms = Option.value kill_ms ~default:ms |> Int.max ms in
   match pieces_of phi with
   | None -> Declined "a universal binder reusing a name"
   | Some pieces ->
       List.fold_until pieces ~init:Proved
         ~f:(fun _ p ->
-          match valid_piece ~ms ~id fenv p with
+          match valid_piece ~ms ~kill_ms ~id fenv p with
           | Proved -> Continue Proved
           | o -> Stop o)
         ~finish:Fn.id

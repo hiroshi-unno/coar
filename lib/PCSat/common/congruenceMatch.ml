@@ -348,10 +348,7 @@ let witness_instances ?(max = 32) phi :
     |> List.map ~f:(fun d -> Formula.term_sort_env_of d)
     |> Set.Poly.union_list |> Set.to_list
   in
-  let same_sort s1 s2 =
-    try Stdlib.( = ) s1 s2
-    with exn_ when not (Common.Timer.is_async exn_) -> false
-  in
+  let same_sort = Ast.Evaluator.equal_sorts in
   let of_sort sort =
     List.filter_map candidates ~f:(fun (x, s) ->
         if same_sort s sort then Some (x, Term.mk_var x s) else None)

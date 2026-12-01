@@ -191,13 +191,36 @@ let mbp_input = ModelBased.Project.mbp_input
    [left_memo_cap] entries *)
 let left_memo :
     ((Obj.t * Obj.t)
-    * (string * Formula.t list option, Formula.t) Hashtbl.t)
+    * (string * Formula.t list option * string list, Formula.t) Hashtbl.t)
     option
     ref
     Stdlib.Domain.DLS.key =
   Stdlib.Domain.DLS.new_key (fun () -> ref None)
 
 let left_memo_cap = 256
+
+(* [canonicalize_kept_left ~right phi] gives alpha-equivalent frame
+   antecedents one positional spelling without identifying a binder with a
+   free variable of either side of the interpolation query. *)
+let canonicalize_kept_left ~right phi =
+  let occupied =
+    Set.union (Formula.tvs_of phi) (Formula.tvs_of right)
+    |> Set.map (module String) ~f:Ident.name_of_tvar
+    |> ref
+  in
+  let k = ref 0 in
+  let next () =
+    let rec draw () =
+      incr k;
+      let name = sprintf "#pfv%d" !k in
+      if Set.mem !occupied name then draw ()
+      else (
+        occupied := Set.add !occupied name;
+        Ident.Tvar name)
+    in
+    draw ()
+  in
+  Formula.aconv_tvar_norm_scoped next phi
 
 let left_memo_find_or_add seq_map penv key ~build =
   let memo = Stdlib.Domain.DLS.get left_memo in
@@ -1982,7 +2005,6 @@ let rec refine ~config ~print ~interp_session ~cexs solve_chc seq_map penv pvar_
                    otherwise.  The renaming is the one-pass one: a frame's
                    clause bodies carry [let] chains thousands long, on which
                    renaming each body at its binder is quadratic *)
-                let positional = "#pfv" in
                 let left =
                   (* the frame [psub_of] reads from the next trace *)
                   let frame =
@@ -1990,24 +2012,20 @@ let rec refine ~config ~print ~interp_session ~cexs solve_chc seq_map penv pvar_
                     | [] -> None
                     | frame :: _ -> Some frame
                   in
+                  let right_names =
+                    Formula.tvs_of right
+                    |> Set.to_list
+                    |> List.map ~f:Ident.name_of_tvar
+                    |> List.sort ~compare:String.compare
+                  in
                   left_memo_find_or_add seq_map penv
-                    (Ident.name_of_pvar pvar, frame)
+                    (Ident.name_of_pvar pvar, frame, right_names)
                     ~build:(fun () ->
                       (* a miss is the phase [interp-left-build] *)
                       phase_time "interp-left-build" @@ fun () ->
-                      let positional_names () =
-                        let k = ref 0 in
-                        Formula.aconv_tvar_norm_scoped (fun () ->
-                            incr k;
-                            Ident.Tvar (sprintf "%s%d" positional !k))
-                      in
-                      left_with (positional_names ()))
+                      left_with (canonicalize_kept_left ~right))
                 in
-                if
-                  Set.exists (Formula.tvs_of right) ~f:(fun x ->
-                      String.is_prefix (Ident.name_of_tvar x) ~prefix:positional)
-                then left_with Formula.aconv_tvar
-                else left
+                left
             in
             print
             @@ lazy

@@ -41,6 +41,94 @@ let bitwise_in_integer_mode op =
            bit-vectors with a solver configuration whose t2_integers is \
            Bit_vector (as config/solver/muval_bv.json)"
           op))
+
+(* The width operators [extract], [zero_extend], [sign_extend] and the
+   bit-vector-to-real conversions in integer mode.
+
+   Contract.  A value of an n-bit variable or expression is its in-range
+   signed representative: the integer in [-2^(n-1), 2^(n-1)) whose two's
+   complement has the n bits the program holds.  Each operator assumes its
+   operand is such a representative and returns one for its result width:
+   - [extract(h, l, x)] = the signed reading of bits h..l of x, that is
+     s(h-l+1, floor(x / 2^l)), where s(k, y) = ((y + 2^(k-1)) mod 2^k) -
+     2^(k-1) is the integer in [-2^(k-1), 2^(k-1)) congruent to y modulo 2^k;
+   - [zero_extend(n, m, x)] = x mod 2^n, the unsigned value of the low n
+     bits, in [0, 2^n) and so in the signed range of the m-bit result
+     (m > n);
+   - [sign_extend(n, m, x)] = x, which is already the signed value of its n
+     bits under the assumption, and so the signed value of the m-bit result;
+   - [ubv_to_real(n, x)] = x mod 2^n and [sbv_to_real(n, x)] = x, as a real.
+   Every [mod] is the Euclidean remainder and [floor(_ / 2^l)] the Euclidean
+   quotient (both exact for the positive divisor 2^k).  On operands that meet
+   the assumption these agree bit for bit with SMT-LIB's [extract],
+   [zero_extend] and [sign_extend] read on the representatives.  A constant
+   operand is folded by its low bits, so a literal written as an unsigned
+   value is read as the bits it spells.
+   [extract] and [zero_extend] are total and exact on any integer x (they
+   read x's infinite two's-complement bits).  [sign_extend] and
+   [sbv_to_real] are exact only under the assumption, and the assumption
+   does not always hold, and no operator of this reading confines its
+   operand.  The reader ([LTS.Parser], after this grammar) confines each
+   unbounded [nondet ()] assigned to a variable whose width the file
+   determines to the signed range of that width (termCOMP's and SV-COMP's
+   reading of a C program's inputs), so every drawn value meets the
+   assumption.  What can still fail it: a draw to a variable whose width the
+   file does not determine, a value the integer arithmetic carries out of its
+   range (an overflow, which this reading does not wrap), and a literal
+   written as an unsigned value and assigned to a variable.  [sign_extend]
+   is kept as the identity, which agrees with the exact signed extension on
+   every in-range operand.
+   Reading [extract] and [zero_extend] as the identity, as was done before,
+   was wrong on in-range operands too: [zero_extend(8, 32, extract(7, 0,
+   x))] for x = -1 is 255 and was read -1, which passed a guard [< 3] that
+   the program's 255 fails, and a non-termination answer rested on that
+   run. *)
+let pow2 k = Z.shift_left Z.one k
+
+let int_literal t =
+  if T_num.is_value t then
+    try Some (Z.of_string (fst (T_num.let_value t)))
+    with exn_ when not (Common.Timer.is_async exn_) -> None
+  else None
+
+let mk_z z = T_num.mk_value (Z.to_string z)
+
+(* x mod 2^n, the unsigned value of the low n bits of [t] *)
+let low_bits n t =
+  match int_literal t with
+  | Some x -> mk_z (Z.erem x (pow2 n))
+  | None -> T_num.mk_nrem Value.Euclidean t (mk_z (pow2 n))
+
+(* s(n, t): the signed reading of the low n bits of [t] (n >= 1) *)
+let signed_bits n t =
+  match int_literal t with
+  | Some x ->
+    let u = Z.erem x (pow2 n) in
+    mk_z (if Z.geq u (pow2 (n - 1)) then Z.sub u (pow2 n) else u)
+  | None ->
+    let half = mk_z (pow2 (n - 1)) in
+    T_num.mk_nsub (low_bits n (T_num.mk_nadd t half)) half
+
+(* [sign_extend] and [sbv_to_real] of [t]: the identity on a variable or a
+   compound operand (assumed in range, see above), the signed reading of
+   the low n bits of a literal *)
+let signed_operand n t =
+  match int_literal t with Some _ -> signed_bits n t | None -> t
+
+let widths_in_integer_mode what ok =
+  if not ok then
+    raise (Problem.Malformed (sprintf "ill-formed widths in '%s'" what))
+
+let extract_bits h l t =
+  widths_in_integer_mode "extract" (0 <= l && l <= h);
+  let shifted =
+    if l = 0 then t
+    else
+      match int_literal t with
+      | Some x -> mk_z (Z.fdiv x (pow2 l))
+      | None -> T_num.mk_ndiv Value.Euclidean t (mk_z (pow2 l))
+  in
+  signed_bits (h - l + 1) shifted
 %}
 
 (* the tokens are declared in T2Tokens.mly *)
@@ -315,17 +403,23 @@ expr:
         | _ -> None
       in
       T_bv.mk_bvextract ~size (int_of_string $3) (int_of_string $5) e
-    else $7 senv }
+    else extract_bits (int_of_string $3) (int_of_string $5) ($7 senv) }
   | SEXT LPAREN INT COMMA INT COMMA expr RPAREN { fun senv ->
     if R.bit_vector then
       let e = $7 senv in
       T_bv.mk_bvsext ~size:(Some (int_of_string $3)) (int_of_string $5 - int_of_string $3) e
-    else $7 senv }
+    else (
+      let n = int_of_string $3 and m = int_of_string $5 in
+      widths_in_integer_mode "sign_extend" (1 <= n && n <= m);
+      signed_operand n ($7 senv)) }
   | ZEXT LPAREN INT COMMA INT COMMA expr RPAREN { fun senv ->
     if R.bit_vector then
       let e = $7 senv in
       T_bv.mk_bvzext ~size:(Some (int_of_string $3)) (int_of_string $5 - int_of_string $3) e
-    else $7 senv }
+    else (
+      let n = int_of_string $3 and m = int_of_string $5 in
+      widths_in_integer_mode "zero_extend" (1 <= n && n <= m);
+      low_bits n ($7 senv)) }
   | SHL LPAREN expr COMMA expr RPAREN { fun senv ->
     if R.bit_vector then
       let e1 = $3 senv in
@@ -402,11 +496,17 @@ expr:
   | SBV_TO_REAL LPAREN INT COMMA expr RPAREN { fun senv ->
     if R.bit_vector then
       T_irb.mk_int_to_real (T_irb.mk_bv_to_int ~size:(Some (int_of_string $3)) ~signed:(Some true) ($5 senv))
-    else T_irb.mk_int_to_real ($5 senv) }
+    else (
+      let n = int_of_string $3 in
+      widths_in_integer_mode "sbv_to_real" (1 <= n);
+      T_irb.mk_int_to_real (signed_operand n ($5 senv))) }
   | UBV_TO_REAL LPAREN INT COMMA expr RPAREN { fun senv ->
     if R.bit_vector then
       T_irb.mk_int_to_real (T_irb.mk_bv_to_int ~size:(Some (int_of_string $3)) ~signed:(Some false) ($5 senv))
-    else T_irb.mk_int_to_real ($5 senv) }
+    else (
+      let n = int_of_string $3 in
+      widths_in_integer_mode "ubv_to_real" (1 <= n);
+      T_irb.mk_int_to_real (low_bits n ($5 senv))) }
   | INT_TO_REAL LPAREN expr RPAREN { fun senv -> T_irb.mk_int_to_real ($3 senv) }
   | REAL_TO_INT LPAREN expr RPAREN { fun senv -> T_irb.mk_real_to_int ($3 senv) }
   | CONST_ARRAY LPAREN expr RPAREN { fun senv ->

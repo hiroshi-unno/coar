@@ -7,6 +7,7 @@ type candidate_policy = {
   cfg_contextual_ite_extra_form : bool;
   cfg_instantiate_element_binders : bool;
   cfg_instantiate_index_map_binders : bool;
+  cfg_window_element_instances : bool;
   cfg_seq_array_view_candidates : bool;
   cfg_pointwise_array_witnesses : bool;
   cfg_pointwise_seq_literals : bool;
@@ -2174,6 +2175,15 @@ let max_int_instances = 32
    configuration; process-wide, as the question it answers is. *)
 let instantiate_element_binders = ref false
 
+(* Whether an existential over integers and elements of a sort variable or
+   an uninterpreted sort, which [instantiate_element_binders] off replaces by
+   [false], is instead replaced by its instances at the positions and items of
+   the windows over the array it reads, or at the formula's own reads of that
+   array, all binders of the block at once (see [instantiate_int], "window
+   element instances").  Set by the coordinator from its configuration; this
+   cell is the fallback for a caller that installs no policy. *)
+let window_element_instances = ref false (* global-ok: process-wide fallback, set once by the coordinator before any solver domain *)
+
 (* Whether an existential over an INDEX MAP, an array [Int -> Int], is
    instantiated (at the candidates [instantiate_element_binders] gives an
    array binder, and the index-map rules below) even with
@@ -2757,6 +2767,31 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
     List.fold ops ~init:(T_int.zero ()) ~f:(fun acc o ->
         T_int.mk_add acc (T_seq.mk_len se o))
   in
+  (* [norm] after every length in [t] is rewritten by the length laws of
+     the sequence theory, [len (s ++ t) = len s + len t], [len (unit e) = 1]
+     and [len empty = 0], so that one position spelled as the length of a
+     concatenation in two orders ([len ([u] ++ s)], [len s + 1]) has one
+     normal form.  Contract: [t] and the result are equal in every model of
+     the theory, as each step rewrites a term by an equal one; memoised per
+     call, keyed by the term. *)
+  let len_norm_memo = Common.Ext.Hashtbl.PolyDeep.create () in
+  let len_norm t =
+    let rec expand t =
+      match t with
+      | Term.FunApp (T_seq.SqLen se, [ u ], _) ->
+          List.fold (flatten_concat u) ~init:(T_int.zero ()) ~f:(fun acc o ->
+              T_int.mk_add acc
+                (match o with
+                | Term.FunApp (T_seq.SqUnit _, [ _ ], _) -> T_int.one ()
+                | _ -> T_seq.mk_len se o))
+      | Term.FunApp ((T_bool.Formula _ | T_array.ALambda _), _, _)
+      | Term.LetTerm _ | Term.Var _ ->
+          t
+      | Term.FunApp (sym, args, info) ->
+          Term.mk_fsym_app ~info sym (List.map args ~f:expand)
+    in
+    Hashtbl.find_or_add len_norm_memo t ~default:(fun () -> norm (expand t))
+  in
   let candidates ~reads ~units ~offsets ~source ~bound x body =
     let at_index =
       collect body ~f:(function
@@ -3052,6 +3087,290 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
     | T_array.SArray _ -> (configured_candidate (fun p -> p.cfg_instantiate_element_binders) instantiate_element_binders)
     | _ -> false
   in
+  (* Window element instances: the substitutions for ALL binders of an
+     existential block of integer and element binders at once, taken from
+     sets fixed by the formula [base] this function is given (after its
+     positive universals are skolemized), never from instances built since,
+     so the second pass computes what the first did and a block's instances
+     cannot grow with what earlier instances added.  No solver is called.
+
+     A body read [r[i1]..[in]] is a pattern when its root [r] is not a
+     binder, each index is a binder [x], an integer binder plus or minus a
+     literal ([x + c]), or a term with no binder of the block in it, and
+     every binder of the block is one of its indices.
+
+     (E) A block with no integer binder: a pattern is matched against the
+     reads of [base] outside every binder ([own_reads]).  A read
+     [r[t1]..[tn]] of the same root and length matches when [tj] is [ij]
+     itself at each binder-free index -- an integer index compared after
+     [len_norm], so that a position fixed by an earlier instance and spelled
+     [len ([u] ++ s)] meets a read at [len s + 1] -- and the indices of one
+     binder give it one value; the substitution takes [x] to [tj].
+
+     (J) A block of one integer binder [k] and one element binder [a]: a
+     pattern [r[a][k + c]] is matched against the windows over [r]
+     ([windows]): the integer-only existentials of [base] with one binder
+     [k] whose body reads [r[pi(nth W k)][k]], [pi] a chain of tuple
+     projections and [W] a sequence term without [k].  Writing [W] as its
+     concatenation [w1 ++ .. ++ wm], each unit [wj = unit(ej)] gives the
+     position [p = len w1 + .. + len w(j-1)] (in linear normal form) and the
+     item [pi(ej)], projections of a tuple literal evaluated; the
+     substitution takes [k] to [p - c] and [a] to that item.  The positions
+     come from [W]'s text, not from reads: after the read split each
+     position is read once per branch of the split, and only one branch is
+     the item there.  The same pairs are also taken, for every root, from
+     each concatenation [W] that [base] holds with no variable bound on its
+     path ([free_windows]): its unit [unit(e)] at position [p] gives the
+     items [e] and, when [e] is a tuple literal or a datatype constructor
+     application (a tuple of a translated program is the latter), its
+     components, each kept only when its sort is [a]'s.  This is what a deep form offers once its
+     sequence step has replaced the existentials reading [nth W k]: the
+     windows survive only as the concatenations the formula still mentions.
+     All positions are in [len_norm]'s form.
+
+     Any other block gets no substitution.
+
+     Contract: each substitution maps every variable of [bound], in [senv]'s
+     order, to a well-sorted term with no variable of [bound] ([k] to an
+     integer, [a] to the first index of a read of [r], as [a] is), so [body]
+     under it has no binder of the block left and implies the existential;
+     the result is duplicate-free (first occurrences, in the order of the
+     body's reads, then of the windows over [r], then of the free windows,
+     or of the reads) and holds at most [max_int_instances] substitutions.
+     The count is at most the number of (unit, item) pairs of the windows
+     for (J), and the number of reads of [base] for (E), both fixed by
+     [base].  No fresh name is drawn.  Matching modulo [len_norm] and the
+     windows' extra pairs only choose WHICH instances are built: each is
+     still the body at closed terms of the right sorts, so it implies the
+     existential whatever the terms are.
+
+     Why the binders are matched together and not offered candidates one at
+     a time: an item law [forall k a. 0 <= k < len s /\ m[a][k] => P(a, k)]
+     over a window [s] needs its instance at a pair (position, item);
+     separate candidate lists for [k] and [a], cut to their first 32 pairs,
+     kept pairs that never put [k] at the item's position.  And why the
+     reads are [base]'s own: matched against each pass's source, the second
+     pass matched the first pass's instances too, and the instances of one
+     clause grew by two orders of magnitude. *)
+  let window_patterns ~bound senv body =
+    let binder_offset i =
+      List.find_map senv ~f:(fun (x, _) ->
+          Option.map (offset x i) ~f:(fun c -> (x, c)))
+    in
+    let free t = Set.is_empty (Set.inter (Term.tvs_of t) bound) in
+    List.filter_map (chains_of body) ~f:(fun (r, is) ->
+        if Set.mem bound r then None
+        else
+          let idx =
+            List.map is ~f:(fun i ->
+                match binder_offset i with
+                | Some xc -> Some (`Binder xc)
+                | None -> if free i then Some (`Fixed i) else None)
+          in
+          if List.exists idx ~f:Option.is_none then None
+          else
+            let idx = List.filter_map idx ~f:Fn.id in
+            if
+              List.for_all senv ~f:(fun (x, _) ->
+                  List.exists idx ~f:(function
+                    | `Binder (y, _) -> Ast.Ident.tvar_equal x y
+                    | `Fixed _ -> false))
+            then Some (r, idx)
+            else None)
+  in
+  (* [~cap:false] keeps every distinct substitution; it is used only by the
+     verbose trace below, to say what the cap cut *)
+  let dedup_subs ?(cap = true) senv subs =
+    let subs =
+      List.map subs ~f:(fun sub ->
+          (* in the block's binder order, so that equal substitutions are
+             equal lists *)
+          List.map senv ~f:(fun (x, _) ->
+              (x, List.Assoc.find_exn sub x ~equal:Ast.Ident.tvar_equal)))
+    in
+    let seen = Common.Ext.Hashtbl.PolyDeep.create () in
+    List.filter subs ~f:(fun sub ->
+        let key = List.map sub ~f:snd in
+        if Hashtbl.mem seen key then false
+        else (
+          Hashtbl.set seen ~key ~data:();
+          true))
+    |> fun subs -> if cap then List.take subs max_int_instances else subs
+  in
+  (* (E): [own_reads] are [chains_of base] *)
+  let element_matches ?cap ~own_reads ~bound senv body =
+    let free t = Set.is_empty (Set.inter (Term.tvs_of t) bound) in
+    let matches (r, idx) (r', is') =
+      if
+        (not (Ast.Ident.tvar_equal r r'))
+        || List.length idx <> List.length is'
+        || not (List.for_all is' ~f:free)
+      then None
+      else
+        (* terms compared structurally, as [candidates]' reads are: a term
+           holds no set, map or closure, so equality is syntactic identity *)
+        List.fold2_exn idx is' ~init:(Some []) ~f:(fun acc i t ->
+            Option.bind acc ~f:(fun sub ->
+                match i with
+                | `Fixed u ->
+                    if
+                      Stdlib.( = ) u t
+                      || Term.is_int_sort (Term.sort_of u)
+                         && Stdlib.( = ) (len_norm u) (len_norm t)
+                    then Some sub
+                    else None
+                | `Binder (x, c) -> (
+                    let v = if Z.equal c Z.zero then t else minus t c in
+                    match
+                      List.Assoc.find sub x ~equal:Ast.Ident.tvar_equal
+                    with
+                    | Some v' -> if Stdlib.( = ) v v' then Some sub else None
+                    | None -> Some ((x, v) :: sub))))
+    in
+    List.concat_map (window_patterns ~bound senv body) ~f:(fun p ->
+        List.filter_map own_reads ~f:(matches p))
+    |> dedup_subs ?cap senv
+  in
+  (* The windows of a formula: for each integer-only existential with one
+     binder [k], reached from the root through conjunctions and
+     disjunctions, and each read [r[pi(nth W k)][k]] of its body ([W]
+     without [k]), the root [r] with the (position, item) pairs of [W]'s
+     units, in order. *)
+  let windows_of phi =
+    let rec item_path k = function
+      | Term.FunApp (T_tuple.TupleSel (sorts, j), [ t ], _) ->
+          Option.map (item_path k t) ~f:(fun (se, w, path) ->
+              (se, w, (sorts, j) :: path))
+      | Term.FunApp (T_seq.SqNth se, [ w; Term.Var (k', _, _) ], _)
+        when Ast.Ident.tvar_equal k k' && not (Set.mem (Term.tvs_of w) k) ->
+          Some (se, w, [])
+      | _ -> None
+    in
+    (* [pi(e)], innermost projection first; a projection of a tuple literal
+       is its component *)
+    let project path e =
+      List.fold (List.rev path) ~init:e ~f:(fun e (sorts, j) ->
+          match e with
+          | Term.FunApp (T_tuple.TupleCons _, args, _) when j < List.length args
+            ->
+              List.nth_exn args j
+          | _ -> T_tuple.mk_tuple_sel sorts e j)
+    in
+    let rec blocks acc = function
+      | Formula.BinaryOp ((Formula.And | Formula.Or), p, q, _) ->
+          blocks (blocks acc p) q
+      | Formula.Bind (Formula.Exists, [ (k, s) ], body, _)
+        when Term.is_int_sort s ->
+          List.fold (chains_of body) ~init:acc ~f:(fun acc (r, is) ->
+              match is with
+              | [ i; Term.Var (k', _, _) ]
+                when Ast.Ident.tvar_equal k k' && not (Ast.Ident.tvar_equal r k)
+                -> (
+                  match item_path k i with
+                  | Some (se, w, path) ->
+                      let ops = flatten_concat w in
+                      let pairs =
+                        List.filter_mapi ops ~f:(fun p o ->
+                            match o with
+                            | Term.FunApp (T_seq.SqUnit _, [ e ], _) ->
+                                Some (len_norm (len_of se (List.take ops p)), project path e)
+                            | _ -> None)
+                      in
+                      if List.is_empty pairs then acc else (r, pairs) :: acc
+                  | None -> acc)
+              | _ -> acc)
+      | _ -> acc
+    in
+    List.rev (blocks [] phi)
+  in
+  (* The free windows of a formula: for each concatenation [W] it holds,
+     at any depth, that mentions no variable bound on its path (so [W]
+     means the same at the root), and each unit [unit(e)] of [W] at
+     position [p] ([len_norm]'s form), the pairs [(p, e)] and, when [e] is a
+     tuple literal or a constructor application, [(p, ej)] for its
+     arguments; each pair once, first
+     occurrences in order.  Nested concatenations give the prefixes' pairs
+     again, which the dedup removes. *)
+  let free_windows_of phi =
+    let acc = ref [] in
+    let rec term bound t =
+      (match t with
+      | Term.FunApp (T_seq.SqConcat se, _, _)
+        when Set.is_empty (Set.inter (Term.tvs_of t) bound) ->
+          acc := (se, t) :: !acc
+      | _ -> ());
+      match t with
+      | Term.FunApp (T_bool.Formula p, [], _) -> formula bound p
+      | Term.FunApp (T_array.ALambda _, _, _) | Term.LetTerm _ | Term.Var _ ->
+          ()
+      | Term.FunApp (_, args, _) -> List.iter args ~f:(term bound)
+    and formula bound = function
+      | Formula.Atom (Atom.App (_, args, _), _) ->
+          List.iter args ~f:(term bound)
+      | Formula.Atom _ -> ()
+      | Formula.UnaryOp (_, p, _) -> formula bound p
+      | Formula.BinaryOp (_, p, q, _) ->
+          formula bound p;
+          formula bound q
+      | Formula.Bind (_, senv, p, _) ->
+          formula (Set.union bound (Set.Poly.of_list (List.map senv ~f:fst))) p
+      | Formula.LetRec _ | Formula.LetFormula _ -> ()
+    in
+    formula Set.Poly.empty phi;
+    let seen = Common.Ext.Hashtbl.PolyDeep.create () in
+    List.rev !acc
+    |> List.concat_map ~f:(fun (se, w) ->
+           let ops = flatten_concat w in
+           List.concat
+           @@ List.filter_mapi ops ~f:(fun p o ->
+                  match o with
+                  | Term.FunApp (T_seq.SqUnit _, [ e ], _) ->
+                      let pos = len_norm (len_of se (List.take ops p)) in
+                      let items =
+                        match e with
+                        | Term.FunApp
+                            ((T_tuple.TupleCons _ | T_dt.DTCons _), args, _) ->
+                            e :: args
+                        | _ -> [ e ]
+                      in
+                      Some (List.map items ~f:(fun it -> (pos, it)))
+                  | _ -> None))
+    |> List.filter ~f:(fun pair ->
+           if Hashtbl.mem seen pair then false
+           else (
+             Hashtbl.set seen ~key:pair ~data:();
+             true))
+  in
+  (* (J): [windows] are [windows_of base] and [free_windows_of base] *)
+  let window_matches ?cap ~windows:(windows, free_windows) ~bound senv body =
+    match senv with
+    | [ _; _ ] -> (
+        match
+          ( List.find senv ~f:(fun (_, s) -> Term.is_int_sort s),
+            List.find senv ~f:(fun (_, s) -> not (Term.is_int_sort s)) )
+        with
+        | Some (k, _), Some (a, sa) ->
+            let closed t = Set.is_empty (Set.inter (Term.tvs_of t) bound) in
+            let free_pairs =
+              List.filter free_windows ~f:(fun (p, item) ->
+                  Stdlib.( = ) (Term.sort_of item) sa && closed p && closed item)
+            in
+            List.concat_map (window_patterns ~bound senv body) ~f:(fun (r, idx) ->
+                match idx with
+                | [ `Binder (a', z); `Binder (k', c) ]
+                  when Ast.Ident.tvar_equal a a' && Z.equal z Z.zero
+                       && Ast.Ident.tvar_equal k k' ->
+                    List.concat_map windows ~f:(fun (r', pairs) ->
+                        if not (Ast.Ident.tvar_equal r r') then []
+                        else pairs)
+                    @ free_pairs
+                    |> List.map ~f:(fun (p, item) ->
+                           [ (k, minus p c); (a, item) ])
+                | _ -> [])
+            |> dedup_subs ?cap senv
+        | _ -> [])
+    | _ -> []
+  in
   (* Candidates for an array binder: the arrays of its sort the clause
      mentions outside the quantifier.  An array a clause states by an equation
      is removed before this by the one-point rule. *)
@@ -3330,7 +3649,135 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
         |> fun ts -> List.take ts max_index_map_join_candidates
     | _ -> []
   in
-  let rec inst ~keep ~reads ~units ~offsets ~chains ~source phi =
+  let is_quantified_element_sort = function
+    | Sort.SVar _ | T_dt.SUS _ -> true
+    | _ -> false
+  in
+  (* the window-element rule acts on a block of integer and element binders
+     with at least one element binder; integer-only blocks keep their
+     candidates *)
+  let matched_applies senv =
+    configured_candidate (fun p -> p.cfg_window_element_instances) window_element_instances
+    && List.exists senv ~f:(fun (_, s) -> is_quantified_element_sort s)
+    && List.for_all senv ~f:(fun (_, s) ->
+           Term.is_int_sort s || is_quantified_element_sort s)
+  in
+  let base = Common.PhaseTime.with_phase "int-skolemize" @@ fun () -> skolemize phi in
+  (* the sets the window-element rule reads, fixed by [base] and computed
+     once, when a block first asks *)
+  let own_reads = lazy (chains_of base) in
+  let windows = lazy (windows_of base, free_windows_of base) in
+  (* the rule's substitutions per block, so the second pass (whose target
+     repeats the first's blocks) reuses them; keyed by the block itself *)
+  let window_subs = Common.Ext.Hashtbl.PolyDeep.create () in
+  (* whether the verbose trace has printed this call's windows table *)
+  let windows_traced = ref false (* global-ok: local to one [instantiate_int] call *) in
+  let window_substitutions phi senv body =
+    match Hashtbl.find window_subs phi with
+    | Some subs -> subs
+    | None ->
+        let bound = Set.Poly.of_list (List.map senv ~f:fst) in
+        let subs =
+          Common.PhaseTime.with_phase "int-candidates" @@ fun () ->
+          if List.exists senv ~f:(fun (_, s) -> Term.is_int_sort s) then
+            window_matches ~windows:(Lazy.force windows) ~bound senv body
+          else element_matches ~own_reads:(Lazy.force own_reads) ~bound senv body
+        in
+        (* once per block and call, on the computation and not on a reuse *)
+        Common.PhaseTime.event
+          (if List.is_empty subs then "matched-element-no-match"
+           else "matched-element-instances");
+        Hashtbl.set window_subs ~key:phi ~data:subs;
+        subs
+  in
+  (* The window-element rule on one block [phi = exists senv. body]
+     ([matched_applies senv]): the instances of [body] at
+     [window_substitutions], each of which implies [phi], within the node
+     budget, with the verbose trace of the block. *)
+  let window_block_instances phi senv body =
+    let reused = Hashtbl.mem window_subs phi in
+    let subs = window_substitutions phi senv body in
+    let matched =
+      if List.is_empty subs then []
+      else
+        Common.PhaseTime.with_phase "int-instances" @@ fun () ->
+        instantiated_with_memo ~phi ~choices:subs ~budget @@ fun () ->
+        instances_within ?budget subs ~build:(fun sub ->
+            Formula.subst (Map.Poly.of_alist_exn sub) body)
+    in
+    (* verbose trace only, nothing here is read by the answer: the
+       block's read patterns, every distinct substitution before the cap
+       (those past it marked), the instances the node budget let through,
+       and at a call's first block with an integer binder the windows
+       table (root, then each unit's position and item) *)
+    let int_block = List.exists senv ~f:(fun (_, s) -> Term.is_int_sort s) in
+    let with_table = int_block && not !windows_traced in
+    if with_table then windows_traced := true;
+    (clause_trace_here ())
+      (lazy
+        (let bound = Set.Poly.of_list (List.map senv ~f:fst) in
+         let str_sub sub =
+           String.concat ~sep:","
+             (List.map sub ~f:(fun (x, t) ->
+                  Ast.Ident.name_of_tvar x ^ ":=" ^ Term.str_of t))
+         in
+         let str_idx = function
+           | `Binder (x, c) ->
+               Ast.Ident.name_of_tvar x
+               ^ if Z.equal c Z.zero then "" else "+" ^ Z.to_string c
+           | `Fixed t -> Term.str_of t
+         in
+         let all =
+           if int_block then
+             window_matches ~cap:false ~windows:(Lazy.force windows) ~bound
+               senv body
+           else
+             element_matches ~cap:false ~own_reads:(Lazy.force own_reads)
+               ~bound senv body
+         in
+         let table =
+           if not with_table then ""
+           else
+             "\n  windows table:"
+             ^ String.concat
+                 (List.map (fst (Lazy.force windows)) ~f:(fun (r, pairs) ->
+                      "\n    root " ^ Ast.Ident.name_of_tvar r ^ ": "
+                      ^ String.concat ~sep:" | "
+                          (List.map pairs ~f:(fun (p, item) ->
+                               Term.str_of p ^ " -> " ^ Term.str_of item))))
+             ^ "\n    free: "
+             ^ String.concat ~sep:" | "
+                 (List.map (snd (Lazy.force windows)) ~f:(fun (p, item) ->
+                      Term.str_of p ^ " -> " ^ Term.str_of item))
+         in
+         sprintf
+           "window-element block (%s) [%s]%s: patterns %s; %d distinct \
+            substitutions, cap %d%s, %d kept, %d instances built:%s%s"
+           (if int_block then "J" else "E")
+           (String.concat ~sep:","
+              (List.map senv ~f:(fun (x, _) -> Ast.Ident.name_of_tvar x)))
+           (if reused then " reused" else "")
+           (String.concat ~sep:" "
+              (List.map (window_patterns ~bound senv body)
+                 ~f:(fun (r, idx) ->
+                   Ast.Ident.name_of_tvar r ^ "["
+                   ^ String.concat ~sep:"][" (List.map idx ~f:str_idx)
+                   ^ "]")))
+           (List.length all) max_int_instances
+           (if List.length all > max_int_instances then " HIT" else "")
+           (List.length subs) (List.length matched)
+           (String.concat
+              (List.mapi all ~f:(fun i sub ->
+                   "\n    "
+                   ^ (if i >= max_int_instances then "CUT " else "")
+                   ^ str_sub sub)))
+           table));
+    observe "int-window"
+      (List.map senv ~f:(fun (x, _) -> (x, List.length subs)))
+      matched;
+    matched
+  in
+  let rec inst ?(match_reads = true) ~keep ~reads ~units ~offsets ~chains ~source phi =
     match phi with
     | Formula.BinaryOp (((Formula.And | Formula.Or) as op), p, q, _) ->
         Formula.mk_binop op
@@ -3347,6 +3794,27 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
     | Formula.Bind (Formula.Exists, senv, _, _)
       when keep_scalar && scalar_only senv ->
         phi
+    | Formula.Bind (Formula.Exists, senv, body, _)
+      when match_reads && matched_applies senv ->
+        (* the instances at the window-element substitutions
+           ([window_matches], [element_matches]), each of which implies the
+           existential; with none it is replaced by [false] as an element
+           binder is without this rule.  With [instantiate_element_binders]
+           as well, these instances come first and the candidates' product
+           follows *)
+        let matched = window_block_instances phi senv body in
+        if
+          configured_candidate
+            (fun p -> p.cfg_instantiate_element_binders)
+            instantiate_element_binders
+        then
+          Formula.or_of
+            (matched
+            @ [ inst ~match_reads:false ~keep ~reads ~units ~offsets ~chains
+                  ~source phi ])
+        else if List.is_empty matched then
+          if keep then phi else Formula.mk_false ()
+        else Formula.or_of (if keep then phi :: matched else matched)
     | Formula.Bind (Formula.Exists, senv, body, _) ->
         if
           not
@@ -3401,7 +3869,6 @@ let instantiate_int ?(equated = false) ?(nested = false) ?(keep_first = false)
     | Formula.Bind (Formula.Exists, _, _, _) -> Formula.mk_false ()
     | _ -> phi
   in
-  let base = Common.PhaseTime.with_phase "int-skolemize" @@ fun () -> skolemize phi in
   let pass ?(keep = false) ?(target = base) source =
     Common.PhaseTime.with_phase "int-pass" @@ fun () ->
     let reads =
@@ -4132,6 +4599,31 @@ let is_concat_term = function
   | Term.FunApp (T_seq.SqConcat _, [ _; _ ], _) -> true
   | _ -> false
 
+let match_value_equal x y =
+  phys_equal x y
+  || try Stdlib.( = ) x y with Invalid_argument _ -> false
+
+let match_sort_equal s1 s2 =
+  phys_equal s1 s2
+  ||
+  try
+    Sexp.equal
+      (Datatype.structural_sort_key s1)
+      (Datatype.structural_sort_key s2)
+  with
+  | Failure msg
+    when String.is_prefix msg ~prefix:"[datatype:structural_sort_key]" ->
+      match_value_equal s1 s2
+
+let match_term_equal t1 t2 =
+  try Ast.Evaluator.equal_terms t1 t2
+  with Invalid_argument _ -> (
+    match (t1, t2) with
+    | Term.Var (x1, s1, i1), Term.Var (x2, s2, i2) ->
+        Stdlib.(x1 = x2) && match_sort_equal s1 s2
+        && match_value_equal i1 i2
+    | _ -> false)
+
 (** first-order matching of the pattern [p] against the term [t], the
     variables of [vars] being the pattern's; [sub] extended, or [None].
     With [assoc] (default [!assoc_concat_matching]), a pattern that is a
@@ -4146,22 +4638,22 @@ let rec match_pattern ?(assoc = assoc_concat_matching_enabled ()) ~vars sub p t 
     match (p, t) with
     | Term.Var (v, _, _), _ when Set.mem vars v -> (
         match Map.Poly.find sub v with
-        | Some t' -> if Stdlib.( = ) t' t then Some sub else None
+        | Some t' -> if match_term_equal t' t then Some sub else None
         | None ->
-            if Stdlib.( = ) (Term.sort_of p) (Term.sort_of t) then
+            if match_sort_equal (Term.sort_of p) (Term.sort_of t) then
               Some (Map.Poly.set sub ~key:v ~data:t)
             else None)
     | Term.FunApp (f, ps, _), Term.FunApp (g, ts, _)
-      when Stdlib.( = ) f g && List.length ps = List.length ts ->
+      when match_value_equal f g && List.length ps = List.length ts ->
         List.fold2_exn ps ts ~init:(Some sub) ~f:(fun acc p t ->
             Option.bind acc ~f:(fun sub -> match_pattern ~assoc ~vars sub p t))
-    | _ -> if Stdlib.( = ) p t then Some sub else None
+    | _ -> if match_term_equal p t then Some sub else None
   in
   match plain with
   | Some _ -> plain
   | None
     when assoc && is_concat_term p && is_concat_term t
-         && Stdlib.( = ) (Term.sort_of p) (Term.sort_of t) ->
+         && match_sort_equal (Term.sort_of p) (Term.sort_of t) ->
       match_concat_operands ~vars sub (flatten_concat p) (flatten_concat t)
   | None -> None
 
@@ -4876,7 +5368,7 @@ let ground_collect ~free ~acc phi =
         let bs =
           match fsym with
           | FVar (x, _, _)
-            when (not (Hash_set.Poly.mem defined_fvars x)) && outside x ->
+            when (not (is_defined_fvar x)) && outside x ->
               Set.Poly.singleton x :: bs
           | _ -> bs
         in
@@ -6342,28 +6834,28 @@ let rec match_formula ~vars sub p f =
   | ( Formula.Atom
         (Atom.App ((Predicate.Psym (T_bool.Eq | T_bool.Neq) as pp), [ a; b ], _), _),
       Formula.Atom (Atom.App (fp, [ c; d ], _), _) )
-    when Stdlib.( = ) pp fp -> (
+    when match_value_equal pp fp -> (
       (* an equation matches either orientation *)
       match match_patterns ~vars sub [ a; b ] [ c; d ] with
       | Some _ as r -> r
       | None -> match_patterns ~vars sub [ a; b ] [ d; c ])
   | Formula.Atom (Atom.App (pp, pa, _), _), Formula.Atom (Atom.App (fp, fa, _), _)
-    when Stdlib.( = ) pp fp ->
+    when match_value_equal pp fp ->
       match_patterns ~vars sub pa fa
   | Formula.Atom ((Atom.True _ | Atom.False _) as a, _), Formula.Atom (b, _) ->
-      if Stdlib.( = ) a b then Some sub else None
+      if match_value_equal a b then Some sub else None
   | Formula.UnaryOp (o, p1, _), Formula.UnaryOp (o', f1, _)
-    when Stdlib.( = ) o o' ->
+    when match_value_equal o o' ->
       match_formula ~vars sub p1 f1
   | Formula.BinaryOp (o, p1, p2, _), Formula.BinaryOp (o', f1, f2, _)
-    when Stdlib.( = ) o o' ->
+    when match_value_equal o o' ->
       Option.bind (match_formula ~vars sub p1 f1) ~f:(fun sub ->
           match_formula ~vars sub p2 f2)
   | Formula.Bind (b, senv, p1, _), Formula.Bind (b', senv', f1, _)
-    when Stdlib.( = ) b b'
+    when match_value_equal b b'
          && List.length senv = List.length senv'
          && List.for_all2_exn senv senv' ~f:(fun (_, s) (_, s') ->
-                Stdlib.( = ) s s') ->
+                match_sort_equal s s') ->
       let bound = List.map senv ~f:fst in
       let sub_b =
         List.fold2_exn senv senv' ~init:sub ~f:(fun sub (x, s) (y, _) ->
@@ -6797,6 +7289,14 @@ let int_memo_check_counters =
       head_arg_count;
     ]
 
+(* [Result.try_with] is useful here because the diagnostic compares ordinary
+   failures from two builds.  Process-control and resource exceptions do not
+   describe a build result and must retain their original control flow. *)
+let try_with_sync f =
+  match Result.try_with f with
+  | Error exn when Timer.is_async exn -> raise exn
+  | result -> result
+
 (* [build ()] with the memo on, after a build with it off from the same fresh
    names, the two compared (see [int_memo_check]); outside a replay
    [build ()] alone.  Rewinds the process-global counters, so it is safe only
@@ -6815,13 +7315,10 @@ let checked_against_unshared build =
       let unshared =
         with_sharing_policy
           { (current_sharing_policy ()) with replayed_int_instances = false }
-          (fun () -> Result.try_with build)
+          (fun () -> try_with_sync build)
       in
-      (match unshared with
-      | Error e when Timer.is_async e -> raise e
-      | _ -> ());
       rewind ();
-      let shared = Result.try_with build in
+      let shared = try_with_sync build in
       let same =
         match (unshared, shared) with
         | Ok a, Ok b -> Stdlib.( = ) a b
@@ -7383,16 +7880,13 @@ let instantiate_deep_first ?equated ?max_nodes ?max_int_input piece =
           with_sharing_policy
             { (current_sharing_policy ()) with deep_shapes = false }
             (fun () ->
-              Result.try_with (fun () ->
+              try_with_sync (fun () ->
                   instantiate_deep_unsimplified ?equated ?max_nodes
                     ?max_int_input piece))
         in
-        (match unshared with
-        | Error e when Timer.is_async e -> raise e
-        | _ -> ());
         let pos_unshared = Ast.Ident.replay_position () in
         rewind ();
-        let shared = Result.try_with shaped in
+        let shared = try_with_sync shaped in
         let same =
           (match (unshared, shared) with
           | Ok a, Ok b -> Stdlib.( = ) a b
@@ -8428,9 +8922,58 @@ let ask_with_index_cases ~ask =
           ask phi)
     else ask phi
 
-(* How many pieces [piece_proved] found proved by its lead stage ([lead > 0])
-   in this process; read by the coordinator's trace and by the tests *)
+(* Process-wide grouping diagnostics.  Solver domains update these counters
+   concurrently, and the coordinator reports them as one observation.  Keep
+   both updates and that observation under the same lock.  The refs remain
+   exposed for the older focused tests, which only inspect them after a run. *)
 let lead_forms_unasked_proved = ref 0
+let group_questions_asked = ref 0 (* global-ok: cumulative process diagnostic, synchronized below *)
+let group_questions_proved = ref 0 (* global-ok: cumulative process diagnostic, synchronized below *)
+let group_pieces_proved = ref 0 (* global-ok: cumulative process diagnostic, synchronized below *)
+let lead_forms_pieces_proved = ref 0 (* global-ok: cumulative process diagnostic, synchronized below *)
+let lead_forms_open_gated_groups = ref 0 (* global-ok: cumulative process diagnostic, synchronized below *)
+
+type grouping_diagnostics = {
+  questions_asked : int;
+  questions_proved : int;
+  pieces_proved : int;
+  pieces_proved_before_grouping : int;
+  pieces_proved_outside_group : int;
+  open_gated_groups : int;
+}
+
+let grouping_diagnostics_lock = Stdlib.Mutex.create ()
+
+let with_grouping_diagnostics_lock f =
+  Stdlib.Mutex.protect grouping_diagnostics_lock f
+
+let increment_lead_forms_unasked_proved () =
+  with_grouping_diagnostics_lock (fun () -> incr lead_forms_unasked_proved)
+
+let increment_group_questions_asked () =
+  with_grouping_diagnostics_lock (fun () -> incr group_questions_asked)
+
+let record_group_question_proved pieces =
+  with_grouping_diagnostics_lock (fun () ->
+      incr group_questions_proved;
+      group_pieces_proved := !group_pieces_proved + pieces)
+
+let increment_lead_forms_pieces_proved () =
+  with_grouping_diagnostics_lock (fun () -> incr lead_forms_pieces_proved)
+
+let increment_lead_forms_open_gated_groups () =
+  with_grouping_diagnostics_lock (fun () -> incr lead_forms_open_gated_groups)
+
+let grouping_diagnostics () =
+  with_grouping_diagnostics_lock (fun () ->
+      {
+        questions_asked = !group_questions_asked;
+        questions_proved = !group_questions_proved;
+        pieces_proved = !group_pieces_proved;
+        pieces_proved_before_grouping = !lead_forms_pieces_proved;
+        pieces_proved_outside_group = !lead_forms_unasked_proved;
+        open_gated_groups = !lead_forms_open_gated_groups;
+      })
 
 (** Whether a piece whose forms are [forms] is proved: [first_proved_formula],
     and when that fails, [undecided_piece_prover] (when set) on
@@ -8505,7 +9048,7 @@ let piece_proved ?second_pass ?piece ?(lead = 0) ~ask forms =
    && Common.PhaseTime.with_phase "group-lead-forms" (fun () ->
           first_proved_formula ?second_pass ~on_undecided ~ask:ask_first
             lead_forms)
-   && (incr lead_forms_unasked_proved;
+   && (increment_lead_forms_unasked_proved ();
        true))
   || first_proved_formula ?second_pass ?on_timeout ~on_undecided ~ask:ask_first
        rest
@@ -8536,10 +9079,6 @@ let piece_proved ?second_pass ?piece ?(lead = 0) ~ask forms =
 (* What the grouping did in this process: grouped questions asked, how many of
    them were proved, and how many pieces those proved.  Read by the coordinator
    for its trace; written only here. *)
-let group_questions_asked = ref 0
-let group_questions_proved = ref 0
-let group_pieces_proved = ref 0
-
 (* How many grouped questions [group_question_max_nodes] kept from being asked
    in this process; read by the tests *)
 let group_questions_skipped = ref 0
@@ -8643,8 +9182,6 @@ let lead_forms_under_open_grouping_enabled () =
 
 (* How many pieces [lead_forms_before_grouping] settled before grouping in
    this process; read by the coordinator's trace and by the tests *)
-let lead_forms_pieces_proved = ref 0
-
 (* Whether, with [group_open_pieces], the lead forms of a piece (its
    push-witness and matched-instance forms, before its deep ones) are asked
    as a stage of their own ([piece_proved]'s [lead]) exactly for the pieces
@@ -8722,8 +9259,6 @@ let current_lead_forms_open_min_nodes () =
 
 (* How many groups [lead_forms_open_min_nodes] led in this process; read by
    the coordinator's trace and by the tests *)
-let lead_forms_open_gated_groups = ref 0
-
 (* Whether, with [group_open_pieces] and [replay_piece_names], the top-level
    disjuncts of the pieces' first forms are interned per clause: a disjunct
    structurally equal to one an earlier piece of the clause had is replaced by
@@ -9131,7 +9666,7 @@ module PieceGroups = struct
             | Some bound -> Lazy.force size > bound
             | None -> false
           in
-          if past_lead_bound then incr lead_forms_open_gated_groups;
+          if past_lead_bound then increment_lead_forms_open_gated_groups ();
           match current_group_question_max_nodes () with
           | Some bound when Lazy.force size > bound ->
               incr group_questions_skipped;
@@ -9155,7 +9690,7 @@ module PieceGroups = struct
               Common.PhaseTime.with_phase "group-lead-gate" @@ fun () ->
               each_piece ~lead:true
           | _ ->
-              incr group_questions_asked;
+              increment_group_questions_asked ();
               (clause_trace_here ())
                 (lazy
                   (sprintf "grouped question over %d pieces"
@@ -9164,9 +9699,7 @@ module PieceGroups = struct
                 first_proved_formula ?second_pass ~ask
                   [ Lazy.from_val (Some q) ]
               then (
-                incr group_questions_proved;
-                group_pieces_proved :=
-                  !group_pieces_proved + List.length members;
+                record_group_question_proved (List.length members);
                 true)
               else each_piece ~lead:false
     in
@@ -9224,7 +9757,7 @@ module PieceGroups = struct
                  in
                  first_proved_formula ?second_pass ~ask lead)
         then (
-          incr lead_forms_pieces_proved;
+          increment_lead_forms_pieces_proved ();
           (clause_trace_here ()) (lazy "a piece proved by a form before its deep ones, not grouped");
           `Proved)
         else (

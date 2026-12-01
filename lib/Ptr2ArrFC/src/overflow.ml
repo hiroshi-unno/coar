@@ -36,7 +36,35 @@
 
    The input's own reach_error (the unreach-call property's) is an ordinary
    function here: it is renamed, so that the output calls reach_error() for
-   overflows alone.
+   overflows alone; so is anything else the input names reach_error or
+   __VERIFIER_error, at file scope or as a parameter or block-scope local.
+
+   [create ~only ()] checks the operations on the input lines [only] alone:
+   an operation on another line calls a check that ends the execution with
+   abort() where the listed ones would call reach_error(), so an overflow
+   there is not followed past.  A reachable reach_error() then means an
+   overflow on a listed line reached with no overflow before it, which tells
+   which of several operations a violation is at (the witness's target).
+
+   With [choose] (--wrap-integers=arbitrary) the same tests decide instead
+   which value the operation yields: each such operation becomes a call of a
+   choice function, one per operation and width, which returns the operation's
+   value when the test says it does not overflow, and otherwise a value of
+   __VERIFIER_nondet_sN(), an arbitrary value of the signed N-bit type; the
+   call's result, in a temporary, replaces the operation.  So an overflowing
+   signed operation yields some value of its type, each choice an execution
+   of its own, and every translation of the output reads it so: a YES then
+   holds for every implementation in which such an operation yields some
+   value of its type or ends the program.  The choice function computes the
+   operation only where it does not overflow, so it has no overflow of its
+   own and means the same in C and read with mathematical integers (a
+   __VERIFIER_nondet_ value being of its type's range, as a consumer of that
+   reading must confine it).  One departure from the checks above: a left
+   shift of a negative value yields an arbitrary value too (C11 6.5.7p4
+   leaves it undefined; clang's -fsanitize=shift-base rejects it, and the
+   LLVM translations read that check the same way).  A division by zero and
+   a shift count out of range stay undefined: the choice function performs
+   the operation.  The input's reach_error is left alone in this mode.
 
    Contract: [run st] rewrites the current project in place and must run
    before the pointer-replacing transformation, which sees the checks as
@@ -44,31 +72,41 @@
    then adds the declaration of reach_error and the check functions used.
    [created st] lists the variables made, [marker st] the reach_error
    declared (none when nothing is checked), [renamed st] the input's
-   renamed reach_error. *)
+   variables renamed off reach_error and __VERIFIER_error. *)
 
 open Cil_types
 
-type op = Add | Sub | Neg | Mul | Div | Shl
+type op = Add | Sub | Neg | Mul | Div | Rem | Shl
+(* [Rem] only with [choose]: the checks read a % b with the check of a / b *)
 
 let op_name = function
-  | Add -> "add" | Sub -> "sub" | Neg -> "neg" | Mul -> "mul" | Div -> "div" | Shl -> "shl"
+  | Add -> "add" | Sub -> "sub" | Neg -> "neg" | Mul -> "mul" | Div -> "div" | Rem -> "rem"
+  | Shl -> "shl"
 
 type st = {
+  choose : bool;
+      (** an overflowing operation yields an arbitrary value instead of
+          reaching reach_error() *)
+  nondets : (int, varinfo) Hashtbl.t;
+      (** with [choose]: __VERIFIER_nondet_sN by width, declared by [finish] *)
   fns : (string, fundec) Hashtbl.t;
   mutable created : varinfo list;
   mutable pending : instr list;  (** reversed *)
   mutable cur : fundec option;
   names : (string, unit) Hashtbl.t;  (** every ordinary identifier taken *)
   mutable marker : varinfo option;
-  mutable renamed : varinfo option;
+  mutable renamed : varinfo list;
+  only : int list option;  (** the lines whose operations are checked *)
+  mutable abort : (varinfo * bool) option;
+      (** abort(), and whether this pass declared it *)
 }
 
 let loc0 = Fileloc.unknown
 let mk ?(loc = loc0) node = Cil.new_exp ~loc node
 
-let create () =
-  { fns = Hashtbl.create 8; created = []; pending = []; cur = None;
-    names = Hashtbl.create 64; marker = None; renamed = None }
+let create ?(choose = false) ?only () =
+  { choose; nondets = Hashtbl.create 2; fns = Hashtbl.create 8; created = []; pending = []; cur = None;
+    names = Hashtbl.create 64; marker = None; renamed = []; only; abort = None }
 
 let created st = st.created
 let marker st = st.marker
@@ -106,33 +144,113 @@ let marker_var st =
       st.marker <- Some v;
       v
 
+(* abort(): the input's own declaration when it has one, else one this pass
+   declares *)
+let abort_var st =
+  match st.abort with
+  | Some (v, _) -> v
+  | None ->
+      let existing =
+        List.find_map
+          (function
+            | GFunDecl (_, vi, _) when vi.vname = "abort" -> Some vi
+            | GFun (fd, _) when fd.svar.vname = "abort" -> Some fd.svar
+            | _ -> None)
+          (Ast.get ()).globals
+      in
+      let v =
+        match existing with
+        | Some v -> v
+        | None ->
+            Cil.makeGlobalVar "abort"
+              (Cil_const.mk_tfun Cil_const.voidType (Some []) false)
+      in
+      st.abort <- Some (v, existing = None);
+      v
+
 let pow2 w = Z.two_power_of_int w
 
+(* With [choose]: __VERIFIER_nondet_sN(), which the consumers read as an
+   arbitrary value of the signed N-bit type.  A program that names it itself
+   is refused: its own definition or declaration would be read instead. *)
+let nondet_var st w =
+  match Hashtbl.find_opt st.nondets w with
+  | Some v -> v
+  | None ->
+      let name = Printf.sprintf "__VERIFIER_nondet_s%d" w in
+      if Hashtbl.mem st.names name then
+        raise
+          (Transform.Unsupported
+             (Printf.sprintf
+                "the program names %s itself (--wrap-integers=arbitrary draws \
+                 an overflowing operation's value from it)"
+                name));
+      Hashtbl.replace st.names name ();
+      let v =
+        Cil.makeGlobalVar name (Cil_const.mk_tfun (Wrap.c_type (w, true)) (Some []) false)
+      in
+      Hashtbl.add st.nondets w v;
+      st.created <- v :: st.created;
+      v
+
 (* The check function of [op] at the signed width [w] (and the count kind
-   [kb] of a shift). *)
-let check_fn st op w kb =
+   [kb] of a shift); with [ends], the one that calls abort() instead of
+   reach_error(). *)
+(* With [choose], a left shift by a constant count [by] in [0, w) gets a
+   function of its own with the count folded in, which takes the shifted
+   value alone: a consumer that reads a shift by a constant but not by a
+   variable (the LLVM translations' integer readings, which read each function
+   on its own) then reads it. *)
+let check_fn ?(ends = false) ?by st op w kb =
   let key =
-    match (op, kb) with
-    | Shl, Some (wb, sb) -> Printf.sprintf "shl_s%d_%c%d" w (if sb then 's' else 'u') wb
-    | _ -> Printf.sprintf "%s_s%d" (op_name op) w
+    (match (op, kb, by) with
+    | Shl, _, Some k when st.choose -> Printf.sprintf "shl_s%d_by%d" w k
+    | Shl, Some (wb, sb), _ -> Printf.sprintf "shl_s%d_%c%d" w (if sb then 's' else 'u') wb
+    | _ -> Printf.sprintf "%s_s%d" (op_name op) w)
+    ^ if ends then "_ends" else ""
   in
+  let by = if st.choose && op = Shl then by else None in
   match Hashtbl.find_opt st.fns key with
   | Some fd -> fd
   | None ->
       let ty = Wrap.c_type (w, true) in
       let ik = ikind_of ty in
-      let fd = Cil.emptyFunction (fresh st ("__p2a_overflow_" ^ key)) in
-      Cil.setReturnType fd Cil_const.voidType;
+      let fd =
+        Cil.emptyFunction
+          (fresh st ((if st.choose then "__p2a_choose_" else "__p2a_overflow_") ^ key))
+      in
+      Cil.setReturnType fd (if st.choose then ty else Cil_const.voidType);
       let a = Cil.makeFormalVar fd "a" ty in
       let bty = match kb with Some k -> Wrap.c_type k | None -> ty in
-      let b = if op = Neg then None else Some (Cil.makeFormalVar fd "b" bty) in
+      let b = if op = Neg || by <> None then None else Some (Cil.makeFormalVar fd "b" bty) in
       let ea = Cil.evar a in
-      let eb () = match b with Some b -> Cil.evar b | None -> assert false in
       let c ?(kind = ik) n = Cil.kinteger64 ~loc:loc0 ~kind n in
+      let eb () =
+        match (b, by) with
+        | Some b, _ -> Cil.evar b
+        | None, Some k -> Cil.integer ~loc:loc0 k
+        | None, None -> assert false
+      in
       let max = c (Z.pred (pow2 (w - 1))) and min = c (Z.neg (pow2 (w - 1))) in
       let bin op x y t = mk (BinOp (op, x, y, t)) in
       let cmp op x y = bin op x y Cil_const.intType in
-      let error = Cil.mkStmtOneInstr ~valid_sid:true (Call (None, Var (marker_var st), [], loc0)) in
+      (* where the operation overflows: reach_error() (abort() with [ends]), or with [choose]
+         return an arbitrary value (a statement made afresh at each place) *)
+      let error_stmt =
+        lazy (Cil.mkStmtOneInstr ~valid_sid:true (Call (None, Var (if ends then abort_var st else marker_var st), [], loc0)))
+      in
+      let result = lazy (Cil.makeLocalVar fd "r" ty) in
+      let error () =
+        if not st.choose then Lazy.force error_stmt
+        else
+          let r = Lazy.force result in
+          Cil.mkStmt ~valid_sid:true
+            (Block
+               (Cil.mkBlock
+                  [ Cil.mkStmtOneInstr ~valid_sid:true
+                      (Call (Some (Cil.var r), Var (nondet_var st w), [], loc0));
+                    Cil.mkStmt ~valid_sid:true (Return (Some (Cil.evar r), loc0)) ]))
+      in
       let if_ cond thn els =
         Cil.mkStmt ~valid_sid:true (If (cond, Cil.mkBlock thn, Cil.mkBlock els, loc0))
       in
@@ -141,14 +259,14 @@ let check_fn st op w kb =
         match op with
         | Add ->
             [ if_ (cmp Gt (eb ()) zero)
-                [ if_ (cmp Gt ea (bin MinusA max (eb ()) ty)) [ error ] [] ]
-                [ if_ (cmp Lt ea (bin MinusA min (eb ()) ty)) [ error ] [] ] ]
+                [ if_ (cmp Gt ea (bin MinusA max (eb ()) ty)) [ error () ] [] ]
+                [ if_ (cmp Lt ea (bin MinusA min (eb ()) ty)) [ error () ] [] ] ]
         | Sub ->
             [ if_ (cmp Lt (eb ()) zero)
-                [ if_ (cmp Gt ea (bin PlusA max (eb ()) ty)) [ error ] [] ]
-                [ if_ (cmp Lt ea (bin PlusA min (eb ()) ty)) [ error ] [] ] ]
-        | Neg -> [ if_ (cmp Eq ea min) [ error ] [] ]
-        | Div -> [ if_ (cmp Eq ea min) [ if_ (cmp Eq (eb ()) (c Z.minus_one)) [ error ] [] ] [] ]
+                [ if_ (cmp Gt ea (bin PlusA max (eb ()) ty)) [ error () ] [] ]
+                [ if_ (cmp Lt ea (bin PlusA min (eb ()) ty)) [ error () ] [] ] ]
+        | Neg -> [ if_ (cmp Eq ea min) [ error () ] [] ]
+        | Div | Rem -> [ if_ (cmp Eq ea min) [ if_ (cmp Eq (eb ()) (c Z.minus_one)) [ error () ] [] ] [] ]
         | Mul when w <= 32 ->
             let wide = Wrap.c_type (64, true) in
             let wk = ikind_of wide in
@@ -156,30 +274,62 @@ let check_fn st op w kb =
             let cast e = mk (CastE (wide, e)) in
             [ Cil.mkStmtOneInstr ~valid_sid:true
                 (Set (Cil.var p, bin Mult (cast ea) (cast (eb ())) wide, loc0));
-              if_ (cmp Gt (Cil.evar p) (c ~kind:wk (Z.pred (pow2 (w - 1))))) [ error ]
-                [ if_ (cmp Lt (Cil.evar p) (c ~kind:wk (Z.neg (pow2 (w - 1))))) [ error ] [] ] ]
+              if_ (cmp Gt (Cil.evar p) (c ~kind:wk (Z.pred (pow2 (w - 1))))) [ error () ]
+                [ if_ (cmp Lt (Cil.evar p) (c ~kind:wk (Z.neg (pow2 (w - 1))))) [ error () ] [] ] ]
         | Mul ->
             let div x y = bin Div x y ty in
             let b = eb () in
             [ if_ (cmp Gt ea zero)
                 [ if_ (cmp Gt b zero)
-                    [ if_ (cmp Gt ea (div max b)) [ error ] [] ]
-                    [ if_ (cmp Lt b (div min ea)) [ error ] [] ] ]
+                    [ if_ (cmp Gt ea (div max b)) [ error () ] [] ]
+                    [ if_ (cmp Lt b (div min ea)) [ error () ] [] ] ]
                 [ if_ (cmp Gt b zero)
-                    [ if_ (cmp Lt ea (div min b)) [ error ] [] ]
-                    [ if_ (cmp Ne ea zero) [ if_ (cmp Lt b (div max ea)) [ error ] [] ] [] ] ] ]
+                    [ if_ (cmp Lt ea (div min b)) [ error () ] [] ]
+                    [ if_ (cmp Ne ea zero) [ if_ (cmp Lt b (div max ea)) [ error () ] [] ] [] ] ] ]
+        | Shl when st.choose && by <> None ->
+            let k = Option.get by in
+            [ if_ (cmp Lt ea zero) [ error () ]
+                [ if_ (cmp Gt ea (c (Z.shift_right (Z.pred (pow2 (w - 1))) k))) [ error () ] [] ] ]
+        | Shl when st.choose ->
+            (* a negative value shifted, or a bit shifted into or past the
+               sign bit: a * 2^b is out of [0, MAX], and MAX >> b is exact
+               for the test a > MAX >> b *)
+            let b = eb () in
+            let bk = ikind_of bty in
+            [ if_ (cmp Ge b (c ~kind:bk Z.zero))
+                [ if_ (cmp Lt b (c ~kind:bk (Z.of_int w)))
+                    [ if_ (cmp Lt ea zero) [ error () ]
+                        [ if_ (cmp Gt ea (bin Shiftrt max b ty)) [ error () ] [] ] ]
+                    [] ]
+                [] ]
         | Shl ->
             let b = eb () in
             let bk = ikind_of bty in
             let shr x = bin Shiftrt x b ty in
             [ if_ (cmp Ge b (c ~kind:bk Z.zero))
                 [ if_ (cmp Lt b (c ~kind:bk (Z.of_int w)))
-                    [ if_ (cmp Gt ea (shr max)) [ error ]
-                        [ if_ (cmp Lt ea (shr min)) [ error ] [] ] ]
+                    [ if_ (cmp Gt ea (shr max)) [ error () ]
+                        [ if_ (cmp Lt ea (shr min)) [ error () ] [] ] ]
                     [] ]
                 [] ]
       in
-      fd.sbody.bstmts <- body @ [ Cil.mkStmt ~valid_sid:true (Return (None, loc0)) ];
+      let last =
+        if not st.choose then Return (None, loc0)
+        else
+          (* no overflow here: the operation's own value *)
+          let value =
+            match op with
+            | Neg -> mk (UnOp (Neg, ea, ty))
+            | Add -> bin PlusA ea (eb ()) ty
+            | Sub -> bin MinusA ea (eb ()) ty
+            | Mul -> bin Mult ea (eb ()) ty
+            | Div -> bin Div ea (eb ()) ty
+            | Rem -> bin Mod ea (eb ()) ty
+            | Shl -> bin Shiftlt ea (eb ()) ty
+          in
+          Return (Some value, loc0)
+      in
+      fd.sbody.bstmts <- body @ [ Cil.mkStmt ~valid_sid:true last ];
       st.created <- fd.svar :: a :: st.created;
       Option.iter (fun b -> st.created <- b :: st.created) b;
       List.iter (fun v -> st.created <- v :: st.created) fd.slocals;
@@ -211,8 +361,7 @@ let rec tr st e =
   | UnOp (Neg, a, t) when signed t <> None ->
       let w = Option.get (signed t) in
       let a = operand st a in
-      check st Neg w None [ a ] loc;
-      m (UnOp (Neg, a, t))
+      checked st Neg w None [ a ] t loc (m (UnOp (Neg, a, t)))
   | UnOp (op, a, t) -> m (UnOp (op, tr st a, t))
   | BinOp ((LAnd | LOr), _, _, _) ->
       raise (Transform.Not_implemented "a logical operator inside an expression (--check-overflow)")
@@ -220,17 +369,17 @@ let rec tr st e =
       let w = Option.get (signed t) in
       let a = operand st a in
       let b = operand st b in
-      let o = match op with PlusA -> Add | MinusA -> Sub | Mult -> Mul | _ -> Div in
-      check st o w None [ a; b ] loc;
-      m (BinOp (op, a, b, t))
+      let o =
+        match op with
+        | PlusA -> Add | MinusA -> Sub | Mult -> Mul | Mod when st.choose -> Rem | _ -> Div
+      in
+      checked st o w None [ a; b ] t loc (m (BinOp (op, a, b, t)))
   | BinOp (Shiftlt, a, b, t) when signed t <> None -> (
       let w = Option.get (signed t) in
       let a = operand st a in
       let b = operand st b in
       match kind_of_type (Cil.typeOf b) with
-      | Some kb ->
-          check st Shl w (Some kb) [ a; b ] loc;
-          m (BinOp (Shiftlt, a, b, t))
+      | Some kb -> checked st Shl w (Some kb) [ a; b ] t loc (m (BinOp (Shiftlt, a, b, t)))
       | None -> m (BinOp (Shiftlt, a, b, t)))
   | BinOp (op, a, b, t) -> m (BinOp (op, tr st a, tr st b, t))
   | CastE (t, a) -> m (CastE (t, tr st a))
@@ -262,23 +411,56 @@ and exact op args =
   | Sub, [ Some a; Some b ] -> Some (Z.sub a b)
   | Mul, [ Some a; Some b ] -> Some (Z.mul a b)
   | Neg, [ Some a ] -> Some (Z.neg a)
-  | Div, [ Some a; Some b ] when not (Z.equal b Z.zero) -> Some (Z.div a b)
+  | (Div | Rem), [ Some a; Some b ] when not (Z.equal b Z.zero) -> Some (Z.div a b)
   | Shl, [ Some a; Some b ] when Z.geq b Z.zero && Z.lt b (Z.of_int 64) ->
       Some (Z.shift_left a (Z.to_int b))
   | _ -> None
 
-and check st op w kb args loc =
+(* The operation [e] of [op] on [args] at the signed width [w], of type [t],
+   with its check placed before it; with [choose], the value of its choice
+   function instead, received in a temporary. *)
+and checked st op w kb args t loc e =
   if st.cur = None then raise (Transform.Not_implemented "an overflow check outside a function");
   let in_range v =
     Z.geq v (Z.neg (Z.two_power_of_int (w - 1))) && Z.lt v (Z.two_power_of_int (w - 1))
   in
   (* an operation on constants that stays in range needs no check (the
-     front end leaves such expressions, INT_MIN as -INT_MAX - 1 among them) *)
+     front end leaves such expressions, INT_MIN as -INT_MAX - 1 among them);
+     for a shift the exact value is a * 2^b, so a negative constant shifted
+     is chosen too *)
   match exact op args with
-  | Some v when in_range v -> ()
+  | Some v
+    when in_range v
+         && not
+              (st.choose && op = Shl
+              && match List.map Cil.isInteger args with
+                 | Some a :: _ -> Z.lt a Z.zero
+                 | _ -> true) ->
+      e
+  | _ when not st.choose ->
+      let ends =
+        match st.only with
+        | None -> false
+        | Some lines -> not (List.mem (Fileloc.line loc) lines)
+      in
+      let fn = check_fn ~ends st op w kb in
+      emit st (Call (None, Var fn.svar, args, loc));
+      e
   | _ ->
-      let fn = check_fn st op w kb in
-      emit st (Call (None, Var fn.svar, args, loc))
+      let by, args =
+        match (op, args) with
+        | Shl, [ a; b ] -> (
+            match Cil.isInteger b with
+            | Some k when Z.geq k Z.zero && Z.lt k (Z.of_int w) -> (Some (Z.to_int k), [ a ])
+            | _ -> (None, args))
+        | _ -> (None, args)
+      in
+      let fn = check_fn ?by st op w kb in
+      let fd = Option.get st.cur in
+      let r = Cil.makeTempVar fd ~name:"p2a_v" t in
+      st.created <- r :: st.created;
+      emit st (Call (Some (Cil.var r), Var fn.svar, args, loc));
+      mk ~loc (Lval (Cil.var r))
 
 and tr_lval st (host, off) =
   let host = match host with Var v -> Var v | Mem e -> Mem (tr st e) in
@@ -309,30 +491,20 @@ let tr_instr st i =
   in
   take st @ is
 
-(* The input's reach_error, and anything else it names reach_error at file
-   scope, renamed: the marker's declaration would clash with it. So is its
-   __VERIFIER_error, the older name of the same error event, so that a
-   consumer reading that name as the error event never takes the input's
-   for an overflow. *)
+(* The input's reach_error, and anything else it names reach_error or
+   __VERIFIER_error (the older name of the same error event), renamed by
+   Transform's renaming of the error events: at file scope the marker's
+   declaration would clash with it, and a consumer reading either name as
+   the error event must never take the input's for an overflow. A parameter
+   or block-scope local of either name is renamed as well; the checks are
+   calls of functions of their own, which no such local can capture, but a
+   consumer that reads the output's names, or a later pass that places a
+   reach_error() in the input's own scopes, then never meets one. Requires:
+   [st.names] holds every name of the program. *)
 let rename_input_error_events st file =
-  let rename original =
-    let name = lazy (fresh st ("__p2a_input_" ^ original)) in
-    List.iter
-      (function
-        | GFun ({ svar = vi; _ }, _) | GFunDecl (_, vi, _) | GVar (vi, _, _) | GVarDecl (vi, _)
-          when vi.vname = original ->
-            vi.vname <- Lazy.force name;
-            if original = "reach_error" && Ast_types.is_fun vi.vtype then st.renamed <- Some vi
-        | GType (ti, _) when ti.tname = original -> ti.tname <- Lazy.force name
-        | GEnumTag (ei, _) | GEnumTagDecl (ei, _) ->
-            List.iter
-              (fun it -> if it.einame = original then it.einame <- Lazy.force name)
-              ei.eitems
-        | _ -> ())
-      file.globals
-  in
-  rename "reach_error";
-  rename "__VERIFIER_error"
+  Transform.rename_error_events ~fresh:(fresh st)
+    ~renamed:(fun v -> st.renamed <- v :: st.renamed)
+    file
 
 let run st =
   let file = Ast.get () in
@@ -348,7 +520,7 @@ let run st =
       | GEnumTag (ei, _) | GEnumTagDecl (ei, _) -> List.iter (fun it -> note it.einame) ei.eitems
       | _ -> ())
     file.globals;
-  rename_input_error_events st file;
+  if not st.choose then rename_input_error_events st file;
   let rewrite fd =
     st.cur <- Some fd;
     let wrapped = Hashtbl.create 8 and generated = Hashtbl.create 8 in
@@ -420,9 +592,15 @@ let finish st =
     |> List.map (fun (_, fd) -> GFun (fd, loc0))
   in
   let decl =
-    match st.marker with
+    (match st.marker with
     | Some v -> [ GFunDecl (Cil.empty_funspec (), v, loc0) ]
-    | None -> []
+    | None -> [])
+    @ (match st.abort with
+      | Some (v, true) -> [ GFunDecl (Cil.empty_funspec (), v, loc0) ]
+      | _ -> [])
+    @ (Hashtbl.fold (fun w v acc -> (w, v) :: acc) st.nondets []
+      |> List.sort (fun (a, _) (b, _) -> compare a b)
+      |> List.map (fun (_, v) -> GFunDecl (Cil.empty_funspec (), v, loc0)))
   in
   let defs = decl @ defs in
   let rec insert = function

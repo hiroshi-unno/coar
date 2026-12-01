@@ -129,9 +129,9 @@ let nonneg x = Formula.geq (var x) (T_real.rzero ())
 
 let adm ~pieces ~cond_scaled ~with_cond (arg_sorts : Sort.t list) =
   let arg_sorts, value_sort =
-    match List.rest_last arg_sorts with
-    | args, last -> (args, last)
-    | exception _ -> decline "an admissible predicate with no argument"
+    match List.rest_last_opt arg_sorts with
+    | Some (args, last) -> (args, last)
+    | None -> decline "an admissible predicate with no argument"
   in
   (* the arity of the bounds: count the components of placeholder arguments *)
   let arity =

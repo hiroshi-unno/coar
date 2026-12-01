@@ -293,6 +293,11 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
 
   let reads_generated_qualifiers () = true
 
+  (* [gen_prop_fun] puts qualifiers in the guards of the first [nd - 1]
+     pieces.  A one-piece template therefore ignores a qualifier learned
+     after [adjust_quals_terms] has established the initial vocabulary. *)
+  let reads_learned_qualifiers () = !param.nd > 1
+
   let kind_cert_template () = None
 
   let gen_template ~ucore:_ (hspace : HypSpace.hspace) =

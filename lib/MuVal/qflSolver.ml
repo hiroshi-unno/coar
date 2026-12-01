@@ -656,6 +656,7 @@ module Make (Cfg : Config.ConfigType) = struct
            ~fixed_leaf:(fixed_leaf_of config.qfl.templates.prefp args)
            ~num_conds:config.qfl.templates.prefp.num_conds
            ~use_orig_ite:config.qfl.templates.prefp.use_orig_ite
+           ~lift_arith_ites:config.qfl.templates.prefp.lift_arith_ites
            ~annot_branches_follow_ite:
              config.qfl.templates.prefp.annot_branches_follow_ite
            ~cond_branches_follow_ite:
@@ -667,6 +668,7 @@ module Make (Cfg : Config.ConfigType) = struct
       strengthen_guard (fun ~args ->
         Templ.gen_quant_template ~num_conds:config.qfl.templates.rank.num_conds
            ~use_orig_ite:config.qfl.templates.rank.use_orig_ite
+           ~lift_arith_ites:config.qfl.templates.rank.lift_arith_ites
            ~annot_branches_follow_ite:
              config.qfl.templates.rank.annot_branches_follow_ite
            ~cond_branches_follow_ite:
@@ -681,6 +683,7 @@ module Make (Cfg : Config.ConfigType) = struct
            ~fixed_leaf:(fixed_leaf_of config.qfl.templates.postfp args)
            ~num_conds:config.qfl.templates.postfp.num_conds
            ~use_orig_ite:config.qfl.templates.postfp.use_orig_ite
+           ~lift_arith_ites:config.qfl.templates.postfp.lift_arith_ites
            ~annot_branches_follow_ite:
              config.qfl.templates.postfp.annot_branches_follow_ite
            ~cond_branches_follow_ite:
@@ -990,9 +993,11 @@ module Make (Cfg : Config.ConfigType) = struct
     (main, backup)
 
   (* [state_guard] as in [cgen_pqes_lb], on the pre-fixpoint and template
-     non-negativity obligations *)
+     non-negativity obligations.  [call_site]: inlined functions whose
+     non-negativity [query_fml] already states at the query's instances (the
+     caller's contract); for them the obligation at every state is not asked *)
   let cgen_pqes_ub ~templates (qfl : QFL.Problem.t) ?(state_guard = fun _ _ -> [])
-      accel_problem query_fml fsub pareto_cache =
+      ?(call_site = Set.Poly.empty) accel_problem query_fml fsub pareto_cache =
     let config = with_templates templates in
     let query_fml = Formula.elim_min_max_list query_fml in
     let qfl_preds_for_templates =
@@ -1009,6 +1014,7 @@ module Make (Cfg : Config.ConfigType) = struct
               ~fixed_leaf:(fixed_leaf_of config.qfl.templates.prefp pred.args)
               ~num_conds:config.qfl.templates.prefp.num_conds
               ~use_orig_ite:config.qfl.templates.prefp.use_orig_ite
+              ~lift_arith_ites:config.qfl.templates.prefp.lift_arith_ites
               ~annot_branches_follow_ite:
                 config.qfl.templates.prefp.annot_branches_follow_ite
               ~cond_branches_follow_ite:
@@ -1028,7 +1034,9 @@ module Make (Cfg : Config.ConfigType) = struct
     let templ_params = Map.force_merge_list prefp_templ_paramss in
     let unfolded_nonnegative_constrs =
       QFL.Problem.nonnegative_formulas_of_fsub_with_preds
-        accel_problem.original_problem.preds fsub prefp_sub
+        accel_problem.original_problem.preds
+        (Map.Poly.filter_keys fsub ~f:(fun name -> not (Set.mem call_site name)))
+        prefp_sub
     in
     let active_pred_names =
       Set.Poly.of_list
@@ -1138,16 +1146,80 @@ module Make (Cfg : Config.ConfigType) = struct
   (* the variables [open_sups] made of the current query's suprema (empty
      when it opened none); a function whose body carries one is never inlined
      ([QFL.Problem.unfold ~keep]) *)
-  let opened_sup_vars = ref Set.Poly.empty (* global-ok: per process, inside the functor applied once per run; set at each query, queries run one at a time *)
+  type run_state = {
+    opened_sup_vars : Ident.tvar_set ref;
+    opened_inf_vars : Ident.tvar_set ref;
+    pqe_tally : (int * float * int * float) Atomic.t;
+    verdicts_printed : Verdict.t list ref;
+    deferred_verdict : string option ref option ref;
+    least_query_value : bool ref;
+    on_negation : bool ref;
+  }
 
+  let fresh_run_state () =
+    {
+      opened_sup_vars = ref Set.Poly.empty;
+      opened_inf_vars = ref Set.Poly.empty;
+      pqe_tally = Atomic.make (0, 0., 0, 0.);
+      verdicts_printed = ref [];
+      deferred_verdict = ref None;
+      least_query_value = ref false;
+      on_negation = ref false;
+    }
+
+  (* A public [solve_qfl] installs a fresh record, while helper domains of
+     that solve inherit the record.  In particular they must see the opened
+     supremum variables that prevent unsound inlining, and their PQE calls
+     contribute to one operation tally. *)
+  let run_state = Domain.DLS.new_key ~split_from_parent:Fn.id fresh_run_state
+  let opened_sup_vars_ref () = (Domain.DLS.get run_state).opened_sup_vars
+  let pqe_tally_ref () = (Domain.DLS.get run_state).pqe_tally
+  let verdicts_printed_ref () = (Domain.DLS.get run_state).verdicts_printed
+  let deferred_verdict_ref () = (Domain.DLS.get run_state).deferred_verdict
+  let least_query_value_ref () = (Domain.DLS.get run_state).least_query_value
+
+  (* [on_negation_ref ()]: set while [check_bounds] runs on the negation of a
+     query to refute it ([negation_prover]), restored when that call ends,
+     however it ends; read by the lower-bound check to keep
+     [lb_ladder_retry] to bounds stated by the input *)
+  let on_negation_ref () = (Domain.DLS.get run_state).on_negation
+
+  (* the variables [open_infs] made of the current lower-bound query's
+     infima (empty when it opened none).  Non-empty, the bound check keeps
+     every function whose body carries one, as for a supremum, and leaves the
+     geometric acceleration out: the opened problem is read by the ranking
+     rule only (see [open_infs]) *)
+  let opened_inf_vars_ref () = (Domain.DLS.get run_state).opened_inf_vars
+
+  let get_pqe_tally () = Atomic.get (pqe_tally_ref ())
+  let set_pqe_tally tally = Atomic.set (pqe_tally_ref ()) tally
+
+  let add_pqe_tally (dns, dts, dnf, dtf) =
+    let tally = pqe_tally_ref () in
+    let rec update () =
+      let ((ns, ts, nf, tf) as before) = Atomic.get tally in
+      let after = (ns + dns, ts +. dts, nf + dnf, tf +. dtf) in
+      if not (Atomic.compare_and_set tally before after) then update ()
+    in
+    update ()
+
+  (* [carries_opened_choice pred]: [pred]'s body mentions a variable that
+     [open_sups] or [open_infs] made.  Such a function is never inlined: each
+     opened occurrence must keep a variable of its own, read universally at
+     each state of its function's equation, and inlining a function applied
+     twice would make two occurrences share one variable (one choice for
+     both, a weaker obligation than one choice each) *)
   let carries_opened_sup (pred : QFL.Pred.t) =
-    (not (Set.is_empty !opened_sup_vars))
-    && Set.exists (Term.fvs_of pred.body) ~f:(Set.mem !opened_sup_vars)
+    (not (Set.is_empty !(opened_sup_vars_ref ())))
+    && Set.exists (Term.fvs_of pred.body) ~f:(Set.mem !(opened_sup_vars_ref ()))
 
-  let pqe_tally = ref (0, 0., 0, 0.) (* global-ok: per process, inside the functor applied once per run; reset at each query *)
+  let carries_opened_choice (pred : QFL.Pred.t) =
+    carries_opened_sup pred
+    || (not (Set.is_empty !(opened_inf_vars_ref ())))
+       && Set.exists (Term.fvs_of pred.body) ~f:(Set.mem !(opened_inf_vars_ref ()))
 
   let str_of_pqe_tally () =
-    let ns, ts, nf, tf = !pqe_tally in
+    let ns, ts, nf, tf = get_pqe_tally () in
     sprintf "PQE solves: %d with a solution in %.1f s, %d without in %.1f s" ns ts
       nf tf
 
@@ -1173,12 +1245,10 @@ module Make (Cfg : Config.ConfigType) = struct
        the solves cannot say which of them the time went to *)
     let started = Common.Clock.now_s () in
     let res = PCSPSolver.solve pqes in
-    (let ns, ts, nf, tf = !pqe_tally in
-     let dt = Common.Clock.now_s () -. started in
-     pqe_tally :=
-       match res with
-       | Ok (PCSP.Problem.Sat _, _) -> (ns + 1, ts +. dt, nf, tf)
-       | _ -> (ns, ts, nf + 1, tf +. dt));
+    (let dt = Common.Clock.now_s () -. started in
+     match res with
+     | Ok (PCSP.Problem.Sat _, _) -> add_pqe_tally (1, dt, 0, 0.)
+     | _ -> add_pqe_tally (0, 0., 1, dt));
     Debug.print ~id:None
     @@ lazy
          (sprintf "******* PQE solve: %s in %.2f s"
@@ -1471,20 +1541,29 @@ module Make (Cfg : Config.ConfigType) = struct
      ([domain_closed_everywhere]); with invariant templates they are
      constraints of the synthesis beside the invariant's own inductiveness
      ([gen_inv_constrs]), which makes [read_at] of every function closed. *)
-  let domain_closure_obligations inv_map (preds : QFL.Pred.t list) =
+  (* [guard pred], [[]] by default, is conjoined to every antecedent of
+     [pred]'s obligations: [bound_domains_check] passes [is_int] of the
+     arguments at the integral positions to ask the closure of the domains'
+     integer states only. *)
+  let domain_closure_obligations ?(guard = fun (_ : QFL.Pred.t) -> []) inv_map
+      (preds : QFL.Pred.t list) =
     if List.for_all preds ~f:(fun p -> List.is_empty p.arg_constrs) then []
     else
       List.concat_map preds ~f:(fun pred ->
           let ants =
             Option.value (read_at inv_map pred) ~default:[ Formula.mk_true () ]
           in
+          let guard = guard pred in
           List.concat_map (calls_under_guards [] pred.body)
             ~f:(fun (conds, g, args) ->
               match domain_of_call preds g args with
               | [] -> []
               | concs ->
                   List.concat_map ants ~f:(fun a ->
-                      let c = Evaluator.simplify @@ Formula.and_of (a :: conds) in
+                      let c =
+                        Evaluator.simplify
+                        @@ Formula.and_of (guard @ (a :: conds))
+                      in
                       if Formula.is_false c then []
                       else
                         List.map concs ~f:(fun conc ->
@@ -1613,19 +1692,20 @@ module Make (Cfg : Config.ConfigType) = struct
      integration refuses it.  The shape changes the certificates searched
      for, never what a found one proves. *)
   let gen_rank_templ param_senv (preds : QFL.Pred.t list) =
-    let rank =
-      (templates_for
-         ~has_unif:
-           (List.exists preds ~f:(fun (pred : QFL.Pred.t) ->
-                QFL.Moments.sample_term_mentions pred.body)))
-        .rank
+    let has_unif =
+      List.exists preds ~f:(fun (pred : QFL.Pred.t) ->
+          QFL.Moments.sample_term_mentions pred.body)
     in
+    (* counted: the configured rank shape is read *)
+    if not has_unif then Common.PhaseTime.event "qfl-template-rank";
+    let rank = (templates_for ~has_unif).rank in
     let rank_templ_paramss, rank_templ_preds =
       List.unzip
       @@ List.map preds ~f:(fun pred ->
           let template =
             Templ.gen_quant_template ~num_conds:rank.num_conds
               ~use_orig_ite:rank.use_orig_ite
+              ~lift_arith_ites:rank.lift_arith_ites
               ~annot_branches_follow_ite:rank.annot_branches_follow_ite
               ~cond_branches_follow_ite:rank.cond_branches_follow_ite
               ~cond_degree:rank.cond_degree ~term_degree:rank.term_degree
@@ -1694,6 +1774,10 @@ module Make (Cfg : Config.ConfigType) = struct
     in
     go Set.Poly.empty t
 
+  let pred_eps_data preds index =
+    List.filter_map preds ~f:(fun (pred : QFL.Pred.t) ->
+        Map.Poly.find index pred.name)
+
   (* [gen_rank_constrs preds inv_sub invmap pred_eps_set rank_sub
      rank_templ_preds]: each function's rank template non-negative, and
      decreasing by its [eps] in expectation for every selection of every
@@ -1720,7 +1804,7 @@ module Make (Cfg : Config.ConfigType) = struct
         in
         List.map (antecedents pred) ~f:(fun f ->
             f @@ Formula.geq quant_pred (T_real.rzero ())))
-    @ List.concat_map (Set.to_list pred_eps_set)
+    @ List.concat_map (pred_eps_data preds pred_eps_set)
         ~f:(fun ((pred : QFL.Pred.t), eps) ->
           let rank_args, rank_body = Map.find_exn rank_sub pred.name in
           List.map (antecedents pred) ~f:(fun f ->
@@ -1734,12 +1818,35 @@ module Make (Cfg : Config.ConfigType) = struct
                        @@ Term.subst_funcs rank_sub body)))
           |> List.concat)
 
+  (* Ranking iterations identify equations by their declared names.  Keeping
+     a complete predicate in [Set.Poly] makes the set comparator inspect the
+     predicate's sorts and terms; [SPoly] contains a comparator closure, so
+     that representation is not a total key. *)
+  let pred_name_set preds =
+    Set.Poly.of_list @@ List.map preds ~f:(fun (pred : QFL.Pred.t) -> pred.name)
+
+  let preds_named preds names =
+    List.filter preds ~f:(fun (pred : QFL.Pred.t) -> Set.mem names pred.name)
+
+  let pred_eps_map ~taken preds =
+    Map.Poly.of_alist_exn
+    @@ List.map preds ~f:(fun (pred : QFL.Pred.t) ->
+           let eps =
+             Ident.mk_fresh_tvar_avoiding ~prefix:"eps" ~taken ()
+           in
+           Debug.print
+           @@ lazy
+                (sprintf "%s |-> %s"
+                   (Ident.name_of_tvar pred.name)
+                   (Ident.name_of_tvar eps));
+           (pred.name, (pred, eps)))
+
   let synthesize_ssm (qfl : QFL.Problem.t)
       (init, invmap, param_senv, param_constrs) =
     let d_div_2 = div_ceil (QFL.Problem.depth_of qfl) 2 in
     let rec loop param_constrs lexmap j =
       if j <= d_div_2 then (
-        let preds = Set.Poly.of_list qfl.preds in
+        let preds = qfl.preds in
         Debug.print ~id:None
         @@ lazy
              (sprintf "\n***synthesizing ranking supermartingales at level %d\n"
@@ -1753,22 +1860,10 @@ module Make (Cfg : Config.ConfigType) = struct
         in
         let rank_sub = Map.Poly.of_alist_exn rank_templ_preds in
         let eps_taken = taken_in_problem qfl param_senv in
-        let pred_eps_set =
-          Set.Poly.map preds ~f:(fun pred ->
-              let eps =
-                Ident.mk_fresh_tvar_avoiding ~prefix:"eps" ~taken:eps_taken ()
-              in
-              Debug.print
-              @@ lazy
-                   (sprintf "%s |-> %s"
-                      (Ident.name_of_tvar pred.name)
-                      (Ident.name_of_tvar eps));
-              (pred, eps))
-        in
+        let pred_eps_set = pred_eps_map ~taken:eps_taken preds in
         let constrs_inv = gen_inv_constrs init inv_sub invmap qfl.preds in
         let constrs_rank =
-          (Set.to_list
-          @@ Set.Poly.map pred_eps_set ~f:(fun (pred, eps) ->
+          (List.map (pred_eps_data preds pred_eps_set) ~f:(fun (pred, eps) ->
               if QFL.Problem.level_of qfl pred.name = (2 * j) - 1 then
                 Formula.eq (Term.mk_var eps T_real.SReal) (T_real.rone ())
               else if QFL.Problem.level_of qfl pred.name < (2 * j) - 1 then
@@ -1782,9 +1877,9 @@ module Make (Cfg : Config.ConfigType) = struct
         let templ_params =
           Map.force_merge_list
           @@ Map.Poly.of_alist_exn param_senv
-             :: (Map.of_set_exn
-                @@ Set.Poly.map pred_eps_set ~f:(fun (_, eps) ->
-                    (eps, T_real.SReal)))
+             :: (Map.Poly.of_alist_exn
+                @@ List.map (pred_eps_data preds pred_eps_set) ~f:(fun (_, eps) ->
+                       (eps, T_real.SReal)))
              :: rank_templ_paramss
           @ List.map ~f:Logic.to_old_sort_env_map inv_templ_paramss
         in
@@ -1846,7 +1941,7 @@ module Make (Cfg : Config.ConfigType) = struct
     let rec loop param_constrs lexmap j =
       if j <= d_div_2 then (
         let preds =
-          Set.filter (Set.Poly.of_list qfl.preds) ~f:(fun pred ->
+          List.filter qfl.preds ~f:(fun pred ->
               QFL.Problem.level_of qfl pred.name >= (2 * j) - 1)
         in
         Debug.print ~id:None
@@ -1862,22 +1957,10 @@ module Make (Cfg : Config.ConfigType) = struct
         in
         let rank_sub = Map.Poly.of_alist_exn rank_templ_preds in
         let eps_taken = taken_in_problem qfl param_senv in
-        let pred_eps_set =
-          Set.Poly.map preds ~f:(fun pred ->
-              let eps =
-                Ident.mk_fresh_tvar_avoiding ~prefix:"eps" ~taken:eps_taken ()
-              in
-              Debug.print
-              @@ lazy
-                   (sprintf "%s |-> %s"
-                      (Ident.name_of_tvar pred.name)
-                      (Ident.name_of_tvar eps));
-              (pred, eps))
-        in
+        let pred_eps_set = pred_eps_map ~taken:eps_taken preds in
         let constrs_inv = gen_inv_constrs init inv_sub invmap qfl.preds in
         let constrs_rank =
-          (Set.to_list
-          @@ Set.Poly.map pred_eps_set ~f:(fun (pred, eps) ->
+          (List.map (pred_eps_data preds pred_eps_set) ~f:(fun (pred, eps) ->
               if QFL.Problem.level_of qfl pred.name = (2 * j) - 1 then
                 Formula.eq (Term.mk_var eps T_real.SReal) (T_real.rone ())
               else Formula.eq (Term.mk_var eps T_real.SReal) (T_real.rzero ()))
@@ -1889,9 +1972,9 @@ module Make (Cfg : Config.ConfigType) = struct
         let templ_params =
           Map.force_merge_list
           @@ Map.Poly.of_alist_exn param_senv
-             :: (Map.of_set_exn
-                @@ Set.Poly.map pred_eps_set ~f:(fun (_, eps) ->
-                    (eps, T_real.SReal)))
+             :: (Map.Poly.of_alist_exn
+                @@ List.map (pred_eps_data preds pred_eps_set) ~f:(fun (_, eps) ->
+                       (eps, T_real.SReal)))
              :: rank_templ_paramss
           @ List.map ~f:Logic.to_old_sort_env_map inv_templ_paramss
         in
@@ -1984,15 +2067,16 @@ module Make (Cfg : Config.ConfigType) = struct
     let d_div_2 = div_ceil (QFL.Problem.depth_of qfl) 2 in
     let rec loop param_constrs lexmap j =
       if j <= d_div_2 then (
-        let preds =
-          Set.filter (Set.Poly.of_list qfl.preds) ~f:(fun pred ->
-              QFL.Problem.level_of qfl pred.name >= (2 * j) - 1)
+        let pred_names =
+          Set.filter (pred_name_set qfl.preds) ~f:(fun name ->
+              QFL.Problem.level_of qfl name >= (2 * j) - 1)
         in
         Debug.print ~id:None
         @@ lazy
              (sprintf "\n***synthesizing ranking supermartingales at level %d\n"
                 j);
-        let rec inner param_constrs lexmap (preds : QFL.Pred.t Set.Poly.t) k =
+        let rec inner param_constrs lexmap pred_names k =
+          let preds = preds_named qfl.preds pred_names in
           let param_constrs', lexmap', elimed =
             let inv_templ_paramss, inv_templ_preds =
               gen_inv_templ init param_senv qfl.preds
@@ -2003,32 +2087,18 @@ module Make (Cfg : Config.ConfigType) = struct
             in
             let rank_sub = Map.Poly.of_alist_exn rank_templ_preds in
             let eps_taken = taken_in_problem qfl param_senv in
-            let pred_eps_set =
-              Set.Poly.map preds ~f:(fun pred ->
-                  let eps =
-                    Ident.mk_fresh_tvar_avoiding ~prefix:"eps" ~taken:eps_taken ()
-                  in
-                  Debug.print
-                  @@ lazy
-                       (sprintf "%s |-> %s"
-                          (Ident.name_of_tvar pred.name)
-                          (Ident.name_of_tvar eps));
-                  (pred, eps))
-            in
+            let pred_eps_set = pred_eps_map ~taken:eps_taken preds in
             let constrs_inv = gen_inv_constrs init inv_sub invmap qfl.preds in
             let constrs_rank =
               Formula.geq
                 (T_real.mk_rsum (T_real.rzero ())
-                @@ Set.to_list
-                @@ Set.Poly.map pred_eps_set ~f:(fun (_, eps) ->
-                    Term.mk_var eps T_real.SReal))
+                @@ List.map (pred_eps_data preds pred_eps_set) ~f:(fun (_, eps) ->
+                       Term.mk_var eps T_real.SReal))
                 (T_real.rone ())
-              :: (Set.to_list
-                 @@ Set.concat_map pred_eps_set ~f:(fun (_, eps) ->
-                     Set.Poly.of_list
-                     @@ Formula.mk_range_real
-                          (Term.mk_var eps T_real.SReal)
-                          Q.zero Q.one))
+              :: List.concat_map (pred_eps_data preds pred_eps_set)
+                   ~f:(fun (_, eps) ->
+                     Formula.mk_range_real (Term.mk_var eps T_real.SReal)
+                       Q.zero Q.one)
               @ gen_rank_constrs qfl.preds inv_sub invmap pred_eps_set rank_sub
                   rank_templ_preds
             in
@@ -2038,9 +2108,9 @@ module Make (Cfg : Config.ConfigType) = struct
             let templ_params =
               Map.force_merge_list
               @@ Map.Poly.of_alist_exn param_senv
-                 :: (Map.of_set_exn
-                    @@ Set.Poly.map pred_eps_set ~f:(fun (_, eps) ->
-                        (eps, T_real.SReal)))
+                 :: (Map.Poly.of_alist_exn
+                    @@ List.map (pred_eps_data preds pred_eps_set)
+                         ~f:(fun (_, eps) -> (eps, T_real.SReal)))
                  :: rank_templ_paramss
               @ List.map ~f:Logic.to_old_sort_env_map inv_templ_paramss
             in
@@ -2081,10 +2151,7 @@ module Make (Cfg : Config.ConfigType) = struct
                             (LogicOld.ren_of_sort_env_list rank_args pred.args)
                             rank_body
                         in
-                        match
-                          Set.find pred_eps_set ~f:(fun (p, _) ->
-                              Stdlib.( = ) p pred)
-                        with
+                        match Map.Poly.find pred_eps_set pred.name with
                         | None -> (rank, elimed)
                         | Some (_, eps) ->
                             let eps = eps_weight_of tsub eps in
@@ -2130,17 +2197,17 @@ module Make (Cfg : Config.ConfigType) = struct
                   Set.Poly.empty )
             | Error err -> raise (Backend_failed (Error.to_string_hum err))
           in
-          if Set.is_empty elimed then (param_constrs', lexmap', preds)
+          if Set.is_empty elimed then (param_constrs', lexmap', pred_names)
           else
-            let preds' =
-              Set.filter preds ~f:(fun pred -> not @@ Set.mem elimed pred.name)
-            in
-            inner param_constrs' lexmap' preds' (k + 1)
+            inner param_constrs' lexmap'
+              (Set.diff pred_names elimed) (k + 1)
         in
-        let param_constrs, lexmap, preds = inner param_constrs lexmap preds 0 in
+        let param_constrs, lexmap, pred_names =
+          inner param_constrs lexmap pred_names 0
+        in
         if
-          Set.exists preds ~f:(fun pred ->
-              QFL.Problem.level_of qfl pred.name = (2 * j) - 1)
+          Set.exists pred_names ~f:(fun name ->
+              QFL.Problem.level_of qfl name = (2 * j) - 1)
         then None
         else loop param_constrs lexmap (j + 1))
       else Some lexmap
@@ -2150,12 +2217,13 @@ module Make (Cfg : Config.ConfigType) = struct
   let synthesize_pmsm (qfl : QFL.Problem.t)
       (init, invmap, param_senv, param_constrs) =
     let d_div_2 = div_ceil (QFL.Problem.depth_of qfl) 2 in
-    let rec loop param_constrs lexmap (preds : QFL.Pred.t Set.Poly.t) j =
+    let rec loop param_constrs lexmap pred_names j =
       if j <= d_div_2 then (
         let preds =
-          Set.filter preds ~f:(fun pred ->
+          List.filter (preds_named qfl.preds pred_names) ~f:(fun pred ->
               QFL.Problem.level_of qfl pred.name >= (2 * j) - 1)
         in
+        let pred_names = pred_name_set preds in
         Debug.print ~id:None
         @@ lazy
              (sprintf "\n***synthesizing ranking supermartingales at level %d\n"
@@ -2169,30 +2237,16 @@ module Make (Cfg : Config.ConfigType) = struct
         in
         let rank_sub = Map.Poly.of_alist_exn rank_templ_preds in
         let eps_taken = taken_in_problem qfl param_senv in
-        let pred_eps_set =
-          Set.Poly.map preds ~f:(fun pred ->
-              let eps =
-                Ident.mk_fresh_tvar_avoiding ~prefix:"eps" ~taken:eps_taken ()
-              in
-              Debug.print
-              @@ lazy
-                   (sprintf "%s |-> %s"
-                      (Ident.name_of_tvar pred.name)
-                      (Ident.name_of_tvar eps));
-              (pred, eps))
-        in
+        let pred_eps_set = pred_eps_map ~taken:eps_taken preds in
         let constrs_inv = gen_inv_constrs init inv_sub invmap qfl.preds in
         let constrs_rank =
-          (Set.to_list
-          @@ Set.concat_map pred_eps_set ~f:(fun (pred, eps) ->
+          (List.concat_map (pred_eps_data preds pred_eps_set) ~f:(fun (pred, eps) ->
               if QFL.Problem.level_of qfl pred.name = (2 * j) - 1 then
-                Set.Poly.singleton
-                @@ Formula.eq (Term.mk_var eps T_real.SReal) (T_real.rone ())
+                [ Formula.eq (Term.mk_var eps T_real.SReal) (T_real.rone ()) ]
               else
-                Set.Poly.of_list
-                @@ Formula.mk_range_real
-                     (Term.mk_var eps T_real.SReal)
-                     Q.zero Q.one))
+                Formula.mk_range_real (Term.mk_var eps T_real.SReal) Q.zero
+                  Q.one)
+          )
           @ gen_rank_constrs qfl.preds inv_sub invmap pred_eps_set rank_sub
               rank_templ_preds
         in
@@ -2200,9 +2254,9 @@ module Make (Cfg : Config.ConfigType) = struct
         let templ_params =
           Map.force_merge_list
           @@ Map.Poly.of_alist_exn param_senv
-             :: (Map.of_set_exn
-                @@ Set.Poly.map pred_eps_set ~f:(fun (_, eps) ->
-                    (eps, T_real.SReal)))
+             :: (Map.Poly.of_alist_exn
+                @@ List.map (pred_eps_data preds pred_eps_set) ~f:(fun (_, eps) ->
+                       (eps, T_real.SReal)))
              :: rank_templ_paramss
           @ List.map ~f:Logic.to_old_sort_env_map inv_templ_paramss
         in
@@ -2241,10 +2295,7 @@ module Make (Cfg : Config.ConfigType) = struct
                         (LogicOld.ren_of_sort_env_list rank_args pred.args)
                         rank_body
                     in
-                    match
-                      Set.find pred_eps_set ~f:(fun (p, _) ->
-                          Stdlib.( = ) p pred)
-                    with
+                    match Map.Poly.find pred_eps_set pred.name with
                     | None -> (rank, elimed)
                     | Some (_, eps) ->
                         let eps = eps_weight_of tsub eps in
@@ -2271,15 +2322,12 @@ module Make (Cfg : Config.ConfigType) = struct
                     elimed ))
             in
             Debug.print @@ lazy "*************************************";
-            let preds' =
-              Set.filter preds ~f:(fun pred -> not @@ Set.mem elimed pred.name)
-            in
-            loop param_constrs' lexmap' preds' (j + 1)
+            loop param_constrs' lexmap' (Set.diff pred_names elimed) (j + 1)
         | Ok None -> None
         | Error err -> raise (Backend_failed (Error.to_string_hum err)))
       else Some lexmap
     in
-    loop param_constrs Map.Poly.empty (Set.Poly.of_list qfl.preds) 1
+    loop param_constrs Map.Poly.empty (pred_name_set qfl.preds) 1
 
   (* [unit_affine_of phi]: [Some (sort, strict, l)] when [phi] is an atom
      [t1 >= t2], [t1 > t2], [t2 <= t1] or [t2 < t1] over the reals or the
@@ -2447,17 +2495,19 @@ module Make (Cfg : Config.ConfigType) = struct
                      | None -> (pred.args, Formula.mk_true ()) )))
         | _ -> None)
     in
-    let rec loop param_constrs lexmap (preds : QFL.Pred.t Set.Poly.t) j =
+    let rec loop param_constrs lexmap pred_names j =
       if j <= d_div_2 then (
         let preds =
-          Set.filter preds ~f:(fun pred ->
+          List.filter (preds_named qfl.preds pred_names) ~f:(fun pred ->
               QFL.Problem.level_of qfl pred.name >= (2 * j) - 1)
         in
+        let pred_names = pred_name_set preds in
         Debug.print ~id:None
         @@ lazy
              (sprintf "\n***synthesizing ranking supermartingales at level %d\n"
                 j);
-        let rec inner param_constrs lexmap (preds : QFL.Pred.t Set.Poly.t) k =
+        let rec inner param_constrs lexmap pred_names k =
+          let preds = preds_named qfl.preds pred_names in
           let param_constrs', lexmap', elimed =
             (* [attempt fixed]: one solve, with the invariant templates, or
                with the invariant fixed to [fixed] (then the problem is
@@ -2499,32 +2549,18 @@ module Make (Cfg : Config.ConfigType) = struct
               in
               let rank_sub = Map.Poly.of_alist_exn rank_templ_preds in
               let eps_taken = taken_in_problem qfl param_senv in
-              let pred_eps_set =
-                Set.Poly.map preds ~f:(fun pred ->
-                    let eps =
-                      Ident.mk_fresh_tvar_avoiding ~prefix:"eps" ~taken:eps_taken ()
-                    in
-                    Debug.print
-                    @@ lazy
-                         (sprintf "%s |-> %s"
-                            (Ident.name_of_tvar pred.name)
-                            (Ident.name_of_tvar eps));
-                    (pred, eps))
-              in
+              let pred_eps_set = pred_eps_map ~taken:eps_taken preds in
               let constrs_inv = gen_inv_constrs init inv_sub invmap qfl.preds in
               let constrs_rank =
                 Formula.geq
                   (T_real.mk_rsum (T_real.rzero ())
-                  @@ Set.to_list
-                  @@ Set.Poly.map pred_eps_set ~f:(fun (_, eps) ->
-                      Term.mk_var eps T_real.SReal))
+                  @@ List.map (pred_eps_data preds pred_eps_set) ~f:(fun (_, eps) ->
+                         Term.mk_var eps T_real.SReal))
                   (T_real.mk_real (Q.of_int target))
-                :: (Set.to_list
-                   @@ Set.concat_map pred_eps_set ~f:(fun (_, eps) ->
-                       Set.Poly.of_list
-                       @@ Formula.mk_range_real
-                            (Term.mk_var eps T_real.SReal)
-                            Q.zero Q.one))
+                :: List.concat_map (pred_eps_data preds pred_eps_set)
+                     ~f:(fun (_, eps) ->
+                       Formula.mk_range_real (Term.mk_var eps T_real.SReal)
+                         Q.zero Q.one)
                 @ gen_rank_constrs qfl.preds
                     (if config.qfl.templates.omega_regular.accumulate_invariants
                      then
@@ -2544,9 +2580,9 @@ module Make (Cfg : Config.ConfigType) = struct
                 Map.force_merge_list
                 @@ Map.Poly.of_alist_exn param_senv
                    :: shared_env
-                   :: (Map.of_set_exn
-                      @@ Set.Poly.map pred_eps_set ~f:(fun (_, eps) ->
-                          (eps, T_real.SReal)))
+                   :: (Map.Poly.of_alist_exn
+                      @@ List.map (pred_eps_data preds pred_eps_set)
+                           ~f:(fun (_, eps) -> (eps, T_real.SReal)))
                    :: rank_templ_paramss
                 @ List.map ~f:Logic.to_old_sort_env_map inv_templ_paramss
               in
@@ -2609,7 +2645,7 @@ module Make (Cfg : Config.ConfigType) = struct
                model (or whose solve fails) passes to the next threshold, and
                the last threshold is always 1, the [One] problem itself. *)
             let attempt fixed =
-              let n = Set.length preds in
+              let n = Set.length pred_names in
               let targets =
                 match config.qfl.templates.omega_regular.round_target with
                 | One -> [ 1 ]
@@ -2717,7 +2753,8 @@ module Make (Cfg : Config.ConfigType) = struct
                             (Formula.str_of inv)));
                 Debug.print @@ lazy "*************************************";
                 let eps_min =
-                  Set.fold pred_eps_set ~init:None ~f:(fun acc (_, eps) ->
+                  Map.Poly.fold pred_eps_set ~init:None
+                    ~f:(fun ~key:_ ~data:(_, eps) acc ->
                       let e = eps_weight_of tsub eps in
                       if Q.gt e Q.zero then
                       Some (match acc with Some m -> Q.min m e | None -> e)
@@ -2744,10 +2781,7 @@ module Make (Cfg : Config.ConfigType) = struct
                             (LogicOld.ren_of_sort_env_list rank_args pred.args)
                             rank_body
                         in
-                        match
-                          Set.find pred_eps_set ~f:(fun (p, _) ->
-                              Stdlib.( = ) p pred)
-                        with
+                        match Map.Poly.find pred_eps_set pred.name with
                         | None -> (rank, elimed)
                         | Some (_, eps) ->
                             let eps = eps_weight_of tsub eps in
@@ -2822,22 +2856,22 @@ module Make (Cfg : Config.ConfigType) = struct
                   Set.Poly.empty )
             | Error err -> raise (Backend_failed (Error.to_string_hum err))
           in
-          if Set.is_empty elimed then (param_constrs', lexmap', preds)
+          if Set.is_empty elimed then (param_constrs', lexmap', pred_names)
           else
-            let preds' =
-              Set.filter preds ~f:(fun pred -> not @@ Set.mem elimed pred.name)
-            in
-            inner param_constrs' lexmap' preds' (k + 1)
+            inner param_constrs' lexmap'
+              (Set.diff pred_names elimed) (k + 1)
         in
-        let param_constrs, lexmap, preds = inner param_constrs lexmap preds 0 in
+        let param_constrs, lexmap, pred_names =
+          inner param_constrs lexmap pred_names 0
+        in
         if
-          Set.exists preds ~f:(fun pred ->
-              QFL.Problem.level_of qfl pred.name = (2 * j) - 1)
+          Set.exists pred_names ~f:(fun name ->
+              QFL.Problem.level_of qfl name = (2 * j) - 1)
         then None
-        else loop param_constrs lexmap preds (j + 1))
+        else loop param_constrs lexmap pred_names (j + 1))
       else Some lexmap
     in
-    loop param_constrs Map.Poly.empty (Set.Poly.of_list qfl.preds) 1
+    loop param_constrs Map.Poly.empty (pred_name_set qfl.preds) 1
 
   (* [successor_calls t]: the applications [q(e)] that [t] can reach, each
      with the guards on the way to it (a conditional's condition or its
@@ -2895,11 +2929,12 @@ module Make (Cfg : Config.ConfigType) = struct
                   (if strict then T_real.rone () else T_real.rzero ()))
           in
           let pred_eps_set =
-            Set.Poly.of_list
-            @@ List.map pred_eps ~f:(fun (pred, eps, _) -> (pred, eps))
+            Map.Poly.of_alist_exn
+            @@ List.map pred_eps ~f:(fun (pred, eps, _) ->
+                   (pred.name, (pred, eps)))
           in
-          ( Map.of_set_exn
-              (Set.Poly.map pred_eps_set ~f:(fun (_, eps) ->
+          ( (Map.Poly.of_alist_exn
+            @@ List.map (pred_eps_data qfl.preds pred_eps_set) ~f:(fun (_, eps) ->
                    (eps, T_real.SReal)))
             :: rank_templ_paramss,
             eps_constrs
@@ -3458,7 +3493,7 @@ module Make (Cfg : Config.ConfigType) = struct
             None
       in
       let guards =
-        let boxes () = run "boxes" QflReachInv.compute in
+        let boxes () = run "boxes" (QflReachInv.compute ~integer_states:false) in
         let polys () = run "polyhedra" QflReachPoly.compute in
         match config.qfl.templates.omega_regular.separate_inv_domain with
         | Boxes -> Option.to_list (boxes ())
@@ -3558,7 +3593,7 @@ module Make (Cfg : Config.ConfigType) = struct
     in
     (* [solved ()]: the PQE solves with a solution so far ([pqe_tally]) *)
     let solved () =
-      let ns, _, _, _ = !pqe_tally in
+      let ns, _, _, _ = get_pqe_tally () in
       ns
     in
     let solved_before = solved () in
@@ -3694,25 +3729,42 @@ module Make (Cfg : Config.ConfigType) = struct
   (* what the run has answered so far, for the summary: the fold's accumulator
      cannot serve, because the other two query kinds return an empty one and a
      file may mix them *)
-  let verdicts_printed : Verdict.t list ref = ref []
-
   (* [check_bounds] serves two callers: the fold over a file's queries, and
      [check_dist_bounds]'s CEGAR loop, which probes candidate bounds and passes
      [-1] for the index.  Only the first kind is a query of the file, so only
      those are counted in the summary and only those can be weakened by an
-     earlier gap; a probe's verdict is printed, as it always has been, but it is
-     not part of the file's tally. *)
+     earlier gap; a probe's verdict is not part of the file's tally, and its
+     line is held and printed after the query's own ([print_probe_lines]). *)
   (* [deferred_verdict]: when [Some r], a verdict line is stored in [r]
      instead of printed, so that a caller trying two procedures in turn can
      print the line of the one whose verdict it keeps, as that procedure would
      have printed it *)
-  let deferred_verdict : string option ref option ref = ref None (* global-ok: per process; set and restored by the one caller around a single query *)
-
+  (* [least_query_value]: when set, an upper-bound check asks its constraint
+     solver for a certificate whose value at the query's arguments is least
+     (the support-function probe of [check_dist_bounds_inner]), rather than
+     for any certificate.  The least value is asked only where the solver can
+     ask it exactly ([PCSPSolver.solve]'s [objective]); any certificate found
+     is checked as without it, so the flag changes which bound is proved,
+     never whether a proof is right. *)
+  (* [print_query_verdict ... ?info sol time]: one verdict line, "verdict,
+     count[, time][, witness][, weakened ...]".  [info] is the number of CEGIS
+     iterations of the procedure that decided [sol]; a decided verdict ([valid],
+     [invalid]) carries the count whenever [output_iteration] is on, [0] when
+     the deciding procedure ran no CEGIS loop (the almost-sure procedure, the
+     exponential templates, a closed form, a refutation of the negation), as
+     MuVal's own verdicts decided without one print [,0].  So the line's shape
+     is a function of the configuration and the verdict, never of which
+     procedure answered: where two procedures race in forked copies on one
+     query (a value-one lower bound raced against the almost-sure procedure, a
+     bound raced against the refutation of its negation), the faster copy
+     prints, and without the [0] one file would print "valid, 0" in one run
+     and a bare "valid" in the next.  [unknown] and [timeout] lines carry no
+     count: no procedure gives them one. *)
   let print_query_verdict ~print_sol ~top_level ~weakened ?(info = None)
       ?(witness = None) sol time =
-    if top_level then verdicts_printed := !verdicts_printed @ [ sol ];
+    if top_level then (verdicts_printed_ref ()) := !(verdicts_printed_ref ()) @ [ sol ];
     let emit line =
-      match !deferred_verdict with
+      match !(deferred_verdict_ref ()) with
       | Some r -> r := Some line
       | None -> print_endline line
     in
@@ -3724,6 +3776,12 @@ module Make (Cfg : Config.ConfigType) = struct
          ::
          (match info with
          | Some n when config.output_iteration -> [ sprintf "%d" n ]
+         | None
+           when config.output_iteration
+                && (match sol with
+                   | Verdict.Valid | Verdict.Invalid -> true
+                   | _ -> false) ->
+             [ "0" ]
          | _ -> [])
       @ (if config.qfl.output_time then [ time ] else [])
       @ (match witness with
@@ -3732,7 +3790,7 @@ module Make (Cfg : Config.ConfigType) = struct
       @ if weakened then [ "weakened by an earlier unsettled query" ] else []
 
   let print_run_summary ~print_sol =
-    let sols = !verdicts_printed in
+    let sols = !(verdicts_printed_ref ()) in
     if print_sol && List.length sols > 1 then
       let n_of f = List.count sols ~f in
       print_endline
@@ -3811,127 +3869,36 @@ module Make (Cfg : Config.ConfigType) = struct
      X (x - 1) else 0] is [floor x] (for [x >= 0]), so no linear post-fixpoint
      valid at every real state exceeds [x - 1], and [X 3 >= 3] cannot be
      proved; at the integer states the post-fixpoint [x] proves it. *)
-  (* [integral ints t]: [t] is integer-valued whenever every variable of [ints]
-     is, judged by its shape: an integer-sorted term, an integral real
-     literal, a variable of [ints], a sum, difference, product or negation of
-     such, or a conditional whose two branches are such *)
-  let rec integral ints t =
-    Term.is_int_sort (Term.sort_of t)
-    ||
-    match t with
-    | Term.Var (x, _, _) -> Set.mem ints x
-    | FunApp (T_real.Real q, [], _) -> Z.equal (Q.den q) Z.one
-    | FunApp (T_irb.IntToReal, [ _ ], _) -> true
-    | FunApp (T_real.(RAdd | RSub | RMul), [ t1; t2 ], _) ->
-        integral ints t1 && integral ints t2
-    | FunApp (T_real.RNeg, [ t1 ], _) -> integral ints t1
-    | FunApp (T_bool.IfThenElse, [ _; t1; t2 ], _) ->
-        integral ints t1 && integral ints t2
-    | _ -> false
-
-  (* [binder_free t]: [t] binds no variable (no [let], no quantifier, no
-     integral binder, no symbol other than arithmetic, conditionals and
-     function applications), so a variable occurring in an argument of an
-     application in [t] is the enclosing equation's parameter of that name *)
-  let rec binder_free = function
-    | Term.Var _ -> true
-    | LetTerm _ -> false
-    | FunApp (sym, ts, _) ->
-        (match sym with
-        | T_real.(Real _ | RAdd | RSub | RMul | RNeg | RDiv)
-        | T_int.(Int _ | Add | Sub | Mul | Neg)
-        | T_irb.IntToReal | T_bool.IfThenElse | FVar _ ->
-            true
-        | T_bool.Formula phi -> binder_free_formula phi
-        | _ -> false)
-        && List.for_all ts ~f:binder_free
-
-  and binder_free_formula = function
-    | Formula.Atom ((Atom.True _ | Atom.False _), _) -> true
-    | Atom (Atom.App (Predicate.Psym _, ts, _), _) ->
-        List.for_all ts ~f:binder_free
-    | UnaryOp (_, phi, _) -> binder_free_formula phi
-    | BinaryOp (_, phi1, phi2, _) ->
-        binder_free_formula phi1 && binder_free_formula phi2
-    | _ -> false
-
   (* [integral_positions qfl query]: per function, its arity and the indices
-     of the arguments that are integers at every state the query reaches:
-     every integer-sorted argument, and every real-sorted one for which the
-     query's argument is integral and so is the argument of every application
-     of the function, given the integral arguments of the equation it occurs
-     in.  Computed as a greatest fixpoint: start from every argument and drop
-     one whose application is not shown integral, until nothing changes.  A
-     real argument applied inside a body that binds variables is dropped.
+     of the arguments that are integers at every state the query reaches
+     ([QflReachInv.integral_positions] from the query's own application).
      Guarantees: the set of states whose arguments at these positions are
      integers contains the query's state and is closed under the
      applications of every body. *)
   let integral_positions (qfl : QFL.Problem.t) (query : QFL.Problem.check) =
-    let cand = Hashtbl.Poly.create () in
-    List.iter qfl.preds ~f:(fun (pred : QFL.Pred.t) ->
-        Hashtbl.set cand ~key:pred.name
-          ~data:(Array.of_list_map pred.args ~f:(fun _ -> true)));
-    let drop ~ints name ts =
-      match Hashtbl.find cand name with
-      | Some a when Array.length a = List.length ts ->
-          List.foldi ts ~init:false ~f:(fun i changed t ->
-              if a.(i) && not (integral ints t) then (
-                a.(i) <- false;
-                true)
-              else changed)
-      | Some a ->
-          let changed = Array.exists a ~f:Fn.id in
-          Array.fill a ~pos:0 ~len:(Array.length a) false;
-          changed
-      | None -> false
-    in
-    let query_ints =
-      Set.Poly.of_list
-      @@ List.filter_map query.params ~f:(fun (x, s) ->
+    QflReachInv.integral_positions ~preds:qfl.preds
+      ~query_ints:
+        (Set.Poly.of_list
+        @@ List.filter_map query.params ~f:(fun (x, s) ->
+            if Term.is_int_sort s then Some x else None))
+      [ (query.name, query.args) ]
+
+  (* [integer_states_reading qfl query]: the value [integer_states] has when
+     [config.qfl.integer_states] is on, whatever the switch says (the raced
+     copy of [qfl.integer_states_raced] reads it with the switch off) *)
+  let integer_states_reading (qfl : QFL.Problem.t) (query : QFL.Problem.check)
+      =
+    let positions = integral_positions qfl query in
+    let params =
+      List.filter_map query.params ~f:(fun (x, s) ->
           if Term.is_int_sort s then Some x else None)
     in
-    ignore (drop ~ints:query_ints query.name query.args : bool);
-    let rec loop () =
-      let changed =
-        List.fold qfl.preds ~init:false ~f:(fun changed (pred : QFL.Pred.t) ->
-            let ints =
-              let a = Hashtbl.find_exn cand pred.name in
-              Set.Poly.of_list
-              @@ List.filter_mapi pred.args ~f:(fun i (x, s) ->
-                  if a.(i) || Term.is_int_sort s then Some x else None)
-            in
-            let ints =
-              if binder_free pred.body then ints
-              else Set.Poly.empty
-            in
-            Set.fold (Term.fvar_apps_of pred.body) ~init:changed
-              ~f:(fun changed -> function
-              | Term.FunApp (FVar (name, _, _), ts, _) ->
-                  drop ~ints name ts || changed
-              | _ -> changed))
-      in
-      if changed then loop ()
-    in
-    loop ();
-    List.filter_map qfl.preds ~f:(fun (pred : QFL.Pred.t) ->
-        let a = Hashtbl.find_exn cand pred.name in
-        match
-          List.filter_mapi pred.args ~f:(fun i (_, s) ->
-              if a.(i) || Term.is_int_sort s then Some i else None)
-        with
-        | [] -> None
-        | is -> Some (pred.name, (List.length pred.args, is)))
+    if List.is_empty positions && List.is_empty params then None
+    else Some (positions, params)
 
   let integer_states (qfl : QFL.Problem.t) (query : QFL.Problem.check) =
     if not config.qfl.integer_states then None
-    else
-      let positions = integral_positions qfl query in
-      let params =
-        List.filter_map query.params ~f:(fun (x, s) ->
-            if Term.is_int_sort s then Some x else None)
-      in
-      if List.is_empty positions && List.is_empty params then None
-      else Some (positions, params)
+    else integer_states_reading qfl query
 
   (* [integer_state_guard positions name args]: [is_int] of each argument of
      [args] at an integer position of the function [name] *)
@@ -3964,10 +3931,10 @@ module Make (Cfg : Config.ConfigType) = struct
        application it contains, seen per branch of its conditionals (whose
        conditions must be free of them): a branch is built from them by sums,
        products with and divisions by a factor free of them that is not a
-       negative constant, and a subtraction of a term free of them, or it is
-       a combination of them whose constant coefficients, equal applications
-       summed, are all nonnegative ([1 - G x <= b] is a lower bound on [G],
-       again the wrong direction).
+       negative constant, a subtraction of a term free of them, and [max] or
+       [min] of any arity and nesting, or it is a combination of them whose
+       constant coefficients, equal applications summed, are all nonnegative
+       ([1 - G x <= b] is a lower bound on [G], again the wrong direction).
      A comparison between two fixpoints needs the two sides approximated in
      opposite directions in one certificate, which this checker does not
      build.
@@ -4008,13 +3975,106 @@ module Make (Cfg : Config.ConfigType) = struct
       && ((not (Set.is_empty (Term.tvs_of t)))
          || Option.exists (constant t) ~f:(fun c -> Q.(geq c zero)))
     in
-    (* [linear t]: [t] as a combination of recursive applications with
-       constant coefficients, each application keyed by its printed form so
-       that equal applications are summed, plus a part free of them; [None]
-       when [t] is not of that shape.  A head normalised to
-       [G a + G b * 1/2 - G a * 1/2] is nondecreasing although it subtracts
-       an application: the coefficient of [G a] is [1/2]. *)
-    let rec linear t =
+    (* [minmax t]: [Some (op, args)] when [t] applies [max] or [min]
+       (of any arity), with [args] flattened through nested applications of
+       the same operator and sorted by their printed form.  Both operators
+       are associative and commutative, so [max (max a b) c], [max a (max b
+       c)] and [max c b a] denote the same value and get one argument list,
+       and so one key in [linear] below. *)
+    let rec minmax t =
+      match t with
+      | Term.FunApp (FVar (Ident.Tvar (("max" | "min") as op), _, _), args, _)
+        ->
+          let args =
+            List.concat_map args ~f:(fun a ->
+                match minmax a with
+                | Some (op', args') when String.equal op op' -> args'
+                | _ -> [ a ])
+          in
+          Some
+            ( op,
+              List.sort args ~compare:(fun a b ->
+                  String.compare (Term.str_of a) (Term.str_of b)) )
+      | _ -> None
+    in
+    let key t =
+      match minmax t with
+      | Some (op, args) ->
+          sprintf "%s(%s)" op (String.concat_map_list ~sep:", " args ~f:Term.str_of)
+      | None -> Term.str_of t
+    in
+    (* [nondecreasing t]: [t] is nondecreasing in the value of every recursive
+       application it contains.  The test is compositional: a sum of
+       nondecreasing terms is one, as is a product with or a quotient by a
+       [factor], a subtraction of a term free of recursive functions, a
+       conditional whose condition is free of them and whose branches are
+       nondecreasing, an integral or an expectation of a nondecreasing
+       integrand, and a [max] or [min] of nondecreasing arguments (both
+       operators are nondecreasing in each argument, at any arity and any
+       nesting).  Or [t] is a combination ([linear]) of atoms each
+       nondecreasing with non-negative coefficients, which admits a
+       subtraction that cancels: [G a + G b * 1/2 - G a * 1/2].
+
+       It used to read a [max]/[min] by selecting, for [i = 0, 1, ...], the
+       [i]-th argument of every application at once, which is unsound twice
+       over: [max (G x) 1 - max (G x) 0] was accepted because each selection
+       cancels ([G x - G x], [1 - 0]) although the term falls from 1 to 0 as
+       [G x] goes from 0 to 1, and with two applications of different arity
+       the selection stopped at the shorter one, so the longer one's last
+       arguments were never read.  It also refused [max (max a b) c] for any
+       [a], [b], [c], since a selection could return a [max] itself. *)
+    let memo = Hashtbl.create (module String) in
+    let rec nondecreasing t =
+      free t
+      ||
+      let k = Term.str_of t in
+      match Hashtbl.find memo k with
+      | Some b -> b
+      | None ->
+          let b =
+            structural t
+            || Option.exists (linear t) ~f:(Map.for_all ~f:(fun c -> Q.(geq c zero)))
+          in
+          Hashtbl.set memo ~key:k ~data:b;
+          b
+    and structural t =
+      match QFL.Unif.let_unif t with
+      | Some (_, body) ->
+          (* the integral is monotone in its integrand *)
+          nondecreasing body
+      | None -> (
+      match QFL.Moments.let_draw t with
+      | Some (_, _, _, body) ->
+          (* so is an expectation against any probability distribution *)
+          nondecreasing body
+      | None -> (
+      match minmax t with
+      | Some (_, args) -> List.for_all args ~f:nondecreasing
+      | None -> (
+      match t with
+      | Term.FunApp (FVar (name, _, _), args, _) when Set.mem recursive name ->
+          List.for_all args ~f:free
+      | Term.FunApp ((T_real.RAdd | T_int.Add | T_num.NAdd _), [ t1; t2 ], _) ->
+          nondecreasing t1 && nondecreasing t2
+      | Term.FunApp ((T_real.RSub | T_int.Sub | T_num.NSub _), [ t1; t2 ], _) ->
+          nondecreasing t1 && free t2
+      | Term.FunApp ((T_real.RMul | T_int.Mul | T_num.NMul _), [ t1; t2 ], _) ->
+          (factor t1 && nondecreasing t2) || (factor t2 && nondecreasing t1)
+      | Term.FunApp ((T_real.RDiv | T_num.NDiv _), [ t1; t2 ], _) ->
+          nondecreasing t1 && factor t2
+      | Term.FunApp (T_bool.IfThenElse, [ c; t1; t2 ], _) ->
+          free c && nondecreasing t1 && nondecreasing t2
+      | _ -> false)))
+    (* [linear t]: [t] as a combination of atoms with constant coefficients,
+       each atom keyed by [key] so that equal atoms are summed, plus a part
+       free of recursive functions; [None] when [t] is not of that shape.  An
+       atom is a recursive application to arguments free of recursive
+       functions, or a [max]/[min] whose arguments are [nondecreasing] (so
+       the atom is): a combination of nondecreasing atoms with non-negative
+       coefficients is nondecreasing.  A head normalised to [G a + G b * 1/2
+       - G a * 1/2] is nondecreasing although it subtracts an application:
+       the coefficient of [G a] is [1/2]. *)
+    and linear t =
       let scale c = Map.Poly.map ~f:(fun d -> Q.(c * d)) in
       let sum m1 m2 =
         Map.Poly.merge m1 m2 ~f:(fun ~key:_ -> function
@@ -4026,7 +4086,12 @@ module Make (Cfg : Config.ConfigType) = struct
         match t with
         | Term.FunApp (FVar (name, _, _), args, _)
           when Set.mem recursive name && List.for_all args ~f:free ->
-            Some (Map.Poly.singleton (Term.str_of t) Q.one)
+            Some (Map.Poly.singleton (key t) Q.one)
+        | _ when Option.is_some (minmax t) ->
+            let _, args = Option.value_exn (minmax t) in
+            if List.for_all args ~f:nondecreasing then
+              Some (Map.Poly.singleton (key t) Q.one)
+            else None
         | Term.FunApp ((T_real.RAdd | T_int.Add | T_num.NAdd _), [ t1; t2 ], _)
           ->
             Option.map2 (linear t1) (linear t2) ~f:sum
@@ -4049,34 +4114,6 @@ module Make (Cfg : Config.ConfigType) = struct
             | _ -> None)
         | _ -> None
     in
-    let rec monotone t =
-      free t
-      ||
-      match QFL.Unif.let_unif t with
-      | Some (_, body) ->
-          (* the integral is monotone in its integrand *)
-          monotone body
-      | None -> (
-      match QFL.Moments.let_draw t with
-      | Some (_, _, _, body) ->
-          (* so is an expectation against any probability distribution *)
-          monotone body
-      | None -> (
-      match t with
-      | Term.FunApp (FVar (name, _, _), args, _) when Set.mem recursive name ->
-          List.for_all args ~f:free
-      | Term.FunApp ((T_real.RAdd | T_int.Add | T_num.NAdd _), [ t1; t2 ], _) ->
-          monotone t1 && monotone t2
-      | Term.FunApp ((T_real.RSub | T_int.Sub | T_num.NSub _), [ t1; t2 ], _) ->
-          monotone t1 && free t2
-      | Term.FunApp ((T_real.RMul | T_int.Mul | T_num.NMul _), [ t1; t2 ], _) ->
-          (factor t1 && monotone t2) || (factor t2 && monotone t1)
-      | Term.FunApp ((T_real.RDiv | T_num.NDiv _), [ t1; t2 ], _) ->
-          monotone t1 && factor t2
-      | Term.FunApp (T_bool.IfThenElse, [ c; t1; t2 ], _) ->
-          free c && monotone t1 && monotone t2
-      | _ -> false))
-    in
     let head =
       Term.subst_funcs fsub
       @@ Term.mk_fvar_app query.name
@@ -4098,15 +4135,14 @@ module Make (Cfg : Config.ConfigType) = struct
            fixpoints is not certified soundly"
           (Ident.name_of_tvar name)
     | None ->
-        let nondecreasing t =
-          monotone t
-          || Option.exists (linear t)
-               ~f:(Map.for_all ~f:(fun c -> Q.(geq c zero)))
-        in
+        (* per branch of the conditionals lifted to the top, so that a
+           cancellation across a branch is seen; or as it stands, which reads
+           a conditional inside an operand without the lifting's product of
+           branches *)
         let seen_nondecreasing t =
-          List.for_all (Term.elim_min_max_list t) ~f:(fun t ->
-              List.for_all (Term.elim_ite t) ~f:(fun (cond, t) ->
-                  free (T_bool.of_formula cond) && nondecreasing t))
+          nondecreasing t
+          || List.for_all (Term.elim_ite t) ~f:(fun (cond, t) ->
+                 free (T_bool.of_formula cond) && nondecreasing t)
         in
         if not (seen_nondecreasing head) then
           Common.Refusal.refuse
@@ -4157,7 +4193,9 @@ module Make (Cfg : Config.ConfigType) = struct
      a body reaches under its guards, from a state of the caller's domain,
      lands in the callee's), and the query's own call in its function's
      domain under the query's antecedent, is valid (a query parameter or a
-     free variable is quantified universally); else [Error reason], naming
+     free variable is quantified universally) -- the closure obligations at
+     every real state of the domains, or else at their integer states (the
+     comment of [closed] below); else [Error reason], naming
      the kind of the first obligation not proved: a call leaving a domain,
      or the query's own call outside its function's domain.  [Ok ()] at once
      when no function declares [requires].
@@ -4196,14 +4234,42 @@ module Make (Cfg : Config.ConfigType) = struct
                 (Formula.str_of ob));
       holds
     in
+    (* closed at every real state of the domains, or else at their integer
+       states: with [I] the states whose arguments at [integral_positions]
+       are integers, which contains the query's state and is closed under
+       every call, the runs from the query stay in [D /\ I] once every call
+       from a state of [D /\ I] lands in [D]; the conditions are still asked
+       on all of [D], a superset, so [Ok] keeps its contract.  Why: a
+       problem relaxed from the integers (or one over the reals that only
+       ever steps by integers) has guards such as [x != 0] whose real reading
+       lets [x - 1] leave [x >= 0] from [x] in [(0, 1)], a state no run
+       reaches; without this its query was answered [unknown] at once. *)
+    let closed () =
+      List.for_all (domain_closure_obligations Map.Poly.empty qfl.preds) ~f:valid
+      ||
+      match integral_positions qfl query with
+      | [] -> false
+      | positions ->
+          let closed_at_ints =
+            List.for_all
+              (domain_closure_obligations
+                 ~guard:(fun (pred : QFL.Pred.t) ->
+                   integer_state_guard positions pred.name pred.args)
+                 Map.Poly.empty qfl.preds)
+              ~f:valid
+          in
+          if closed_at_ints then (
+            ActCensus.note "qfl.domains_closed_at_integer_states";
+            Debug.print ~id:None
+            @@ lazy
+                 "the domains declared by requires are closed at their \
+                  integer states (the query's state and every call keep the \
+                  integral arguments integers)");
+          closed_at_ints
+    in
     if List.for_all qfl.preds ~f:(fun p -> List.is_empty p.arg_constrs) then
       Ok ()
-    else if
-      not
-      @@ List.for_all
-           (domain_closure_obligations Map.Poly.empty qfl.preds)
-           ~f:valid
-    then Error "a call leaves the requires domain"
+    else if not (closed ()) then Error "a call leaves the requires domain"
     else
       let premise = Option.value query.left ~default:(Formula.mk_true ()) in
       if
@@ -4211,6 +4277,42 @@ module Make (Cfg : Config.ConfigType) = struct
           ~f:(fun phi -> valid (Formula.mk_imply premise phi))
       then Ok ()
       else Error "the query's call is outside the requires domain"
+
+  (* [eliminate_known qfl]: [QFL.UnitInterval.eliminate_constant_functions]
+     on [qfl], taking the functions with a declared domain too when
+     [si_closed_domains] is on and the domains are proved closed: every
+     obligation of [domain_closure_obligations] with no invariant (each call
+     a body reaches under its guards from a state of its function's domain
+     lands in the callee's) valid by Z3 within 5 s.  Exact in both cases
+     (the closed system restricted to its domains has the solution the input
+     means there, and the rules hold of it); with a domain not proved
+     closed, such functions are taken as they are, as before. *)
+  let eliminate_known (qfl : QFL.Problem.t) =
+    let has_domain =
+      List.exists qfl.preds ~f:(fun (p : QFL.Pred.t) ->
+          not (List.is_empty p.arg_constrs))
+    in
+    let domains_closed =
+      config.qfl.templates.omega_regular.si_closed_domains && has_domain
+      && List.for_all
+           (domain_closure_obligations Map.Poly.empty qfl.preds)
+           ~f:(fun ob ->
+             try
+               Z3Smt.Z3interface.is_valid ~id:None ~timeout:(Some 5000)
+                 (LogicOld.get_fenv ()) ob
+             with exn_ when not (Timer.is_async exn_) -> false)
+    in
+    let ((_, elim) as res) =
+      QFL.UnitInterval.eliminate_constant_functions ~domains_closed qfl
+    in
+    if
+      domains_closed
+      && List.exists elim ~f:(fun (y, _) ->
+             List.exists qfl.preds ~f:(fun (p : QFL.Pred.t) ->
+                 Ident.tvar_equal p.name y
+                 && not (List.is_empty p.arg_constrs)))
+    then ActCensus.note "qfl.si_closed_domains";
+    res
 
   (* [domain_guard preds name args]: the domain of the function [name]
      ([requires], declared over its own arguments) restated over [args], the
@@ -4341,29 +4443,141 @@ module Make (Cfg : Config.ConfigType) = struct
           ~weakened:(weakened_by_earlier sols) Verdict.Unknown "0.000000s";
         Or_error.return (sols @ [ Verdict.Unknown ], pareto_cache @ [ None ])
 
-  (* [templates.retry]: the bound check with the configured shapes, and on an
-     unsettled verdict (not [Valid], not [Invalid]) once more with the retry
-     shapes.  Sound because only the templates differ between the attempts:
-     each attempt's certificate is checked against the same pre-/post-fixpoint,
-     non-negativity and query obligations, so a [Valid] of either attempt is a
-     certificate of the query, and an unsettled first attempt is discarded
-     without being reported.  Each attempt's verdict line is held back; the
-     tally is reset to what it was before the first attempt and only the kept
-     attempt's verdict is re-added and printed, so the query counts once.  A
-     problem with integrals is not retried: [templates_for] forces its shape. *)
+  (* [templates.retry]: the bound check with two template shapes, the
+     configured one ([None]) and the retry's ([Some (r.prefp, r.postfp)]).
+     Sound whichever answers: only the templates differ between the
+     attempts, and each attempt's certificate is checked against the same
+     pre-/post-fixpoint, non-negativity and query obligations, so a [valid]
+     of either attempt is a certificate of the query, and an [invalid] of
+     either is the refutation the shapes do not enter.  The query counts
+     once: [verdicts_printed] is reset to what it was before the attempts
+     and only the kept attempt's verdict is re-added (when the query is one
+     of the file's, [i >= 0]), and only its verdict line is printed.  A
+     problem with integrals is not retried: [templates_for] forces its shape.
+
+     Two schedules.  Raced ([shapes_raced]): both shapes at once, each in a
+     forked copy of this process ([PCSatCommon.ForkedQuery.race_all]); the
+     first copy to send back [valid] or [invalid] is kept and the other is
+     killed with its descendants; when neither settles, the result is the
+     one the sequence below would keep (the configured shape's refusal,
+     otherwise the retry's answer, otherwise the configured shape's).  Why:
+     neither shape subsumes the other -- the body-guard partition answers
+     most loops in a few linear rounds but cannot split a piece the body
+     does not split, and on a query where its search does not end, the
+     sequence never reaches the free-hyperplane shape that answers in
+     seconds; raced, the time is that of the faster shape, at the cost of a
+     second copy's CPU while both run.  A decisive value is one the sequence
+     could have produced (each copy starts from this process's state and
+     its changes are lost), so the race changes which certificate is found
+     first, never whether a verdict is right.  Contract of a copy: it sends
+     back plain data (its verdict, its held-back line, an error's text or a
+     refusal's reason; [Marshal], no extensible variant) and prints no
+     verdict line.  The cache entry of the query is [None], so the race runs
+     only where no caller reads the entry: without a pareto cache, and only
+     for a query of the file ([i >= 0]).  A probe of [check_dist_bounds]
+     ([i < 0]) reads its entry, the upper bound's pre-fixpoint, to evaluate
+     the bound at the query's arguments; a copy cannot send that certificate
+     back (its terms hold extensible-variant constructors, which [Marshal]
+     does not preserve), and an entry dropped there made every probe
+     unsettled and the distribution query [unknown] where either shape alone
+     answers [valid].  In sequence (otherwise: a probe, a stated
+     [first_budget_s], a pareto cache, or another domain alive, since OCaml
+     refuses to fork beside a running domain): the configured shape first,
+     and the retry's only when the first ends unsettled ([unknown], a
+     back-end failure, or its budget spent), whose result, cache entry
+     included, is returned as it is. *)
   and check_bounds_over_reals ~finite ~print_sol ~int_states
       (i, sols, pareto_cache) qfl (query : QFL.Problem.check) =
     match config.qfl.templates.retry with
     | Some retry when not (mentions_unif qfl) ->
-        let saved = !verdicts_printed in
-        let outer = !deferred_verdict in
+        let saved = !(verdicts_printed_ref ()) in
+        let outer = !(deferred_verdict_ref ()) in
+        let emit line =
+          Option.iter line ~f:(fun l ->
+              match outer with Some r -> r := Some l | None -> print_endline l)
+        in
+        let counted v = saved @ if i >= 0 then Option.to_list v else [] in
+        let decides = function
+          | Some v -> is_settled v || Stdlib.(v = Verdict.Invalid)
+          | None -> false
+        in
+        let retry_shape = Some (retry.prefp, retry.postfp) in
+        let shapes_raced =
+          i >= 0
+          && Option.is_none retry.first_budget_s
+          && (match config.qfl.pareto_cache with No_cache -> true | _ -> false)
+          && not (Common.Util.Task.other_domains_live ())
+        in
+        if shapes_raced then (
+          (* in a copy: one shape's attempt, its line held back *)
+          let in_copy shape () =
+            let line = ref None in
+            (deferred_verdict_ref ()) := Some line;
+            let r =
+              try
+                match
+                  check_bounds_over_reals_shaped ~finite ~shape ~print_sol
+                    ~int_states (i, sols, pareto_cache) qfl query
+                with
+                | Ok (sols', _) -> `Ran (List.last sols', None)
+                | Error e -> `Ran (None, Some (Error.to_string_hum e))
+              with Common.Refusal.Refused why -> `Refused why
+            in
+            (r, !line)
+          in
+          let keep (r, line) =
+            match r with
+            | `Refused why ->
+                (verdicts_printed_ref ()) := saved;
+                raise (Common.Refusal.Refused why)
+            | `Ran (v, error) -> (
+                (verdicts_printed_ref ()) := counted v;
+                emit line;
+                match error with
+                | Some e -> Error (Error.of_string e)
+                | None ->
+                    Or_error.return
+                      ( sols @ [ Option.value v ~default:Verdict.Unknown ],
+                        pareto_cache @ [ None ] ))
+          in
+          Common.PhaseTime.event "qfl-template-race";
+          match
+            Common.PhaseTime.with_phase "qfl-template-race" (fun () ->
+                PCSatCommon.ForkedQuery.race_all ~tree:true
+                  ~ms:(86_400 * 1000)
+                  ~names:[ "template"; "template-retry" ]
+                  ~decisive:(function `Ran (v, _), _ -> decides v | _ -> false)
+                  [ in_copy None; in_copy retry_shape ])
+          with
+          | `First (k, r) ->
+              if k = 1 then Common.PhaseTime.event "qfl-template-retry";
+              Debug.print ~id:None
+              @@ lazy
+                   (sprintf "[retry] the %s template shape settled the query first"
+                      (if k = 0 then "configured" else "retry"));
+              keep r
+          | `None_decisive got -> (
+              match (got.(0), got.(1)) with
+              | (Some ((`Refused _, _) as r), _) | (_, Some r) | (Some r, None) ->
+                  keep r
+              | None, None ->
+                  (* both copies died (a memory cap, a signal) or raised;
+                     the sequence would have ended the run there, the race
+                     reports the query unsettled *)
+                  (verdicts_printed_ref ()) := saved;
+                  print_query_verdict ~print_sol ~top_level:(i >= 0)
+                    ~weakened:(weakened_by_earlier sols) Verdict.Unknown
+                    "0.000000s";
+                  Or_error.return
+                    (sols @ [ Verdict.Unknown ], pareto_cache @ [ None ])))
+        else
         let attempt ?budget shape =
           let line = ref None in
-          deferred_verdict := Some line;
+          (deferred_verdict_ref ()) := Some line;
           let timers = !Timer.timers in
           let res =
             Exn.protect
-              ~finally:(fun () -> deferred_verdict := outer)
+              ~finally:(fun () -> (deferred_verdict_ref ()) := outer)
               ~f:(fun () ->
                 let run () =
                   check_bounds_over_reals_shaped ~finite ~shape ~print_sol
@@ -4381,7 +4595,8 @@ module Make (Cfg : Config.ConfigType) = struct
                             Debug.print ~id:None
                             @@ lazy
                                  (sprintf
-                                    "[retry] the first template shape spent                                      its %d s"
+                                    "[retry] the first template shape spent \
+                                     its %d s"
                                     s);
                             Or_error.return
                               (sols @ [ Verdict.Timeout ], pareto_cache @ [ None ])
@@ -4394,24 +4609,19 @@ module Make (Cfg : Config.ConfigType) = struct
           (res, v, !line)
         in
         let keep (res, v, line) =
-          verdicts_printed := saved @ Option.to_list v;
-          Option.iter line ~f:(fun l ->
-              match outer with Some r -> r := Some l | None -> print_endline l);
+          (verdicts_printed_ref ()) := counted v;
+          emit line;
           res
         in
         let ((_, v1, _) as a1) =
           attempt ?budget:retry.first_budget_s None
         in
-        let settled =
-          match v1 with
-          | Some v -> is_settled v || Stdlib.(v = Verdict.Invalid)
-          | None -> false
-        in
-        if settled then keep a1
+        if decides v1 then keep a1
         else (
+          Common.PhaseTime.event "qfl-template-retry";
           Debug.print ~id:None
           @@ lazy "[retry] the first template shape did not settle the query";
-          keep (attempt (Some (retry.prefp, retry.postfp))))
+          keep (attempt retry_shape))
     | _ ->
         check_bounds_over_reals_shaped ~finite ~shape:None ~print_sol
           ~int_states (i, sols, pareto_cache) qfl query
@@ -4429,6 +4639,7 @@ module Make (Cfg : Config.ConfigType) = struct
       match int_states with
       | None -> ((fun _ _ -> []), query)
       | Some (positions, params) ->
+          ActCensus.note "qfl.integer_states.guarded";
           (* a quantified integer parameter of the query ranges over the
              integers: [is_int] of it joins the query's antecedent *)
           let param_guards =
@@ -4485,9 +4696,63 @@ module Make (Cfg : Config.ConfigType) = struct
           (sprintf "%fs" (Timer.stop ()));
         Or_error.return (sols @ [ Verdict.Unknown ], pareto_cache @ [ None ])
     | Ok (qfl, state_guard) ->
+    (* every non-recursive function with a finite call tree whose closed body
+       is not proved non-negative under its domain gets the body
+       [if c >= 0 then c else 0], its exact value
+       ([QFL.Problem.truncate_closed_bodies]).  Without it the inlined body
+       [c] is read untruncated: a lower bound asked [c >= 0] at every state
+       ([x] for [Post x = x], false at [x < 0]), and a query at an argument
+       where a callee's body is negative read the callee below its value
+       ([F (-1)] as [-1 + 1] for [F x = G x + 1], [G x = x], whose value is
+       [1]); both cost the refutation of a false upper bound.  Not under the
+       geometric acceleration, which reads the bodies' original shape, nor
+       with integrals, whose bodies are rewritten below. *)
+    let qfl =
+      if config.qfl.enable_geometric_pla || mentions_unif qfl then qfl
+      else
+        let is_nonnegative (pred : QFL.Pred.t) c =
+          let phi =
+            Formula.mk_imply
+              (Formula.and_of pred.arg_constrs)
+              (Formula.geq c (T_real.rzero ()))
+          in
+          (not (Z3Smt.Z3interface.may_not_return phi))
+          &&
+          try
+            match
+              Z3Smt.Z3interface.check_valid ~fresh_solver:true
+                ~timeout:(Some 5000) ~id:None (LogicOld.get_fenv ()) phi
+            with
+            | `Valid -> true
+            | _ -> false
+          with exn_ when not (Timer.is_async exn_) -> false
+        in
+        let qfl', truncated =
+          QFL.Problem.truncate_closed_bodies ~is_nonnegative qfl
+        in
+        if not (List.is_empty truncated) then (
+          Common.PhaseTime.event "qfl-truncate-closed-body";
+          Debug.print ~id:None
+          @@ lazy
+               (sprintf "truncated at 0 (closed bodies not shown non-negative): %s"
+                  (String.concat ~sep:", "
+                  @@ List.map truncated ~f:Ident.name_of_tvar)));
+        qfl'
+    in
     let qfl_before_unfold = qfl in
     let has_unif = mentions_unif qfl in
+    (* the geometric acceleration, when configured, except on a problem whose
+       infima [open_infs] opened: that problem is read by the ranking rule
+       with every obligation stated for every value of the opened variables,
+       and the acceleration's exact operator was not shown to keep that
+       reading *)
+    let geometric =
+      config.qfl.enable_geometric_pla && Set.is_empty !(opened_inf_vars_ref ())
+    in
     let templates =
+      (* counted, so that a run's phase account says whether the configured
+         shapes were read (a problem with integrals has its shapes forced) *)
+      if not has_unif then Common.PhaseTime.event "qfl-template-bound-check";
       let templates = templates_for ~has_unif in
       match shape with
       | Some (prefp, postfp) when not has_unif ->
@@ -4500,7 +4765,42 @@ module Make (Cfg : Config.ConfigType) = struct
          without enable_geometric_pla";
     let accel_problem = QFL.Accel.accelerate_applicable qfl_before_unfold in
     let fsub, qfl =
-      QFL.Problem.unfold ~keep:carries_opened_sup qfl_before_unfold
+      QFL.Problem.unfold ~keep:carries_opened_choice qfl_before_unfold
+    in
+    (* the functions the query applies outside its head: they are inlined
+       only by [unfold]'s rule and their non-negativity stays asked at every
+       state ([call_site] below) *)
+    let applied_off_head =
+      Set.Poly.union_list
+        ([
+           Term.fvs_of query.bound;
+           Formula.fvs_of query.econstr;
+           Option.value_map query.left ~default:Set.Poly.empty ~f:Formula.fvs_of;
+         ]
+        @ List.map query.args ~f:Term.fvs_of)
+    in
+    (* upper bounds only: a chain of non-recursive functions reached only from
+       the query's head is inlined whole, so its non-negativity is asked at
+       the query's instances ([call_site] below); a lower bound keeps
+       [unfold]'s inlining, whose obligations it asks at every state *)
+    let fsub, qfl =
+      match query.kind with
+      | UB when not config.qfl.enable_geometric_pla ->
+          let fsub', qfl' =
+            QFL.Problem.inline_query_reached ~keep:carries_opened_choice
+              ~other:applied_off_head (fsub, qfl)
+          in
+          if List.length qfl'.preds < List.length qfl.preds then
+            Debug.print ~id:None
+            @@ lazy
+                 (sprintf "inlined as reached only from the query: %s"
+                    (String.concat ~sep:", "
+                    @@ List.filter_map qfl.preds ~f:(fun (pred : QFL.Pred.t) ->
+                           if Map.Poly.mem fsub' pred.name then
+                             Some (Ident.name_of_tvar pred.name)
+                           else None)));
+          (fsub', qfl')
+      | UB | LB -> (fsub, qfl)
     in
     let fsub, qfl =
       if not has_unif then (fsub, qfl)
@@ -4549,23 +4849,47 @@ module Make (Cfg : Config.ConfigType) = struct
              (List.map query.args ~f:(Fn.const T_real.SReal))
              T_real.SReal query.args
       in
+      let run label compute =
+        match
+          compute ~is_valid ~preds:qfl.preds ~query_params:query.params
+            ~query_left:query.left head
+        with
+        | Some (inv, descr) ->
+            Debug.print ~id:None
+            @@ lazy (sprintf "reachable-state invariant%s: %s" label descr);
+            Some inv
+        | None ->
+            Debug.print ~id:None
+            @@ lazy (sprintf "reachable-state invariant%s: none proved" label);
+            None
+      in
+      let boxes () = run "" (QflReachInv.compute ~integer_states:true) in
+      let polys () =
+        run " (polyhedra)" (fun ~is_valid ~preds ~query_params ~query_left h ->
+            try
+              QflReachPoly.compute ~is_valid ~preds ~query_params ~query_left h
+            with exn_ when not (Timer.is_async exn_) -> None)
+      in
+      (* each proved family is closed and contains the query's points on its
+         own, so their conjunction is too *)
       match
-        QflReachInv.compute ~is_valid ~preds:qfl.preds
-          ~query_params:query.params ~query_left:query.left head
+        match config.qfl.bound_inv_domain with
+        | Boxes -> Option.to_list (boxes ())
+        | Polyhedra -> Option.to_list (polys ())
+        | Boxes_and_polyhedra -> List.filter_opt [ boxes (); polys () ]
       with
-      | Some (inv, descr) ->
-          Debug.print ~id:None
-          @@ lazy (sprintf "reachable-state invariant: %s" descr);
-          Some inv
-      | None ->
-          Debug.print ~id:None @@ lazy "reachable-state invariant: none proved";
-          None
+      | [] -> None
+      | [ guard ] -> Some guard
+      | guards ->
+          Some
+            (fun name args ->
+              List.concat_map guards ~f:(fun guard -> guard name args))
     in
     (* [on_invariant]: the certificate's obligations were restricted to the
        reachable-state invariant of this query, so the certificate bounds the
        solution only there and is not offered to a later query's cache *)
     let on_invariant = ref false in
-    let gen, split_fired =
+    let gen, split_fired, gen_max_cert =
       let query_fml =
         if finite then Formula.mk_true ()
         else
@@ -4574,14 +4898,14 @@ module Make (Cfg : Config.ConfigType) = struct
       match query.kind with
       | LB -> (
           match
-            if config.qfl.enable_geometric_pla then
+            if geometric then
               QFL.Accel.accelerated_problem_to_qfl_if_exact accel_problem
             else None
           with
           | Some accel_qfl ->
               let preds_for_fsub_domain = accel_qfl.preds in
               let fsub, qfl =
-                QFL.Problem.unfold ~keep:carries_opened_sup accel_qfl
+                QFL.Problem.unfold ~keep:carries_opened_choice accel_qfl
               in
               Debug.print ~id:None
               @@ lazy
@@ -4597,31 +4921,42 @@ module Make (Cfg : Config.ConfigType) = struct
               ( (fun ~split:_ templates ->
                   cgen_pqes_lb ~templates qfl ~preds_for_fsub_domain query_fml
                     fsub pareto_cache),
-                false )
+                false,
+                None )
           | None ->
               Debug.print ~id:None
               @@ lazy
-                   (if config.qfl.enable_geometric_pla then
+                   (if geometric then
                       "geometric PLA lower-bound acceleration fallback: exact \
                        accelerated QFL body not available"
                     else "geometric PLA lower-bound acceleration disabled");
+              (* the invariant is computed at most once, whether the first
+                 attempt or [lb_ladder_retry]'s retry asks for it *)
+              let inv = lazy (reachable_state_invariant ()) in
+              let base_guard = state_guard in
+              let on_inv inv name args = base_guard name args @ inv name args in
               let state_guard, max_cert =
-                if
-                  (not config.qfl.lb_max_on_invariant)
-                  || config.qfl.enable_geometric_pla
-                then (state_guard, false)
-                else
-                  match reachable_state_invariant () with
+                if geometric then (base_guard, false)
+                else if config.qfl.lb_max_on_invariant then (
+                  match Lazy.force inv with
+                  | Some inv -> (on_inv inv, true)
+                  | None -> (base_guard, true))
+                else if config.qfl.lb_on_invariant then (
+                  (* the certificate then bounds the solution on the
+                     invariant of this query only: kept out of the cache *)
+                  match Lazy.force inv with
                   | Some inv ->
-                      ( (fun name args -> state_guard name args @ inv name args),
-                        true )
-                  | None -> (state_guard, true)
+                      ActCensus.note "qfl.lb_on_invariant";
+                      on_invariant := true;
+                      (on_inv inv, false)
+                  | None -> (base_guard, false))
+                else (base_guard, false)
               in
-              let gen templates preds =
+              let gen ~state_guard ~max_cert templates preds =
                 cgen_pqes_lb ~templates { qfl with preds } ~state_guard
                   ~max_cert
                   ?accel_problem:
-                    (if config.qfl.enable_geometric_pla then Some accel_problem
+                    (if geometric then Some accel_problem
                      else None)
                   ~preds_for_fsub_domain:qfl_before_unfold.preds query_fml
                   fsub pareto_cache
@@ -4636,9 +4971,27 @@ module Make (Cfg : Config.ConfigType) = struct
                      ~f:(fun (p : QFL.Pred.t) (q : QFL.Pred.t) ->
                        List.length p.annots = List.length q.annots)
               in
+              (* [lb_ladder_retry]'s generator: the [lb_max_on_invariant]
+                 certificate shape, its obligations on the invariant when one
+                 is proved, exactly as that option builds them; [None] under
+                 the geometric acceleration, which reads neither *)
+              let gen_max_cert =
+                if geometric then None
+                else
+                  Some
+                    (fun templates ->
+                      let state_guard =
+                        match Lazy.force inv with
+                        | Some inv -> on_inv inv
+                        | None -> base_guard
+                      in
+                      gen ~state_guard ~max_cert:true templates split_preds)
+              in
               ( (fun ~split templates ->
-                  gen templates (if split then split_preds else qfl.preds)),
-                split_fired ))
+                  gen ~state_guard ~max_cert templates
+                    (if split then split_preds else qfl.preds)),
+                split_fired,
+                gen_max_cert ))
       | UB ->
           let state_guard =
             if
@@ -4652,13 +5005,116 @@ module Make (Cfg : Config.ConfigType) = struct
                   fun name args -> state_guard name args @ inv name args
               | None -> state_guard
           in
+          (* [call_site]: the inlined functions whose non-negativity is asked
+             at the query's instances only, not at every state.  Park
+             induction needs [P >= 0] and [P >= Phi(P)] of the recursive
+             templates alone; an inlined function matters to it only where a
+             recursive body applies it, and there its body must be
+             non-negative wherever the template's obligations range (its
+             value is the body truncated at 0, which the inlined body
+             under-reads where it is negative).  A function reached only
+             from the query's head -- directly or through other such
+             functions' bodies, a chain [inline_query_reached] above inlined
+             whole -- is evaluated only at the query's
+             instances, so its body's non-negativity there (under the
+             query's antecedent, [QFL.Problem.call_site_nonnegative_formulas])
+             makes the inlined query read the truncated value exactly.  Kept
+             at every state: a function applied by a recursive (or kept)
+             equation, by the query's bound, arguments, antecedent or
+             existential constraint, or by the body of a function kept at
+             every state.  Not under the geometric PLA, whose accelerated
+             obligations read [fsub] at every state on their own, and not
+             when the head applies one where its arguments cannot be read
+             off (inside an integral): there everything stays at every
+             state.  With every obligation an instance of the every-state
+             one, this only weakens the constraints.  A finiteness query
+             needs neither: truncation does not change finiteness. *)
+          let call_site, query_fml =
+            if config.qfl.enable_geometric_pla then (Set.Poly.empty, query_fml)
+            else
+              let defs = qfl_before_unfold.preds in
+              let inlined = Set.Poly.of_list @@ Map.Poly.keys fsub in
+              let applied_in (pred : QFL.Pred.t) =
+                Set.inter (QFL.Pred.fvs_of pred) inlined
+              in
+              let rec close every =
+                let every' =
+                  Set.Poly.union_list
+                  @@ every
+                     :: List.filter_map defs ~f:(fun (pred : QFL.Pred.t) ->
+                            if Set.mem every pred.name then Some (applied_in pred)
+                            else None)
+                in
+                if Set.length every' = Set.length every then every
+                else close every'
+              in
+              let every =
+                close @@ Set.Poly.union_list
+                @@ Set.inter inlined applied_off_head
+                   :: List.filter_map defs ~f:(fun (pred : QFL.Pred.t) ->
+                          if Set.mem inlined pred.name then None
+                          else Some (applied_in pred))
+              in
+              let call_site = Set.diff inlined every in
+              let head =
+                Term.mk_fvar_app query.name
+                  (List.map query.args ~f:(Fn.const T_real.SReal))
+                  T_real.SReal query.args
+              in
+              match
+                QFL.Problem.call_site_nonnegative_formulas ~defs ~fsub
+                  ~call_site head
+              with
+              | None -> (Set.Poly.empty, query_fml)
+              | Some _ when finite -> (call_site, query_fml)
+              | Some side_conditions ->
+                  ( call_site,
+                    Formula.subst_funcs fsub
+                    @@ QFL.Problem.formula_of_check ~side_conditions query )
+          in
+          if not (Set.is_empty call_site) then
+            Debug.print ~id:None
+            @@ lazy
+                 (sprintf "non-negativity at the query's instances only: %s"
+                    (String.concat ~sep:", "
+                    @@ List.map (Set.to_list call_site) ~f:Ident.name_of_tvar));
           ( (fun ~split:_ templates ->
-              cgen_pqes_ub ~templates qfl ~state_guard accel_problem query_fml
-                fsub pareto_cache),
-            false )
+              cgen_pqes_ub ~templates qfl ~state_guard ~call_site accel_problem
+                query_fml fsub pareto_cache),
+            false,
+            None )
     in
     let ((ua_preds, prefp, rank, postfp), pqes), backup =
       gen ~split:true templates
+    in
+    (* the pre-fixpoint template's value at the query's arguments, a term
+       over the template's coefficients ([least_query_value]); [None] when
+       it is not asked, or the query's head has no template term this reads
+       (then the probe asks for any certificate, as without the flag) *)
+    let objective =
+      match (query.kind, backup) with
+      | UB, None when !(least_query_value_ref ()) -> (
+          let fp_map = Map.Poly.of_alist_exn prefp in
+          let def =
+            match List.Assoc.find prefp ~equal:Stdlib.( = ) query.name with
+            | Some def -> Some def
+            | None ->
+                Option.map (Map.Poly.find fsub query.name)
+                  ~f:(fun (args, body) -> (args, Term.subst_funcs fp_map body))
+          in
+          match def with
+          | None -> None
+          | Some (senv, body) -> (
+              match List.zip senv query.args with
+              | Ok pairs ->
+                  Some
+                    (Evaluator.simplify_term
+                       (Term.subst
+                          (Map.Poly.of_alist_exn
+                             (List.map pairs ~f:(fun ((x, _), t) -> (x, t))))
+                          body))
+              | Unequal_lengths -> None))
+      | _ -> None
     in
     (* [lb_rank_deg2_fallback]: whether a failure of this check is retried
        with a quadratic ranking.  The detector reads the problem the
@@ -4673,7 +5129,7 @@ module Make (Cfg : Config.ConfigType) = struct
       config.qfl.lb_rank_deg2_fallback
       && (match query.kind with LB -> true | UB -> false)
       && Option.is_none backup
-      && (not config.qfl.enable_geometric_pla)
+      && (not geometric)
       && templates.rank.term_degree < 2
       &&
       (* counted: a lower-bound check the detector is asked about *)
@@ -4692,6 +5148,42 @@ module Make (Cfg : Config.ConfigType) = struct
           true
       | None -> false)
     in
+    (* [lb_ladder_retry]: the generator of the retry when it is armed for
+       this check -- a lower bound stated by the input (not the negation of
+       an upper bound, which [negation_prover] asks to refute it), with no
+       backup problem, outside the geometric acceleration, under a
+       configuration that does not already ask the retry's question.
+       [ladder_used]: the retry ran, so a certificate found now is the
+       [max(0, L)] shape, which bounds the solution only on the invariant of
+       its query.
+
+       Why not on a negation.  The retry's system multiplies each leaf's
+       scale (an unknown) by the template's coefficients (unknowns), so it
+       is nonlinear in the unknowns, and the PQE solver's call on it carries
+       no limit: on a negated upper bound of a [max]-branching loop the call
+       did not return within 120 s where the first attempt had already shown
+       (complete at degree 1) that no affine certificate exists.  A negation
+       is proved only when the upper bound is false, so on every true upper
+       bound the retry there can only cost time; and the copy that proves
+       nothing is waited for by the race when the bound's own attempt
+       answers [unknown], so the query's [unknown] became the run's time
+       out.  Without the retry the negated check is the one the
+       configuration asks without [lb_ladder_retry], so an upper-bound query
+       runs exactly as without the option *)
+    let ladder_used = ref false in
+    let ladder_gen =
+      if
+        config.qfl.lb_ladder_retry
+        && (match query.kind with LB -> true | UB -> false)
+        && (not !(on_negation_ref ()))
+        && Option.is_none backup && (not geometric)
+        && not
+             (config.qfl.lb_max_on_invariant
+             && Option.equal Int.equal templates.underapprox.term_degree
+                  (Some 0))
+      then gen_max_cert
+      else None
+    in
     let timeout =
       (* a backup problem is built only by the Pareto cache *)
       match (backup, config.qfl.pareto_cache) with
@@ -4705,10 +5197,32 @@ module Make (Cfg : Config.ConfigType) = struct
     let open Or_error.Monad_infix in
     pcsp_solver ~primal:true >>= fun (module PCSPSolver) ->
     pcsp_solver ~primal:false >>= fun (module PCSPSolverPC) ->
+    (* the primal solver's answer, with what a native PQE call learned
+       besides it printed to the trace: the answer is [PCSPSolver.solve]'s
+       own ([solve_with_pqe_evidence]'s contract), and the evidence is only
+       read here *)
+    let solve_primal ~what ?objective pqes =
+      PCSPSolver.solve_with_pqe_evidence ?objective ~timeout pqes
+      >>| fun (sol, n, ev) ->
+      Option.iter ev ~f:(fun (ev : PolyQEnt.Solver.evidence) ->
+          Debug.print ~id:None
+          @@ lazy
+               (sprintf
+                  "[7a. PQE evidence] %s: %s; refuted (complete): %b; failed checks with a point: %d%s; without one: %d; %s"
+                  what
+                  (PCSP.Problem.str_of_solution sol)
+                  ev.refuted (List.length ev.points)
+                  (String.concat
+                     (List.map ev.points ~f:(fun (p : PolyQEnt.Solver.cex_point) ->
+                          sprintf "\n  at %s (%s)"
+                            (LogicOld.str_of_model p.point)
+                            p.where)))
+                  ev.undecided ev.account));
+      (sol, n)
+    in
     ( (match backup with
-      | None -> PCSPSolver.solve
-      | Some _ -> PCSPSolverPC.solve)
-        ~timeout pqes
+      | None -> solve_primal ~what:"templates" ?objective pqes
+      | Some _ -> PCSPSolverPC.solve ?objective:None ~timeout pqes)
     >>= (fun ((res, _) as first) ->
           match (res, backup) with
           | (PCSP.Problem.Unsat _ | Unknown), None when split_fired ->
@@ -4733,7 +5247,8 @@ module Make (Cfg : Config.ConfigType) = struct
                        mode-guard split)\n\
                        %s"
                    @@ PCSP.Problem.str_of pqes);
-              PCSPSolver.solve ~timeout pqes >>| fun second -> (second, shapes)
+              solve_primal ~what:"templates without the mode-guard split" pqes
+              >>| fun second -> (second, shapes)
           | _ -> Ok (first, (ua_preds, prefp, rank, postfp)))
     >>= (fun (((res, _) as prev), prev_shapes) ->
           match res with
@@ -4755,6 +5270,56 @@ module Make (Cfg : Config.ConfigType) = struct
               pcsp_solver_of_file config.qfl.lb_rank_deg2_solver
               >>= fun (module S) ->
               S.solve pqes >>| fun second -> (second, shapes)
+          | _ -> Ok (prev, prev_shapes))
+    >>= (fun (((res, _) as prev), prev_shapes) ->
+          match (res, ladder_gen) with
+          | (PCSP.Problem.Unsat _ | Unknown), Some gen_max_cert ->
+              (* [lb_ladder_retry]: every attempt above ended with no
+                 certificate; the same obligations with leaves scaled by a
+                 constant in the under-approximation and the [max(0, L)]
+                 certificate shape, by the same solver.  Its certificate,
+                 like that option's, bounds the solution only on the query's
+                 invariant, so it is kept out of the cache *)
+              Common.PhaseTime.event "qfl-lb-ladder-retry";
+              ActCensus.note "qfl.lb_ladder_retry";
+              ladder_used := true;
+              (* in a portfolio's stage, the next stage starts now, beside
+                 the retry, rather than after it.  The retry can only find a
+                 certificate of a true bound, its system is nonlinear in the
+                 unknowns and its solver call carries no limit, so on a false
+                 lower bound it is a long shot that ran to the run's limit;
+                 meanwhile the copies proving the bound kept running, so the
+                 refutation race never let the next stage start, and an
+                 [invalid] the next stage gives in a few seconds was lost (a
+                 false lower bound answered in 2-5 s with the retry off and
+                 within 120 s in 1 run of 3 with it on).  Contract: this
+                 changes only when the next stage starts, never what this
+                 check returns or prints; every answer the portfolio prints
+                 is still one a stage printed for the question.  A no-op
+                 outside a portfolio's copy, in its last stage and once
+                 released; the release channel is inherited by a raced copy,
+                 so the call acts from the copy this check runs in *)
+              if Common.SequentialPortfolio.release_pending () then (
+                ActCensus.note "qfl.lb_ladder_retry_release";
+                Common.SequentialPortfolio.release_next ());
+              let templates =
+                {
+                  templates with
+                  underapprox =
+                    { templates.underapprox with term_degree = Some 0 };
+                }
+              in
+              let (shapes, pqes), _ = gen_max_cert templates in
+              Debug.print ~id:None
+              @@ lazy
+                   (sprintf
+                      "[7. Generated PQE constraints] (ladder: \
+                       under-approximation of term degree 0, max(0, L) \
+                       certificate)\n\
+                       %s"
+                   @@ PCSP.Problem.str_of pqes);
+              solve_primal ~what:"ladder templates" pqes >>| fun second ->
+              (second, shapes)
           | _ -> Ok (prev, prev_shapes))
     >>= fun (result, (ua_preds, prefp, rank, postfp)) ->
       match result with
@@ -4848,7 +5413,22 @@ module Make (Cfg : Config.ConfigType) = struct
                 (match backup with
                 | None
                   when (not config.qfl.lb_max_on_invariant)
-                       && not !on_invariant ->
+                       && (not !on_invariant) && not !ladder_used ->
+                    Some fp
+                | None
+                  when i < 0
+                       && (match query.kind with UB -> true | LB -> false) ->
+                    (* a probe of [check_dist_bounds] ([i < 0]) passes an
+                       empty cache and discards the returned one: it reads
+                       this entry only to evaluate the pre-fixpoint at the
+                       query's own arguments.  The reachable-state invariant
+                       contains the query's application points and is closed
+                       under the equations, so a pre-fixpoint on it bounds the
+                       least solution there from above (Park induction on the
+                       restricted equations); withholding it made every probe
+                       whose check had used the invariant unsettled, and the
+                       distribution query [unknown] after its probes had
+                       answered [valid] *)
                     Some fp
                 | _ ->
                     (* a [lb_max_on_invariant] certificate, or an upper
@@ -4989,8 +5569,382 @@ module Make (Cfg : Config.ConfigType) = struct
       (sprintf "%fs (UB checker), %fs (OMT solver)" ub_time opt_time);
     Or_error.return ([], [])
 
-  let check_dist_bounds_inner ~print_sol ~ub_time ~opt_time qfl
+  (* [refuse_nonconvex_dist_region q] refuses, through [Common.Refusal], a
+     distribution query whose region [{p >= 0 | q.bound}] is not seen to be
+     convex, and returns [()] otherwise.
+
+     The checker below proves [for all schedulers, phi(P)] by a polytope
+     [{p >= 0 | w_j . p <= u_j for every j}] that contains every reachable
+     vector [P] (each [(w_j, u_j)] a proved bound [w_j . P <= u_j]) and whose
+     vertices all satisfy [phi].  A bounded polytope is the convex hull of its
+     vertices, so the polytope lies in [phi]'s region when that region is
+     convex; for a region that is not, all vertices inside says nothing about
+     the points between them ([p1 * p2 <= 1/8] holds at [(1, 0)] and [(0,
+     1)] and fails at their midpoint).  So convexity is a premise
+     of every [valid] the checker prints, and it is decided here from
+     [phi]'s shape alone, exactly, without a solver call:
+
+     - [phi] is a conjunction of atoms; a disjunction, a negation or a
+       quantifier is not read (an intersection of convex sets is convex, a
+       union need not be);
+     - each atom compares two polynomials in the parameters with constant
+       rational coefficients: [l <= r] and [l < r] need [l - r] convex,
+       [l >= r] and [l > r] need [r - l] convex (a sublevel set, strict or
+       not, of a convex function is convex), [l = r] needs [l - r] affine;
+     - a polynomial is convex on the non-negative orthant (where the vertices,
+       and so their hull, lie) when it is an affine part, plus a quadratic
+       form whose symmetric matrix is positive semidefinite (convex on all of
+       R^n), plus monomials [c * x^k] of a single parameter with [k >= 3] and
+       [c >= 0] ([x^k] is convex for [x >= 0]).  Every quadratic part is
+       decided exactly, by symmetric elimination over the rationals.
+
+     Everything else is refused, convex or not: the test is sufficient, not
+     necessary ([sqrt]-free, polynomial shapes only). *)
+  (* [dist_region_reader q]: the pair [(why_not, parts)] of the shape test
+     described above.  [why_not phi] is [None] when the conjunct [phi] of
+     [q.bound] is seen to be convex, and the reason otherwise; for such a
+     [phi], [parts phi] is its region as the intersection of the regions [m <=
+     0] ([m < 0] when the flag is [true]) of the polynomials [m] it lists,
+     each convex on the non-negative orthant.  A polynomial maps a monomial,
+     the sorted list of the indices into [q.params] of its parameters (with
+     repetition), to its non-zero rational coefficient. *)
+  let dist_region_reader (q : QFL.Problem.dist_check) =
+    let params = List.map q.params ~f:fst in
+    let index x = List.findi params ~f:(fun _ y -> Ident.tvar_equal x y) in
+    let mentions t =
+      Set.exists (Term.tvs_of t) ~f:(fun x -> Option.is_some (index x))
+    in
+    let constant t =
+      if mentions t then None
+      else
+        try
+          match Evaluator.eval_term t with
+          | Value.Real r -> Some r
+          | Value.Int i -> Some (Q.of_bigint i)
+          | _ -> None
+        with exn_ when not (Common.Timer.is_async exn_) -> None
+    in
+    (* a polynomial: monomial (the sorted list of the indices of its
+       parameters, with repetition) to its non-zero coefficient *)
+    let norm m = Map.Poly.filter m ~f:(fun c -> not (Q.equal c Q.zero)) in
+    let add m1 m2 =
+      norm
+      @@ Map.Poly.merge m1 m2 ~f:(fun ~key:_ -> function
+           | `Both (c, d) -> Some Q.(c + d)
+           | `Left c | `Right c -> Some c)
+    in
+    let scale c m = norm (Map.Poly.map m ~f:(fun d -> Q.(c * d))) in
+    let mul m1 m2 =
+      Map.Poly.fold m1 ~init:Map.Poly.empty ~f:(fun ~key:k1 ~data:c1 acc ->
+          Map.Poly.fold m2 ~init:acc ~f:(fun ~key:k2 ~data:c2 acc ->
+              add acc
+                (Map.Poly.singleton
+                   (List.sort (k1 @ k2) ~compare:Int.compare)
+                   Q.(c1 * c2))))
+    in
+    let rec poly t =
+      match constant t with
+      | Some c -> Some (norm (Map.Poly.singleton [] c))
+      | None -> (
+          match t with
+          | Term.Var (x, _, _) ->
+              Option.map (index x) ~f:(fun (i, _) ->
+                  Map.Poly.singleton [ i ] Q.one)
+          | FunApp ((T_real.RAdd | T_int.Add | T_num.NAdd _), [ t1; t2 ], _) ->
+              Option.map2 (poly t1) (poly t2) ~f:add
+          | FunApp ((T_real.RSub | T_int.Sub | T_num.NSub _), [ t1; t2 ], _) ->
+              Option.map2 (poly t1) (poly t2) ~f:(fun m1 m2 ->
+                  add m1 (scale Q.minus_one m2))
+          | FunApp ((T_real.RNeg | T_int.Neg | T_num.NNeg _), [ t1 ], _) ->
+              Option.map (poly t1) ~f:(scale Q.minus_one)
+          | FunApp ((T_real.RMul | T_int.Mul | T_num.NMul _), [ t1; t2 ], _) ->
+              Option.map2 (poly t1) (poly t2) ~f:mul
+          | FunApp ((T_real.RDiv | T_num.NDiv _), [ t1; t2 ], _) -> (
+              match constant t2 with
+              | Some c when not (Q.equal c Q.zero) ->
+                  Option.map (poly t1) ~f:(scale Q.(one / c))
+              | _ -> None)
+          | FunApp ((T_real.RPower | T_int.Power | T_num.NPower _), [ t1; t2 ], _)
+            -> (
+              match constant t2 with
+              | Some k
+                when Q.(geq k zero)
+                     && Z.equal (Q.den k) Z.one
+                     && Z.leq (Q.num k) (Z.of_int 64) ->
+                  Option.map (poly t1) ~f:(fun m ->
+                      Fn.apply_n_times ~n:(Z.to_int (Q.num k)) (mul m)
+                        (Map.Poly.singleton [] Q.one))
+              | _ -> None)
+          | _ -> None)
+    in
+    (* [psd a]: the symmetric rational matrix [a] is positive semidefinite,
+       by symmetric Gaussian elimination: a negative pivot refutes it, a zero
+       pivot needs a zero row (a PSD matrix with a zero diagonal entry has a
+       zero row and column there), and each elimination step keeps the
+       Schur complement, which is PSD iff the matrix is *)
+    let psd (a : Q.t array array) =
+      let n = Array.length a in
+      let rec go k =
+        k >= n
+        ||
+        let p = a.(k).(k) in
+        if Q.(p < zero) then false
+        else if Q.equal p Q.zero then
+          List.for_all (List.range (k + 1) n) ~f:(fun j ->
+              Q.equal a.(k).(j) Q.zero)
+          && go (k + 1)
+        else (
+          for i = k + 1 to n - 1 do
+            for j = k + 1 to n - 1 do
+              a.(i).(j) <- Q.(a.(i).(j) - (a.(i).(k) * a.(k).(j) / p))
+            done
+          done;
+          go (k + 1))
+      in
+      go 0
+    in
+    (* [convex m]: the polynomial [m] is convex on the non-negative orthant
+       by the sufficient condition of the header *)
+    let convex m =
+      let n = List.length params in
+      let a = Array.init n ~f:(fun _ -> Array.create ~len:n Q.zero) in
+      Map.Poly.for_alli m ~f:(fun ~key ~data:c ->
+          match key with
+          | [] | [ _ ] -> true
+          | [ i; j ] ->
+              if i = j then a.(i).(i) <- Q.(a.(i).(i) + c)
+              else (
+                a.(i).(j) <- Q.(a.(i).(j) + (c / of_int 2));
+                a.(j).(i) <- Q.(a.(j).(i) + (c / of_int 2)));
+              true
+          | i :: rest -> Q.(geq c zero) && List.for_all rest ~f:(( = ) i))
+      && psd a
+    in
+    let affine m =
+      Map.Poly.for_alli m ~f:(fun ~key ~data:_ -> List.length key <= 1)
+    in
+    let why_not phi =
+      if Formula.is_true phi then None
+      else if Formula.is_atom phi then
+        let atm, _ = Formula.let_atom phi in
+        if Atom.is_psym_app atm then
+          let op, args, _ = Atom.let_psym_app atm in
+          let diff l r =
+            Option.map2 (poly l) (poly r) ~f:(fun m1 m2 ->
+                add m1 (scale Q.minus_one m2))
+          in
+          match (op, args) with
+          | ( ( T_real.(RLeq | RLt)
+              | T_int.(Leq | Lt)
+              | T_num.(NLeq _ | NLt _) ),
+              [ l; r ] ) ->
+              if Option.exists (diff l r) ~f:convex then None
+              else Some "its left side minus its right side is not seen to be convex"
+          | ( ( T_real.(RGeq | RGt)
+              | T_int.(Geq | Gt)
+              | T_num.(NGeq _ | NGt _) ),
+              [ l; r ] ) ->
+              if Option.exists (diff r l) ~f:convex then None
+              else Some "its right side minus its left side is not seen to be convex"
+          | T_bool.Eq, [ l; r ] ->
+              if Option.exists (diff l r) ~f:affine then None
+              else Some "an equation between terms that are not affine"
+          | _ -> Some "a comparison this test does not read"
+        else Some "not a comparison"
+      else Some "a disjunction, a negation or a quantifier"
+    in
+    let parts phi =
+      if Formula.is_true phi then []
+      else
+        let atm, _ = Formula.let_atom phi in
+        let op, args, _ = Atom.let_psym_app atm in
+        let diff l r =
+          match (poly l, poly r) with
+          | Some m1, Some m2 -> add m1 (scale Q.minus_one m2)
+          | _ -> assert false (* [why_not phi] read both sides *)
+        in
+        let strict =
+          match op with
+          | T_real.(RLt | RGt) | T_int.(Lt | Gt) | T_num.(NLt _ | NGt _) -> true
+          | _ -> false
+        in
+        match (op, args) with
+        | ( ( T_real.(RLeq | RLt)
+            | T_int.(Leq | Lt)
+            | T_num.(NLeq _ | NLt _) ),
+            [ l; r ] ) ->
+            [ (diff l r, strict) ]
+        | ( ( T_real.(RGeq | RGt)
+            | T_int.(Geq | Gt)
+            | T_num.(NGeq _ | NGt _) ),
+            [ l; r ] ) ->
+            [ (diff r l, strict) ]
+        | T_bool.Eq, [ l; r ] ->
+            let m = diff l r in
+            [ (m, false); (scale Q.minus_one m, false) ]
+        | _ -> assert false (* [why_not phi] read the comparison *)
+    in
+    (why_not, parts)
+
+  let refuse_nonconvex_dist_region (q : QFL.Problem.dist_check) =
+    let why_not, _ = dist_region_reader q in
+    List.iter (Formula.conjuncts_list_of q.bound) ~f:(fun phi ->
+        match why_not phi with
+        | None -> ()
+        | Some why ->
+            Common.Refusal.refuse
+              "the region of the distribution query, %s, is not seen to be \
+               convex at %s (%s): the checker proves it only by testing the \
+               vertices of a polytope, which is sound for a convex region \
+               (a conjunction of comparisons whose sides differ by an \
+               affine term, a positive semidefinite quadratic form or \
+               non-negative powers of single parameters)"
+              (Formula.str_of q.bound) (Formula.str_of phi) why)
+
+  (* [convex_dist_parts q]: for each conjunct [phi] of [q.bound], in order,
+     [(phi, Ok (parts phi))] when it is seen to be convex and [(phi, Error
+     why)] otherwise (see [dist_region_reader]) *)
+  let convex_dist_parts (q : QFL.Problem.dist_check) =
+    let why_not, parts = dist_region_reader q in
+    List.map (Formula.conjuncts_list_of q.bound) ~f:(fun phi ->
+        match why_not phi with
+        | None -> (phi, Ok (parts phi))
+        | Some why -> (phi, Error why))
+
+  (* [tangent_cut ~bisection_steps parts ps]: a half-space [w . x <= b]
+     ([w . x < b] when the flag is [true]) that contains the region of the
+     [parts] and excludes the point [ps] (one rational per parameter), or
+     [None].
+
+     Each part [(f, strict)] is a polynomial convex on the non-negative
+     orthant whose region is [f <= 0] ([f < 0] when [strict]), as
+     [convex_dist_parts] reads them.  For any [c >= 0] the tangent plane gives
+     [f(x) >= f(c) + grad f(c) . (x - c)] for every [x >= 0], so
+     [grad f(c) . x <= grad f(c) . c - f(c)] holds on the region, strictly
+     when the region is strict: the cut is valid whatever [c] is, and [c] is
+     chosen only so that the cut is tight and excludes [ps].  When the origin
+     is strictly inside, [c] is the last feasible point of a rational
+     bisection of the segment from the origin to [ps] ([bisection_steps]
+     halvings), or failing that its first infeasible point, which always
+     excludes [ps] (on that segment [f] is convex and already increasing
+     past the boundary, so [f(c) + grad f(c) . (ps - c) >= f(c) > 0]);
+     otherwise [c] is [ps] itself, excluded because [f(ps) > 0] (Kelley's
+     cutting plane).  Every number is exact.  Among the violated parts the cut farthest from [ps] is
+     returned, scaled so that [w . ps - b] is its squared distance to [ps];
+     the closest-point cut [w = ps - c*], [c*] the point of the region closest
+     to [ps], has the same scale, which the relaxed alternative bound
+     [b + r] of the caller assumes.  [None] when no part is violated, or no
+     cut found has a non-zero gradient and [w . ps > b] (a strict part with
+     [f(ps) = 0] and the origin outside it): the caller must then not read
+     [ps] as satisfied, since it is not.
+
+     Soundness does not rest on the cut: the bound it proposes is proved by
+     the checker before it is used.  Validity says only that the proposal is
+     not false, so the checker is not asked a question with no proof. *)
+  let tangent_cut ~bisection_steps parts (ps : Q.t list) =
+    let p = Array.of_list ps in
+    let n = Array.length p in
+    let monomial key (x : Q.t array) =
+      List.fold key ~init:Q.one ~f:(fun acc i -> Q.(acc * x.(i)))
+    in
+    let eval m x =
+      Map.Poly.fold m ~init:Q.zero ~f:(fun ~key ~data:c acc ->
+          Q.(acc + (c * monomial key x)))
+    in
+    let grad m x =
+      Array.init n ~f:(fun i ->
+          Map.Poly.fold m ~init:Q.zero ~f:(fun ~key ~data:c acc ->
+              let k = List.count key ~f:(fun j -> j = i) in
+              if k = 0 then acc
+              else
+                let rec drop = function
+                  | [] -> []
+                  | j :: js -> if j = i then js else j :: drop js
+                in
+                Q.(acc + (c * of_int k * monomial (drop key) x))))
+    in
+    let dot a b =
+      Array.fold2_exn a b ~init:Q.zero ~f:(fun acc x y -> Q.(acc + (x * y)))
+    in
+    let feasible strict v = if strict then Q.(v < zero) else Q.(v <= zero) in
+    let cut_at (m, strict) c =
+      let g = grad m c in
+      if Array.for_all g ~f:(fun x -> Q.equal x Q.zero) then None
+      else
+        let b = Q.(dot g c - eval m c) in
+        let gp = dot g p in
+        if Q.(gp > b) then Some (g, b, strict)
+        else None
+    in
+    let cut_of (m, strict) =
+      if feasible strict (eval m p) then None
+      else
+        let at t = Array.map p ~f:(fun x -> Q.(t * x)) in
+        if Q.(eval m (at zero) < zero) then
+          let rec bisect k lo hi =
+            if k <= 0 then (lo, hi)
+            else
+              let mid = Q.((lo + hi) / of_int 2) in
+              if feasible strict (eval m (at mid)) then bisect (k - 1) mid hi
+              else bisect (k - 1) lo mid
+          in
+          let lo, hi = bisect bisection_steps Q.zero Q.one in
+          match cut_at (m, strict) (at lo) with
+          | Some cut -> Some cut
+          | None -> cut_at (m, strict) (at hi)
+        else cut_at (m, strict) p
+    in
+    (* [cut_at] returns only cuts with [gap > 0], so [s > 0] *)
+    let scaled (g, b, strict) =
+      let gp = dot g p in
+      let gg = dot g g in
+      let gap = Q.(gp - b) in
+      let s = Q.(gap / gg) in
+      ( Q.(gap * gap / gg),
+        (Array.to_list (Array.map g ~f:(fun x -> Q.(s * x))), Q.(s * b), strict)
+      )
+    in
+    List.filter_map parts ~f:(fun part -> Option.map (cut_of part) ~f:scaled)
+    |> List.max_elt ~compare:(fun (d1, _) (d2, _) -> Q.compare d1 d2)
+  (* [print_probe_lines ~print_sol lines]: the verdict lines of a distribution
+     query's probes, oldest first, each after "probe: ".  They are printed
+     only after the query's own verdict line, because that line must be the
+     first verdict of the output: a reader of the answer (the sequential
+     portfolio, which takes a stage's output as decided when its first line
+     is a decided verdict, or a script reading the first verdict line) would
+     otherwise read the first probe's verdict as the query's -- an [unknown]
+     probe hid a [valid] query, and a [valid] probe could pass for the answer
+     of a query that ended [unknown] *)
+  let print_probe_lines ~print_sol lines =
+    if print_sol then
+      List.iter (List.rev lines) ~f:(fun l -> print_endline ("probe: " ^ l))
+
+  (* [probe_lines]: the verdict lines of the probes asked so far, newest
+     first; each probe's line is held here instead of printed (see
+     [print_probe_lines]) *)
+  let check_dist_bounds_inner ~print_sol ~ub_time ~opt_time ~probe_lines qfl
       (q : QFL.Problem.dist_check) =
+    refuse_nonconvex_dist_region q;
+    (* the convex parts of the region, for the tangent-plane cuts of [refine];
+       [None] (some conjunct not read) keeps the optimiser *)
+    let dist_parts =
+      let rs = convex_dist_parts q in
+      if List.for_all rs ~f:(fun (_, r) -> Result.is_ok r) then
+        Some
+          (List.concat_map rs ~f:(fun (_, r) ->
+               match r with Ok l -> l | Error _ -> []))
+      else None
+    in
+    let check_bounds_held ~print_sol arg qfl query =
+      let line = ref None in
+      let outer = !(deferred_verdict_ref ()) in
+      (deferred_verdict_ref ()) := Some line;
+      Exn.protect
+        ~finally:(fun () ->
+          (deferred_verdict_ref ()) := outer;
+          Option.iter !line ~f:(fun l -> probe_lines := l :: !probe_lines))
+        ~f:(fun () -> check_bounds ~print_sol arg qfl query)
+    in
     let check ?(strict = false) bound sub =
       Timer.start ();
       let query : QFL.Problem.check =
@@ -5019,7 +5973,13 @@ module Make (Cfg : Config.ConfigType) = struct
       in
       Debug.print ~id:None
       @@ lazy (sprintf "\ninput: %s\n" @@ QFL.Problem.str_of qfl);
-      match check_bounds ~print_sol (-1, [], []) qfl query with
+      let outer_least = !(least_query_value_ref ()) in
+      (least_query_value_ref ()) := config.qfl.dist_bound.support_probe;
+      match
+        Exn.protect
+          ~finally:(fun () -> (least_query_value_ref ()) := outer_least)
+          ~f:(fun () -> check_bounds_held ~print_sol (-1, [], []) qfl query)
+      with
       | Ok (_, [ Some sol ]) ->
           ub_time := !ub_time +. Timer.stop ();
           let senv, t = List.Assoc.find_exn ~equal:Stdlib.( = ) sol q.name in
@@ -5114,8 +6074,92 @@ module Make (Cfg : Config.ConfigType) = struct
       List.map vertices ~f:(fun vertex ->
           List.map vs ~f:(Map.Poly.find_exn vertex))
     in
+    (* [support_probe ~fallback ~strict g b p]: the cut [g' . x <= v'] of a
+       tangent-plane cut [g . x <= b] that separates the counterexample
+       vertex [p] (so [g . p > b]).  [g'] is [g] scaled to largest entry 1
+       and rounded to the nearest point of the grid of step [2^-k]; the
+       probe asks the checker for a bound [b'] in direction [g'] with the
+       least value the checker can give ([least_query_value]), where [b'] is
+       the scaled [b] plus the rounding error [|g' - g / m|_1], rounded up
+       to the grid: on [0, 1]^n, which contains every reachable
+       distribution, the support in direction [g'] exceeds that in the
+       scaled direction by at most that error, so [b'] is not a false
+       proposal when [b] was not.  The proved bound [v] is rounded up to
+       [v'] on the grid: [g' . x <= v <= v'] for every reachable
+       distribution, so the weaker cut is valid (rounding down would claim a
+       bound nothing proved).  The cut is kept when it still separates [p]
+       ([g' . p > v']); otherwise, and while [b'] does not lie below
+       [g' . p], the grid is halved, from step [2^-6] down to [2^-24], after
+       which (and whenever a probe is unsettled, or [g] has a negative entry)
+       [fallback] asks today's question, the tangent plane's own bound in
+       direction [g].  Every cut is a bound the checker proved: the rounding
+       changes which valid cut is added and keeps the cuts' numbers on a
+       grid (bounded numerators and denominators), never whether a cut is
+       valid. *)
+    let support_probe ~fallback ~strict g b p =
+      let m = List.fold g ~init:Q.zero ~f:Q.max in
+      if Q.(m <= zero) || List.exists g ~f:(fun x -> Q.(x < zero)) then
+        fallback ()
+      else
+        let gn = List.map g ~f:(fun x -> Q.(x / m)) in
+        let bn = Q.(b / m) in
+        let dot a b =
+          List.fold2_exn a b ~init:Q.zero ~f:(fun acc x y -> Q.(acc + (x * y)))
+        in
+        let on_grid round step v =
+          let r = Q.(v / step) in
+          Q.(step * of_bigint (round (Q.num r) (Q.den r)))
+        in
+        let up = on_grid Z.cdiv in
+        let nearest step v =
+          on_grid Z.fdiv step Q.(v + (step / of_int 2))
+        in
+        let rec go k =
+          if k > 24 then fallback ()
+          else
+            let step = Q.(one / of_bigint (Z.shift_left Z.one k)) in
+            let g' = List.map gn ~f:(nearest step) in
+            let err =
+              List.fold2_exn g' gn ~init:Q.zero ~f:(fun acc a b ->
+                  Q.(acc + abs (a - b)))
+            in
+            let asked = up step Q.(bn + err) in
+            let gp = dot g' p in
+            if List.for_all g' ~f:(Q.equal Q.zero) || Q.(gp <= asked) then
+              go (k + 1)
+            else (
+              Common.PhaseTime.event "qfl-dist-support-probe";
+              Debug.print ~id:None
+              @@ lazy
+                   (sprintf "support-function probe: [%s] . x <= %s (grid 2^-%d)"
+                      (String.concat_map_list ~sep:", " g' ~f:Q.to_string)
+                      (Q.to_string asked) k);
+              match
+                check ~strict (T_real.mk_real asked)
+                  (List.mapi g' ~f:(fun i w ->
+                       (Ident.Tvar ("@" ^ string_of_int (i + 1)), w)))
+              with
+              | exception Dist_check_unsettled -> fallback ()
+              | ws, v ->
+                  let v' = up step v in
+                  if Q.(gp > v') then (ws, v')
+                  else (
+                    Debug.print ~id:None
+                    @@ lazy
+                         (sprintf
+                            "support-function probe: the rounded bound %s does \
+                             not separate the vertex; halving the grid"
+                            (Q.to_string v'));
+                    go (k + 1)))
+        in
+        go 6
+    in
     let refine h =
       let gens = generators_of h in
+      (* the tangent-plane cut the fold below chose, with its constant, the
+         counterexample vertex it separates and its strictness; [None] when
+         the chosen cut is the optimiser's or none is chosen *)
+      let tangent_choice = ref None in
       Debug.print ~id:None
       @@ lazy
            (sprintf "generators: %s"
@@ -5146,6 +6190,51 @@ module Make (Cfg : Config.ConfigType) = struct
               @@ lazy
                    (sprintf "cex generator: [%s]"
                       (String.concat_map_list ~sep:", " ps ~f:Term.str_of));
+              (* sixteen halvings put the cut's point within 1/65536 of the
+                 segment's length from the boundary, and keep its
+                 denominators, which the checker's linear arithmetic then
+                 carries, at 2^16 times those of the vertex *)
+              let tangent =
+                Option.bind dist_parts ~f:(fun parts ->
+                    tangent_cut ~bisection_steps:16 parts
+                      (List.map ps ~f:(fun t ->
+                           Value.real_of (Evaluator.eval_term t))))
+              in
+              match tangent with
+              | Some (eps', (weight', b, strict)) ->
+                  Debug.print ~id:None
+                  @@ lazy
+                       (sprintf "tangent-plane cut: [%s] . x %s %s"
+                          (String.concat_map_list ~sep:", " weight'
+                             ~f:Q.to_string)
+                          (if strict then "<" else "<=")
+                          (Q.to_string b));
+                  if Q.(eps < eps') then
+                    let bound =
+                      (b, strict || config.qfl.dist_bound.use_strict_bound)
+                    in
+                    let () =
+                      tangent_choice :=
+                        Some
+                          ( b,
+                            List.map ps ~f:(fun t ->
+                                Value.real_of (Evaluator.eval_term t)),
+                            snd bound )
+                    in
+                    let bounds =
+                      match config.qfl.dist_bound.relax with
+                      | None -> [ bound ]
+                      | Some r ->
+                          let w_p =
+                            List.fold2_exn weight' ps ~init:Q.zero
+                              ~f:(fun acc w t ->
+                                Q.(acc + (w * Value.real_of (Evaluator.eval_term t))))
+                          in
+                          [ bound; (Q.(min (b + of_float r) w_p), true) ]
+                    in
+                    (eps', weight', bounds)
+                  else (eps, weight, bounds)
+              | None ->
               let qs =
                 (* the new variables replace the bound's parameters, so they
                    must not be a variable the bound already mentions *)
@@ -5215,6 +6304,7 @@ module Make (Cfg : Config.ConfigType) = struct
                   in
                   let qs = List.map qs ~f:(Term.subst sub) in
                   if Q.(eps < eps') then
+                    let () = tangent_choice := None in
                     let ws = List.map2_exn ps qs ~f:T_real.mk_rsub in
                     let bound =
                       if config.qfl.dist_bound.use_l1_norm then Q.one
@@ -5282,7 +6372,7 @@ module Make (Cfg : Config.ConfigType) = struct
           List.mapi weight ~f:(fun i w ->
               (Ident.Tvar ("@" ^ string_of_int (i + 1)), w))
         in
-        let res =
+        let tangent_probe () =
           let rec loop = function
             | [] -> assert false
             | (bound, strict) :: bounds -> (
@@ -5291,6 +6381,12 @@ module Make (Cfg : Config.ConfigType) = struct
                   loop bounds)
           in
           loop bounds
+        in
+        let res =
+          match !tangent_choice with
+          | Some (b, p, strict) when config.qfl.dist_bound.support_probe ->
+              support_probe ~fallback:tangent_probe ~strict weight b p
+          | _ -> tangent_probe ()
         in
         Some (res :: h))
     in
@@ -5310,6 +6406,7 @@ module Make (Cfg : Config.ConfigType) = struct
                 @@ sprintf "weight: [%s], bound: %s"
                      (String.concat_map_list ~sep:", " ws ~f:Q.to_string)
                      (Q.to_string b)));
+          print_probe_lines ~print_sol !probe_lines;
           Ok ([], [])
       | Some h -> cegar h
     in
@@ -5317,13 +6414,17 @@ module Make (Cfg : Config.ConfigType) = struct
     | Ok (_, _) -> Or_error.return ([], [])
     | Error err -> Or_error.error_string (Error.to_string_hum err)
     | exception Dist_check_unsettled ->
-        report_unsettled_dist_check ~print_sol !ub_time !opt_time
+        let res = report_unsettled_dist_check ~print_sol !ub_time !opt_time in
+        print_probe_lines ~print_sol !probe_lines;
+        res
 
   let check_dist_bounds ~print_sol qfl (q : QFL.Problem.dist_check) =
-    let ub_time = ref 0.0 and opt_time = ref 0.0 in
-    try check_dist_bounds_inner ~print_sol ~ub_time ~opt_time qfl q
+    let ub_time = ref 0.0 and opt_time = ref 0.0 and probe_lines = ref [] in
+    try check_dist_bounds_inner ~print_sol ~ub_time ~opt_time ~probe_lines qfl q
     with Dist_check_unsettled ->
-      report_unsettled_dist_check ~print_sol !ub_time !opt_time
+      let res = report_unsettled_dist_check ~print_sol !ub_time !opt_time in
+      print_probe_lines ~print_sol !probe_lines;
+      res
 
   (* [refuse_ill_formed qfl query] refuses, through [Common.Refusal], a bound
      query outside the quantitative fixpoint logic of Kura, Unno and Tsukada,
@@ -5649,10 +6750,445 @@ module Make (Cfg : Config.ConfigType) = struct
      is universally: its [l] is then a post-fixed point for every value of
      them, in particular for the one step 2 chooses, so the argument above
      holds at that value. *)
+  (* [irrelevant_args preds]: for each function, the arguments its solution
+     does not depend on ([QFL.Pred.irrelevant_args], every argument of a
+     function with a declared domain or a supplied certificate relevant) *)
+  let irrelevant_args preds = QFL.Pred.irrelevant_args preds
+
+  (* [arg_conds_of pred]: the distinct conditions on [pred]'s arguments
+     (every free variable an argument; [true] and [false] left out) that its
+     body tests in an if-then-else, anywhere, including under a sampling
+     binder, in the order met; and whether one of them is tested under a
+     sampling binder, where the input-following template ([use_orig_ite])
+     does not reach. *)
+  let arg_conds_of (pred : QFL.Pred.t) =
+    let argvars = Set.Poly.of_list (List.map pred.args ~f:fst) in
+    let acc = ref [] in
+    let sampled_seen = ref false in
+    let add ~sampled c =
+      if
+        Set.is_subset (Term.fvs_of c) ~of_:argvars
+        && (not (T_bool.is_true c))
+        && not (T_bool.is_false c)
+      then (
+        if sampled then sampled_seen := true;
+        if
+          not
+            (List.exists !acc ~f:(fun c' ->
+                 String.equal (Term.str_of c) (Term.str_of c')))
+        then acc := c :: !acc)
+    in
+    let rec go ~sampled t =
+      match QFL.Moments.let_sample t with
+      | Some (_, _, body) -> go ~sampled:true body
+      | None -> (
+          match t with
+          | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], _) ->
+              add ~sampled c;
+              go ~sampled a;
+              go ~sampled b
+          | Term.FunApp (T_bool.Formula _, _, _) -> ()
+          | Term.FunApp (_, ts, _) -> List.iter ts ~f:(go ~sampled)
+          | Term.LetTerm (_, _, def, body, _) ->
+              go ~sampled def;
+              go ~sampled body
+          | _ -> ())
+    in
+    go ~sampled:false pred.body;
+    (List.rev !acc, !sampled_seen)
+
+  (* [cell_formula cell]: the conjunction a cell (each condition with the
+     truth value it is given) states, over the function's own arguments *)
+  let cell_formula cell =
+    Formula.and_of
+    @@ List.map cell ~f:(fun (c, b) ->
+        if b then Formula.of_bool_term c else Formula.of_neg_bool_term c)
+
+  (* [cell_template ~term_degree ~zeros args conds]: the template that tests
+     every condition of [conds] in turn and has one affine template of
+     degree [term_degree] over [args] in each cell, except the cells of
+     [zeros], which are the constant [-1]. *)
+  let cell_template ~term_degree ~zeros args conds : Templ.templ_quant_pred =
+    let is_zero cell =
+      List.exists zeros ~f:(fun z ->
+          List.length z = List.length cell
+          && List.for_all2_exn z cell ~f:(fun (c, b) (c', b') ->
+                 Bool.equal b b'
+                 && String.equal (Term.str_of c) (Term.str_of c')))
+    in
+    let rec build assigned = function
+      | [] ->
+          if is_zero (List.rev assigned) then
+            {
+              Templ.templ_params = Map.Poly.empty;
+              templ_constrs = [];
+              quant_pred = T_real.mk_real (Q.of_int (-1));
+            }
+          else Templ.mk_affine @@ Templ.terms_of term_degree args
+      | c :: cs ->
+          let a = build ((c, true) :: assigned) cs in
+          let b = build ((c, false) :: assigned) cs in
+          {
+            Templ.templ_params = Map.force_merge a.templ_params b.templ_params;
+            templ_constrs = a.templ_constrs @ b.templ_constrs;
+            quant_pred = T_bool.mk_if_then_else c a.quant_pred b.quant_pred;
+          }
+    in
+    build [] conds
+
+  (* [zero_cells_of pvars preds cells_of]: for each function with no declared
+     domain and no supplied certificate, the cells (of [cells_of]) shown to be
+     of value 0: the greatest set [Z] of such cells meeting both conditions
+     below, found by removing, until none fails, the cells that fail one.
+     (Z1) The body, with the cell's conditions decided (and a constant [true]
+     or [false] condition taken as such), is 0 at every state of the cell
+     when each application [Y t] reached under the path's guards [pi] (the
+     conditions not decided, and a sample's range) with [cell /\ pi =>
+     Z_Y(t)] valid (Z3, 5 s; [Z_Y] the disjunction of [Y]'s cells in [Z]) is
+     read as 0: a constant 0, an application so landing, a sum of such, a
+     product with such a factor, a conditional or a [min]/[max] whose every
+     branch is such.
+     (Z2) A cell of a greatest-fixpoint function reaches, through definite
+     steps between cells of [Z], a cell of [Z] of a least-fixpoint function
+     that comes earlier in the system (an earlier equation has the higher
+     priority).  A definite step from a cell [C] of [X] to a cell [C'] of [Y]
+     is a path of [X]'s body to an application [Y t] through uniform samples,
+     conditionals whose condition is decided by [C] or mentions only the
+     samples, sums and products with a positive constant, whose probability
+     (the integral of its indicator, exact) is a positive constant, and with
+     [C /\ pi => C'(t)] valid.
+     GUARANTEES: every state of a cell returned has the value 0.  By (Z1)
+     the states of [Z]'s cells form a set closed under the applications
+     their bodies read, where every constant is 0; so in the run reading of
+     an affine system every run from such a state stays there and collects
+     no constant, whatever the [min]/[max] choices, and its value is the
+     probability that the earliest function it unfolds infinitely often is
+     a greatest fixpoint.  By (Z2) and the finitely many cells, from every
+     state of a greatest-fixpoint cell of [Z] an earlier least-fixpoint cell
+     is reached within a bounded number of steps with probability at least
+     a constant [delta > 0], so on the runs that visit that cell infinitely
+     often an earlier least-fixpoint function is unfolded infinitely often,
+     almost surely (Levy's zero-one law): the earliest function unfolded
+     infinitely often is a least fixpoint almost surely, and the value is 0.
+     With no greatest-fixpoint cell in [Z] this is the plain fixpoint fact:
+     0 is a fixpoint of the closed subsystem, values are non-negative, so its
+     least solution is 0.  A question Z3 does not decide, or a path whose
+     probability is not computed exactly, counts as failing, which only
+     shrinks [Z]; that is safe: the cells are used to restrict a template. *)
+  let zero_cells_of pvars (preds : QFL.Pred.t list) cells_of =
+    ActCensus.note "qfl.si_zero_cells.computed";
+    let z = Hashtbl.Poly.create () in
+    List.iter preds ~f:(fun (p : QFL.Pred.t) ->
+        if List.is_empty p.arg_constrs && Option.is_none p.cert then
+          match cells_of p.name with
+          | [] -> ()
+          | cells -> Hashtbl.set z ~key:p.name ~data:cells);
+    let pred_of y =
+      List.find preds ~f:(fun (p : QFL.Pred.t) -> Ident.tvar_equal p.name y)
+    in
+    let index_of y =
+      List.findi preds ~f:(fun _ (p : QFL.Pred.t) -> Ident.tvar_equal p.name y)
+      |> Option.map ~f:fst
+    in
+    let is_mu y =
+      match pred_of y with
+      | Some p -> Stdlib.(p.kind = Predicate.Mu)
+      | None -> false
+    in
+    let valid phi =
+      try
+        Z3Smt.Z3interface.is_valid ~id:None ~timeout:(Some 5000)
+          (LogicOld.get_fenv ()) phi
+      with exn_ when not (Timer.is_async exn_) -> false
+    in
+    let subst_args (callee : QFL.Pred.t) args =
+      Map.Poly.of_alist_exn
+      @@ List.map2_exn callee.args args ~f:(fun (x, _) t -> (x, t))
+    in
+    let lands g path y args =
+      match (Hashtbl.find z y, pred_of y) with
+      | Some (_ :: _ as cells), Some callee ->
+          let sub = subst_args callee args in
+          valid
+            (Formula.mk_imply
+               (Formula.and_of (g :: path))
+               (Formula.or_of
+               @@ List.map cells ~f:(fun cell ->
+                   Formula.subst sub (cell_formula cell))))
+      | _ -> false
+    in
+    (* the truth value a cell gives a condition, a constant condition its own *)
+    let decide cell c =
+      if T_bool.is_true c then Some true
+      else if T_bool.is_false c then Some false
+      else
+        List.find_map cell ~f:(fun (c', b) ->
+            if String.equal (Term.str_of c) (Term.str_of c') then Some b
+            else None)
+    in
+    let is_zero (pred : QFL.Pred.t) cell =
+      let g = cell_formula cell in
+      let rec zero path t =
+        match QFL.UnitInterval.const_of t with
+        | Some q -> Q.equal q Q.zero
+        | None -> (
+            match QFL.Moments.let_sample t with
+            | Some (_, range, body) -> zero (range @ path) body
+            | None -> (
+                match t with
+                | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], _) -> (
+                    match decide cell c with
+                    | Some true -> zero path a
+                    | Some false -> zero path b
+                    | None ->
+                        zero (Formula.of_bool_term c :: path) a
+                        && zero (Formula.of_neg_bool_term c :: path) b)
+                | Term.FunApp (FVar (y, _, _), args, _) when Set.mem pvars y ->
+                    lands g path y args
+                | Term.Var (y, _, _) when Set.mem pvars y -> lands g path y []
+                | Term.FunApp ((T_real.RAdd | T_num.NAdd _), [ a; b ], _) ->
+                    zero path a && zero path b
+                | Term.FunApp ((T_real.RMul | T_num.NMul _), [ a; b ], _) ->
+                    zero path a || zero path b
+                | Term.FunApp (FVar (Ident.Tvar ("min" | "max"), _, _), us, _)
+                  when not (List.is_empty us) ->
+                    List.for_all us ~f:(zero path)
+                | _ -> false))
+      in
+      zero [] pred.body
+    in
+    (* a cell's key: its function and the truth values of its conditions
+       (the conditions of one function are fixed, so these identify it) *)
+    let key_of y cell = (Ident.name_of_tvar y, List.map cell ~f:snd) in
+    (* [steps_of pred cell]: the cells (keys) a definite step from [cell]
+       reaches, computed once per cell *)
+    let steps_memo = Hashtbl.Poly.create () in
+    let steps_of (pred : QFL.Pred.t) cell =
+      Hashtbl.find_or_add steps_memo (key_of pred.name cell) ~default:(fun () ->
+          let g = cell_formula cell in
+          let paths = ref [] in
+          let rec go rs conds w t =
+            match QFL.Unif.let_unif t with
+            | Some (r, body) -> go (r :: rs) conds w body
+            | None -> (
+                match t with
+                | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], _) -> (
+                    match decide cell c with
+                    | Some true -> go rs conds w a
+                    | Some false -> go rs conds w b
+                    | None ->
+                        if
+                          Set.is_subset (Term.fvs_of c)
+                            ~of_:(Set.Poly.of_list rs)
+                        then (
+                          go rs (Formula.of_bool_term c :: conds) w a;
+                          go rs (Formula.of_neg_bool_term c :: conds) w b))
+                | Term.FunApp (FVar (y, _, _), args, _) when Set.mem pvars y ->
+                    paths := (y, args, rs, conds, w) :: !paths
+                | Term.Var (y, _, _) when Set.mem pvars y ->
+                    paths := (y, [], rs, conds, w) :: !paths
+                | Term.FunApp ((T_real.RAdd | T_num.NAdd _), [ a; b ], _) ->
+                    go rs conds w a;
+                    go rs conds w b
+                | Term.FunApp ((T_real.RMul | T_num.NMul _), [ a; b ], _) -> (
+                    match
+                      ( QFL.UnitInterval.const_of a,
+                        QFL.UnitInterval.const_of b )
+                    with
+                    | Some q, _ when Q.gt q Q.zero -> go rs conds (Q.mul w q) b
+                    | _, Some q when Q.gt q Q.zero -> go rs conds (Q.mul w q) a
+                    | _ -> ())
+                | _ -> ())
+          in
+          go [] [] Q.one pred.body;
+          List.filter_map !paths ~f:(fun (y, args, rs, conds, w) ->
+              (* the path's probability: its indicator integrated over its
+                 samples, innermost first; a constant, as no condition on
+                 it mentions the state *)
+              let prob =
+                try
+                  QFL.UnitInterval.const_of
+                  @@ Evaluator.simplify_term
+                  @@ List.fold rs
+                       ~init:
+                         (T_bool.ifte (Formula.and_of conds) (T_real.mk_real w)
+                            (T_real.rzero ()))
+                       ~f:(fun t r -> QFL.Unif.integral r t)
+                with exn_ when not (Timer.is_async exn_) -> None
+              in
+              match (prob, pred_of y) with
+              | Some p, Some callee when Q.gt p Q.zero ->
+                  let ranges =
+                    List.concat_map rs ~f:(fun r ->
+                        let rt = Term.mk_var r T_real.SReal in
+                        [
+                          Formula.geq rt (T_real.rzero ());
+                          Formula.leq rt (T_real.rone ());
+                        ])
+                  in
+                  let sub = subst_args callee args in
+                  let premise = Formula.and_of ((g :: ranges) @ conds) in
+                  List.find_map (cells_of y) ~f:(fun cell' ->
+                      if
+                        valid
+                          (Formula.mk_imply premise
+                             (Formula.subst sub (cell_formula cell')))
+                      then Some (key_of y cell')
+                      else None)
+              | _ -> None))
+    in
+    let in_z (name, bools) =
+      List.exists (Hashtbl.to_alist z) ~f:(fun (y, cells) ->
+          String.equal (Ident.name_of_tvar y) name
+          && List.exists cells ~f:(fun cell ->
+                 List.equal Bool.equal (List.map cell ~f:snd) bools))
+    in
+    let cell_of_key (name, bools) =
+      List.find_map (Hashtbl.to_alist z) ~f:(fun (y, cells) ->
+          if String.equal (Ident.name_of_tvar y) name then
+            List.find_map cells ~f:(fun cell ->
+                if List.equal Bool.equal (List.map cell ~f:snd) bools then
+                  Option.map (pred_of y) ~f:(fun p -> (p, cell))
+                else None)
+          else None)
+    in
+    (* (Z2) for a cell of the greatest-fixpoint function [pred] *)
+    let reaches_earlier_mu (pred : QFL.Pred.t) cell =
+      let bound = index_of pred.name in
+      let seen = Hash_set.Poly.create () in
+      let rec visit = function
+        | [] -> false
+        | k :: rest ->
+            if Hash_set.mem seen k then visit rest
+            else (
+              Hash_set.add seen k;
+              match cell_of_key k with
+              | None -> visit rest
+              | Some (p, c) ->
+                  let earlier =
+                    match (index_of p.name, bound) with
+                    | Some i, Some j -> i < j
+                    | _ -> false
+                  in
+                  if is_mu p.name && earlier then true
+                  else
+                    visit
+                      (List.filter (steps_of p c) ~f:in_z @ rest))
+      in
+      visit (List.filter (steps_of pred cell) ~f:in_z)
+    in
+    let changed = ref true in
+    while !changed do
+      changed := false;
+      List.iter (Hashtbl.to_alist z) ~f:(fun (key, data) ->
+          match pred_of key with
+          | None -> ()
+          | Some pred ->
+              let kept =
+                List.filter data ~f:(fun cell ->
+                    is_zero pred cell
+                    && (is_mu pred.name || reaches_earlier_mu pred cell))
+              in
+              if List.length kept < List.length data then (
+                changed := true;
+                Hashtbl.set z ~key ~data:kept))
+    done;
+    if
+      List.exists (Hashtbl.to_alist z) ~f:(fun (y, cells) ->
+          (not (List.is_empty cells)) && not (is_mu y))
+    then ActCensus.note "qfl.si_zero_cells.nu";
+    Map.Poly.of_alist_exn
+    @@ List.filter_map (Hashtbl.to_alist z) ~f:(fun (y, cells) ->
+        if List.is_empty cells then None else Some (y, cells))
+
   let prove_lower_by_stochastic_invariant ~search (qfl : QFL.Problem.t)
       (query : QFL.Problem.check) b =
+    let qfl =
+      if config.qfl.templates.omega_regular.si_constant_functions then (
+        let qfl', elim = eliminate_known qfl in
+        if not (List.is_empty elim) then
+          Debug.print ~id:None
+          @@ lazy
+               (sprintf
+                  "[omega] stochastic invariant: functions of known solution \
+                   substituted: %s; the system:\n%s"
+                  (String.concat_map_list ~sep:", " elim ~f:(fun (y, v) ->
+                       Ident.name_of_tvar y ^ " = " ^ v))
+                  (QFL.Problem.str_of qfl'));
+        qfl')
+      else qfl
+    in
     let exists_ = exists_of query in
     let pvars = Set.Poly.of_list @@ QFL.Pred.pvars_of_list qfl.preds in
+    let irrelevant =
+      if config.qfl.templates.omega_regular.si_irrelevant_args then (
+        let m = irrelevant_args qfl.preds in
+        if not (Map.Poly.is_empty m) then (
+          ActCensus.note "qfl.si_irrelevant_args";
+          Debug.print ~id:None
+          @@ lazy
+               (sprintf
+                  "[omega] stochastic invariant: arguments the solution does \
+                   not depend on, fixed to 0 in the templates: %s"
+                  (String.concat_map_list ~sep:"; " (Map.Poly.to_alist m)
+                     ~f:(fun (y, xs) ->
+                       Ident.name_of_tvar y ^ " "
+                       ^ String.concat_map_list ~sep:"," xs ~f:(fun (x, _) ->
+                             Ident.name_of_tvar x)))));
+        m)
+      else Map.Poly.empty
+    in
+    (* the guard cells: for a function whose body tests a condition on its
+       arguments under a sampling binder, the first [si_guard_cells] distinct
+       conditions on its arguments its body tests (anywhere), whose truth
+       assignments are the cells of its template *)
+    let max_cells = config.qfl.templates.omega_regular.si_guard_cells in
+    let cell_conds =
+      if max_cells <= 0 then Map.Poly.empty
+      else
+        Map.Poly.of_alist_exn
+        @@ List.filter_map qfl.preds ~f:(fun (pred : QFL.Pred.t) ->
+            if Option.is_some pred.cert || not (List.is_empty pred.annots)
+            then None
+            else
+              let conds, sampled = arg_conds_of pred in
+              if sampled then Some (pred.name, List.take conds max_cells)
+              else None)
+    in
+    let cells_of name =
+      match Map.Poly.find cell_conds name with
+      | None -> []
+      | Some conds ->
+          List.fold_right conds ~init:[ [] ] ~f:(fun c cells ->
+              List.concat_map cells ~f:(fun cell ->
+                  [ (c, true) :: cell; (c, false) :: cell ]))
+    in
+    let zero_cells =
+      if
+        Map.Poly.is_empty cell_conds
+        || not config.qfl.templates.omega_regular.si_zero_cells
+      then Map.Poly.empty
+      else zero_cells_of pvars qfl.preds cells_of
+    in
+    if not (Map.Poly.is_empty cell_conds) then (
+      ActCensus.note "qfl.si_guard_cells";
+      if Map.Poly.exists zero_cells ~f:(Fn.non List.is_empty) then
+        ActCensus.note "qfl.si_zero_cells";
+      Debug.print ~id:None
+      @@ lazy
+           (sprintf
+              "[omega] stochastic invariant: templates split on the guard \
+               cells %s; cells of value 0 (template -1): %s"
+              (String.concat_map_list ~sep:"; " (Map.Poly.to_alist cell_conds)
+                 ~f:(fun (y, cs) ->
+                   Ident.name_of_tvar y ^ " "
+                   ^ String.concat_map_list ~sep:"," cs ~f:Term.str_of))
+              (String.concat_map_list ~sep:"; " (Map.Poly.to_alist zero_cells)
+                 ~f:(fun (y, cells) ->
+                   Ident.name_of_tvar y ^ " "
+                   ^ String.concat_map_list ~sep:" | " cells
+                       ~f:(fun cell -> Formula.str_of (cell_formula cell))))))
+    ;
     let templ_paramss, templ_preds =
       List.unzip
       @@ List.map qfl.preds ~f:(fun pred ->
@@ -5661,16 +7197,50 @@ module Make (Cfg : Config.ConfigType) = struct
           | None ->
           let t = config.qfl.templates.postfp in
           let template =
+            match Map.Poly.find cell_conds pred.name with
+            | Some conds ->
+                let zeros =
+                  Option.value ~default:[] (Map.Poly.find zero_cells pred.name)
+                in
+                cell_template ~term_degree:t.term_degree ~zeros pred.args conds
+            | None ->
             Templ.gen_quant_template
               ~fixed_leaf:(fixed_leaf_of t pred.args)
               ~num_conds:t.num_conds
               ~use_orig_ite:t.use_orig_ite
+              ~lift_arith_ites:t.lift_arith_ites
               ~annot_branches_follow_ite:t.annot_branches_follow_ite
               ~cond_branches_follow_ite:t.cond_branches_follow_ite
               ~cond_degree:t.cond_degree ~term_degree:t.term_degree pred.args
               pred.body pred.annots
           in
-          (template.templ_params, (pred.name, (pred.args, template.quant_pred))))
+          (* an argument the solution does not depend on is fixed to 0 in
+             the template.  This only narrows the candidates, so a
+             certificate found is still checked by both steps.  It loses no
+             certificate of the templates built here: they are affine in
+             the argument on cells cut by conditions that do not read it, so
+             the argument ranges over all values in each cell, and a
+             non-zero coefficient would put [l > 1] inside [{l >= 0}].  (An
+             arbitrary certificate can be lost: a caller may pass a draw [r]
+             into such a position; [Y y = 1], [X = unif r. Y r],
+             [l_Y y = min(y, 1)], [l_X = 1/2] is a certificate, and [y]
+             fixed to 0 breaks it.)  The gain: an application under an integral whose successor state
+             carries the integration variable only in such an argument then
+             has a sign test without it, which the exact integration needs *)
+          let quant_pred =
+            match Map.Poly.find irrelevant pred.name with
+            | None -> template.quant_pred
+            | Some xs ->
+                Term.subst
+                  (Map.Poly.of_alist_exn
+                  @@ List.filter_map xs ~f:(fun (x, s) ->
+                         match s with
+                         | T_real.SReal -> Some (x, T_real.rzero ())
+                         | T_int.SInt -> Some (x, T_int.zero ())
+                         | _ -> None))
+                  template.quant_pred
+          in
+          (template.templ_params, (pred.name, (pred.args, quant_pred))))
     in
     List.iter qfl.preds ~f:(fun pred ->
         Option.iter pred.cert ~f:(fun cert ->
@@ -5711,17 +7281,91 @@ module Make (Cfg : Config.ConfigType) = struct
       in
       match query.left with Some left -> Formula.mk_imply left goal | None -> goal
     in
+    (* [plus_in_cell cell t]: [plus t] at the states of [cell] (a cell of the
+       function whose body [t] is, over its own arguments), with every
+       conditional whose condition the cell decides replaced by its branch:
+       in the body, and in each template [l_Y t] read at an application.  A
+       condition is decided when it is, as a term, one of the cell's
+       conditions and none of its variables is rebound on the way down (a
+       [let] or a sampling binder), or when it is closed and simplifies to a
+       constant.  Exact: at a state of the cell the result has the value
+       [plus t] has.  Why: the condition of a function split into cells read
+       every cell template of the callee under every cell of its own, and
+       the cases multiplied past what the exact elimination reads (more than
+       4096 on a three-function server loop); decided per cell, each
+       template collapses to the one cell its arguments are in. *)
+    let plus_in_cell cell =
+      let decide shadow c =
+        let fvs = Term.fvs_of c in
+        if not (Set.is_empty (Set.inter fvs shadow)) then None
+        else
+          match
+            List.find_map cell ~f:(fun (c', b) ->
+                if String.equal (Term.str_of c) (Term.str_of c') then Some b
+                else None)
+          with
+          | Some b -> Some b
+          | None when Set.is_empty fvs ->
+              let c = Evaluator.simplify_term c in
+              if T_bool.is_true c then Some true
+              else if T_bool.is_false c then Some false
+              else None
+          | None -> None
+      in
+      let rec dec shadow t =
+        match QFL.Moments.let_sample t with
+        | Some (z, _, _) ->
+            QFL.Moments.map_sample_body t ~f:(dec (Set.add shadow z))
+        | None -> (
+            match t with
+            | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], info) -> (
+                match decide shadow c with
+                | Some true -> dec shadow a
+                | Some false -> dec shadow b
+                | None ->
+                    Term.mk_fsym_app ~info T_bool.IfThenElse
+                      [ c; dec shadow a; dec shadow b ])
+            | Term.FunApp ((T_bool.Formula _ | T_array.ALambda _), _, _) ->
+                plus t
+            | Term.FunApp (FVar (y, _, _), args, _) when Set.mem pvars y ->
+                let v = dec shadow (l_at y args) in
+                T_bool.ifte (Formula.geq v (T_real.rzero ())) v (T_real.rzero ())
+            | Term.Var (y, _, _) when Set.mem pvars y ->
+                let v = dec shadow (l_at y []) in
+                T_bool.ifte (Formula.geq v (T_real.rzero ())) v (T_real.rzero ())
+            | Term.FunApp (sym, ts, info) ->
+                Term.mk_fsym_app ~info sym (List.map ts ~f:(dec shadow))
+            | Term.LetTerm (x, s, def, body, _) ->
+                Term.mk_let_term x s (dec shadow def)
+                  (dec (Set.add shadow x) body)
+            | t -> t)
+      in
+      dec Set.Poly.empty
+    in
     (* the conditions of step 1 on [pred], each under the antecedents [ants]
-       (conjunctions over [pred.args]) *)
+       (conjunctions over [pred.args]); a function split into cells is asked
+       them cell by cell, under the cell's formula, with the conditions the
+       cell decides decided ([plus_in_cell]): the cells cover every state, so
+       the conditions are the same *)
     let postfp_constrs ants (pred : QFL.Pred.t) =
       let l = l_at pred.name (args_of pred) in
-      let inside = Formula.geq l (T_real.rzero ()) in
+      let cases =
+        match cells_of pred.name with
+        | [] -> [ ([], l, plus pred.body) ]
+        | cells ->
+            List.map cells ~f:(fun cell ->
+                let dec = plus_in_cell cell in
+                ([ cell_formula cell ], dec l, dec pred.body))
+      in
       List.concat_map ants ~f:(fun ant ->
-          let ant = Formula.and_of (ant @ [ inside ]) in
-          [
-            Formula.mk_imply ant (Formula.leq l (T_real.rone ()));
-            Formula.mk_imply ant (Formula.leq l (plus pred.body));
-          ])
+          List.concat_map cases ~f:(fun (cf, l, body) ->
+              let ant =
+                Formula.and_of (ant @ cf @ [ Formula.geq l (T_real.rzero ()) ])
+              in
+              [
+                Formula.mk_imply ant (Formula.leq l (T_real.rone ()));
+                Formula.mk_imply ant (Formula.leq l body);
+              ]))
     in
     let constrs =
       List.concat_map qfl.preds ~f:(postfp_constrs [ [] ]) @ [ goal ]
@@ -6069,36 +7713,77 @@ module Make (Cfg : Config.ConfigType) = struct
                 @@ synthesize_omega_regular_supermartingale target
                      (None, fst (exists_of q), snd (exists_of q)))
           in
-          (* The stochastic-invariant step adds nothing on a query that asks
-             every state of its function with no precondition and a bound
-             [b >= 0] of the system it reads (the system for a lower bound,
-             the dual with [1 - b] for an upper one): its goal [l >= b] at
-             every state puts every state in the region [{l >= 0}], so its
-             progress measures prove the value 1 at every state reachable
-             from the function, of a system whose bodies are the original
-             ones with every constant replaced by 0 (and an application
-             outside the region by 0) -- below the total-mass-one system the
-             value-1 attempts above read, whose constants become [c] times an
-             accepting sink.  A certificate of the step is then one of the
-             value 1 from the queried function, which the attempt with
-             invariant templates above asks of the larger system; the step
-             differs only by its templates' split on the sign of [l], which
-             holds everywhere.  So it is not tried there: its post-fixed
-             point problem is bilinear (conditions on [l] under [l]'s own
-             sign), and on a walk with three guarded branches PolyQEnt did
-             not return within a minute, where the answer is [unknown]
-             anyway. *)
+          (* A query that asks every state of its function with no
+             precondition and a bound [b >= 0] of the system it reads (the
+             system for a lower bound, the dual with [1 - b] for an upper
+             one).  Its goal [l >= b] at every state puts every state of the
+             QUERIED function in the region [{l >= 0}], but not the states of
+             the functions it reaches: a rejecting loop reached after a draw
+             (a least fixpoint of value 0, or after the substitution of
+             functions of known solution a constant 0) stays outside the
+             region, and leaving the region reads as 0.  So the step can
+             prove bounds strictly between 0 and 1 there, which no value-1
+             certificate can.  It is tried only when the queried function's
+             solution depends on none of its arguments ([irrelevant_args] of
+             the system the step reads), so that the query asks one value,
+             at the queried point: a race won with probability 0.4 by a
+             program that assigns its variables before reading them.  On a
+             function of its state (a walk) the step's post-fixed point
+             problem is bilinear, and solves there did not return within a
+             minute (a walk with three guarded branches; an integer walk
+             whose query is refuted nowhere, decided [unknown] in seconds
+             without the step), so it is not tried there, nor anywhere with
+             [si_every_state] off. *)
+          let at_queried_point () =
+            let source =
+              if lower then Ok qfl else QFL.UnitInterval.dual_problem qfl
+            in
+            match source with
+            | Error _ -> false
+            | Ok source -> (
+                let source =
+                  if config.qfl.templates.omega_regular.si_constant_functions
+                  then fst (eliminate_known source)
+                  else source
+                in
+                match
+                  List.find source.preds ~f:(fun (p : QFL.Pred.t) ->
+                      Ident.tvar_equal p.name q.name)
+                with
+                | None -> false
+                | Some pred -> (
+                    match
+                      Map.Poly.find (irrelevant_args source.preds) q.name
+                    with
+                    | None -> List.is_empty pred.args
+                    | Some xs -> List.length xs = List.length pred.args))
+          in
           let quantitative () =
             let target_b = if lower then b else Q.sub Q.one b in
-            if every_state && Option.is_none q.left && Q.(geq target_b zero)
+            let every_state_no_pre =
+              every_state && Option.is_none q.left && Q.(geq target_b zero)
+            in
+            if every_state_no_pre then ActCensus.note "qfl.si_every_state";
+            if
+              every_state_no_pre
+              && not
+                   (config.qfl.templates.omega_regular.si_every_state
+                   && at_queried_point ())
             then (
               Debug.print ~id:None
               @@ lazy
                    "[omega] the stochastic invariant is not tried: the query \
-                    asks every state with no precondition, where it proves \
-                    only the value 1 already asked";
+                    asks every state with no precondition, of a function \
+                    whose solution depends on its arguments (or \
+                    si_every_state is off)";
               false)
-            else quantitative ()
+            else (
+              if every_state_no_pre then
+                ActCensus.note "qfl.si_every_state.at_point";
+              let proved = quantitative () in
+              if proved && every_state_no_pre then
+                ActCensus.note "qfl.si_every_state.proved";
+              proved)
           in
           if joint then quantitative ()
           else
@@ -6405,12 +8090,20 @@ module Make (Cfg : Config.ConfigType) = struct
      recorded in this process before the third copy is forked, is
      inherited by it); a third copy asked after the race reads the records
      the finished bound's copy left. *)
-  let race_bound_and_negation ?bound_fixed ~decisive ~bound ~negation () =
+  (* the copies' names, by position, on every line they write to standard
+     error ([PCSatCommon.ForkedQuery.race_all]'s [names]): the copies share
+     this process's standard error, and a line of the negation's attempt
+     read as the bound's says the opposite of what happened *)
+  let race_copy_names = [ "bound"; "negation" ]
+
+  (* [?on_only]: passed to [PCSatCommon.ForkedQuery.race_all] as it is *)
+  let race_bound_and_negation ?bound_fixed ?on_only ~decisive ~bound ~negation
+      () =
     Common.PhaseTime.with_phase "qfl-negation-race" (fun () ->
         match bound_fixed with
         | None ->
             PCSatCommon.ForkedQuery.race_all ~tree:true ~ms:(86_400 * 1000)
-              ~decisive [ bound; negation ]
+              ?on_only ~names:race_copy_names ~decisive [ bound; negation ]
         | Some bound_fixed ->
             let dir =
               Core_unix.mkdtemp
@@ -6445,8 +8138,9 @@ module Make (Cfg : Config.ConfigType) = struct
                    Core_unix.rmdir dir
                  with exn_ when not (Timer.is_async exn_) -> ()))
               ~f:(fun () ->
-                PCSatCommon.ForkedQuery.race_all ~tree:true
+                PCSatCommon.ForkedQuery.race_all ~tree:true ?on_only
                   ~on_start:(fun k pid -> if k = 0 then leader_pid := Some pid)
+                  ~names:(race_copy_names @ [ "bound-fixed" ])
                   ~ms:(86_400 * 1000) ~decisive
                   [
                     in_role (Some PolyQEnt.Solver.Leader) bound;
@@ -6596,6 +8290,107 @@ module Make (Cfg : Config.ConfigType) = struct
      itself (an integral the procedure cannot take, say) is re-raised when
      nothing settles the query, as the bound checker's own refusal is, so
      that it reads as a refusal and not as an [unknown]. *)
+  (* [closed_form_verdict qfl q b]: the verdict of the bound query [q] (with
+     the constant bound [b]) when, once the functions of known solution are
+     substituted ([QFL.UnitInterval.eliminate_constant_functions], exact),
+     the queried function's body applies no function: that body is then the
+     function's solution, so the query is a formula of real arithmetic with
+     its integrals in closed form ([integrate_all], exact), [Valid] when Z3
+     proves it for every instance satisfying the precondition and [Invalid]
+     when Z3 gives an instance satisfying the precondition where the bound
+     fails.  A declared domain on the queried function is taken only with
+     [si_closed_domains] and [bound_domains_check] proving the domains closed
+     and the query's call inside its function's domain under the
+     precondition: the body is then the solution on the domain, every
+     instance the precondition admits is in it, and a refuting instance is
+     one of them.  [None] otherwise (an application left, existential
+     parameters, a domain not so proved, an integral the closed form
+     refuses, or Z3 undecided), and the procedures below are asked as
+     before.  Why: on a query whose value lies strictly between 0 and 1 the
+     value-1 attempts of the bound and of its negation run first and must
+     fail, and a failing progress-measure solve can take the whole budget,
+     while a draw that only chooses between an accepting and a rejecting
+     loop leaves the value as an integral of constants. *)
+  let closed_form_verdict (qfl : QFL.Problem.t) (q : QFL.Problem.check) b =
+    if
+      (not config.qfl.templates.omega_regular.si_constant_functions)
+      || not (List.is_empty q.eparams)
+    then None
+    else
+      let qfl', elim = eliminate_known qfl in
+      match
+        List.find qfl'.preds ~f:(fun (p : QFL.Pred.t) ->
+            Ident.tvar_equal p.name q.name)
+      with
+      | None -> None
+      | Some pred
+        when (not (List.is_empty pred.arg_constrs))
+             && not
+                  (config.qfl.templates.omega_regular.si_closed_domains
+                  && Result.is_ok (bound_domains_check qfl q)) ->
+          None
+      | Some pred -> (
+          let pvars = QFL.UnitInterval.pvars_of qfl' in
+          match QFL.UnitInterval.of_term pvars pred.body with
+          | exception QFL.UnitInterval.Not_unit _ -> None
+          | u when QFL.UnitInterval.has_app u -> None
+          | _ -> (
+              let value =
+                Term.subst
+                  (Map.Poly.of_alist_exn
+                  @@ List.map2_exn pred.args q.args ~f:(fun (x, _) t -> (x, t)))
+                  pred.body
+              in
+              let bt = T_real.mk_real b in
+              let goal =
+                match (q.kind, q.strict) with
+                | QFL.Problem.LB, false -> Formula.geq value bt
+                | LB, true -> Formula.gt value bt
+                | UB, false -> Formula.leq value bt
+                | UB, true -> Formula.lt value bt
+              in
+              let ant = Option.value q.left ~default:(Formula.mk_true ()) in
+              Debug.print ~id:None
+              @@ lazy
+                   (sprintf
+                      "[omega] closed form of %s after substituting %s: %s"
+                      (Ident.name_of_tvar q.name)
+                      (String.concat_map_list ~sep:", " elim ~f:(fun (y, v) ->
+                           Ident.name_of_tvar y ^ " = " ^ v))
+                      (Term.str_of value));
+              match
+                integrate_all
+                  [ Formula.mk_imply ant goal;
+                    Formula.and_of [ ant; Formula.mk_neg goal ] ]
+              with
+              | exception Common.Refusal.Refused why ->
+                  Debug.print ~id:None
+                  @@ lazy ("[omega] the closed form is not integrated: " ^ why);
+                  None
+              | [ valid_phi; refute_phi ] ->
+                  let fenv = LogicOld.get_fenv () in
+                  if
+                    try
+                      Z3Smt.Z3interface.is_valid ~id:None ~timeout:(Some 5000)
+                        fenv valid_phi
+                    with exn_ when not (Timer.is_async exn_) -> false
+                  then Some (Verdict.Valid, "the closed form of the value")
+                  else (
+                    match
+                      try
+                        Z3Smt.Z3interface.check_sat ~id:None
+                          ~timeout:(Some 5000) fenv [ refute_phi ]
+                      with exn_ when not (Timer.is_async exn_) ->
+                        `Unknown (Exn.to_string exn_)
+                    with
+                    | `Sat _ ->
+                        Some
+                          ( Verdict.Invalid,
+                            "the closed form of the value fails the bound at \
+                             an instance of the precondition" )
+                    | _ -> None)
+              | _ -> None))
+
   let check_bounds_by_almost_sure ~print_sol ?as_read (sols, pareto_cache)
       (qfl : QFL.Problem.t) (query : QFL.Problem.check) =
     let as_read = Option.value as_read ~default:query in
@@ -6609,7 +8404,7 @@ module Make (Cfg : Config.ConfigType) = struct
         | Error reason -> reason
         | Ok _ -> "an integer sort remains");
     Timer.start ();
-    pqe_tally := (0, 0., 0, 0.);
+    set_pqe_tally (0, 0., 0, 0.);
     let finish ?(why = "") sol =
       let time = Timer.stop () in
       Debug.print ~id:None
@@ -6640,6 +8435,9 @@ module Make (Cfg : Config.ConfigType) = struct
         else if invalid_by_range then
           finish ~why:"the values lie in [0, 1]" Verdict.Invalid
         else
+          match closed_form_verdict qfl query b with
+          | Some (verdict, why) -> finish ~why verdict
+          | None ->
           (* The logic is closed under complement over [0, 1]: the negation
              of [X t >= b] is [X t < b], an upper bound proved through the
              dual like any other.  So a query that cannot be proved is
@@ -6689,7 +8487,7 @@ module Make (Cfg : Config.ConfigType) = struct
                     prove_bound query || (joint && prove_bound ~joint query)
                   in
                   PCSatCommon.ForkedQuery.race_log (sprintf "as-attempt bound copy proved=%b" proved);
-                  `Bound (proved, !pqe_tally, !refused))
+                  `Bound (proved, get_pqe_tally (), !refused))
                 ?bound_fixed:
                   (if config.qfl.fixed_multipliers_race
                       && (primal_runs_native_pqe ()
@@ -6711,7 +8509,7 @@ module Make (Cfg : Config.ConfigType) = struct
                                || (joint && prove_bound ~joint query)
                              in
                              PCSatCommon.ForkedQuery.race_log (sprintf "as-attempt bound_fixed copy proved=%b" proved);
-                             `Bound (proved, !pqe_tally, !refused))))
+                             `Bound (proved, get_pqe_tally (), !refused))))
                    else None)
                 ~negation:(fun () ->
                   let why =
@@ -6722,14 +8520,14 @@ module Make (Cfg : Config.ConfigType) = struct
                     | None -> None
                   in
                   PCSatCommon.ForkedQuery.race_log (sprintf "as-attempt negation copy refuted=%b" (Option.is_some why));
-                  `Negation (why, !pqe_tally))
+                  `Negation (why, get_pqe_tally ()))
                 ()
             with
             | `First (_, `Bound (_, tally, _)) ->
-                pqe_tally := tally;
+                set_pqe_tally tally;
                 finish Verdict.Valid
             | `First (_, `Negation (why, tally)) ->
-                pqe_tally := tally;
+                set_pqe_tally tally;
                 finish ?why Verdict.Invalid
             | `None_decisive got ->
                 (* both tallies, summed, as the sequence would have counted *)
@@ -6739,9 +8537,7 @@ module Make (Cfg : Config.ConfigType) = struct
                   | _ -> ());
                 Array.iter got ~f:(function
                   | Some (`Bound (_, t, _) | `Negation (_, t)) ->
-                      let ns, ts, nf, tf = !pqe_tally
-                      and ns', ts', nf', tf' = t in
-                      pqe_tally := (ns + ns', ts +. ts', nf + nf', tf +. tf')
+                      add_pqe_tally t
                   | None -> ());
                 unknown ()
           else if prove_bound query then finish Verdict.Valid
@@ -6767,11 +8563,11 @@ module Make (Cfg : Config.ConfigType) = struct
      caller's hold-back is restored on return. *)
   let attempt_deferred ~sols ~pareto_cache f =
     let line = ref None in
-    let outer = !deferred_verdict in
-    deferred_verdict := Some line;
+    let outer = !(deferred_verdict_ref ()) in
+    (deferred_verdict_ref ()) := Some line;
     let res, refused =
       Exn.protect
-        ~finally:(fun () -> deferred_verdict := outer)
+        ~finally:(fun () -> (deferred_verdict_ref ()) := outer)
         ~f:(fun () ->
           try (f (), None)
           with Common.Refusal.Refused why as exn ->
@@ -6789,7 +8585,7 @@ module Make (Cfg : Config.ConfigType) = struct
      an enclosing caller that holds lines back itself *)
   let emit_deferred line =
     Option.iter line ~f:(fun line ->
-        match !deferred_verdict with
+        match !(deferred_verdict_ref ()) with
         | Some r -> r := Some line
         | None -> print_endline line)
 
@@ -6809,11 +8605,17 @@ module Make (Cfg : Config.ConfigType) = struct
       @@ lazy
            (sprintf "[refutation] the bound checker on the negation: %s"
               (QFL.Problem.str_of { qfl with query = Check q }));
+      let on_negation = on_negation_ref () in
+      let outer = !on_negation in
+      on_negation := true;
       let _, v, _, _ =
-        attempt_deferred ~sols ~pareto_cache (fun () ->
-            check_bounds ~print_sol ~int_states (i, sols, pareto_cache)
-              { qfl with query = Check q }
-              q)
+        Common.Timer.protect
+          ~finally:(fun () -> on_negation := outer)
+          (fun () ->
+            attempt_deferred ~sols ~pareto_cache (fun () ->
+                check_bounds ~print_sol ~int_states (i, sols, pareto_cache)
+                  { qfl with query = Check q }
+                  q))
       in
       match v with Some Verdict.Valid -> true | _ -> false
     in
@@ -6880,15 +8682,75 @@ module Make (Cfg : Config.ConfigType) = struct
      so the almost-sure procedure that would prove the bound in seconds was
      never reached (seven LazyLexRSM termination programs written as pGCL,
      whose rendering-identical [nu]-sink systems the almost-sure procedure
-     proves in 1-38 s, reached a 60 s limit in three runs of three). *)
-  let check_bounds_refuting ?(bound_by_almost_sure = false) ~print_sol
-      ~int_states ~as_read ~almost_sure (i, sols, pareto_cache)
+     proves in 1-38 s, reached a 60 s limit in three runs of three).
+
+     [wide] (default none): the same query relaxed from the integers with
+     the wide reading of the integer comparisons, given by the caller when
+     [qfl] is its narrow relaxation and the wide one is asked next if this
+     attempt settles nothing ([qfl.int_guards_wide_retry]).  Raced, and
+     under [qfl.int_guards_wide_raced], [check_bounds] on [wide] runs as one
+     more copy, its [valid] or [invalid] kept with its own verdict line.
+     Its verdict is a verdict of the integer problem (either reading agrees
+     with the input at every integer state), so it can contradict neither
+     the bound's nor the negation's, and the copy changes only when the
+     wide reading's answer arrives: a true bound that the narrow reading
+     cannot certify (its value jumps between the integers where the wide
+     one's does not) leaves the refutation searching for a proof of a false
+     negation, and that search need not end within the run's limit (a
+     random walk on [(0, 6)] printed as [0 <= 5 - x /\ 0 <= x - 1] and
+     proved at once under the wide reading reached a 120 s limit in three
+     runs of three).  In sequence nothing is added, as for
+     [bound_by_almost_sure].
+
+     [int_reading] (default none): [integer_states_reading] of the problem
+     as read, given by the caller.  Raced, under
+     [qfl.integer_states_raced], with [int_states] none (the attempt is not
+     already at the integer states) and [int_reading] some, two more copies
+     run the bound's attempt and the refutation, both with the obligations
+     stated at the integer states only; either one's [valid] or [invalid]
+     or refutation is kept.  Why its verdict is the
+     input's: the positions of [int_reading] hold an integer at the
+     query's state, and every application in a body made at such a state
+     lands at such a state, real-sorted positions included (they are kept
+     only where every term reaching them is integral), so the least
+     fixpoint on those states is that of the equations restricted to them
+     and a certificate whose obligations hold there bounds it; a
+     refutation's instance gives the integer parameters integer values and
+     no real parameter occurs at those positions, so the negation's state
+     is such a state too.  So it can contradict neither the bound's nor
+     the negation's copy, and changes only when an answer arrives: a bound
+     whose guard is an open real comparison over integer-valued states
+     ([0 < x < 20]) can have an affine certificate valid at the integers
+     and none valid at every real state, and the refutation's search for a
+     proof of the false negation then need not end within the run's limit
+     (six such pGCL programs written by hand reached a 120 s limit, and
+     answered in under a second with the obligations at the integers).
+
+     Release.  Raced, once every copy that tries to prove the bound (the
+     bound's, the almost-sure attempt's, the wide reading's, the
+     integer-state reading's) has ended without settling the query and only
+     refutation copies still run, a portfolio's stage running this
+     procedure lets the next stage start beside it
+     ([Common.SequentialPortfolio.release_next]).  Contract: this changes
+     only when the next stage starts, never what this procedure returns or
+     prints; every answer the portfolio prints is still one a stage printed
+     for the question (no effect outside a portfolio, in its last stage, or
+     once released).  Why: a refutation of a true bound searches for a proof
+     of a false negation, and that search need not end within the run's
+     limit (an almost-sure procedure on the negation held a solver call to
+     the 120 s limit while the bound copies had ended in under a second),
+     which kept a next stage that answers in a second from ever starting.
+     In sequence nothing is released.  A bound copy that begins
+     [lb_ladder_retry]'s second attempt releases the next stage itself (see
+     there), since the copies proving the bound then do not end. *)
+  let check_bounds_refuting ?(bound_by_almost_sure = false) ?wide ?int_reading
+      ~print_sol ~int_states ~as_read ~almost_sure (i, sols, pareto_cache)
       (qfl : QFL.Problem.t) (query : QFL.Problem.check) =
     if not config.qfl.refute_by_negation then
       check_bounds ~print_sol ~int_states (i, sols, pareto_cache) qfl query
     else
       let elapsed = Timer.make () in
-      let saved = !verdicts_printed in
+      let saved = !(verdicts_printed_ref ()) in
       let unit_valued = Result.is_ok (QFL.UnitInterval.check qfl) in
       let as_bound =
         bound_by_almost_sure && unit_valued
@@ -6933,15 +8795,15 @@ module Make (Cfg : Config.ConfigType) = struct
       let keep_first (res1, v1, line1, refused1) =
         match refused1 with
         | Some exn ->
-            verdicts_printed := saved;
+            (verdicts_printed_ref ()) := saved;
             raise exn
         | None ->
-            verdicts_printed := saved @ if i >= 0 then Option.to_list v1 else [];
+            (verdicts_printed_ref ()) := saved @ if i >= 0 then Option.to_list v1 else [];
             emit_deferred line1;
             res1
       in
       let refuted why =
-        verdicts_printed := saved;
+        (verdicts_printed_ref ()) := saved;
         Debug.print ~id:None
         @@ lazy (sprintf "[8. Solver result]\nresult: invalid\nreason: %s" why);
         print_query_verdict ~print_sol ~top_level:(i >= 0)
@@ -6951,7 +8813,7 @@ module Make (Cfg : Config.ConfigType) = struct
       in
       let proved_by_almost_sure () =
         Common.PhaseTime.event "qfl-value-one-as-bound-proved";
-        verdicts_printed := saved;
+        (verdicts_printed_ref ()) := saved;
         Debug.print ~id:None
         @@ lazy
              "[8. Solver result]\n\
@@ -6964,6 +8826,17 @@ module Make (Cfg : Config.ConfigType) = struct
       in
       let pareto_off =
         match config.qfl.pareto_cache with No_cache -> true | _ -> false
+      in
+      (* called by the race once every copy proving the bound has ended
+         undecided and only refutation copies run (see [Release] above) *)
+      let release_to_next_stage () =
+        Common.PhaseTime.event "qfl-negation-race-release";
+        if Common.SequentialPortfolio.release_pending () then (
+          ActCensus.note "qfl.negation_race_release";
+          PCSatCommon.ForkedQuery.race_log
+            "lb-attempt bound side undecided: next stage released";
+          Common.SequentialPortfolio.release_next ())
+        else ActCensus.note "qfl.negation_race_release.nothing_to_release"
       in
       PCSatCommon.ForkedQuery.race_log
         (sprintf "lb-attempt raced=%b as_bound=%b" (negation_raced ()) as_bound);
@@ -6989,62 +8862,210 @@ module Make (Cfg : Config.ConfigType) = struct
             Option.map refused1 ~f:(fun why -> Common.Refusal.Refused why) )
         in
         let decisive = function
-          | `Bound (Some (Verdict.Valid | Verdict.Invalid), _, _, _) -> true
-          | `Bound _ -> false
-          | `Negation why -> Option.is_some why
+          | `Bound (Some (Verdict.Valid | Verdict.Invalid), _, _, _)
+          | `Wide (Some (Verdict.Valid | Verdict.Invalid), _, _, _)
+          | `Int_bound (Some (Verdict.Valid | Verdict.Invalid), _, _, _) ->
+              true
+          | `Bound _ | `Wide _ | `Int_bound _ -> false
+          | `Negation why | `Int_negation why -> Option.is_some why
           | `Almost_sure proved -> proved
         in
-        let race ~bound ~negation =
-          if as_bound then (
-            Common.PhaseTime.event "qfl-value-one-as-bound-raced";
-            (* a third copy beside [race_bound_and_negation]'s two, with
-               the same contract (plain data back, no verdict line) *)
-            Common.PhaseTime.with_phase "qfl-negation-race" (fun () ->
-                PCSatCommon.ForkedQuery.race_all ~tree:true
-                  ~ms:(86_400 * 1000) ~decisive
-                  [
-                    bound;
-                    negation;
+        (* the bound's attempt as a copy sends back: its verdict, its held
+           back line, its refusal's reason and an error's text *)
+        let bound_data (res, v, line, refused) =
+          ( v,
+            line,
+            Option.map refused ~f:(function
+              | Common.Refusal.Refused why -> why
+              | exn -> Exn.to_string exn),
+            match res with
+            | Ok _ -> None
+            | Error e -> Some (Error.to_string_hum e) )
+        in
+        (* the wide reading's bound attempt ([wide]), when it is raced *)
+        let wide_copy =
+          match wide with
+          | Some (wide : QFL.Problem.t) when config.qfl.int_guards_wide_raced
+            -> (
+              match wide.query with
+              | Check wide_query ->
+                  Some
                     (fun () ->
-                      let p = prove_bound_by_almost_sure () in
-                      PCSatCommon.ForkedQuery.race_log (sprintf "lb-attempt as-bound copy proved=%b" p);
-                      `Almost_sure p);
-                  ]))
-          else race_bound_and_negation ~decisive ~bound ~negation ()
+                      let ((_, v, _, _) as a) =
+                        attempt_deferred ~sols ~pareto_cache (fun () ->
+                            check_bounds ~print_sol ~int_states
+                              (i, sols, pareto_cache) wide wide_query)
+                      in
+                      PCSatCommon.ForkedQuery.race_log
+                        (sprintf "lb-attempt wide copy v=%s"
+                           (match v with
+                           | Some v -> Verdict.str_of v
+                           | None -> "none"));
+                      `Wide (bound_data a))
+              | DistCheck _ | Finite _ -> None)
+          | Some _ | None -> None
+        in
+        (* the reading at the integer states ([int_reading]), when it is
+           raced: two more copies, its bound attempt and its refutation,
+           whose negations are proved by the bound checker under the same
+           reading only (the almost-sure procedure on a negation reads no
+           integer state, so it would repeat the negation's copy).  Two
+           copies, not the refutation after the attempt: on a false lower
+           bound the attempt at the integer states need not end within the
+           run's limit while the refutation there ends at once (three
+           hand-written walks whose bound is false: the attempt sent nothing
+           in 60 s, and with the reading switched on, where the two race,
+           the refutation answered in 0.5 s) *)
+        let int_states_copies =
+          match int_reading with
+          | Some reading
+            when config.qfl.integer_states_raced && Option.is_none int_states
+            ->
+              let int_states = Some reading in
+              [
+                (fun () ->
+                  let ((_, v, _, _) as a) =
+                    attempt_deferred ~sols ~pareto_cache (fun () ->
+                        check_bounds ~print_sol ~int_states
+                          (i, sols, pareto_cache) qfl query)
+                  in
+                  PCSatCommon.ForkedQuery.race_log
+                    (sprintf "lb-attempt integer-states bound copy v=%s"
+                       (match v with
+                       | Some v -> Verdict.str_of v
+                       | None -> "none"));
+                  `Int_bound (bound_data a));
+                (fun () ->
+                  let prove =
+                    negation_prover ~print_sol ~int_states ~almost_sure:false
+                      (i, sols, pareto_cache) qfl
+                  in
+                  let w = refute_by_negation ~prove ~as_read query in
+                  PCSatCommon.ForkedQuery.race_log
+                    (sprintf "lb-attempt integer-states negation copy refuted=%b"
+                       (Option.is_some w));
+                  `Int_negation w);
+              ]
+          | Some _ | None -> []
+        in
+        let race ~bound ~negation =
+          let as_bound_copy =
+            if as_bound then
+              Some
+                (fun () ->
+                  let p = prove_bound_by_almost_sure () in
+                  PCSatCommon.ForkedQuery.race_log (sprintf "lb-attempt as-bound copy proved=%b" p);
+                  `Almost_sure p)
+            else None
+          in
+          if
+            as_bound || Option.is_some wide_copy
+            || not (List.is_empty int_states_copies)
+          then (
+            if as_bound then
+              Common.PhaseTime.event "qfl-value-one-as-bound-raced";
+            if Option.is_some wide_copy then (
+              Common.PhaseTime.event "qfl-int-guards-wide-raced";
+              ActCensus.note "qfl.int_guards_wide_raced");
+            if not (List.is_empty int_states_copies) then (
+              Common.PhaseTime.event "qfl-integer-states-raced";
+              ActCensus.note "qfl.integer_states_raced");
+            (* more copies beside [race_bound_and_negation]'s two, with the
+               same contract (plain data back, no verdict line); the bound's
+               copy stays at position 0 *)
+            (* the integer-state reading's copies are auxiliary: the race
+               ends when the others have all ended, as it did without them,
+               so a copy of that reading that does not end (an attempt at a
+               bound that has no certificate there) cannot hold back what
+               follows an undecided race -- the retry, a later portfolio
+               stage -- which answered queries where it did hold it back *)
+            let others =
+              [ bound; negation ]
+              @ Option.to_list as_bound_copy
+              @ Option.to_list wide_copy
+            in
+            let auxiliary =
+              List.mapi int_states_copies ~f:(fun j _ -> List.length others + j)
+            in
+            (* the refutation copies: the negation's (position 1) and the
+               integer-state reading's (its second copy) *)
+            let refuting =
+              1
+              :: (if List.is_empty int_states_copies then []
+                  else [ List.length others + 1 ])
+            in
+            (* chained ([integer_states_chained]): the reading's bound
+               attempt waits for the bound's attempt (position 0) to end
+               undecided, its refutation for the refutation (position 1) *)
+            let chained =
+              if
+                config.qfl.integer_states_chained
+                && not (List.is_empty int_states_copies)
+              then
+                List.mapi int_states_copies ~f:(fun j _ ->
+                    (List.length others + j, if j = 0 then 0 else 1))
+              else []
+            in
+            if not (List.is_empty chained) then
+              ActCensus.note "qfl.integer_states_chained";
+            Common.PhaseTime.with_phase "qfl-negation-race" (fun () ->
+                PCSatCommon.ForkedQuery.race_all ~tree:true ~auxiliary ~chained
+                  ~on_only:(refuting, release_to_next_stage)
+                  ~ms:(86_400 * 1000) ~decisive
+                  ~names:
+                    (race_copy_names
+                    @ Option.to_list
+                        (Option.map as_bound_copy ~f:(fun _ -> "as-bound"))
+                    @ Option.to_list
+                        (Option.map wide_copy ~f:(fun _ -> "int-guards-wide"))
+                    @ List.mapi int_states_copies ~f:(fun j _ ->
+                          if j = 0 then "int-states-bound"
+                          else "int-states-negation"))
+                  (others @ int_states_copies)))
+          else
+            race_bound_and_negation
+              ~on_only:([ 1 ], release_to_next_stage)
+              ~decisive ~bound ~negation ()
         in
         match
           race
             ~bound:(fun () ->
-              let res, v, line, refused = attempt_bound () in
+              let ((_, v, _, _) as a) = attempt_bound () in
               PCSatCommon.ForkedQuery.race_log
                 (sprintf "lb-attempt bound copy v=%s"
                    (match v with Some v -> Verdict.str_of v | None -> "none"));
-              `Bound
-                ( v,
-                  line,
-                  Option.map refused ~f:(function
-                    | Common.Refusal.Refused why -> why
-                    | exn -> Exn.to_string exn),
-                  match res with
-                  | Ok _ -> None
-                  | Error e -> Some (Error.to_string_hum e) ))
+              `Bound (bound_data a))
             ~negation:(fun () ->
               let w = refute_by_negation ~prove ~as_read query in
               PCSatCommon.ForkedQuery.race_log (sprintf "lb-attempt negation copy refuted=%b" (Option.is_some w));
               `Negation w)
         with
         | `First (_, `Bound b) -> keep_first (rebuild b)
+        | `First (_, `Wide b) ->
+            Common.PhaseTime.event "qfl-int-guards-wide-raced-settled";
+            keep_first (rebuild b)
+        | `First (_, `Int_bound b) ->
+            Common.PhaseTime.event "qfl-integer-states-raced-settled";
+            keep_first (rebuild b)
+        | `First (_, `Int_negation why) ->
+            Common.PhaseTime.event "qfl-integer-states-raced-settled";
+            refuted
+              ("at the integer states: "
+              ^ Option.value why ~default:"the negation was proved")
         | `First (_, `Negation why) ->
             refuted (Option.value why ~default:"the negation was proved")
         | `First (_, `Almost_sure _) -> proved_by_almost_sure ()
         | `None_decisive got -> (
             match got.(0) with
             | Some (`Bound b) -> keep_first (rebuild b)
-            | Some (`Negation _ | `Almost_sure _) | None ->
+            | Some
+                ( `Negation _ | `Almost_sure _ | `Wide _ | `Int_bound _
+                | `Int_negation _ )
+            | None ->
                 (* the bound's copy sent nothing: it died (a memory cap, a
                    signal) or raised; the sequence would have ended the run
                    there, the race reports the query unsettled *)
-                verdicts_printed := saved;
+                (verdicts_printed_ref ()) := saved;
                 Debug.print ~id:None
                 @@ lazy
                      "[8. Solver result]\nresult: unknown\nreason: the bound's \
@@ -7092,7 +9113,7 @@ module Make (Cfg : Config.ConfigType) = struct
      check only, and the templates are built over the functions' arguments
      only. *)
   let open_sups (qfl : QFL.Problem.t) =
-    opened_sup_vars := Set.Poly.empty;
+    (opened_sup_vars_ref ()) := Set.Poly.empty;
     let unknowns = Set.Poly.of_list (QFL.Pred.pvars_of_list qfl.preds) in
     let lifted = ref [] in
     let taken =
@@ -7146,7 +9167,7 @@ module Make (Cfg : Config.ConfigType) = struct
               Set.is_empty (Set.inter (Term.fvs_of g) (Map.key_set samples))
             then
               let w' = fresh ("sup_" ^ Ident.name_of_tvar w ^ "_") in
-              opened_sup_vars := Set.add !opened_sup_vars w';
+              (opened_sup_vars_ref ()) := Set.add !(opened_sup_vars_ref ()) w';
               go
                 ~sorts:(Map.Poly.set sorts ~key:w' ~data:T_real.SReal)
                 ~samples ~pos:true
@@ -7250,13 +9271,380 @@ module Make (Cfg : Config.ConfigType) = struct
     in
     { qfl with preds = preds @ List.rev !lifted }
 
-  let solve_qfl ?(print_sol = false) (qfls : QFL.Problem.t list) =
+  (* [open_infs qfl]: for a lower bound of the least fixpoint of an all-[mu]
+     system with no integral, no draw and no supremum left, every infimum
+     [inf z in [a, b]. F] of a body replaced by
+     [if a <= b then (if v < a then F[z := a] else if v > b then F[z := b]
+     else F[z := v]) else 0] over a fresh real variable [v] of its own, which
+     the template bound check reads universally: every obligation of the
+     ranking rule (post-fixpoint, pre-fixpoint, ranking, ordering) is stated
+     for every value of [v], and the templates take the functions' arguments
+     only, so none depends on [v].
+
+     Why it is sound.  Fix a value of every opened variable at every state (a
+     selection); the operator [T_v] with the choices so fixed is affine in
+     the unknowns once the bodies pass the monotonicity test of
+     [refuse_unsound_query_shape], and the system's own operator is the
+     pointwise infimum of the [T_v] (the replacement equals [F] at the clamp
+     of [v] into [[a, b]], every value of [[a, b]] is such a clamp, and the
+     empty interval is worth 0 on both sides; each occurrence sits where its
+     body is nondecreasing and continuous in the occurrence's value, below).
+     A post-fixpoint [eta], a pre-fixpoint [u] above it and a ranking
+     function [rho] of the state alone that satisfy the obligations for
+     every selection prove [eta <= lfp] at the query's state: along the
+     time-varying selections that approach the infimum at each step the
+     ranking condition telescopes, so the deficit of [eta] tends to 0.  This
+     needs neither continuity of the operator nor a stationary choice; a
+     certificate per stationary choice is unsound for a real choice (the
+     one-equation system [X =mu inf z in [0, 1]. if z > 0 then z + (1 - z) *
+     X else 1] has least fixpoint 0, and every stationary choice has 1).
+
+     The class is decided from the shape (the caller checks it before
+     calling): least fixpoints only; no integral, draw or supremum anywhere
+     (under an integral one variable for every sample asks for one choice
+     for all samples: [forall v. 1/12 <= unif r. (v - r)^2] holds while
+     [unif r. inf v in [0, 1]. (v - r)^2 = 0]); no infimum in the query or in
+     a hint.  An occurrence is opened only where its body is nondecreasing in
+     its value: a summand, the left argument of [-], a product with a
+     non-negative constant, a quotient by a positive constant, an argument of
+     [min] or [max], a branch of a conditional, the body of another infimum;
+     anywhere else it is refused.  A nested infimum is opened inside its
+     enclosing one's body first, so its variable is one per enclosing
+     occurrence, read universally with it.
+
+     The opened problem means something else to every other procedure (the
+     almost-sure procedure, a refutation, the geometric acceleration, the
+     exponential templates and the closed forms read a bound per value of
+     [v]); the caller sends it to the template lower-bound check only. *)
+  let open_infs (qfl : QFL.Problem.t) =
+    (opened_inf_vars_ref ()) := Set.Poly.empty;
+    let taken =
+      ref
+        (Set.Poly.union_list
+           (List.map qfl.preds ~f:(fun p ->
+                Set.add (Term.tvs_of p.body) p.name)))
+    in
+    let fresh prefix =
+      let v =
+        Ident.mk_fresh_tvar_avoiding ~prefix ~taken:(Set.mem !taken) ()
+      in
+      taken := Set.add !taken v;
+      v
+    in
+    let nonneg_const t =
+      match QFL.StochBinders.const_q t with
+      | Some q -> Q.geq q Q.zero
+      | None -> false
+    in
+    let rec go ~pos t =
+      if not (QFL.StochBinders.term_mentions t) then t
+      else
+        match QFL.StochBinders.let_inf t with
+        | Some (z, lo, hi, body) ->
+            if not pos then
+              Common.Refusal.refuse
+                "the infimum over %s occurs where the body need not be \
+                 monotone in it (an argument of a function, a guard, a \
+                 subtrahend or a non-constant factor); against a lower bound \
+                 it is read only in a monotone position"
+                (Ident.name_of_tvar z);
+            let body = go ~pos:true body in
+            let v = fresh ("inf_" ^ Ident.name_of_tvar z ^ "_") in
+            (opened_inf_vars_ref ()) := Set.add !(opened_inf_vars_ref ()) v;
+            let vt = Term.mk_var v T_real.SReal in
+            let at e = Term.subst (Map.Poly.singleton z e) body in
+            T_bool.mk_if_then_else
+              (T_bool.of_formula (Formula.leq lo hi))
+              (T_bool.mk_if_then_else
+                 (T_bool.of_formula (Formula.lt vt lo))
+                 (at lo)
+                 (T_bool.mk_if_then_else
+                    (T_bool.of_formula (Formula.gt vt hi))
+                    (at hi) (at vt)))
+              (T_real.rzero ())
+        | None -> (
+            match t with
+            | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], info) ->
+                Term.mk_fsym_app ~info T_bool.IfThenElse
+                  [ go ~pos:false c; go ~pos a; go ~pos b ]
+            | FunApp (((T_real.RAdd | T_num.NAdd _) as sym), ts, info) ->
+                Term.mk_fsym_app ~info sym (List.map ts ~f:(go ~pos))
+            | FunApp (((T_real.RSub | T_num.NSub _) as sym), [ a; b ], info) ->
+                Term.mk_fsym_app ~info sym [ go ~pos a; go ~pos:false b ]
+            | FunApp (((T_real.RMul | T_num.NMul _) as sym), [ a; b ], info) ->
+                Term.mk_fsym_app ~info sym
+                  [
+                    go ~pos:(pos && nonneg_const b) a;
+                    go ~pos:(pos && nonneg_const a) b;
+                  ]
+            | FunApp (((T_real.RDiv | T_num.NDiv _) as sym), [ a; b ], info) ->
+                let positive =
+                  match QFL.StochBinders.const_q b with
+                  | Some q -> Q.gt q Q.zero
+                  | None -> false
+                in
+                Term.mk_fsym_app ~info sym
+                  [ go ~pos:(pos && positive) a; go ~pos:false b ]
+            | FunApp ((FVar (Ident.Tvar ("min" | "max"), _, _) as sym), ts, info)
+              ->
+                Term.mk_fsym_app ~info sym (List.map ts ~f:(go ~pos))
+            | FunApp (sym, ts, info) ->
+                Term.mk_fsym_app ~info sym (List.map ts ~f:(go ~pos:false))
+            | LetTerm (x, s, d, b, info) ->
+                Term.mk_let_term ~info x s (go ~pos:false d) (go ~pos b)
+            | Var _ -> t)
+    in
+    let preds =
+      List.map qfl.preds ~f:(fun (p : QFL.Pred.t) ->
+          { p with body = go ~pos:true p.body })
+    in
+    { qfl with preds }
+
+  (* [inf_lower_bound_outside qfl ~left_why]: [None] when the lower-bound
+     query [qfl] (its draws over constant intervals already discretised,
+     [left_why] the reasons [QFL.StochBinders.discretise_term] gave for the
+     binders it left, an infimum's among them) is in the class [open_infs]
+     reads, else [Some why] naming the first condition it fails *)
+  let inf_lower_bound_outside ~left_why (qfl : QFL.Problem.t) =
+    let in_query =
+      match qfl.query with
+      | Check q ->
+          List.exists (q.bound :: q.args) ~f:QFL.StochBinders.term_mentions
+          || Option.exists q.left ~f:QFL.StochBinders.formula_mentions
+          || QFL.StochBinders.formula_mentions q.econstr
+      | DistCheck _ | Finite _ -> true
+    in
+    let has_eparams =
+      match qfl.query with
+      | Check q -> QFL.Problem.has_eparams q
+      | DistCheck _ | Finite _ -> false
+    in
+    let has_sup_or_rnd =
+      let rec term_has t =
+        Option.is_some (QFL.StochBinders.let_sup t)
+        || Option.is_some (QFL.StochBinders.let_rnd t)
+        ||
+        match t with
+        | Term.Var _ -> false
+        | FunApp (T_bool.Formula phi, [], _) -> formula_has phi
+        | FunApp (_, ts, _) -> List.exists ts ~f:term_has
+        | LetTerm (_, _, a, b, _) -> term_has a || term_has b
+      and formula_has phi = Set.exists (Formula.terms_of phi) ~f:term_has in
+      problem_mentions ~term_mentions:term_has ~formula_mentions:formula_has
+        qfl
+    in
+    if not (QFL.Problem.has_only_mu qfl) then
+      Some "the system has a greatest fixpoint"
+    else if has_eparams then Some "the query has existential parameters"
+    else if in_query then Some "the query itself mentions a binder"
+    else if
+      List.exists qfl.preds ~f:(fun p ->
+          List.exists (p.annots @ p.arg_constrs)
+            ~f:QFL.StochBinders.formula_mentions)
+    then Some "a hint or an argument constraint mentions a binder"
+    else if
+      List.exists left_why ~f:(fun w -> not (String.is_prefix w ~prefix:"[inf "))
+      || has_sup_or_rnd
+    then
+      Some "a supremum or a draw over a non-constant interval occurs"
+    else if mentions_unif qfl then
+      Some "an integral occurs (a draw over a constant interval becomes one)"
+    else None
+
+  (* [read_by_witness ~upper ~at qfl]: the binders that a bound query reads by
+     a witness, each replaced by its body at that witness: against an upper
+     bound ([upper]) every [inf z in [a, b]. F] becomes
+     [if a <= b then F[z := w] else 0], and against a lower bound every
+     [sup z. if a <= z /\ z <= b then F else 0] becomes the body at [z := w],
+     where [w] is [a] ([at] is [`Lo]) or [b] ([`Hi]); [None] when the
+     problem has no such binder in a body.
+
+     Why this is sound.  At every state [inf z in [a, b]. F <= if a <= b then
+     F[z := w] else 0] for [w] in [[a, b]] (the empty interval is worth 0 on
+     both sides), and [sup z. G >= G[z := w]] for every [w].  Every
+     replacement is made where the body is nondecreasing in the binder's value
+     (below), so the rewritten operator [Phi_w] satisfies
+     [Phi_inf <= Phi_w] against an upper bound and [Phi_w <= Phi_sup] against
+     a lower one, pointwise on every interpretation of the functions; the
+     least fixpoint is monotone in the operator, so a proof of
+     [lfp(Phi_w)(s) <= u] proves [lfp(Phi_inf)(s) <= u], and a proof of
+     [l <= lfp(Phi_w)(s)] proves [l <= lfp(Phi_sup)(s)].  Only [valid]
+     carries over: a refutation of the rewritten query refutes one choice of
+     witness, not the query.  As a program claim this is the angel's
+     stationary strategy [z := w(s)]: against every adversary its expectation
+     is at most [lfp(Phi_w)] (an upper bound) or at least it (a lower bound).
+
+     The nondecreasing positions are those of [open_sups]: a summand, the
+     left argument of [-], a product with a non-negative constant, a quotient
+     by a positive constant, an argument of [min] or [max], a branch of a
+     conditional, the body of an integral, a draw or a supremum.  A binder
+     anywhere else (an argument of a function, a guard, a subtrahend, a
+     non-constant factor) is refused: the body need not be monotone in it.
+     A supremum whose body is not guarded by an interval
+     [a <= z /\ z <= b] is refused too, having no end to take a witness at. *)
+  let read_by_witness ~upper ~at (qfl : QFL.Problem.t) =
+    let found = ref false in
+    let pick lo hi = match at with `Lo -> lo | `Hi -> hi in
+    let is_z z = function
+      | Term.Var (x, _, _) -> Ident.tvar_equal x z
+      | _ -> false
+    in
+    (* the ends [a], [b] of a guard [a <= z /\ z <= b] (in any order of the
+       conjuncts, [>=] read mirrored), neither mentioning [z] *)
+    let interval_of z guard =
+      let ends =
+        List.filter_map (Formula.conjuncts_list_of guard) ~f:(function
+          | Formula.Atom (Atom.App (Predicate.Psym psym, [ l; r ], _), _) -> (
+              let leq =
+                match psym with
+                | T_real.RLeq | T_num.NLeq _ -> Some true
+                | T_real.RGeq | T_num.NGeq _ -> Some false
+                | _ -> None
+              in
+              match leq with
+              | None -> None
+              | Some leq ->
+                  let lo, hi = if leq then (l, r) else (r, l) in
+                  if is_z z hi && not (Set.mem (Term.tvs_of lo) z) then
+                    Some (`Lo lo)
+                  else if is_z z lo && not (Set.mem (Term.tvs_of hi) z) then
+                    Some (`Hi hi)
+                  else None)
+          | _ -> None)
+      in
+      match
+        ( List.find_map ends ~f:(function `Lo t -> Some t | `Hi _ -> None),
+          List.find_map ends ~f:(function `Hi t -> Some t | `Lo _ -> None) )
+      with
+      | Some lo, Some hi -> Some (lo, hi)
+      | _ -> None
+    in
+    let witness t =
+      if upper then
+        Option.map (QFL.StochBinders.let_inf t) ~f:(fun (z, lo, hi, body) ->
+            ( z,
+              T_bool.mk_if_then_else
+                (T_bool.of_formula (Formula.leq lo hi))
+                (Term.subst (Map.Poly.singleton z (pick lo hi)) body)
+                (T_real.rzero ()) ))
+      else
+        Option.map (QFL.StochBinders.let_sup t) ~f:(fun (z, body) ->
+            let guard =
+              match body with
+              | Term.FunApp (T_bool.IfThenElse, [ c; _; _ ], _) -> (
+                  match c with
+                  | FunApp (T_bool.Formula phi, [], _) -> interval_of z phi
+                  | _ -> None)
+              | _ -> None
+            in
+            match guard with
+            | Some (lo, hi) ->
+                (z, Term.subst (Map.Poly.singleton z (pick lo hi)) body)
+            | None ->
+                Common.Refusal.refuse
+                  "[sup %s. ...] against a lower bound is read by a witness \
+                   at an end of its interval, and its body is not guarded by \
+                   one ([if a <= %s /\\ %s <= b then F else 0])"
+                  (Ident.name_of_tvar z) (Ident.name_of_tvar z)
+                  (Ident.name_of_tvar z))
+    in
+    let nonneg_const t =
+      match QFL.StochBinders.const_q t with
+      | Some q -> Q.geq q Q.zero
+      | None -> false
+    in
+    let rec go ~pos t =
+      if not (QFL.StochBinders.term_mentions t) then t
+      else
+        match witness t with
+        | Some (z, t') ->
+            if not pos then
+              Common.Refusal.refuse
+                "the %s over %s occurs where the body need not be monotone in \
+                 it (an argument of a function, a guard, a subtrahend or a \
+                 non-constant factor); it is read by a witness only in a \
+                 monotone position"
+                (if upper then "infimum" else "supremum")
+                (Ident.name_of_tvar z);
+            found := true;
+            go ~pos t'
+        | None -> (
+            match QFL.StochBinders.let_sup t with
+            | Some (z, body) -> QFL.StochBinders.mk_sup z (go ~pos body)
+            | None -> (
+                match QFL.StochBinders.let_rnd t with
+                | Some (z, lo, hi, density, body) ->
+                    QFL.StochBinders.mk_rnd ~density z lo hi (go ~pos body)
+                | None -> (
+                    match QFL.Moments.let_sample t with
+                    | Some _ -> QFL.Moments.map_sample_body t ~f:(go ~pos)
+                    | None -> (
+                        match t with
+                        | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], info) ->
+                            Term.mk_fsym_app ~info T_bool.IfThenElse
+                              [ go ~pos:false c; go ~pos a; go ~pos b ]
+                        | FunApp (((T_real.RAdd | T_num.NAdd _) as sym), ts, info)
+                          ->
+                            Term.mk_fsym_app ~info sym (List.map ts ~f:(go ~pos))
+                        | FunApp
+                            (((T_real.RSub | T_num.NSub _) as sym), [ a; b ], info)
+                          ->
+                            Term.mk_fsym_app ~info sym
+                              [ go ~pos a; go ~pos:false b ]
+                        | FunApp
+                            (((T_real.RMul | T_num.NMul _) as sym), [ a; b ], info)
+                          ->
+                            Term.mk_fsym_app ~info sym
+                              [
+                                go ~pos:(pos && nonneg_const b) a;
+                                go ~pos:(pos && nonneg_const a) b;
+                              ]
+                        | FunApp
+                            (((T_real.RDiv | T_num.NDiv _) as sym), [ a; b ], info)
+                          ->
+                            let positive =
+                              match QFL.StochBinders.const_q b with
+                              | Some q -> Q.gt q Q.zero
+                              | None -> false
+                            in
+                            Term.mk_fsym_app ~info sym
+                              [ go ~pos:(pos && positive) a; go ~pos:false b ]
+                        | FunApp
+                            ( (FVar (Ident.Tvar ("min" | "max"), _, _) as sym),
+                              ts,
+                              info ) ->
+                            Term.mk_fsym_app ~info sym (List.map ts ~f:(go ~pos))
+                        | FunApp (sym, ts, info) ->
+                            Term.mk_fsym_app ~info sym
+                              (List.map ts ~f:(go ~pos:false))
+                        | LetTerm (x, s, d, b, info) ->
+                            Term.mk_let_term ~info x s (go ~pos:false d)
+                              (go ~pos b)
+                        | Var _ -> t))))
+    in
+    let preds =
+      List.map qfl.preds ~f:(fun (p : QFL.Pred.t) ->
+          { p with body = go ~pos:true p.body })
+    in
+    if !found then Some { qfl with preds } else None
+
+  (* [mentions_inf qfl]: an infimum binder occurs anywhere in [qfl] *)
+  let mentions_inf (qfl : QFL.Problem.t) =
+    let rec term_has t =
+      Option.is_some (QFL.StochBinders.let_inf t)
+      ||
+      match t with
+      | Term.Var _ -> false
+      | FunApp (T_bool.Formula phi, [], _) -> formula_has phi
+      | FunApp (_, ts, _) -> List.exists ts ~f:term_has
+      | LetTerm (_, _, a, b, _) -> term_has a || term_has b
+    and formula_has phi = Set.exists (Formula.terms_of phi) ~f:term_has in
+    problem_mentions ~term_mentions:term_has ~formula_mentions:formula_has qfl
+
+  let solve_qfl_in_state ?(print_sol = false) (qfls : QFL.Problem.t list) =
     Debug.print @@ lazy "======== MuVal ========";
-    verdicts_printed := [];
-    let res =
-      List.foldi qfls
-        ~init:(Or_error.return ([], []))
-        ~f:(fun i res qfl ->
+    (verdicts_printed_ref ()) := [];
+    let rec solve_one i res qfl =
           Debug.print
           @@ lazy
                (sprintf "\n---- Problem %d/%d ----" (i + 1) (List.length qfls));
@@ -7264,6 +9652,45 @@ module Make (Cfg : Config.ConfigType) = struct
           res >>= fun (sols, pareto_cache) ->
           Debug.print ~id:None
           @@ lazy (sprintf "input: %s\n" @@ QFL.Problem.str_of qfl);
+          (* an infimum against an upper bound and a supremum against a lower
+             bound are read by a witness ([read_by_witness]): the query is
+             asked of the problem with each such binder at the lower end of
+             its interval, then at the upper end, and [valid] of either is
+             the answer; any other outcome is [unknown] (a refutation refutes
+             one witness only), or the first refusal when both refuse.  An
+             infimum against a lower bound is read by the ranking rule with
+             the choice opened universally ([open_infs], below), for the class
+             it is proved for, and refused outside it: a lower-bound procedure
+             that reads a bound per stationary choice (a certificate per value
+             of the choice) is unsound for a real choice, whatever the
+             continuity of the operator, and the other lower-bound procedures
+             (the almost-sure procedure, the stochastic invariant, the
+             geometric acceleration) are not shown to read the choice as
+             universally quantified. *)
+          let upper =
+            match qfl.query with
+            | Check { kind = QFL.Problem.UB; _ } | Finite _ -> Some true
+            | Check { kind = QFL.Problem.LB; _ } -> Some false
+            | DistCheck _ -> None
+          in
+          let lower_inf = Stdlib.(upper = Some false) && mentions_inf qfl in
+          let witnessed =
+            match upper with
+            | Some upper when QFL.Problem.has_only_mu qfl -> (
+                match read_by_witness ~upper ~at:`Lo qfl with
+                | None -> None
+                | Some lo ->
+                    Some
+                      [
+                        ("lower end", lo);
+                        ( "upper end",
+                          Option.value_exn (read_by_witness ~upper ~at:`Hi qfl) );
+                      ])
+            | _ -> None
+          in
+          match witnessed with
+          | Some problems -> by_witness i (sols, pareto_cache) problems
+          | None ->
           (* a finiteness query [F args < oo] is asked as the upper-bound
              check [QFL.Problem.check_of_finite] with its own obligation
              dropped ([~finite] below): everything up to the choice of the
@@ -7302,6 +9729,32 @@ module Make (Cfg : Config.ConfigType) = struct
             in
             ({ QFL.Problem.preds; query }, !why)
           in
+          (* an infimum against a lower bound, in the class [open_infs] reads
+             (decided here, after the draws over constant intervals are
+             discretised), is opened as a universally quantified variable per
+             occurrence, and the query goes to the template lower-bound check
+             only; outside the class it is refused *)
+          let inf_opened, qfl =
+            if not lower_inf then ((opened_inf_vars_ref ()) := Set.Poly.empty; (false, qfl))
+            else (
+              (match inf_lower_bound_outside ~left_why qfl with
+              | Some why ->
+                  Common.Refusal.refuse
+                    "the infimum [inf z in [a, b]. ...] against a lower bound \
+                     is read only by the ranking rule with the choice opened \
+                     universally, on a least-fixpoint system with no integral, \
+                     draw or supremum and no binder in the query: %s"
+                    why
+              | None -> ());
+              let qfl' = open_infs qfl in
+              Debug.print ~id:None
+              @@ lazy
+                   (sprintf
+                      "infima read as universally quantified variables \
+                       (template lower-bound check only): %s\n"
+                      (QFL.Problem.str_of qfl'));
+              (true, qfl'))
+          in
           (* any other supremum over a real ([sup z. F]) or expectation under
              a density ([rnd z in [a, b] ~ p. F]) has no meaning in this
              solver: nothing below knows the symbols, and an unknown function
@@ -7336,7 +9789,7 @@ module Make (Cfg : Config.ConfigType) = struct
                   (true, qfl')
               | _ -> (false, qfl)
           in
-          if not sup_opened then opened_sup_vars := Set.Poly.empty;
+          if not sup_opened then (opened_sup_vars_ref ()) := Set.Poly.empty;
           (* off by default: a template-feasibility diagnostic on stderr
              that changes no answer *)
           QflAffineDiag.run_if_enabled qfl;
@@ -7359,35 +9812,65 @@ module Make (Cfg : Config.ConfigType) = struct
                   "integrals (unif) are read by the bound checker and the \
                    almost-sure checker only; the distribution check does not \
                    take them");
-          (* the exponential-template stage ([QflExpTempl]): on an upper
-             bound of a least-fixpoint system, a pre-fixpoint [u * prod t^x]
-             per cut equation, checked in exact rational arithmetic; its
-             [valid] is final, and anything else leaves the problem to the
-             procedures below exactly as it was (the stage changes no
-             state) *)
+          (* the exponential-template stage ([QflExpTempl]): on a bound
+             query of a least-fixpoint system, a pre-fixpoint [u * prod t^x]
+             per cut equation (an upper bound: [valid] of an upper-bound
+             query, [invalid] of a lower-bound one), or a post-fixpoint
+             beyond the threshold with a ranking supermartingale (a lower
+             bound, the verdicts the other way round),
+             checked in exact rational arithmetic; its answer is final, and
+             anything else leaves the problem to the procedures below
+             exactly as it was (the stage changes no state) *)
           let exp_proved =
             match qfl.query with
             | Check query
               when config.qfl.exp_templates.enabled && (not finite)
-                   && (not sup_opened)
-                   && (match query.kind with
-                      | QFL.Problem.UB -> true
-                      | QFL.Problem.LB -> false)
+                   && (not sup_opened) && (not inf_opened)
                    && QFL.Problem.has_only_mu qfl
                    && not (QFL.Problem.has_eparams query) -> (
                 let elapsed = Timer.make () in
+                (* the finite-table route first ([QflFiniteTable]): an exact
+                   value on a finite reachable set decides either kind of
+                   query, a threshold equal to the value included; when it
+                   declines the templates below run exactly as before *)
                 match
-                  QflExpTempl.prove_upper
+                  if config.qfl.exp_templates.finite_table then
+                    QflFiniteTable.prove
+                      ~certificate:config.qfl.exp_templates.certificate
+                      ~log:(fun s -> Debug.print ~id:None s)
+                      qfl query
+                  else Error "off"
+                with
+                | Ok (verdict, witness) ->
+                    Common.PhaseTime.event
+                      (match verdict with
+                      | `Valid -> "qfl-finite-table-valid"
+                      | `Invalid -> "qfl-finite-table-invalid");
+                    Some (verdict, witness, elapsed ())
+                | Error why ->
+                if config.qfl.exp_templates.finite_table then
+                  Debug.print ~id:None
+                  @@ lazy (sprintf "[finite-table] not this route: %s\n" why);
+                match
+                  QflExpTempl.prove
+                    ~poly_degree:config.qfl.exp_templates.poly_degree
+                    ~poly_lower:config.qfl.exp_templates.poly_lower
+                    ~certificate:config.qfl.exp_templates.certificate
+                    ~level_saturation_skip:config.qfl.exp_templates.level_saturation_skip
                     ~log:(fun s -> Debug.print ~id:None s)
+                    ~lower:config.qfl.exp_templates.lower
                     ~shapes:
                       (List.map config.qfl.exp_templates.shapes ~f:(function
                         | QflConfig.Per_equation -> false
                         | QflConfig.Per_region -> true))
                     ~complement:config.qfl.exp_templates.complement qfl query
                 with
-                | Ok witness ->
-                    Common.PhaseTime.event "qfl-exp-templates-valid";
-                    Some (witness, elapsed ())
+                | Ok (verdict, witness) ->
+                    Common.PhaseTime.event
+                      (match verdict with
+                      | `Valid -> "qfl-exp-templates-valid"
+                      | `Invalid -> "qfl-exp-templates-invalid");
+                    Some (verdict, witness, elapsed ())
                 | Error why ->
                     Debug.print ~id:None
                     @@ lazy (sprintf "[exp-templates] not proved: %s" why);
@@ -7395,13 +9878,17 @@ module Make (Cfg : Config.ConfigType) = struct
             | _ -> None
           in
           match exp_proved with
-          | Some (witness, secs) ->
+          | Some (verdict, witness, secs) ->
+              let v = match verdict with `Valid -> Verdict.Valid | `Invalid -> Verdict.Invalid in
               Debug.print ~id:None
-              @@ lazy (sprintf "[8. Solver result]\nresult: valid\nreason: %s" witness);
+              @@ lazy
+                   (sprintf "[8. Solver result]\nresult: %s\nreason: %s"
+                      (match verdict with `Valid -> "valid" | `Invalid -> "invalid")
+                      witness);
               print_query_verdict ~print_sol ~top_level:(i >= 0)
                 ~weakened:(weakened_by_earlier sols) ~witness:(Some witness)
-                Verdict.Valid (sprintf "%fs" secs);
-              Or_error.return (sols @ [ Verdict.Valid ], pareto_cache @ [ None ])
+                v (sprintf "%fs" secs);
+              Or_error.return (sols @ [ v ], pareto_cache @ [ None ])
           | None ->
           (* a bound query over integer states is relaxed to the reals before
              anything else reads it, the acceleration's detection included
@@ -7414,6 +9901,18 @@ module Make (Cfg : Config.ConfigType) = struct
             | DistCheck _ -> None
             | Finite _ -> assert false (* turned into its [Check] above *)
           in
+          (* the same reading whatever [qfl.integer_states] says, for the
+             bound checker's raced copy ([check_bounds_refuting]'s
+             [int_reading]); computed only where that copy can start *)
+          let int_reading =
+            match qfl.query with
+            | Check query
+              when config.qfl.integer_states_raced && Option.is_none int_states
+              ->
+                integer_states_reading qfl query
+            | Check _ | DistCheck _ -> None
+            | Finite _ -> assert false (* turned into its [Check] above *)
+          in
           (* the bound query as read, before the relaxation below; a
              refutation seeks its precondition's instances over the sorts
              written ([refute_by_negation]) *)
@@ -7423,18 +9922,20 @@ module Make (Cfg : Config.ConfigType) = struct
             | DistCheck _ -> query
             | Finite _ -> assert false (* turned into its [Check] above *)
           in
-          let qfl =
+          let relaxed ~widen_guards =
             match qfl.query with
             | Check query -> (
-                match
-                  relax_to_reals ~widen_guards:(widen_guards_for query) qfl
-                    query
-                with
+                match relax_to_reals ~widen_guards qfl query with
                 | Ok (qfl, _) -> qfl
                 | Error _ -> qfl)
             | DistCheck _ -> qfl
             | Finite _ -> assert false (* turned into its [Check] above *)
           in
+          (* [dispatch ?wide qfl]: every route below, on the relaxed problem
+             [qfl]; [wide], the same query relaxed with the wide reading when
+             [qfl] is its narrow relaxation, is passed to the bound checker's
+             race ([check_bounds_refuting]) *)
+          let dispatch ?wide qfl =
           let detections =
             if config.qfl.enable_geometric_pla && not (mentions_int qfl) then
               QFL.Accel.detect_geometric qfl
@@ -7511,6 +10012,14 @@ module Make (Cfg : Config.ConfigType) = struct
           | Check query when sup_opened ->
               check_bounds ~print_sol ~int_states (i, sols, pareto_cache) qfl
                 query
+          (* a lower-bound problem whose infima were opened: the template
+             lower-bound check only, the ranking rule with the post-fixpoint,
+             pre-fixpoint and ranking obligations stated for every value of
+             the opened variables (see [open_infs]: no refutation, no
+             almost-sure procedure, no other route) *)
+          | Check query when inf_opened ->
+              check_bounds ~print_sol ~int_states (i, sols, pareto_cache) qfl
+                query
           (* the ICFP 2024 clause route for an upper bound of a
              least-fixpoint system, when configured; [Adm_first] falls back
              to the template route on anything but [valid] *)
@@ -7531,8 +10040,9 @@ module Make (Cfg : Config.ConfigType) = struct
                     Some
                       (fun () ->
                         if QFL.Problem.has_only_mu qfl then
-                          check_bounds_refuting ~print_sol ~int_states
-                            ~as_read:(as_read_of query) ~almost_sure:true
+                          check_bounds_refuting ?wide ?int_reading ~print_sol
+                            ~int_states ~as_read:(as_read_of query)
+                            ~almost_sure:true
                             (i, sols, pareto_cache) qfl query
                         else
                           check_bounds_by_almost_sure ~print_sol ~as_read:(as_read_of query)
@@ -7578,7 +10088,7 @@ module Make (Cfg : Config.ConfigType) = struct
                  run's limit; it changes no verdict, only whether the proof
                  is reached in time *)
               let lower () =
-                check_bounds_refuting
+                check_bounds_refuting ?wide ?int_reading
                   ~bound_by_almost_sure:
                     (match backend with
                     | Lower_bound_first -> true
@@ -7641,10 +10151,10 @@ module Make (Cfg : Config.ConfigType) = struct
                  to what it was before the attempt and the kept attempt's
                  verdict re-added, so each query counts once *)
               let run ?third first second =
-                let saved = !verdicts_printed in
+                let saved = !(verdicts_printed_ref ()) in
                 (* a refusal counts as [unknown] here *)
                 let keep (res, v, line, _) =
-                  verdicts_printed := saved @ Option.to_list v;
+                  (verdicts_printed_ref ()) := saved @ Option.to_list v;
                   emit_deferred line;
                   res
                 in
@@ -7720,10 +10230,160 @@ module Make (Cfg : Config.ConfigType) = struct
               | Lower_bound_only -> lower ()
               | Almost_sure_only -> almost_sure ())
           | Check query ->
-              check_bounds_refuting ~print_sol ~int_states ~as_read:(as_read_of query)
-                ~almost_sure:false (i, sols, pareto_cache) qfl query
-          | DistCheck query -> check_dist_bounds ~print_sol qfl query)
+              check_bounds_refuting ?wide ?int_reading ~print_sol ~int_states
+                ~as_read:(as_read_of query) ~almost_sure:false
+                (i, sols, pareto_cache) qfl query
+          | DistCheck query -> check_dist_bounds ~print_sol qfl query
+          in
+          (* A second reading of the integer comparisons when the first one
+             settles nothing ([qfl.int_guards_wide_retry]).
+
+             Contract.  Assumes the query was relaxed with the narrow reading
+             (an integer [a >= b] kept as [a >= b] over the reals).
+             Guarantees: when that attempt answers [valid] or [invalid], or is
+             refused, its outcome is returned unchanged; otherwise the whole
+             procedure is run once more on the problem relaxed with the wide
+             reading ([a >= b] as [a + 1 > b]: see [QFL.RelaxReals.relaxers]),
+             and its verdict is kept only when it settles the query, the first
+             attempt's line otherwise.  The query counts once and only the
+             kept attempt's verdict line is printed.
+
+             Why it is sound.  Each reading agrees with the input at every
+             integer state, which is all the relaxation's contract asks
+             ([QFL.RelaxReals]'s header), so a verdict of either attempt is
+             a verdict of the integer problem.
+
+             Why both.  Over the reals a reading is a choice of where the
+             value jumps between neighbouring integers, and an affine
+             certificate fits only one of the two.  The countdown [P x =mu if
+             x >= 1 then Q x x else 1] (inner loop [y] survives each step with
+             probability 1/2) has, read narrowly, the value 1/2 on all of
+             [1, 2) and 1/8 on [2, 3), so no affine pre-fixpoint has [P 3 <=
+             1/10]; read wide ([x > 0]) the value is 1/8 on (2, 3] and the
+             affine [7/10 - x/5] is a pre-fixpoint.  A guard keeping a choice
+             weight in [0,1] is the opposite case: read wide it admits real
+             states whose weight leaves [0,1], and only the narrow reading
+             proves the bound -- so the narrow reading stays first. *)
+          match qfl.query with
+          | Check query
+            when config.qfl.int_guards_wide_retry
+                 && (not (widen_guards_for query))
+                 && QFL.RelaxReals.has_int_comparison qfl query -> (
+              let saved = !(verdicts_printed_ref ()) in
+              let keep (res, v, line, _) =
+                (verdicts_printed_ref ())
+                := saved @ if i >= 0 then Option.to_list v else [];
+                emit_deferred line;
+                res
+              in
+              let settles = function
+                | Some v -> is_settled v || Stdlib.(v = Verdict.Invalid)
+                | None -> false
+              in
+              (* the wide relaxation, also raced beside the narrow attempt
+                 (see [check_bounds_refuting]'s [wide]); none when the query
+                 is not relaxable, where the narrow attempt reads the input
+                 as it is *)
+              let wide =
+                match relax_to_reals ~widen_guards:true qfl query with
+                | Ok (wide, _) -> Some wide
+                | Error _ -> None
+              in
+              let ((_, v1, _, refused1) as a1) =
+                attempt_deferred ~sols ~pareto_cache (fun () ->
+                    dispatch ?wide (relaxed ~widen_guards:false))
+              in
+              match refused1 with
+              | Some exn ->
+                  (verdicts_printed_ref ()) := saved;
+                  raise exn
+              | None when settles v1 -> keep a1
+              | None ->
+                  Common.PhaseTime.event "qfl-int-guards-wide-retry";
+                  ActCensus.note "qfl.int_guards_wide_retry";
+                  (* in a portfolio's stage, the next stage starts now, beside
+                     the wide attempt, rather than after it: the wide attempt
+                     settles few of the queries it is tried on, and an input
+                     the next stage answers was otherwise kept waiting for the
+                     whole attempt (no effect outside a portfolio or in its
+                     last stage; the answer is whichever copy settles first,
+                     each one sound) *)
+                  Common.SequentialPortfolio.release_next ();
+                  Debug.print ~id:None
+                  @@ lazy
+                       "[retry] the narrow reading of the integer comparisons \
+                        did not settle the query; the wide reading";
+                  let ((_, v2, _, refused2) as a2) =
+                    attempt_deferred ~sols ~pareto_cache (fun () ->
+                        dispatch (relaxed ~widen_guards:true))
+                  in
+                  if Option.is_none refused2 && settles v2 then keep a2
+                  else keep a1)
+          | Check query -> dispatch (relaxed ~widen_guards:(widen_guards_for query))
+          | DistCheck _ -> dispatch qfl
+          | Finite _ -> assert false (* turned into its [Check] above *)
+    (* [by_witness i (sols, pareto_cache) problems]: the query asked of each
+       witness problem in turn (see [solve_one]), each verdict line held back;
+       the first [valid] is printed and counted, with no pareto-cache entry
+       (its certificate is one of the rewritten system) *)
+    and by_witness i (sols, pareto_cache) problems =
+      let saved = !(verdicts_printed_ref ()) in
+      let elapsed = Timer.make () in
+      (* [first]: the first attempt's refusal, passed on only when every
+         attempt refused ([all_refused]) *)
+      let rec attempt ~first ~all_refused = function
+        | [] -> (
+            (verdicts_printed_ref ()) := saved;
+            match first with
+            | Some exn when all_refused -> raise exn
+            | _ ->
+                Debug.print ~id:None
+                @@ lazy
+                     "[8. Solver result]\nresult: unknown\nreason: no witness \
+                      problem was proved";
+                print_query_verdict ~print_sol ~top_level:(i >= 0)
+                  ~weakened:(weakened_by_earlier sols) Verdict.Unknown
+                  (sprintf "%fs" (elapsed ()));
+                Or_error.return (sols @ [ Verdict.Unknown ], pareto_cache @ [ None ]))
+        | (label, qfl) :: rest -> (
+            Debug.print ~id:None
+            @@ lazy
+                 (sprintf "[witness] the binders at the %s of their intervals: %s\n"
+                    label (QFL.Problem.str_of qfl));
+            let res, v, line, refused =
+              attempt_deferred ~sols ~pareto_cache (fun () ->
+                  solve_one i (Or_error.return (sols, pareto_cache)) qfl)
+            in
+            match (v, refused) with
+            | Some Verdict.Valid, None ->
+                (verdicts_printed_ref ()) :=
+                  (saved @ if i >= 0 then [ Verdict.Valid ] else []);
+                emit_deferred line;
+                Or_error.map res ~f:(fun (sols', pcs) ->
+                    (sols', List.drop_last_exn pcs @ [ None ]))
+            | _ ->
+                (verdicts_printed_ref ()) := saved;
+                attempt
+                  ~first:(if Option.is_some first then first else refused)
+                  ~all_refused:(all_refused && Option.is_some refused)
+                  rest)
+      in
+      attempt ~first:None ~all_refused:true problems
+    in
+    let res =
+      List.foldi qfls ~init:(Or_error.return ([], [])) ~f:solve_one
     in
     print_run_summary ~print_sol;
     res
+
+  let with_fresh_run_state f =
+    let outer = Domain.DLS.get run_state in
+    Timer.protect
+      ~finally:(fun () -> Domain.DLS.set run_state outer)
+      (fun () ->
+        Domain.DLS.set run_state (fresh_run_state ());
+        f ())
+
+  let solve_qfl ?(print_sol = false) qfls =
+    with_fresh_run_state (fun () -> solve_qfl_in_state ~print_sol qfls)
 end

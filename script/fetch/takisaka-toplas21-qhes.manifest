@@ -1,5 +1,5 @@
-# takisaka-toplas21-qhes: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.7.16 (branch benchauto-1122).
+# takisaka-toplas21-qhes: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.7.16.
 gen_takisaka_qhes.py	benchmarks/QFL/bounds/takisaka-toplas21/a_1_1_lb_0p000_valid.qhes	49c6d06860bfe0729f32f62341a093ff99df4c8d6a12617e023ac6463375ae65
 gen_takisaka_qhes.py	benchmarks/QFL/bounds/takisaka-toplas21/a_1_1_ub_0p825_valid.qhes	b8817ba1c8b042b5ada67f734e7eea6e2d8787a1142956aee8866079b98f815b
 gen_takisaka_qhes.py	benchmarks/QFL/bounds/takisaka-toplas21/a_1_2_lb_0p692_valid.qhes	d1ba25525b24dae53f3f244a8213b0038dedebc27d9fdd37e744c1b24d8453d6

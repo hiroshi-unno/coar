@@ -213,11 +213,11 @@ let registered_head_freshness_test () =
   let body = Formula.eq head_app (n 0) in
   let phi = Formula.mk_bind Formula.Forall [bound,arrow] body in
   let saved_fenv = get_fenv () in
-  let was_defined = Hash_set.mem defined_fvars h in
+  let was_defined = is_defined_fvar h in
   Exn.protect
     ~finally:(fun () ->
       set_fenv saved_fenv;
-      if not was_defined then Hash_set.remove defined_fvars h)
+      if not was_defined then remove_defined_fvar h)
     ~f:(fun () ->
       update_fenv (Map.Poly.singleton h
         ([arg,si],si,n 0,true,Formula.mk_true ()));
@@ -235,11 +235,46 @@ let registered_head_freshness_test () =
           else fail "fresh binder captured or changed registered FVar head"
       | _ -> fail "registered head collision changed binder shape")
 
+let defined_fvar_lifetime_test () =
+  let name = tv "__defined_fvar_lifetime" in
+  let arg = tv "__defined_fvar_arg" in
+  let si = T_int.SInt in
+  let entry body = ([ arg, si ], si, body, true, Formula.mk_true ()) in
+  let saved_fenv = get_fenv () in
+  Exn.protect
+    ~finally:(fun () -> set_fenv saved_fenv)
+    ~f:(fun () ->
+      set_fenv (Map.Poly.singleton name (entry (n 0)));
+      if is_defined_fvar name then pass "defined head is indexed"
+      else fail "defined head missing from index";
+      init_fenv ();
+      if is_defined_fvar name then fail "old input's defined head remained indexed"
+      else pass "input replacement removes stale defined head";
+      let extra = tv "__defined_fvar_rejected_extra" in
+      let conflicting_batch =
+        Map.Poly.of_alist_exn
+          [ name, entry (n 1); extra, entry (n 0) ]
+      in
+      let raised =
+        try
+          update_fenv (Map.Poly.singleton name (entry (n 0)));
+          update_fenv conflicting_batch;
+          false
+        with Failure message when String.equal message "force_merge" -> true
+      in
+      if not raised then fail "conflicting definition was accepted"
+      else if is_defined_fvar extra then
+        fail "rejected batch leaked a definition-name entry"
+      else if is_defined_fvar name then
+        pass "rejected merge publishes no definition-name prefix"
+      else fail "accepted definition missing after rejected merge")
+
 let () =
   if Array.exists (Sys.get_argv ()) ~f:(String.equal "--namespace-only") then (
     namespace_tests ();
     three_namespace_tests ();
     registered_head_freshness_test ();
+    defined_fvar_lifetime_test ();
     printf "namespace: %d ok, %d failed\n" !ok !bad;
     exit (if !bad = 0 then 0 else 1));
   let x = v "x" and y = v "y" in

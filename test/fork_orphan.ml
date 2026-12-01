@@ -121,6 +121,14 @@ let () =
   match Array.to_list (Sys.get_argv ()) with
   | _ :: "run" :: args -> run_mode args
   | _ ->
+      Common.ForkGuard.ignore_unix_error (fun () ->
+          raise (Caml_unix.Unix_error (Caml_unix.ESRCH, "kill", "test")));
+      check "kill cleanup ignores a Unix error" true;
+      List.iter [ Sys_unix.Break; Common.Timer.Timeout ] ~f:(fun exn ->
+          check "kill cleanup preserves a process-control exception"
+            (match Common.ForkGuard.ignore_unix_error (fun () -> raise exn) with
+            | exception caught -> phys_equal caught exn
+            | () -> false));
       let forked phase = function
         | [ f ] -> [ "forked"; f; phase ]
         | _ -> assert false

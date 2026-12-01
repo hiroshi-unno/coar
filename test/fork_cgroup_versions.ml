@@ -23,7 +23,13 @@
  * And the run's processor time [cgroup_cpu_s_at ~root]: a v2 cgroup's
  * [usage_usec], refused at the hierarchy's root (no [cgroup.type]) and read
  * at a namespace's root (which has one); v1's [cpuacct.usage], refused at "/";
- * [None] on an empty tree.
+ * [None] on an empty tree; never a systemd slice (a path ending in ".slice",
+ * a trailing "/" ignored) in either version, a v2 slice falling through to a
+ * v1 run cgroup on a hybrid system, a scope below a slice read.  And the
+ * decision of [run_cpu_used_s] ([run_cpu_used_with]): the cgroup's count is
+ * taken, as the larger of it and the process's own, only when its reading at
+ * the program's start was at most [cgroup_start_max_s] (30 s, the boundary
+ * included) and below the limit; the reading now is not even asked otherwise.
  * On the real system the shape (limit or none) of the reading without a
  * root is printed.
  *
@@ -309,6 +315,70 @@ let () =
       write root "/sys/fs/cgroup/cpu,cpuacct/cpuacct.usage" "9000000000000\n")
     ~expect:None;
   cpu_case "empty tree" (fun _ -> ()) ~expect:None;
+  (* a systemd slice is never read: it groups many runs *)
+  cpu_case "v1 user.slice refused"
+    (fun root ->
+      v1_mount root;
+      write root "/proc/self/cgroup" "4:cpu,cpuacct:/user.slice\n";
+      write root "/sys/fs/cgroup/cpu,cpuacct/user.slice/cpuacct.usage"
+        "34672000000000\n")
+    ~expect:None;
+  cpu_case "v1 nested slice with trailing slash refused"
+    (fun root ->
+      v1_mount root;
+      write root "/proc/self/cgroup"
+        "4:cpu,cpuacct:/user.slice/user-1000.slice/\n";
+      write root
+        "/sys/fs/cgroup/cpu,cpuacct/user.slice/user-1000.slice/cpuacct.usage"
+        "5000000000\n")
+    ~expect:None;
+  cpu_case "v2 slice refused"
+    (fun root ->
+      write root "/proc/self/cgroup" "0::/user.slice/user-1000.slice\n";
+      v2_cpu root "/user.slice/user-1000.slice" ~usec:5_000_000 ~typed:true)
+    ~expect:None;
+  cpu_case "v2 scope below a slice read"
+    (fun root ->
+      write root "/proc/self/cgroup" "0::/system.slice/run-r1.scope\n";
+      v2_cpu root "/system.slice/run-r1.scope" ~usec:1_500_000 ~typed:true)
+    ~expect:(Some 1.5);
+  cpu_case "hybrid v2 slice falls to v1 run cgroup"
+    (fun root ->
+      v1_mount root;
+      write root "/proc/self/cgroup" "4:cpu,cpuacct:/bench/run_2\n0::/user.slice\n";
+      v2_cpu root "/user.slice" ~usec:99_000_000 ~typed:true;
+      write root "/sys/fs/cgroup/cpu,cpuacct/bench/run_2/cpuacct.usage"
+        "4000000000\n")
+    ~expect:(Some 4.);
+  (* the decision of [run_cpu_used_s] *)
+  let used_case name ~own ~at_start ~now ~limit_s ~expect ~asked =
+    let was_asked = ref false in
+    let got =
+      Common.ForkGuard.run_cpu_used_with ~own ~at_start
+        ~now:(fun () -> was_asked := true; now)
+        ~limit_s
+    in
+    check
+      (Printf.sprintf "used %s: %.1f (asked %b), expected %.1f (asked %b)" name
+         got !was_asked expect asked)
+      (got = expect && !was_asked = asked)
+  in
+  check "start bound is 30 s" (Common.ForkGuard.cgroup_start_max_s = 30.);
+  used_case "no cgroup" ~own:10. ~at_start:None ~now:(Some 500.)
+    ~limit_s:780. ~expect:10. ~asked:false;
+  used_case "fresh cgroup believed" ~own:10. ~at_start:(Some 0.2)
+    ~now:(Some 100.) ~limit_s:780. ~expect:100. ~asked:true;
+  used_case "boundary 30 s believed" ~own:10. ~at_start:(Some 30.)
+    ~now:(Some 100.) ~limit_s:780. ~expect:100. ~asked:true;
+  used_case "used cgroup below the limit refused" ~own:10.
+    ~at_start:(Some 30.5) ~now:(Some 100.) ~limit_s:780. ~expect:10.
+    ~asked:false;
+  used_case "start above a small limit refused" ~own:1. ~at_start:(Some 20.)
+    ~now:(Some 50.) ~limit_s:10. ~expect:1. ~asked:false;
+  used_case "unreadable now" ~own:10. ~at_start:(Some 0.) ~now:None
+    ~limit_s:780. ~expect:10. ~asked:true;
+  used_case "never below own" ~own:10. ~at_start:(Some 0.) ~now:(Some 3.)
+    ~limit_s:780. ~expect:10. ~asked:true;
   (* this machine, for the record *)
   (match Common.ForkGuard.cgroup_cpu_s_at ~root:"" () with
   | None -> print_endline "this system: no readable run cgroup time"

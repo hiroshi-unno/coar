@@ -1,0 +1,14 @@
+# A query with one bound per post-condition, written in-house from Kazuki Watanabe's hand-written QFL problem
+# MultiplePostConditions/WangPLDI19BitcoinMining_maxub by its structure: one loop, a tick for each constant reward,
+# a nondeterministic choice for max (min against a lower bound), a diverging branch for missing probability mass,
+# and the post-expectation and the bound as vectors (one query per index, as the QFL problem's lists are read).
+real x;
+real y;
+
+x := 10;
+y := 0;
+while (x >= 1) {
+	{ x := x - 1; y := y + 1 - 5000 } [99/200000] { { { x := x - 1; y := y + 1 - 5000 } [] { x := x - 1; y := y + 1 } } [1/199901] { x := x - 1; y := y + 1 } }
+}
+
+?Ex[([(y <= 0) & (0 - 5000 <= y)] * 1, [(y <= 0 - 5000) & (0 - 10000 <= y)] * 1, [((y <= 0 - 5000) & (0 - 10000 <= y)) || ((y <= 0) & (0 - 5000 <= y))] * 1, [(y <= 0 - 5000) & (0 - 10000 <= y)] * 1 + [not ((y <= 0 - 5000) & (0 - 10000 <= y))] * ([(y <= 0) & (0 - 5000 <= y)] * 1/2))] <= (4/5, 4/5, 4/5, 4/5)

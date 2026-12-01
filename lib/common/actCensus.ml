@@ -17,12 +17,19 @@ let on () = enabled
 let seen : (string, unit) Stdlib.Hashtbl.t = Stdlib.Hashtbl.create 16
 let lock = Stdlib.Mutex.create ()
 
+(* Keep the process timer from stranding [lock] when a table operation reaches
+   a safe point.  Kept as the single entry to the critical section so its
+   exceptional-path contract can be checked directly. *)
+let with_lock f = Stdlib.Mutex.protect lock f
+
 let note name =
-  if on () then (
-    Stdlib.Mutex.lock lock;
-    let fresh = not (Stdlib.Hashtbl.mem seen name) in
-    if fresh then Stdlib.Hashtbl.replace seen name ();
-    Stdlib.Mutex.unlock lock;
+  if on () then
+    let fresh =
+      with_lock (fun () ->
+          let fresh = not (Stdlib.Hashtbl.mem seen name) in
+          if fresh then Stdlib.Hashtbl.replace seen name ();
+          fresh)
+    in
     if fresh then (
       Stdlib.prerr_endline ("[act-census] " ^ name);
-      Stdlib.flush Stdlib.stderr))
+      Stdlib.flush Stdlib.stderr)

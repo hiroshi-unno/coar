@@ -178,7 +178,7 @@ let aut_of_ltl ~print ltl =
     try
       Common.Util.Command.sync_command
         (Common.Util.Command.resolve_tool "ltl3ba")
-        [ "-f"; "\"!(" ^ renamed ^ ")\"" ]
+        [ "-f"; "!(" ^ renamed ^ ")" ]
         []
       |> String.concat ~sep:"\n"
     with Common.Util.Command.Shell_error out ->

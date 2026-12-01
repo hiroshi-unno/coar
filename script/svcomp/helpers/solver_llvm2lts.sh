@@ -221,6 +221,51 @@ run_cpu_used_s() {
     if [[ -n $cg && $cg -gt $own ]]; then echo "$cg"; else echo "$own"; fi
 }
 
+# The processor seconds the processes of the session $1 (a run start_coar began) have used so far, whole
+# seconds: ps's cumulative time of each process still running, summed.
+session_cpu_s() {
+    ps -s "$1" -o cputimes= 2>/dev/null | awk '{ t += $1 } END { printf "%d\n", t }'
+}
+
+# Runs CoAR on the Athena configuration $1 after the verdict, for a witness only, with its output in $2
+# (start_coar), and stops it after $3 seconds of wall time or as soon as the run would pass its
+# processor-time deadline, read every second: the run's cgroup count where this script can read it (under
+# BenchExec; it includes every process, those already ended too), else the processor time used before the
+# rerun (run_cpu_used_s) plus what the rerun's processes still running have used, which misses those that
+# ended (the rewriting's Frama-C and clang, about 11 s on random1d) -- reaching CPU_DEADLINE_S less
+# RERUN_MARGIN_S (default 10), or this script's wall time reaching CPU_DEADLINE_S.  A run that BenchExec stops at its limit scores UNKNOWN whatever it printed, and the
+# verdict is already decided, so a rerun must never risk it.  The deadline is checked against what the
+# rerun actually uses, not against a guess of how many processors it may use: on random1d a rerun used
+# about 1.3 processors on a 16-processor machine, and a guess of "every processor" stopped every rerun on
+# a large machine before it began.  Fails without starting when less than the margin is left.
+bounded_rerun() {
+    local cfg=$1 raw=$2 cap=$3 base pid n=0 used cg margin=${RERUN_MARGIN_S:-10}
+    base=$(run_cpu_used_s)
+    if (( base + margin >= CPU_DEADLINE_S || SECONDS + margin >= CPU_DEADLINE_S )); then
+        debug_log "rerun not started: ${base} s of processor time and ${SECONDS} s of wall time used, deadline ${CPU_DEADLINE_S} s"
+        return 1
+    fi
+    start_coar "$cfg" "$raw" 2> /dev/null
+    pid=$coar_pid
+    while [[ ! -e $raw.done && $n -lt $(( cap * 10 )) ]]; do
+        sleep 0.1; n=$((n + 1))
+        if (( n % 10 == 0 )); then
+            used=$(( base + $(session_cpu_s "$pid") ))
+            if [[ -n $cpu_at_start && $cpu_at_start -lt $CPU_DEADLINE_S ]]; then
+                cg=$(cgroup_cpu_s)
+                [[ -n $cg && $cg -gt $used ]] && used=$cg
+            fi
+            if (( used + margin >= CPU_DEADLINE_S || SECONDS + margin >= CPU_DEADLINE_S )); then
+                debug_log "rerun stopped at the deadline: ${used} s of processor time, ${SECONDS} s of wall time"
+                break
+            fi
+        fi
+    done
+    [[ -e $raw.done ]] || kill -KILL -- "-$pid" 2>/dev/null || true
+    wait "$pid" 2> /dev/null || true
+    return 0
+}
+
 run_with_coar_lib() { env LD_LIBRARY_PATH="$COAR_LD_LIBRARY_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$@"; }
 
 timeout=""
@@ -369,12 +414,62 @@ write_witness() {
         witness_optional "$1"; return
     fi
     [[ -s $witness_lines ]] && invariant_opts=(--invariants "$witness_lines")
-    ( cd "$CALLED_CWD"
-      [ -e witness.yml ] && chmod a+rw witness.yml
-      run_with_coar_lib "$ATHENA_WITNESS" --input "$src_given" --record "$record" --property "$property_file" \
-          --result "$result" --data-model "$data_model" ${invariant_opts[@]+"${invariant_opts[@]}"} ${violated_opts[@]+"${violated_opts[@]}"} \
-          --producer-version "$(run_with_coar_lib "$COAR_EXE" --version)" -o witness.yml ) >&2 \
-        || { echo "athena-witness: exit status $?; no witness written" >&2; witness_optional "$1"; return; }
+    compose_witness() {
+        ( cd "$CALLED_CWD"
+          [ -e witness.yml ] && chmod a+rw witness.yml
+          run_with_coar_lib "$ATHENA_WITNESS" --input "$src_given" --record "$record" --property "$property_file" \
+              --result "$result" --data-model "$data_model" ${invariant_opts[@]+"${invariant_opts[@]}"} ${violated_opts[@]+"${violated_opts[@]}"} \
+              "$@" --producer-version "$(run_with_coar_lib "$COAR_EXE" --version)" -o witness.yml ) 2> "$work/witness.err"
+        local status=$?
+        cat "$work/witness.err" >&2
+        return $status
+    }
+    compose_witness || { echo "athena-witness: exit status $?; no witness written" >&2; witness_optional "$1"; return; }
+    local line
+    if [[ $property == no-overflow && $result == false ]] && line=$(overflow_target_line); then
+        compose_witness --target-line "$line" \
+            || { echo "athena-witness: exit status $? with --target-line $line; no witness written" >&2; witness_optional "$1"; return; }
+    fi
+}
+
+# A no-overflow violation is often found without a path (the dual's refutation), and then athena-witness
+# can only guess which of several operations is the target: it takes the first and names the candidates'
+# lines ("guessed the target: ... on lines 23, 25, 27, ...").  A witness at an operation that cannot
+# overflow is refuted, which scores as no witness.  So CoAR is run again once per candidate line with
+# only that line's operations checked (Athena's overflow_lines; an overflow on another line ends the
+# execution): a NO says an overflow on that line is reachable with none before it, so that line is the
+# target; a YES rules the line out, and when every line but one is ruled out the last one is the target,
+# since the first run's NO says some line's is reachable.  Prints the line, or fails when no run decided.
+# Each rerun has OVERFLOW_RERUN_S seconds of wall time (default 120; the line that decided random1d took 16 to
+# 24 s here and more than 30 s on an 8-processor EC2 machine) and is bounded by the deadline (bounded_rerun);
+# the answer is the first run's either way.  On ESOP2008-random1d the guess
+# was line 23 (a + 1, which cannot overflow, since a < x <= max) and the overflow is x + 1 on line 27.
+overflow_target_line() {
+    local lines l raw verdict left=() undecided
+    lines=$(sed -n 's/^athena-witness: guessed the target: [0-9]* candidates for no-overflow on lines \([0-9, ]*\), took the first.*/\1/p' \
+        "$work/witness.err" | head -n 1 | tr -d ' ' | tr ',' ' ')
+    [[ -n $lines ]] || return 1
+    undecided=($lines)
+    for l in $lines; do
+        if (( ${#undecided[@]} == 1 )); then
+            debug_log "overflow target: every other candidate line ruled out, line ${undecided[0]}"
+            echo "${undecided[0]}"; return 0
+        fi
+        raw="$work/answer_line$l.raw"
+        sed -e "s/}]\$/, \"overflow_lines\": [$l]}]/" \
+            -e "s#\"work_dir\": \"$work/steps\"#\"work_dir\": \"$work/steps_line$l\"#" "$work/athena.json" > "$work/athena_line$l.json"
+        bounded_rerun "$work/athena_line$l.json" "$raw" "${OVERFLOW_RERUN_S:-120}" || return 1
+        verdict=$(tr -d '\r' < "$raw" 2> /dev/null | grep -m 1 -x -E 'YES|NO|MAYBE' || true)
+        debug_log "overflow target: line $l alone: ${verdict:-no answer}"
+        case $verdict in
+            NO ) echo "$l"; return 0 ;;
+            YES ) left=()
+                  for u in "${undecided[@]}"; do [[ $u == "$l" ]] || left+=("$u"); done
+                  undecided=("${left[@]}") ;;
+        esac
+    done
+    (( ${#undecided[@]} == 1 )) && { echo "${undecided[0]}"; return 0; }
+    return 1
 }
 
 finish() { write_witness "$1" || answer_unknown "$1 without the witness --witness asks for"; echo "$1"; exit 0; }
@@ -461,7 +556,11 @@ MUVAL_CONFIG="${MUVAL_CONFIG_GIVEN:-${muval_config_stem}.json}"
 
 # The Athena configuration.  auto, c, math and bv are the integers Auto, Wrapping, Mathematical and
 # Bit_vector, each with signed overflow undefined and the execution stopped at undefined behaviour
-# (SV-COMP's reading), every field written so that a change of CoAR's defaults reaches no answer; c
+# (SV-COMP's reading), every field written so that a change of CoAR's defaults reaches no answer.
+# direct_wrap_reduction Remainder passes no override, so the frontend file's own wrap_reduction (One_period,
+# below) stands under every --integers: CoAR's default Unguarded_only, which would act under c, means the same
+# but on the no-overflow tasks lost two answers and gained three over three runs a side, and slowed some
+# (float-benchs/water_pid from about 20 s to 171-628 s), so the competition route keeps its own form.  c
 # converts again with bv after an Int refusal (auto chooses bv itself).  The direct frontend's reading
 # goes to CoAR as a configuration file with the task's data model, the same readings and the
 # floating-point reading (with bv the floating-point reading only, every other field at its default); for every
@@ -546,7 +645,7 @@ if $witness_output && [[ $frontend == direct ]]; then
     witness_field=', "witness": true'
     [[ -n $MUVAL_CONFIG_GIVEN ]] || MUVAL_CONFIG="${muval_config_stem}_witness.json"
 fi
-printf '["Athena", {"route": ["%s"], "integers": ["%s"], "signed_overflow": ["Undefined"], "undefined_behaviour": ["Path_stops"], "external_calls": ["External_refused"], "assume": ["Assume_loops"], "bv_fallback": ["%s"], %s"regions": ["Unbounded_regions"], "allocation_counter": ["Stopping_but_termination"], "hoist": ["Hoisted"], "memory": ["Assumed_safe"], "memtrack": ["Nonterminating_too"], "memtrack_guess": ["By_component"], "allocation": ["May_fail"], "print_strings": ["Skip_outside_safety"], "clang_flags": ["-fbracket-depth=4096"], "solver": ["Filename", "%s"], "clang": "%s", "framac_share": "%s"%s%s%s}]\n' \
+printf '["Athena", {"route": ["%s"], "integers": ["%s"], "signed_overflow": ["Undefined"], "undefined_behaviour": ["Path_stops"], "external_calls": ["External_refused"], "assume": ["Assume_loops"], "bv_fallback": ["%s"], "direct_wrap_reduction": ["Remainder"], %s"regions": ["Unbounded_regions"], "allocation_counter": ["Stopping_but_termination"], "hoist": ["Hoisted"], "memory": ["Assumed_safe"], "memtrack": ["Nonterminating_too"], "memtrack_guess": ["By_component"], "allocation": ["May_fail"], "print_strings": ["Skip_outside_safety"], "clang_flags": ["-fbracket-depth=4096"], "solver": ["Filename", "%s"], "clang": "%s", "framac_share": "%s"%s%s%s}]\n' \
     "$route" "$ints" "$fallback" "$llvmfront" "$MUVAL_CONFIG" "$CLANG19" "$FRAMAC_SITE_SHARE" "$eva_fields" "$keep" "$witness_field" > "$work/athena.json"
 
 # Starts CoAR on the Athena configuration $1 in the background, its standard output to $2, its standard error
@@ -654,32 +753,18 @@ memsafety_subproperty() {
 # first run's.  The answer is the first run's either way.  On minepump_spec4_product52 the inlined run gave
 # a lasso in 3.4 s that both validators confirmed, where the first run's search gave up.
 #
-# The rerun comes after the verdict is decided, and a run that BenchExec stops at its processor-time limit
-# scores UNKNOWN whatever it printed, so it starts only when the run's processor time so far (run_cpu_used_s)
-# plus the most it can take (WITNESS_RERUN_S seconds on every processor this script may use) stays within
-# CPU_DEADLINE_S, the deadline of MuVal's own certificate step; otherwise the first run's lines are kept,
-# as after a rerun that found no cycle.
+# The rerun comes after the verdict is decided, so it is bounded by the processor-time deadline as it runs
+# (bounded_rerun); stopped or not started, it leaves the first run's lines, as after a rerun that found no
+# cycle.
 termination_cycle_rerun() {
     $witness_output && [[ $frontend == direct ]] || return 0
     grep -q '^(cycle ' "$witness_lines" && return 0
-    local used need
-    used=$(run_cpu_used_s)
-    need=$(( ${WITNESS_RERUN_S:-30} * $(nproc 2>/dev/null || echo 1) ))
-    if (( used + need > CPU_DEADLINE_S )); then
-        debug_log "inlined rerun for a cycle skipped: ${used} s of processor time used, it may take ${need} s, deadline ${CPU_DEADLINE_S} s"
-        return 0
-    fi
     local lf="$work/llvmfront_inline.json" cfg="$work/athena_inline.json" saved="$work/witness.lines.first"
-    local budget=$(( ${WITNESS_RERUN_S:-30} * 10 )) n=0 pid
     sed 's/"passes": { /"passes": { "inline": true, /' "$work/llvmfront.json" > "$lf"
     sed -e "s#\"llvmfront\": \"$work/llvmfront.json\"#\"llvmfront\": \"$lf\"#" \
         -e "s#\"work_dir\": \"$work/steps\"#\"work_dir\": \"$work/steps_inline\"#" "$work/athena.json" > "$cfg"
     cp "$witness_lines" "$saved"
-    start_coar "$cfg" "$work/answer_inline.raw"
-    pid=$coar_pid
-    while [[ ! -e $work/answer_inline.raw.done && $n -lt $budget ]]; do sleep 0.1; n=$((n + 1)); done
-    [[ -e $work/answer_inline.raw.done ]] || kill -KILL -- "-$pid" 2>/dev/null || true
-    wait "$pid" || true
+    bounded_rerun "$cfg" "$work/answer_inline.raw" "${WITNESS_RERUN_S:-30}" || return 0
     read_verdict "$work/answer_inline.raw"
     debug_log "inlined rerun for a cycle: ${r:-no answer}"
     if [[ $r == NO ]] && grep -q '^(cycle ' "$witness_lines"; then steps_dir="$work/steps_inline"; return 0; fi

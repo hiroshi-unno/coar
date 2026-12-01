@@ -6,7 +6,11 @@ as muCLP and as universally quantified CHC.  The paper gives its games in prose 
 file here is OUR encoding of that text, and the choices the text leaves open are stated below and in each file.
 
   script/gen_polynomial_reach_games.py OUT_HES OUT_UCHC
-  (the tracked copies: benchmarks/muCLP/polynomial_reach_games, benchmarks/UCHC/polynomial_reach_games)
+  script/gen_polynomial_reach_games.py --hes OUT_HES      (only the muCLP files)
+  script/gen_polynomial_reach_games.py --uchc OUT_UCHC    (only the UCHC files)
+  (generated, not tracked: script/fetch_benchmarks.sh polynomial-reach-games-muclp and polynomial-reach-games-uchc
+  write benchmarks/muCLP/polynomial_reach_games and benchmarks/UCHC/polynomial_reach_games, one directory each, and
+  check every file against its manifest)
 
 The games (the paper's Table 1 and Section 5, 11 instances, plus one reading of the robot game):
   * Cinderella-Stepmother (Example 1, after Bodlaender, Hurkens, Kusters, Staals, Woeginger and Zantema): five
@@ -202,18 +206,29 @@ def robot(reading):
 
 
 def main():
-    if len(sys.argv) != 3:
+    # Either both directories, or one form only (a fetch entry owns exactly one directory, so that its manifest and
+    # the generation cache, both keyed on that directory, see everything the generation wrote).
+    a = sys.argv[1:]
+    if len(a) == 2 and a[0] == '--hes':
+        oh, ou = a[1], None
+    elif len(a) == 2 and a[0] == '--uchc':
+        oh, ou = None, a[1]
+    elif len(a) == 2 and not a[0].startswith('-') and not a[1].startswith('-'):
+        oh, ou = a
+    else:
         print(__doc__.split('\n\n')[1], file=sys.stderr)
         sys.exit(2)
-    oh, ou = sys.argv[1], sys.argv[2]
-    os.makedirs(oh, exist_ok=True)
-    os.makedirs(ou, exist_ok=True)
+    for d in (oh, ou):
+        if d is not None:
+            os.makedirs(d, exist_ok=True)
     games = [cinderella(v, *c) for v in ('l1', 'l2') for c in cind_caps()] + [robot('alternating'), robot('every_other')]
     for stem, hv, hes, uv, smt in games:
-        with open(os.path.join(oh, '%s_%s.hes' % (stem, hv)), 'w') as f:
-            f.write(hes)
-        with open(os.path.join(ou, '%s_%s.smt2' % (stem, uv)), 'w') as f:
-            f.write(smt)
+        if oh is not None:
+            with open(os.path.join(oh, '%s_%s.hes' % (stem, hv)), 'w') as f:
+                f.write(hes)
+        if ou is not None:
+            with open(os.path.join(ou, '%s_%s.smt2' % (stem, uv)), 'w') as f:
+                f.write(smt)
     print('DONE %d games' % len(games))
 
 

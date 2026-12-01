@@ -125,6 +125,21 @@ let lambda_scope_checks () =
     (valid (Formula.mk_neg simplified));
   check "lambda scope: ordinary alpha-equivalent bodies agree"
     (Evaluator.alpha_equiv identity (T_array.mk_lambda (y, si) si vy));
+  let a = Ident.Svar "lambda_poly_a" in
+  let poly = Sort.SPoly (Set.Poly.singleton a, Sort.SVar a) in
+  let poly' = Sort.SPoly (Set.add Set.Poly.empty a, Sort.SVar a) in
+  let px = Ident.Tvar "lambda_poly_x" in
+  let pv sort = Term.mk_var px sort in
+  check "term equality: polymorphic sorts do not expose comparator closures"
+    (Evaluator.equal_terms (pv poly) (pv poly'));
+  check "lambda alpha equality: polymorphic sorts are compared structurally"
+    (Evaluator.alpha_equiv
+       (T_array.mk_lambda (px, poly) poly (pv poly))
+       (T_array.mk_lambda (px, poly') poly' (pv poly')));
+  check "term equality: different polymorphic variables stay distinct"
+    (not
+       (Evaluator.equal_terms (pv poly)
+          (Term.mk_var (Ident.Tvar "lambda_poly_y") poly)));
   let fx = Term.mk_fvar_app x [si] si [lit 0]
   and fy = Term.mk_fvar_app y [si] si [lit 0] in
   check "lambda scope: scalar binders do not rename independent heads"

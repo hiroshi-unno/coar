@@ -1,0 +1,42 @@
+{
+    "elimination": {
+        "resolution_threshold": 4,
+        "bool_vars": 0,
+        "questions": {
+            "cvc5": {
+                "retry_ms": 5000,
+                "when_no_unknown_left": true
+            }
+        }
+    },
+    "condensation": {
+        "unify_negated_linear": true,
+        "pure": {
+            "memo_fruitless": true
+        }
+    },
+    "refute_by_unfolding": [
+        "Unfold",
+        {
+            "contexts": [
+                "Cleared_contexts"
+            ],
+            "fn_skolem": true,
+            "wf_goals": true,
+            "beside_domains": true
+        }
+    ],
+    "clauses": {
+        "split_single_cons": [
+            "Split_single_cons",
+            {
+                "selected_only": true,
+                "outside_upper_bound_probe": true,
+                "outside_early_pins": true
+            }
+        ]
+    },
+    "unknown_free_clauses": {
+        "sweep_fork_seq_unreturning": true
+    }
+}

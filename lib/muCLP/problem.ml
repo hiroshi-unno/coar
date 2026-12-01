@@ -117,11 +117,11 @@ let datatype_prelude muclp =
         (String.concat_map_list ~sep:" " dts ~f:(fun dt ->
              let t = { t with Datatype.name = Datatype.name_of_dt dt } in
              sprintf "(%s)"
-             (* the reader keeps constructors last-declared first; printing
-                them reversed gives back the declared order, so a printed
-                file prints again unchanged *)
+             (* the reader keeps constructors in their declared order, so
+                printing them in order gives back the declaration and a
+                printed file prints again unchanged *)
              @@ String.concat_map_list ~sep:" "
-                  (List.rev (Datatype.conses_of_dt dt))
+                  (Datatype.conses_of_dt dt)
                   ~f:(fun cons ->
                     sprintf "(%s)"
                     @@ String.concat ~sep:" "
@@ -392,88 +392,149 @@ let aconv_tvar muclp =
     ~plain:(fun () -> aconv_tvar_plain muclp)
     ~shared:(fun () -> aconv_tvar_shared_ muclp)
 
-(* [rename_binders_apart muclp] gives every binder of the query and of every
-   body a name of its own: a quantified variable [x] becomes [x_k], [k] drawn
-   from one counter for the whole problem, and any other binder (a [let], a
-   recursive definition's argument, a binder inside a term) becomes [b_k].
+(* [rename_canonically muclp] renames every predicate and every binder of the
+   problem to a name drawn from its position alone: the [i]-th equation's
+   predicate becomes [P_i], and the [k]-th binder met in a left-to-right,
+   outside-in walk of the query and then of each equation in order (the
+   equation's parameters first, then its body) becomes [v_k], both with
+   indices zero-padded to one width so that the names sort in the order of
+   their positions.  A bound variable whose name marks it as a
+   nondeterministic choice of a transition system ([LTS.Problem.
+   nondet_prefix]) or as a don't-care ([Ident.dontcare_prefix]) keeps that
+   prefix in front of its new name, since both are read off the name.
 
-   Contract.  Pre: none.  Post: the result is alpha-equivalent to [muclp]
-   (predicate names, argument lists and free variables are kept; only
-   binders are renamed, bottom-up, each body renaming going through
-   [Formula.rename], which is safe because a new name is spelled nowhere in
-   the problem and inner binders are already renamed when an outer one is);
-   no two binders of the result share a name; and the result is a function of
-   [muclp] alone (no global fresh-name counter is read), so two runs name
-   alike.
+   Contract.  Pre: none.  Post: the result is alpha-equivalent to [muclp] up
+   to a bijective renaming of its defined predicates: the equations keep
+   their order, fixpoint kinds and parameter sorts, every body is the old
+   body under the renaming (each binder's renaming goes through
+   [Formula.rename] after the binders inside it are renamed, which cannot
+   capture because no new name is spelled anywhere in [muclp]: the bases
+   [v_] and [P_] are lengthened by underscores until no name the problem
+   spells starts with one), a predicate's declared candidate atoms are
+   renamed with its parameters, and a predicate the problem applies but does
+   not define and every free variable keep their names; no two binders of the
+   result share a name; and the result is a function of [muclp]'s structure
+   only: two problems that differ by a renaming of predicates and bound
+   variables (and spell no name starting with a base) give the same result,
+   and no global fresh-name counter is read.
 
-   Why.  A reduction that names something after a bound variable, and
-   disambiguates repeats by traversal order, assigns different names to the
-   same block on two problems derived from one input when the derivation
-   reorders operands -- negation-normalising simplification sorts the
-   operands of [and]/[or] by a guard literal whose sign the negation flips.
-   With the binders apart before either problem is derived, a block keeps
-   its variables' names through such a derivation, and a name built from them
-   denotes the same block on both problems. *)
-let rename_binders_apart muclp =
-  let taken =
-    Hash_set.Poly.of_list
-    @@ List.concat_map (muclp.query :: List.map muclp.preds ~f:(fun pred -> pred.Pred.body))
-         ~f:(Formula.names_spelled_in >> Set.to_list)
-    @ List.concat_map muclp.preds ~f:(fun pred -> List.map ~f:fst pred.args)
+   Why.  Every collection the strategy-synthesis solver keeps of its unknowns
+   -- the Skolem functions named after their predicate and bound variable,
+   the ranking unknowns named after their predicate, the bound variables
+   themselves -- is a set, map or table keyed by name, so the order in which
+   the solver builds templates and strategies, offers candidate terms and
+   reads models followed the names the input happened to use: two listings
+   of one problem that differ only in the names a frontend or an optimisation
+   drew answered in 4 s and failed to answer in 30 s.  Named by position, a
+   renamed copy of a problem runs the same search.  The same renaming also
+   keeps the binders apart, which a reduction that names something after a
+   bound variable and disambiguates repeats by traversal order needs:
+   negation-normalising simplification reorders the operands of [and]/[or]
+   when it builds the dual, and with every binder named apart first a name
+   built from a block's variables denotes the same block on both sides. *)
+let rename_canonically muclp =
+  let pred_name (pred : Pred.t) = pred.name in
+  let formulas =
+    muclp.query :: List.map muclp.preds ~f:(fun (pred : Pred.t) -> pred.body)
   in
-  let counter = ref 0 in
-  let fresh base =
-    let rec draw () =
-      incr counter;
-      let x = Ident.Tvar (base ^ "_" ^ string_of_int !counter) in
-      if Hash_set.mem taken x then draw ()
-      else (
-        Hash_set.add taken x;
-        x)
+  let spelled =
+    List.concat_map formulas ~f:(fun phi ->
+        List.map ~f:Ident.name_of_tvar (Set.to_list (Formula.names_spelled_in phi))
+        @ List.map ~f:Ident.name_of_pvar (Set.to_list (Formula.pvs_of phi)))
+    @ List.concat_map muclp.preds ~f:(fun (pred : Pred.t) ->
+          Ident.name_of_pvar pred.name
+          :: List.map pred.args ~f:(fst >> Ident.name_of_tvar))
+  in
+  let marks = [ LTS.Problem.nondet_prefix; Ident.dontcare_prefix ] in
+  let mark_of name = List.find marks ~f:(fun prefix -> String.is_prefix name ~prefix) in
+  let unmarked name =
+    match mark_of name with
+    | Some prefix -> String.drop_prefix name (String.length prefix)
+    | None -> name
+  in
+  let rec base_free base =
+    if List.exists spelled ~f:(fun name -> String.is_prefix (unmarked name) ~prefix:base)
+    then base_free (base ^ "_")
+    else base
+  in
+  let tbase = base_free "v_" and pbase = base_free "P_" in
+  let padded width i = sprintf "%0*d" width i in
+  (* evaluates [f] on the elements from the left, which [List.map] does not
+     promise *)
+  let map_lr l ~f = List.rev @@ List.fold l ~init:[] ~f:(fun acc x -> f x :: acc) in
+  (* [walk fresh] renames the binders of a formula in the order above; [fresh
+     (Some x)] names binder [x], [fresh None] a binder inside a term *)
+  let rec walk fresh phi =
+    match phi with
+    | Formula.Atom (atom, info) ->
+        Formula.mk_atom ~info (Atom.aconv_tvar_norm (fun () -> fresh None) atom)
+    | Formula.UnaryOp (op, phi1, info) -> Formula.mk_unop ~info op (walk fresh phi1)
+    | Formula.BinaryOp (op, phi1, phi2, info) ->
+        let phi1 = walk fresh phi1 in
+        let phi2 = walk fresh phi2 in
+        Formula.mk_binop ~info op phi1 phi2
+    | Formula.Bind (binder, senv, phi1, info) ->
+        let senv' = map_lr senv ~f:(fun (x, s) -> (fresh (Some x), s)) in
+        let phi1 = walk fresh phi1 in
+        Formula.mk_bind ~info binder senv'
+          (Formula.rename (ren_of_sort_env_list senv senv') phi1)
+    | Formula.LetRec (funcs, phi1, info) ->
+        let funcs =
+          map_lr funcs ~f:(fun def ->
+              let args = map_lr def.Formula.args ~f:(fun (x, s) -> (fresh (Some x), s)) in
+              let body = walk fresh def.body in
+              {
+                def with
+                args;
+                body = Formula.rename (ren_of_sort_env_list def.args args) body;
+              })
+        in
+        let phi1 = walk fresh phi1 in
+        Formula.mk_letrec ~info funcs phi1
+    | Formula.LetFormula (x, sort, def, body, info) ->
+        let def = Term.aconv_tvar_norm (fun () -> fresh None) def in
+        let x' = fresh (Some x) in
+        let body = walk fresh body in
+        Formula.mk_let_formula ~info x' sort def
+          (Formula.rename (Map.Poly.singleton x x') body)
+  in
+  let pmap =
+    let width = String.length (string_of_int (List.length muclp.preds)) in
+    Map.Poly.of_alist_exn
+    @@ List.mapi muclp.preds ~f:(fun i pred ->
+           (pred_name pred, Ident.Pvar (pbase ^ padded width i)))
+  in
+  (* one pass with tvar indices of width [width]; returns the result and the
+     number of binders it named *)
+  let pass width =
+    let count = ref 0 in
+    let fresh x =
+      let i = !count in
+      incr count;
+      let mark =
+        Option.value ~default:""
+          (Option.bind x ~f:(Ident.name_of_tvar >> mark_of))
+      in
+      Ident.Tvar (mark ^ tbase ^ padded width i)
     in
-    draw ()
-  in
-  let next () = fresh "b" in
-  let refresh senv =
-    let senv' =
-      List.map senv ~f:(fun (x, s) -> (fresh (Ident.name_of_tvar x), s))
+    let query = Formula.rename_pvars pmap (walk fresh muclp.query) in
+    let preds =
+      map_lr muclp.preds ~f:(fun (pred : Pred.t) ->
+          let args = map_lr pred.args ~f:(fun (x, s) -> (fresh (Some x), s)) in
+          let ren = ren_of_sort_env_list pred.args args in
+          let body = walk fresh pred.body in
+          {
+            pred with
+            name = Map.Poly.find_exn pmap pred.name;
+            args;
+            body = Formula.rename_pvars pmap (Formula.rename ren body);
+            candidates = List.map pred.candidates ~f:(Formula.rename ren);
+          })
     in
-    (senv', ren_of_sort_env_list senv senv')
+    (make preds query, !count)
   in
-  let apart =
-    Formula.fold
-      ~f:
-        (object
-           method fatom atom = Formula.mk_atom (Atom.aconv_tvar_norm next atom)
-           method fnot phi1 = Formula.mk_neg phi1
-           method fand phi1 phi2 = Formula.mk_and phi1 phi2
-           method for_ phi1 phi2 = Formula.mk_or phi1 phi2
-           method fimply phi1 phi2 = Formula.mk_imply phi1 phi2
-           method fiff phi1 phi2 = Formula.mk_iff phi1 phi2
-           method fxor phi1 phi2 = Formula.mk_xor phi1 phi2
-
-           method fbind binder senv phi1 =
-             let senv', map = refresh senv in
-             Formula.mk_bind binder senv' (Formula.rename map phi1)
-
-           method fletrec funcs phi1 =
-             let funcs' =
-               List.map funcs ~f:(fun def ->
-                   let args, ren = refresh def.Formula.args in
-                   { def with args; body = Formula.rename ren def.body })
-             in
-             Formula.mk_letrec funcs' phi1
-
-           method flet x sort def body =
-             let def = Term.aconv_tvar_norm next def in
-             let x' = fresh (Ident.name_of_tvar x) in
-             Formula.mk_let_formula x' sort def
-               (Formula.rename (Map.Poly.singleton x x') body)
-        end)
-  in
-  make
-    (List.map muclp.preds ~f:(fun pred -> { pred with body = apart pred.body }))
-    (apart muclp.query)
+  let _, n = pass 1 in
+  fst (pass (String.length (string_of_int n)))
 
 let move_quantifiers_to_front = map_formula Formula.move_quantifiers_to_front
 let rm_forall = map_formula (Formula.rm_quant ~forall:true >> snd)
@@ -575,6 +636,148 @@ let refuse_free_body_vars muclp =
             (Ident.name_of_pvar pred.name)
       | None -> ());
   muclp
+
+(* [thread_universals ~fail decls ~laws preds query]: the problem with the
+   functions [decls] universally quantified over the whole problem, and the
+   laws [laws] (formulas over [decls]) assumed of them.
+
+   Each declared function is an array-sorted variable (an array is a total
+   function, and array equality is extensional).  Contract: every predicate
+   gains the declared variables as its first parameters, in declaration order;
+   every application of a predicate of [preds] passes them on unchanged; the
+   conjunction of [laws] becomes a premise of every body and of the query; and
+   the query is closed by [forall] over [decls].  Without declarations and
+   laws, [(preds, query)] is returned as it is.
+
+   Exact: no equation changes the value of a declared variable, so for each of
+   its values the threaded system defines, at that value, the fixpoint of the
+   system with it fixed (the threading).  Where the laws hold at that value,
+   [laws => body] is the same function of the predicates as [body], so every
+   fixpoint, of either kind and nested, is unchanged; where they fail, the
+   query's premise is false and the query holds whatever the predicates are.
+   So the query is valid iff the original query holds in every interpretation
+   of the functions that satisfies the laws.  The premise in each body is
+   redundant for validity; it is there so that an invariant or a ranking
+   function synthesised for a predicate may assume the laws instead of having
+   to express them.  Dualising a body [not laws \/ body] gives
+   [laws /\ dual body], so the laws remain assumed on the dual side.
+
+   Assumes: a predicate of [preds] is applied only as an atom of a body or of
+   the query, never inside a term (an [ite] condition, a Boolean argument)
+   and never inside a [let], since only atoms are rewritten.  The readers
+   that call this function meet that: the [.hes] reader refuses a predicate
+   inside a term, and the other callers (the SMT-LIB2 fixpoint reader, the
+   TLA+ frontend) are checked here.
+
+   Refused through [fail]: a function declared twice; a declared name that is
+   also a predicate, a parameter or a quantified variable (an occurrence would
+   mean two things; the SMT-LIB2 fixpoint reader renames bound variables
+   apart before this runs, so there a binder named like a declared function
+   shadows it instead); a law that applies a predicate of [preds] (the
+   argument above needs the laws to depend on the functions alone); a law
+   with a free variable that is not a declared function (it would be captured
+   by, or escape, the predicate whose body it becomes a premise of); and a
+   predicate of [preds] applied inside a term or a [let] (the assumption
+   above; the application would keep its arity without the declared
+   functions). *)
+let thread_universals ~(fail : string -> unit) decls ~laws preds query =
+  if List.is_empty decls && List.is_empty laws then (preds, query)
+  else
+    let names =
+      String.Set.of_list
+        (List.map decls ~f:(fun (x, _) -> Ident.name_of_tvar x))
+    in
+    (match
+       List.find_a_dup decls ~compare:(fun (x, _) (y, _) ->
+           Ident.tvar_compare x y)
+     with
+    | Some (x, _) ->
+        fail
+          (sprintf "the function %s is declared twice" (Ident.name_of_tvar x))
+    | None -> ());
+    let defined =
+      String.Set.of_list
+        (List.map preds ~f:(fun (pred : Pred.t) -> Ident.name_of_pvar pred.name))
+    in
+    Set.iter names ~f:(fun x ->
+        if Set.mem defined x then
+          fail
+            (sprintf "%s is declared as a function and defined as a predicate"
+               x));
+    List.iter laws ~f:(fun law ->
+        Set.iter (Formula.pvs_of law) ~f:(fun p ->
+            if Set.mem defined (Ident.name_of_pvar p) then
+              fail
+                (sprintf
+                   "a law applies the predicate %s: a law may speak only of \
+                    the declared functions"
+                   (Ident.name_of_pvar p)));
+        Set.iter (Formula.tvs_of law) ~f:(fun x ->
+            if not (Set.mem names (Ident.name_of_tvar x)) then
+              fail
+                (sprintf
+                   "the variable %s is free in a law: a law may mention only \
+                    the declared functions"
+                   (Ident.name_of_tvar x))));
+    let refuse_binder x =
+      if Set.mem names (Ident.name_of_tvar x) then
+        fail
+          (sprintf "%s is declared as a function and bound as a variable"
+             (Ident.name_of_tvar x))
+    in
+    let sorts = List.map decls ~f:snd in
+    let terms = List.map decls ~f:(fun (x, s) -> Term.mk_var x s) in
+    let defined_in pvs = Set.find pvs ~f:(fun p -> Set.mem defined (Ident.name_of_pvar p)) in
+    let refuse_in_terms args =
+      List.iter args ~f:(fun t ->
+          Option.iter (defined_in (Term.pvs_of t)) ~f:(fun p ->
+              fail
+                (sprintf
+                   "the predicate %s is applied inside a term (an ite \
+                    condition or a Boolean argument), where the declared \
+                    functions are not passed on"
+                   (Ident.name_of_pvar p))))
+    in
+    let rec walk phi =
+      (match phi with
+      | Formula.Atom (Atom.App (_, args, _), _) -> refuse_in_terms args
+      | _ -> ());
+      match phi with
+      | Formula.Atom
+          (Atom.App (Predicate.Var (Ident.Pvar p, ss), args, info), info')
+        when Set.mem defined p ->
+          Formula.mk_atom ~info:info'
+            (Atom.mk_app ~info
+               (Predicate.Var (Ident.Pvar p, sorts @ ss))
+               (terms @ args))
+      | Formula.Atom _ -> phi
+      | Formula.UnaryOp (op, phi1, info) -> Formula.mk_unop ~info op (walk phi1)
+      | Formula.BinaryOp (op, phi1, phi2, info) ->
+          Formula.mk_binop ~info op (walk phi1) (walk phi2)
+      | Formula.Bind (b, senv, body, info) ->
+          List.iter senv ~f:(fun (x, _) -> refuse_binder x);
+          Formula.mk_bind ~info b senv (walk body)
+      | Formula.LetRec _ | Formula.LetFormula _ ->
+          Option.iter (defined_in (Formula.pvs_of phi)) ~f:(fun p ->
+              fail
+                (sprintf
+                   "the predicate %s is applied inside a let, where the \
+                    declared functions are not passed on"
+                   (Ident.name_of_pvar p)));
+          phi
+    in
+    let assume =
+      if List.is_empty laws then Fn.id
+      else
+        (* not renamed apart: a law's free variables are declared functions,
+           which no binder may reuse, so its binders capture nothing *)
+        let premise = Formula.and_of laws in
+        fun phi -> Formula.mk_imply premise phi
+    in
+    ( List.map preds ~f:(fun (pred : Pred.t) ->
+          List.iter pred.args ~f:(fun (x, _) -> refuse_binder x);
+          { pred with args = decls @ pred.args; body = assume (walk pred.body) }),
+      Formula.mk_forall decls (assume (walk query)) )
 
 (* What a muCLP solver validates about its input: MuVal always, MuStrat when
    its config asks for it ([check_problem], set in every dbg_ config).  One

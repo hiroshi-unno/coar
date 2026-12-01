@@ -111,9 +111,9 @@ let remove_unused old_version new_version =
   Map.Poly.iteri old_senv ~f:(fun ~key:tvar ~data:_ ->
       let pvar = Ident.tvar_to_pvar tvar in
       if carried tvar then
-        Option.iter (Hashtbl.Poly.find old_version.truth_table pvar)
+        Option.iter (TruthTable.find_table old_version.truth_table pvar)
           ~f:(fun data ->
-            Hashtbl.Poly.set ~key:pvar ~data new_version.truth_table));
+            TruthTable.update_map new_version.truth_table pvar data));
   let new_clauses =
     PCSP.Problem.clauses_of new_version.problem
     |> Set.Poly.map ~f:ClauseGraph.mk_clause

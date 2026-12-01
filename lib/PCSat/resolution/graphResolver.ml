@@ -75,6 +75,27 @@ end = struct
      through this, so the depth-bounded self-loop steps, the sign
      canonicalisation of derived examples and the resolvent filter switch off
      with it *)
+  (* [problem_clause_ground_initial_states], every unknown scalar, every
+     fact of the problem ground and one fact of positive arity: the forward run from the initial states is
+     exempt from the scalar pre-check below and, for ground positive sources,
+     from the self-loop depth bound.  A problem with a structured argument is
+     left as it was. *)
+  let ground_initial_states =
+    lazy
+      (let b =
+         config.problem_clause_ground_initial_states
+         && PCSatCommon.ScalarArgs.unknowns_take_only_scalars APCSP.problem
+         && PCSatCommon.ScalarArgs.facts_are_ground APCSP.problem
+       in
+       Debug.print
+       @@ lazy
+            (sprintf "[problem-clause site] ground initial states: %b" b);
+       (* [COAR_LOOP_DEPTH_COUNT] set: say once whether the exemption acts, so
+          that a run shows the test was reached *)
+       if Option.is_some (Sys.getenv "COAR_LOOP_DEPTH_COUNT") then
+         eprintf "[ground-initial] %s\n%!" (if b then "on" else "off");
+       b)
+
   let problem_clause_site =
     lazy
       (config.resolve_against_problem_clauses
@@ -82,6 +103,7 @@ end = struct
       if
         config.problem_clause_structured_args_only
         && PCSatCommon.ScalarArgs.unknowns_take_only_scalars APCSP.problem
+        && not (Lazy.force ground_initial_states)
       then (
         Debug.print
         @@ lazy
@@ -152,6 +174,16 @@ end = struct
       | _ -> false)
 
   let loop_depth_round = ref 0
+
+  (* [problem_clause_ground_initial_states]'s forward run, semi-naively: the
+     ground positive sources and the self-loop clauses it resolved in its
+     previous round, keyed on the example and on the clause.  Per problem,
+     like [old_dpos]. *)
+  let ground_forward_srcs : ExClause.t Set.Poly.t ref =
+    ref Set.Poly.empty (* global-ok: per functor instance, i.e. per problem *)
+
+  let ground_forward_loops : Clause.t Set.Poly.t ref =
+    ref Set.Poly.empty (* global-ok: per functor instance, i.e. per problem *)
 
   (* set by [resolve] for the run; records how a derived example was obtained *)
   let record :
@@ -759,7 +791,8 @@ end = struct
                 match (atm_old, atm') with
                 | Atom.True _, Atom.True _ | False _, False _ -> true
                 | App (p, ts, _), App (p', ts', _) ->
-                    Stdlib.( = ) p p' && List.length ts = List.length ts'
+                    AtomMatching.equal_predicate p p'
+                    && List.length ts = List.length ts'
                 | _ -> false
               in
               List.unzip3 @@ Set.to_list
@@ -1118,7 +1151,26 @@ end = struct
      the unit [atm] in [mode]: unchanged when the check is off; empty when no
      clause passes [may_contradict] (the step answers [None] either way); and
      otherwise unchanged, or the passing clauses only under
-     [Drop_hopeless_clauses]. *)
+     [Drop_hopeless_clauses].
+
+     Soundness of the empty result ([Skip_hopeless_calls]): the step is
+     [resolve_find_map ~f] over the resolvents of [atm] against [cs], and [f] is
+     [contradicts], which answers [None] for a resolvent that keeps a literal
+     with no decided unit of the matching sign and predicate.  Every resolvent
+     of a clause that fails [may_contradict] keeps such a literal, so when no
+     clause passes, every [f] answers [None] and so does the step, whichever
+     order the resolvents would have been built and read in; [contradicts]
+     keeps no state between calls that a [None] leaves behind (it resets its
+     residual on entry).  The skipped step asks no SMT question, so the
+     questions asked and the examples derived are the same; only the fresh
+     names the unbuilt resolvents would have drawn differ.  The case that
+     matters in practice: a unit of a predicate with no decided example of
+     either sign makes every clause with a second unknown literal fail, and
+     the eager build of thousands of resolvents per call is then pure waste.
+     With some clause passing, the whole of [cs] is kept: under [Set_order]
+     the first contradicting resolvent depends on the set of every resolvent
+     built, so building only the passing ones could answer with another
+     refutation. *)
   let precheck_clauses exi_senv ~mode ~dpos ~dneg atm cs =
     match config.refutation_precheck with
     | Precheck_off -> cs
@@ -1425,9 +1477,111 @@ end = struct
           Set.add dneg (cl, source')
     | None -> dneg
 
+  (* [config.acquire_set_aside_pointwise_definitions]: [phi] without its
+     conjuncts [x = s] described last below, and, only with
+     [config.acquire_set_aside_forall_definitions], without its
+     conjuncts [forall t. B] that only define an array [x : Int -> E] no
+     other conjunct and no variable of [keep] mentions, read in [B] only at
+     [t], with [B] satisfiable at every [t] by some value of the read (for
+     [E = Bool]: [B[true] \/ B[false]] valid; for any [E]: [B] an equation
+     between the read and a term without it).  Such a conjunct holds for
+     [x = lambda t. ite B[true] true false] (resp. the equation's other side)
+     at every value of the other variables, so, arrays read as the full
+     function space, the question without it has the same answer and the same
+     models over what it keeps.  [B] is alpha-converted first, so no inner
+     binder is named [t].  Also every conjunct [x = s] (either side) with [x]
+     a variable that neither [s], another conjunct nor [keep] mentions: by
+     the one-point rule [exists x. x = s /\ C] is [C] when [C] does not
+     mention [x], in every model, whatever the sort of [x]; this is the form
+     a pointwise definition [x = lambda t. B] takes in the question (the
+     encoding into Z3 writes it as [forall t. x[t] = B]). *)
+  let set_aside_pointwise_definitions ~keep fenv phi =
+    let conjs = Formula.conjuncts_list_of phi in
+    let tvs = List.map conjs ~f:Formula.tvs_of in
+    let defines i c =
+      match Formula.aconv_tvar c with
+      | Formula.Bind (Formula.Forall, [ (t, T_int.SInt) ], body, _)
+        when config.acquire_set_aside_forall_definitions
+             && Formula.is_quantifier_free body ->
+          let others =
+            Set.Poly.union_list
+              (List.filteri tvs ~f:(fun j _ -> not (Int.equal i j)))
+          in
+          Set.exists (Formula.term_sort_env_of c) ~f:(function
+            | x, T_array.SArray (T_int.SInt, se)
+              when not (Set.mem others x || Set.mem keep x) -> (
+                let is_read = function
+                  | Term.FunApp
+                      ( T_array.ASelect _,
+                        [ Term.Var (y, _, _); Term.Var (k, T_int.SInt, _) ],
+                        _ ) ->
+                      Ident.tvar_equal x y && Ident.tvar_equal k t
+                  | _ -> false
+                in
+                let replace by =
+                  Formula.map_term body ~f:(fun u -> if is_read u then by else u)
+                in
+                let v = Ident.mk_fresh_tvar () in
+                let body_v = replace (Term.mk_var v se) in
+                (not (Set.mem (Formula.tvs_of body_v) x))
+                &&
+                match (se, body_v) with
+                | T_bool.SBool, _ ->
+                    Evaluator.is_valid
+                      (fun psi ->
+                        account_query ~site:"acquire_papp/pointwise-def"
+                          ~outcome:(fun b -> if b then "valid" else "not-valid")
+                          (fun () ->
+                            Z3Smt.Z3interface.is_valid ~id
+                              ~timeout:config.resolution_query_timeout fenv psi))
+                      (Formula.mk_or (replace (T_bool.mk_true ()))
+                         (replace (T_bool.mk_false ())))
+                | ( _,
+                    Formula.Atom
+                      (Atom.App (Predicate.Psym T_bool.Eq, [ a; b ], _), _) ) ->
+                    let only_v u w =
+                      (match u with
+                      | Term.Var (y, _, _) -> Ident.tvar_equal y v
+                      | _ -> false)
+                      && not (Set.mem (Term.tvs_of w) v)
+                    in
+                    only_v a b || only_v b a
+                | _ -> false)
+            | _ -> false)
+      | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ a; b ], _), _) ->
+          (* the one-point rule: [x = s], [x] a variable [s] does not
+             mention, no other conjunct and no variable of [keep] mentions *)
+          let others =
+            Set.Poly.union_list
+              (List.filteri tvs ~f:(fun j _ -> not (Int.equal i j)))
+          in
+          let solved u w =
+            match u with
+            | Term.Var (x, _, _) ->
+                (not (Set.mem (Term.tvs_of w) x))
+                && not (Set.mem others x || Set.mem keep x)
+            | _ -> false
+          in
+          solved a b || solved b a
+      | _ -> false
+    in
+    let kept = List.filteri conjs ~f:(fun i c -> not (defines i c)) in
+    let n = List.length conjs - List.length kept in
+    if n = 0 then phi
+    else (
+      for _ = 1 to n do
+        Common.PhaseTime.event "acquire_papp/pointwise-def-set-aside"
+      done;
+      Formula.and_of kept)
+
   let acquire_papp ?(vary_arrays = false) ~graph fenv parametric ucs pure atm =
     ignore graph;
     let phi = Evaluator.simplify_neg pure in
+    let phi =
+      if config.acquire_set_aside_pointwise_definitions then
+        set_aside_pointwise_definitions ~keep:(Atom.tvs_of atm) fenv phi
+      else phi
+    in
     Debug.print
     @@ lazy
          (sprintf "checking (%s | %s)" (Formula.str_of phi)
@@ -3182,9 +3336,73 @@ end = struct
               else (Set.Poly.empty, cs)
             in
             let all_parametric = config.problem_clause_sources_parametric_only in
-            Set.union
-              (resolve ~only_parametric:all_parametric others)
-              (resolve ~only_parametric:true loops))
+            (* [problem_clause_ground_initial_states]: under the depth bound,
+               the ground positives are pushed through the self-loops here,
+               without a depth, and are left out of the depth-bounded sources
+               below; negatives and parametric examples go through the
+               self-loops only there.
+
+               Semi-naive: a round resolves the ground positives new since
+               the previous round against every self-loop, and the older ones
+               only against the self-loops new since then (a learned clause
+               can be one).  Every pair of a ground positive and a self-loop
+               present in two consecutive rounds is thus resolved once, in
+               the first.  This is a change of search, not a rewrite that
+               keeps the run: what [acquire] makes of a resolvent is not a
+               function of the pair -- it instantiates a nondeterministic step
+               at a solver model's values, and its satisfiability question
+               has a budget -- so resolving an old pair again could add
+               another instance, or one an earlier round's budget lost, and
+               this no longer does.  Every example it adds is still a
+               consequence of a decided example and a problem clause, so
+               soundness is that of the one-step rule.  Why: resolving every
+               ground positive every round made the number of resolution
+               steps grow with the number of decided examples, thousands per
+               round on loops whose synthesis succeeds anyway. *)
+            let ground_forward =
+              if
+                config.problem_clause_self_loop_depth_bound
+                && Lazy.force ground_initial_states
+              then (
+                let srcs = Set.filter dpos ~f:(Fn.non parametric) in
+                let loops =
+                  Set.filter cs ~f:(fun (cl, _) -> Clause.is_self_loop cl)
+                in
+                let new_srcs =
+                  Set.filter srcs ~f:(fun (ex, _) ->
+                      not (Set.mem !ground_forward_srcs ex))
+                and new_loops =
+                  Set.filter loops ~f:(fun (cl, _) ->
+                      not (Set.mem !ground_forward_loops cl))
+                in
+                let old_srcs = Set.diff srcs new_srcs in
+                ground_forward_srcs := Set.Poly.map srcs ~f:fst;
+                ground_forward_loops := Set.Poly.map loops ~f:fst;
+                let run srcs loops =
+                  if Set.is_empty srcs || Set.is_empty loops then
+                    Set.Poly.empty
+                  else
+                    Common.PhaseTime.with_phase "one-step-split" (fun () ->
+                        ClauseGraph.resolve_one_step_all
+                          ~print:(fun _ -> ())
+                          (atoms ~only_parametric:false srcs)
+                          Set.Poly.empty exi_senv loops)
+                in
+                if Lazy.force loop_depth_count then
+                  eprintf
+                    "[ground-initial] %d ground positive source(s), %d new; \
+                     %d self-loop(s), %d new\n%!"
+                    (Set.length srcs) (Set.length new_srcs) (Set.length loops)
+                    (Set.length new_loops);
+                Set.union (run new_srcs loops) (run old_srcs new_loops))
+              else Set.Poly.empty
+            in
+            Set.Poly.union_list
+              [
+                resolve ~only_parametric:all_parametric others;
+                resolve ~only_parametric:true loops;
+                ground_forward;
+              ])
       |> Set.Poly.map ~f:(fun (c, theta, origin) -> (c, (theta, origin)))
       |> Set.union
            ((* The unit clauses of the original problem are resolution partners,
@@ -3249,9 +3467,16 @@ end = struct
           (not config.problem_clause_self_loops_parametric_only)
           || not (Map.Poly.is_empty (ExClause.params_of ex))
         in
+        (* the ground positives already went through the self-loops above
+           when the problem's initial states are ground *)
+        let keep_pos ((ex, _src) as e) =
+          keep e
+          && ((not (Lazy.force ground_initial_states))
+             || not (Map.Poly.is_empty (ExClause.params_of ex)))
+        in
         let sources =
           Set.union
-            (Set.Poly.map ~f:(fun e -> (true, e)) (Set.filter dpos_in ~f:keep))
+            (Set.Poly.map ~f:(fun e -> (true, e)) (Set.filter dpos_in ~f:keep_pos))
             (Set.Poly.map ~f:(fun e -> (false, e)) (Set.filter dneg_in ~f:keep))
         in
         (* keyed on the normal form: the labeler's unit propagation returns

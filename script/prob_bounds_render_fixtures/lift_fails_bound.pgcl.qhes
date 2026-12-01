@@ -1,0 +1,4 @@
+forall (x : real). (x >= (- 5.0) /\ x >= 0.0) => X x >= 0.49
+where
+X (x : real) : real =mu
+  (unif unif_r_0. (if (x + unif_r_0) <= 1.0 then 0.0 else 1.0));

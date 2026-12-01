@@ -164,3 +164,53 @@ let str_of_list = String.concat_map_list ~sep:"\n" ~f:str_of
 let pr_list ppf preds = Format.fprintf ppf "%s" (str_of_list preds)
 let simplify pred = { pred with body = Evaluator.simplify_term pred.body }
 let normalize pred = { pred with body = Normalizer.normalize_term pred.body }
+
+(* [irrelevant_args ?read_domains preds]: for each function, the arguments
+   its solution does not depend on, as the complement of the least fixpoint
+   of relevance: argument [i] of [X] is relevant when its variable occurs in
+   [X]'s body other than inside the argument [j] of an application [Y t]
+   with [j] irrelevant to [Y].  Every argument of a function with a supplied
+   certificate is relevant (it is read over all the arguments), and so is
+   every argument of a function with a declared domain unless
+   [~read_domains:false]; a variable under a formula embedded in a term is
+   read.  GUARANTEES: the solution of every function is constant in each
+   argument returned (by induction on the approximants of the fixpoint: an
+   approximant reads an irrelevant argument only where it is passed on to
+   another irrelevant one).  With [~read_domains:false] the solution meant
+   is that of the system with the domains ignored (every equation read on
+   every state); a caller uses it where it has checked that the domains are
+   closed, so that this solution and the declared one agree on them. *)
+let irrelevant_args ?(read_domains = true) (preds : t list) =
+  let pvars = Set.Poly.of_list @@ pvars_of_list preds in
+  let relevant = Hash_set.Poly.create () in
+  let is_rel y j = Hash_set.mem relevant (y, j) in
+  let rec reads t =
+    match t with
+    | Term.FunApp (FVar (y, _, _), args, _) when Set.mem pvars y ->
+        Set.Poly.union_list
+        @@ List.filter_mapi args ~f:(fun j a ->
+               if is_rel y j then Some (reads a) else None)
+    | Term.FunApp (T_bool.Formula _, _, _) -> Term.tvs_of t
+    | Term.FunApp (_, args, _) -> Set.Poly.union_list (List.map args ~f:reads)
+    | t -> Term.tvs_of t
+  in
+  List.iter preds ~f:(fun (p : t) ->
+      if (read_domains && not (List.is_empty p.arg_constrs)) || Option.is_some p.cert then
+        List.iteri p.args ~f:(fun i _ -> Hash_set.add relevant (p.name, i)));
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    List.iter preds ~f:(fun (p : t) ->
+        let r = reads p.body in
+        List.iteri p.args ~f:(fun i (x, _) ->
+            if (not (is_rel p.name i)) && Set.mem r x then (
+              Hash_set.add relevant (p.name, i);
+              changed := true)))
+  done;
+  Map.Poly.of_alist_exn
+  @@ List.filter_map preds ~f:(fun (p : t) ->
+      let irr =
+        List.filter_mapi p.args ~f:(fun i (x, s) ->
+            if is_rel p.name i then None else Some (x, s))
+      in
+      if List.is_empty irr then None else Some (p.name, irr))

@@ -90,6 +90,24 @@
    its own, so nothing is captured (a consumer that needs globally distinct
    binders alpha-converts first, as MuStrat does).
 
+   (S3') the guard read through one more level, recursively: an operand
+   [Ci] ([Di]) is also accepted when one of its parts is itself a
+   conjunction (disjunction) of at least two operands that are each
+   accepted, so that its copy is distributed again over that part.  The
+   operand's copy then goes through a chain of distributions, each on a
+   strict subformula of the one before, and every copy at the end of the
+   chain has a part the guard read as fixing a bound variable, so the
+   guard's bound holds per leaf as it did per copy.  Exact: only (S2)
+   and (S3) are applied.  Why: a game generator (issy's encoding of the
+   GenSys games) writes a player's move beside a "stay" alternative as
+     exists z. ((D1 \/ .. \/ Dk) /\ A z) \/ (E /\ B z)
+   with every [Di] and [E] a group of equations fixing [z]; the first
+   operand's equations sit one disjunction deeper, so the plain guard
+   declined and a strategy-based solver Skolemised every coordinate (on
+   ASE 2023 Cinderella at capacity 2, no answer in 600 s, against an
+   answer in 7 s with the block split by hand).  [nested_count] counts the
+   distributions only this reading accepted.
+
    (S5) factoring, tried first on the operand (S2)/(S3) would distribute:
    the parts [L] common to every [Ci] are taken out,
           F \/ R \/ ((L \/ C1') /\ .. /\ (L \/ Ck'))
@@ -131,6 +149,22 @@
    the update of the block's two variables, the factored form left the
    solver without an answer where the distribution answered in seconds).
 
+   (S8) the reading of the split path.  Under [~linear_real_atomic] the
+   blocks [split_block] rewrites also read a real equation whose solution
+   is a translation [y + c] (one variable at coefficient 1 plus a
+   constant; [OnePointRule.Isolated_translation]): [v' = v + 1] fixes
+   [v'] at [v + 1].  A sum constraint ([x1 + x2 = 1], solution
+   [1 - x2]) and a scaled solution ([z = 2 * x]) are still kept.  Exact:
+   a restriction of the [~linear_real] reading, which is exact.  Why: a
+   game generator (issy's encoding of the GenSys games) writes a move as
+   one translated coordinate beside unchanged ones, (S3') and (S5) then
+   removed the unchanged coordinates (atomic equations) and left the moving
+   ones existential over a disjunction of the translation equations, which
+   a strategy-based solver Skolemises (two GenSys inputs went from seconds
+   to minutes); a translation substitutes one variable per argument, not
+   the compound sums the atomic restriction keeps out.  The rewrite without
+   [~split:true] keeps [OnePointRule.Isolated_atomic].
+
    Why it is wanted.  A game whose positions are reals and whose opponent
    chooses among finitely many moves is written, by the reachability-game
    generator, as [forall y. (y <> m1(x) /\ .. /\ y <> mk(x)) \/ psi(y)]
@@ -153,11 +187,18 @@
    [formula_gen ~real ~split:true phi] is equivalent to [phi] as well (S1-S3,
    S5 and S6 are equivalences, S7 only chooses between them); it removes bound variables only by the
    one-point rule, and terminates because every (S2)/(S3) step is followed in
-   each copy, and every (S5) step in the block, by at least one elimination,
-   so the number of such steps on a path is at most the block's size.
-   [split_count] counts (S2)/(S3) steps, [factor_count] (S5) steps and
-   [group_count] the (S2)/(S3) steps (S6) regrouped.
-   [formula_gen ~split:false] is exactly the rewrite without S1-S7. *)
+   each copy, and every (S5) step in the block, by at least one elimination
+   or (S3') by a further distribution on a strict subformula of the copied
+   operand, so the number of such steps on a path is at most the block's
+   size.
+   [split_count] counts (S2)/(S3) steps, [factor_count] (S5) steps,
+   [group_count] the (S2)/(S3) steps (S6) regrouped and [nested_count] the
+   (S2)/(S3) steps only (S3') accepted.
+   With [~split:true ~linear_real:true ~linear_real_atomic:true] a real
+   variable is also removed by an equation that solves it as [y + c] or a
+   constant (S8), and never by one whose solution has two or more
+   variables or a coefficient other than 1.
+   [formula_gen ~split:false] is exactly the rewrite without S1-S8. *)
 open Core
 open Common.Ext
 open Ast
@@ -167,6 +208,7 @@ let count = Atomic.make 0
 let split_count = Atomic.make 0 (* global-ok: a process-wide census counter *)
 let factor_count = Atomic.make 0 (* global-ok: a process-wide census counter *)
 let group_count = Atomic.make 0 (* global-ok: a process-wide census counter *)
+let nested_count = Atomic.make 0 (* global-ok: a process-wide census counter *)
 
 (* two parts of a block's spine that are the same formula, compared
    structurally; a pair that is equal but written differently is missed,
@@ -180,19 +222,23 @@ let same_part (a : Formula.t) (b : Formula.t) =
    equation, and with [~linear_real] as well by an equation in which it
    occurs once under [+], [-] and unary [-] (with [~linear_real_atomic]
    only where the solution is a variable or a constant,
-   [OnePointRule.Isolated_atomic]); no other sort; with [~pairs]
+   [OnePointRule.Isolated_atomic], and with [~translation] as well also
+   where it is a translation [y + c], [OnePointRule.Isolated_translation]:
+   the split path's reading, (S8) below); no other sort; with [~pairs]
    (only under a universal) a pair [a < b], [b < a] read as [a <> b].
    [`Neq] is the polarity of a universal's disjuncts, [`Eq] that of an
    existential's conjuncts. *)
 let policy ?(pairs = false) ?(linear_real = false)
-    ?(linear_real_atomic = false) ~real () =
+    ?(linear_real_atomic = false) ?(translation = false) ~real () =
   OnePointRule.
     {
       int_rule = Collected;
       real_rule =
         (if not real then Off
          else if linear_real then
-           if linear_real_atomic then Isolated_atomic else Isolated
+           if linear_real_atomic then
+             if translation then Isolated_translation else Isolated_atomic
+           else Isolated
          else Literal);
       other_rule = Off;
       pairs;
@@ -204,17 +250,17 @@ let quantifier_of = function `Neq -> `Forall | `Eq -> `Exists
    the conjuncts of an existential's): a bound variable the policy reads as
    fixed, the parts that fix it and the term, or [None]
    ([OnePointRule.find_fixed]) *)
-let find_fixed ?pairs ?linear_real ?linear_real_atomic ~real polarity bounds
-    parts =
+let find_fixed ?pairs ?linear_real ?linear_real_atomic ?translation ~real
+    polarity bounds parts =
   OnePointRule.find_fixed
-    (policy ?pairs ?linear_real ?linear_real_atomic ~real ())
+    (policy ?pairs ?linear_real ?linear_real_atomic ?translation ~real ())
     (quantifier_of polarity) bounds parts
 
-let eliminate ?pairs ?linear_real ?linear_real_atomic ~real polarity bounds
-    parts =
+let eliminate ?pairs ?linear_real ?linear_real_atomic ?translation ~real
+    polarity bounds parts =
   OnePointRule.eliminate
     ~on_step:(fun () -> Atomic.incr count)
-    (policy ?pairs ?linear_real ?linear_real_atomic ~real ())
+    (policy ?pairs ?linear_real ?linear_real_atomic ?translation ~real ())
     (quantifier_of polarity) bounds parts
 
 (* [split_block ~real q ~info bounds parts]: the block [q bounds. parts]
@@ -255,8 +301,8 @@ let rec split_block ?define ?(factor = false) ?linear_real ?linear_real_atomic ~
           Formula.mk_exists_if_bounded ~info )
   in
   let bounds, parts =
-    eliminate ~pairs:true ?linear_real ?linear_real_atomic ~real polarity
-      bounds parts
+    eliminate ~pairs:true ?linear_real ?linear_real_atomic ~translation:true
+      ~real polarity bounds parts
   in
   let bound_set = Set.Poly.of_list (List.map bounds ~f:fst) in
   let mentions_bound phi =
@@ -264,16 +310,31 @@ let rec split_block ?define ?(factor = false) ?linear_real ?linear_real_atomic ~
   in
   let fixes c =
     Option.is_some
-      (find_fixed ~pairs:true ?linear_real ?linear_real_atomic ~real polarity
-         bounds (outer_parts c))
+      (find_fixed ~pairs:true ?linear_real ?linear_real_atomic
+         ~translation:true ~real polarity bounds (outer_parts c))
   in
-  let splittable p =
+  (* (S3') an operand is accepted when one of its parts fixes a bound
+     variable, or when one of its parts is itself a splittable
+     conjunction (disjunction): its copy is then distributed again, on a
+     strict subformula of the operand, and every copy at the end of that
+     chain fixes a variable.  A game generator writes a player's move
+     together with a "stay" alternative as
+     [exists z. ((D1 \/ .. \/ Dk) /\ A z) \/ (E /\ B z)], each [Di] and [E]
+     equations fixing [z]: the first operand's equations sit one
+     disjunction deeper, and with [fixes] alone nothing was distributed
+     and every coordinate stayed a choice *)
+  let rec accepted c =
+    fixes c || List.exists (outer_parts c) ~f:splittable
+  and splittable p =
     mentions_bound p
     &&
     match inner_parts p with
-    | _ :: _ :: _ as cs -> List.for_all cs ~f:fixes
+    | _ :: _ :: _ as cs -> List.for_all cs ~f:accepted
     | _ -> false
   in
+  (* the operands of [p] that only the nested reading accepts ([nested_count]
+     counts distributions that needed it) *)
+  let needs_nested p = not (List.for_all (inner_parts p) ~f:fixes) in
   (* (S5) the parts common to every operand of [p] that some part of the
      block can then use to fix a bound variable: [p]'s operands with them
      removed, and the common parts, or [None] *)
@@ -289,8 +350,8 @@ let rec split_block ?define ?(factor = false) ?linear_real ?linear_real_atomic ~
         if List.is_empty common then None
         else if
           Option.is_none
-            (find_fixed ~pairs:true ?linear_real ?linear_real_atomic ~real
-               polarity bounds (common @ rest))
+            (find_fixed ~pairs:true ?linear_real ?linear_real_atomic
+               ~translation:true ~real polarity bounds (common @ rest))
         then None
         else
           Some
@@ -311,8 +372,8 @@ let rec split_block ?define ?(factor = false) ?linear_real ?linear_real_atomic ~
           let ps = outer_parts c in
           let key =
             match
-              find_fixed ~pairs:true ?linear_real ?linear_real_atomic ~real
-                polarity bounds ps
+              find_fixed ~pairs:true ?linear_real ?linear_real_atomic
+                ~translation:true ~real polarity bounds ps
             with
             | Some (_, is, _) -> List.map is ~f:(List.nth_exn ps)
             | None -> ps
@@ -368,7 +429,8 @@ let rec split_block ?define ?(factor = false) ?linear_real ?linear_real_atomic ~
               let left, _ =
                 OnePointRule.eliminate
                   ~on_step:(fun () -> ())
-                  (policy ~pairs:true ?linear_real ?linear_real_atomic ~real ())
+                  (policy ~pairs:true ?linear_real ?linear_real_atomic
+                     ~translation:true ~real ())
                   (quantifier_of polarity) bounds
                   (outer_parts c @ inside_kept)
               in
@@ -394,6 +456,7 @@ let rec split_block ?define ?(factor = false) ?linear_real ?linear_real_atomic ~
               ~info bounds (rest @ common @ p')
         | None ->
         Atomic.incr split_count;
+        if needs_nested p then Atomic.incr nested_count;
         let operands =
           let cs = inner_parts p in
           if not factor_here then cs

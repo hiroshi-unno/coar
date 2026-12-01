@@ -1,0 +1,31 @@
+# Source: S. Feng, M. Chen, H. Su, B. L. Kaminski, J.-P. Katoen, N. Zhan, "Lower Bounds for Possibly Divergent
+# Probabilistic Programs", OOPSLA 2023 (PACMPL 7, OOPSLA1, Article 99), https://doi.org/10.1145/3586051:
+# Example 26 (nested loops), written by hand from the example as an integer pGCL program, at a = 2, b = 1.
+# Program: while (n > 0) { k := n; while (-a < k - n < b) { k := k - 1 [1/2] k := k + 1 };
+#   if (k < n) { n := n - 1 } else { n := n + 1 } }, n in Z, a, b in Z>0 with a > b; post-expectation 1.
+# Value: the example proves (b/a)^n as a lower bound on the termination probability for n >= 0 (the inner walk
+# leaves through k - n = -a with probability b/(a+b)); from n = 1 it is 1/2.
+#
+# This file: the termination probability from n = 1, asked as an upper bound at 1/2, the value: the outer walk
+# moves down with probability 1/3, as the walk of Example 16 does.
+# Expected: valid.
+int n;
+int k;
+
+n := 1;
+while (n > 0) {
+	k := n;
+	while ((0 - 2 < k - n) & (k - n < 1)) {
+		{
+			k := k - 1;
+		}[1 / 2]{
+			k := k + 1;
+		}
+	}
+	if (k < n) {
+		n := n - 1;
+	} else {
+		n := n + 1;
+	}
+}
+?Ex[1] <= 1 / 2

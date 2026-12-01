@@ -94,6 +94,23 @@ type wrap_reduction =
       (** a choice, written as [signedness_conversion] says, between [a] and
           [a - 2^N] (above the range) or [a + 2^N] (below it): a linear term
           on each side, where the remainder is not one *)
+  | One_period_all
+      (** [One_period], and the same form for the reductions the wrapping
+          readings ([Wrap_unsigned], [Wrap_all]) write at every [add],
+          [sub] and [mul] result and every load, from the operands' holder
+          intervals: none where the value is already in the range, a choice
+          within one period, a three-way choice within [-2^N, 2^(N+1)), the
+          remainder elsewhere *)
+  | Unguarded_only
+      (** in [Wrap_unsigned], reduce only a result that can leave its type's
+          range: an [add], [sub] or [mul] with neither [nsw] nor [nuw] (C's
+          unsigned arithmetic), written as
+          [One_period_all] writes it; every other value keeps the holder the
+          mathematical reading gives it (a signed result its signed value, a
+          load the holder stored), which is the same C value, since a guarded
+          result lies in its flag's range on every execution the reading
+          continues.  [__p2a_wrap] calls as under [One_period]; under
+          [Wrap_all] as [One_period_all] *)
 [@@deriving yojson]
 
 type copy_encoding =
@@ -354,6 +371,25 @@ type t = {
           observable event); under [Stop_path] termination counts a silently
           diverging execution as ended (a greatest fixpoint per marked loop).
           Implies [passes.inline].  Off: such a loop is refused. *)
+  ub_events : bool; [@default false]
+      (** under [Literal_c], outside a progress-rule predicate: each guard
+          against an undefined operation is written [g /\ rest] with the
+          failure side an application of a labelled error event (a nullary
+          predicate whose body is [false]) instead of [false] itself, the
+          label naming the operation and its source line and column
+          ([ub_<operation>_<line>_<column>], [0_0] where the instruction has
+          no location).  The same problem up to those predicates, so the same
+          verdicts; what it adds is that the certificate of a NO, from a
+          backend that prints one and names the error event reached, says
+          which undefined operation the violating run reached and where.
+          Read only under [Literal_c] *)
+  ub_only_errors : bool; [@default false]
+      (** reach-error safety only: a call of [reach_error] (or another error
+          function, a labelled error event included) is no violation, so that
+          with [ub_events] under [Literal_c] the violations are exactly the
+          guarded undefined operations reached, and the question is whether
+          one is reachable.  Asked by Athena's three-valued driver after a
+          UB-DEPENDENT answer, for a path that ends at one *)
   integers : Ast.IntegerReading.t; [@default Ast.IntegerReading.Mathematical]
       (** whether the program's integers are read as mathematical integers
           ([Mathematical], "Int mode", where [int_reading] says how a value
@@ -482,6 +518,16 @@ type t = {
   external_calls : external_calls; [@default External_refused]
   external_return : external_return; [@default Returns]
   nondet_range : nondet_range; [@default Type_range]
+  declarations_ir : string option; [@default None]
+      (** an LLVM IR file compiled from the same C program with optimisation
+          on and every LLVM pass off ([-O1 -Xclang -disable-llvm-passes -g]),
+          read only for the debug information clang then attaches to each
+          declared-only function: its result's C type.  Under [Type_range] a
+          declared-only function's result whose C type it names as a signed or
+          an unsigned integer of the call's width is read in that type's
+          range exactly; without it (or for a function it does not describe)
+          the union of both ranges stands, an over-approximation.  Set by
+          Athena, which compiles the C program; [None]: no such file *)
   assume_reading : assume_reading; [@default Assume_loops]
   passes : passes;
       [@default

@@ -9,8 +9,8 @@
 # is not in the context is not an error -- this went unnoticed for a year in two
 # packages).  The two uses are kept apart by giving those artifacts their own
 # filter: BuildKit reads `<path-to-dockerfile>.dockerignore` in preference to
-# this file, so `cav26ae/Dockerfile.dockerignore` and
-# `icfp24ae/Dockerfile.dockerignore` exclude everything below except the one
+# this file, so `artifacts/cav26ae/Dockerfile.dockerignore` and
+# `artifacts/icfp24ae/Dockerfile.dockerignore` exclude everything below except the one
 # directory their build needs, and nothing here changes.  A per-Dockerfile
 # filter REPLACES this file rather than adding to it, so each copy repeats the
 # rest of these lines.  Check any change to either with
@@ -21,14 +21,14 @@
 _build
 .vscode
 
-cav21ae_dt
-cav21ae_rel
-popl24ae
-icfp24ae
-oopsla25ae
-pldi26ae_lower
-pldi26ae_omega
-cav26ae
+artifacts/cav21ae_dt
+artifacts/cav21ae_rel
+artifacts/popl24ae
+artifacts/icfp24ae
+artifacts/oopsla25ae
+artifacts/pldi26ae_lower
+artifacts/pldi26ae_omega
+artifacts/cav26ae
 script/starexec
 learner
 script

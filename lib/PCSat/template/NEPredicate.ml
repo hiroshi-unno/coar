@@ -167,6 +167,8 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) (U : TotalityType) :
 
   let reads_generated_qualifiers () = true
 
+  let reads_learned_qualifiers () = true
+
   let kind_cert_template () = None
 
   let gen_template ~ucore:_ (hspace : HypSpace.hspace) =

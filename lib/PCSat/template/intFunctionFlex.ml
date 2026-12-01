@@ -29,9 +29,17 @@ module Config = struct
             each coefficient's positive and negative parts (two parameters
             of their own per coefficient) instead of over if-then-else
             absolute values, which allows exactly the same coefficients, from
-            64 coefficients on: Z3 answered synthesis questions holding the
-            absolute values and examples over a few hundred coefficients
-            erratically *)
+            [split_signs_min] coefficients on: Z3 answered synthesis
+            questions holding the absolute values and examples over a few
+            hundred coefficients erratically *)
+    split_signs_min : int; [@default 64]
+        (** the fewest coefficients a sum must have for [split_signs] to split
+            it; smaller sums keep the absolute values.  Any value is exact
+            (the split allows the same coefficients at every size), so it
+            chooses only how the question is stated: 64 keeps small templates
+            on the question they always asked, a smaller value also splits
+            sums of a few dozen coefficients, whose questions with examples
+            were slow in the absolute-value form too *)
     unbounded_above : int option; [@default None]
         (** once the coefficient bound has reached this value, raising it drops it
             altogether ([None]: it is raised by one each time) *)
@@ -265,6 +273,8 @@ module MakeOfSort
 
   let reads_generated_qualifiers () = true
 
+  let reads_learned_qualifiers () = true
+
   let kind_cert_template () = None
 
   let gen_template ~ucore:_ (hspace : HypSpace.hspace) =
@@ -295,6 +305,8 @@ module MakeOfSort
           bxcc = config.bounds.cond.coeff.box_beside_sum;
           spec = config.bounds.expr.coeff.split_signs;
           spcc = config.bounds.cond.coeff.split_signs;
+          spmec = config.bounds.expr.coeff.split_signs_min;
+          spmcc = config.bounds.cond.coeff.split_signs_min;
         }
         hspace.params (None, Ret.sort)
     in

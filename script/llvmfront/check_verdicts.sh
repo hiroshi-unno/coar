@@ -332,6 +332,13 @@ TABLE
 
 rows=$(table | grep -v '^#' | awk -F'\t' -v p="$pattern" 'NF == 4 && $1 ~ p')
 
+# The benchmarks/LLVM/*/simple inputs compiled from C are not tracked: script/fetch_benchmarks.sh llvm-simple-ll
+# writes them beside their sources (a pinned clang 19 image under Docker), run here when a selected one is missing.
+if printf '%s\n' "$rows" | cut -f1 | { grep '^benchmarks/LLVM/' || true; } | while read -r f; do [ -e "$root/$f" ] || exit 1; done; then :; else
+  echo "a benchmarks/LLVM input is missing: generating with script/fetch_benchmarks.sh llvm-simple-ll" >&2
+  (cd "$root" && script/fetch_benchmarks.sh llvm-simple-ll) >&2 || { echo "error: llvm-simple-ll generation failed" >&2; exit 2; }
+fi
+
 docker run -i --rm --cpus=2 --memory=4g --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$root":/w -w /w "$image" bash -c '
 exe=$1

@@ -27,7 +27,10 @@
    results renamed apart per vector; it implies the product placement, and on
    a case whose rows are a strict subset of the product the converse is not
    valid.  A key nested in another is not offered to [joint].  A wrong
-   reference (one row dropped) must be reported as not equivalent. *)
+   reference (one row dropped) must be reported as not equivalent.
+
+   Part C, [JT.units ~distinct]; Part D, offers as boxes; Part E, the
+   [Bind] placement and its naming (each described where it is defined). *)
 
 open Core
 open Ast
@@ -369,9 +372,9 @@ let closure uni_senv phi =
          (x, Logic.ExtTerm.to_old_sort s)))
     (Logic.ExtTerm.to_old_fml preds uni_senv phi)
 
-let valid phi =
+let valid ?(timeout = 10000) phi =
   match
-    Z3Smt.Z3interface.check_valid ~timeout:(Some 10000) ~id:None
+    Z3Smt.Z3interface.check_valid ~timeout:(Some timeout) ~id:None
       (LogicOld.get_fenv ()) phi
   with
   | `Valid -> Some true
@@ -424,9 +427,10 @@ let case ?one_point ?offer ?(second = ([], [])) name ~strat ~uni ~rets ~phi
      else
        [
          ( List.map pos ~f:(List.nth_exn offer_members),
-           List.map offer_rows ~f:(fun row -> List.map pos ~f:(List.nth_exn row)) );
+           JT.Rows
+             (List.map offer_rows ~f:(fun row -> List.map pos ~f:(List.nth_exn row))) );
        ])
-    @ if List.is_empty members2 then [] else [ second ]
+    @ if List.is_empty members2 then [] else [ (members2, JT.Rows rows2) ]
   in
   let before = Atomic.get TA.one_point_count in
   let uj, tj, _ = TA.of_clause ~joint ~dedup strat (uni_senv, phi) in
@@ -709,10 +713,578 @@ let part_c () =
         (sprintf "C2: units %d / %d, expected one unit of two rows each"
            (List.length us) (List.length us'))
 
+
+(* Part D, offers as boxes ([JT.classes ~boxes], [JT.Boxes]).
+   D1: on clauses of the one-point shape, the general shape, a nested unit
+   and a unit merged with a key between its members, a unit offered random
+   boxes is placed (split at the clause's root, one placement per box) into
+   a clause whose universal closure is equivalent (asked of Z3) to the one
+   placed with the boxes listed as rows; with one box dropped the two must be
+   told apart wherever that box held a vector no other box holds.
+   D2: [JT.block_in_boxes] agrees with enumerating the block on random
+   blocks and boxes.
+   D3: on random histories, [JT.classes ~boxes:true] offers the vectors
+   [JT.units] offers (the same set), and a class of twelve keys each
+   refined with two terms is offered as boxes. *)
+let project members lone offer =
+  let pos =
+    List.filter_mapi members ~f:(fun i m ->
+        if List.mem lone m ~equal:Ident.tvar_equal then Some i else None)
+  in
+  if List.length pos < 2 then []
+  else
+    let proj l = List.map pos ~f:(List.nth_exn l) in
+    [
+      ( proj members,
+        match offer with
+        | JT.Rows rows -> JT.Rows (List.map rows ~f:proj)
+        | JT.Boxes bxs -> JT.Boxes (List.map bxs ~f:proj) );
+    ]
+
+let random_subset rng l =
+  match List.filter l ~f:(fun _ -> Random.State.bool rng) with
+  | [] -> [ List.nth_exn l (Random.State.int rng (List.length l)) ]
+  | s -> s
+
+let vector_set offer =
+  Set.Poly.of_list (JT.rows_of_offer offer)
+
+(* Every [t >= c /\ t <= c] rewritten to [t = c]: exact over the integers.
+   The footprint shapes write a key's term [py = c] as that pair of bounds,
+   and their placements quantify a variable that the pair pins; Z3 removes a
+   universal pinned by an equality (destructive equality resolution) but not
+   one pinned by two bounds, and left such equivalences undecided at 20 s. *)
+let rec pin_bounds phi =
+  match phi with
+  | Formula.BinaryOp (Formula.And, f1, f2, info) -> (
+      let f1 = pin_bounds f1 and f2 = pin_bounds f2 in
+      match (f1, f2) with
+      | ( Formula.Atom (Atom.App (Predicate.Psym T_int.Geq, [ a; c ], _), _),
+          Formula.Atom (Atom.App (Predicate.Psym T_int.Leq, [ a'; c' ], _), _) )
+        when String.equal (Term.str_of a) (Term.str_of a')
+             && String.equal (Term.str_of c) (Term.str_of c') ->
+          Formula.eq a c
+      | _ -> Formula.mk_and ~info f1 f2)
+  | Formula.BinaryOp (op, f1, f2, info) ->
+      Formula.mk_binop ~info op (pin_bounds f1) (pin_bounds f2)
+  | Formula.UnaryOp (op, f, info) -> Formula.mk_unop ~info op (pin_bounds f)
+  | Formula.Bind (b, senv, f, info) -> Formula.mk_bind ~info b senv (pin_bounds f)
+  | _ -> phi
+
+(* [a <=> b] asked as its two implications, each a smaller quantified
+   question than the equivalence: valid iff both are, invalid iff one is.
+   An undecided direction prints both sides, so that the question can be
+   replayed. *)
+let valid_iff ~what a b =
+  let a = pin_bounds a and b = pin_bounds b in
+  let ask dir phi =
+    let r = valid ~timeout:20000 phi in
+    if Option.is_none r then
+      eprintf "undecided %s (%s):\n  lhs: %s\n  rhs: %s\n%!" what dir
+        (Formula.str_of a) (Formula.str_of b);
+    r
+  in
+  match ask "lhs => rhs" (Formula.mk_imply a b) with
+  | Some false -> Some false
+  | r1 -> (
+      match (r1, ask "rhs => lhs" (Formula.mk_imply b a)) with
+      | _, Some false -> Some false
+      | Some true, Some true -> Some true
+      | _ -> None)
+
+let part_d1 () =
+  let rng = Random.State.make [| 1127 |] in
+  let strat_eq =
+    [
+      (tv "K1", (params1, Set.Poly.of_list [ eq_c 0; eq_c 1; eq_p 2 ]));
+      (tv "K2", (params1, Set.Poly.of_list [ eq_c 0; eq_c 5 ]));
+      (tv "K3", (params1, Set.Poly.of_list [ eq_c 0; eq_p 1 ]));
+    ]
+  in
+  let strat_geq =
+    [
+      (tv "K1", (params1, Set.Poly.of_list [ geq_c 0; geq_c 3; geq_c 6 ]));
+      (tv "K2", (params1, Set.Poly.of_list [ geq_c 1; geq_c 7 ]));
+      (tv "K3", (params1, Set.Poly.of_list [ geq_c 2; geq_c 4 ]));
+    ]
+  in
+  let flat =
+    Formula.or_of
+      [
+        key_lit "K1" [ "x" ] "y1";
+        key_lit "K2" [ "x" ] "y2";
+        key_lit "K3" [ "x" ] "y3";
+        papp "P" [ v "y1"; v "y2"; v "y3" ];
+        papp "Q" [ v "x" ];
+      ]
+  in
+  let nested =
+    Formula.or_of
+      [
+        Formula.mk_neg (papp "H" [ v "x" ]);
+        key_lit "K1" [ "x" ] "y1";
+        key_lit "K2" [ "y1" ] "y2";
+        key_lit "K3" [ "x" ] "y3";
+        papp "P" [ v "y1"; v "y2"; v "y3" ];
+      ]
+  in
+  let chain =
+    Formula.or_of
+      [
+        Formula.mk_neg (papp "H" [ v "x" ]);
+        key_lit "K1" [ "x" ] "y1";
+        key_lit "K2" [ "y1" ] "y2";
+        key_lit "K3" [ "y2" ] "y3";
+        papp "P" [ v "y1"; v "y2"; v "y3" ];
+      ]
+  in
+  let shapes =
+    [
+      ("D1 one-point", strat_eq, flat, [ tv "K1"; tv "K2"; tv "K3" ]);
+      ("D1 general", strat_geq, flat, [ tv "K1"; tv "K2"; tv "K3" ]);
+      ("D1 nested unit", strat_eq, nested, [ tv "K1"; tv "K2" ]);
+      ("D1 nested unit, general", strat_geq, nested, [ tv "K1"; tv "K2" ]);
+      ("D1 merged with a key between", strat_eq, chain, [ tv "K1"; tv "K3" ]);
+    ]
+  in
+  let uni_senv = senv_of [ "x"; "y1"; "y2"; "y3" ] in
+  List.iter shapes ~f:(fun (name, strat, phi, members) ->
+      let strat = Map.Poly.of_alist_exn strat in
+      let phi = Logic.ExtTerm.of_old_formula phi in
+      let terms_of k = Set.to_list (snd (Map.Poly.find_exn strat k)) in
+      let equiv = ref 0 and split = ref 0 and told = ref 0 and asked = ref 0 in
+      for _ = 1 to 5 do
+        let bxs =
+          List.init (2 + Random.State.int rng 2) ~f:(fun _ ->
+              List.map members ~f:(fun m -> random_subset rng (terms_of m)))
+        in
+        let place offer =
+          TA.of_clause ~joint:(fun lone -> project members lone offer) ~dedup strat
+            (uni_senv, phi)
+        in
+        let before = Atomic.get TA.box_splits in
+        let ub, tb, _ = place (JT.Boxes bxs) in
+        if Atomic.get TA.box_splits > before then incr split;
+        let ur, tr, _ = place (JT.Rows (JT.rows_of_offer (JT.Boxes bxs))) in
+        let cb = closure ub (TA.to_term tb) and cr = closure ur (TA.to_term tr) in
+        (match valid_iff ~what:(name ^ " box vs rows") cb cr with
+        | Some true -> incr equiv
+        | Some false -> fail (name ^ ": box placement NOT equivalent to the rows' placement")
+        | None -> fail (name ^ ": Z3 did not decide"));
+        (* one box dropped: told apart iff it held a vector no other box holds *)
+        let rest = List.tl_exn bxs in
+        if
+          not
+            (Set.is_subset (vector_set (JT.Boxes [ List.hd_exn bxs ]))
+               ~of_:(vector_set (JT.Boxes rest)))
+        then (
+          incr asked;
+          let ud, td, _ = place (JT.Boxes rest) in
+          match valid_iff ~what:(name ^ " box dropped vs rows") (closure ud (TA.to_term td)) cr with
+          | Some false -> incr told
+          | Some true -> fail (name ^ ": a box dropped is NOT told apart")
+          | None -> fail (name ^ ": a box dropped: Z3 did not decide"))
+      done;
+      if !equiv = 5 && !split = 5 then
+        pass
+          (sprintf "%s: 5 of 5 box placements split and equivalent to rows; %d of %d drops told apart"
+             name !told !asked)
+      else
+        fail (sprintf "%s: %d equivalent, %d split, of 5" name !equiv !split))
+
+let part_d2 () =
+  let rng = Random.State.make [| 2711 |] in
+  let agree = ref 0 and inside = ref 0 in
+  for _ = 1 to 500 do
+    let n = 1 + Random.State.int rng 4 in
+    let pool = List.init 4 ~f:(fun c -> term c) in
+    let str _ t = Logic.ExtTerm.str_of t in
+    let bxs =
+      List.init (Random.State.int rng 4) ~f:(fun _ ->
+          List.init n ~f:(fun _ -> random_subset rng pool))
+    in
+    let block =
+      List.init n ~f:(fun _ -> random_subset rng pool)
+      |> List.map ~f:(fun ts -> List.dedup_and_sort ~compare:String.compare (List.map ts ~f:(str 0)))
+    in
+    let vectors =
+      Set.Poly.of_list
+        (List.map (JT.rows_of_offer (JT.Boxes bxs)) ~f:(List.map ~f:(str 0)))
+    in
+    let brute = List.for_all (JT.product block) ~f:(Set.mem vectors) in
+    if brute then incr inside;
+    if Bool.equal brute (JT.block_in_boxes ~str block bxs) then incr agree
+  done;
+  if !agree = 500 && !inside > 0 && !inside < 500 then
+    pass (sprintf "D2: block_in_boxes agrees with enumeration on 500 cases (%d inside)" !inside)
+  else fail (sprintf "D2: %d of 500 agree (%d inside)" !agree !inside)
+
+let part_d3 () =
+  let rng = Random.State.make [| 3271 |] in
+  let pool = Array.init 5 ~f:(fun i -> term (400 + i)) in
+  let same = ref 0 and boxed = ref 0 in
+  for _ = 1 to 300 do
+    let ks = List.take keys (2 + Random.State.int rng 4) in
+    let sets = Hashtbl.Poly.create () in
+    let initial = Hashtbl.Poly.create () in
+    let refs = Hashtbl.Poly.create () in
+    List.iter ks ~f:(fun k ->
+        let init = [ pool.(Random.State.int rng 5) ] in
+        Hashtbl.set initial ~key:k ~data:init;
+        Hashtbl.set sets ~key:k ~data:(Set.Poly.of_list init));
+    for r = 1 to 1 + Random.State.int rng 3 do
+      List.iter ks ~f:(fun k ->
+          if Random.State.int rng 3 > 0 then (
+            let ts =
+              List.init (1 + Random.State.int rng 3) ~f:(fun _ ->
+                  pool.(Random.State.int rng 5))
+            in
+            Hashtbl.update sets k ~f:(fun s ->
+                Set.union (Option.value_exn s) (Set.Poly.of_list ts));
+            Hashtbl.add_multi refs ~key:k ~data:(r, ts)))
+    done;
+    let args = (Hashtbl.find_exn sets, Hashtbl.find initial, fun k ->
+        Option.value ~default:[] (Hashtbl.find refs k)) in
+    let term_set, initial, refinements = args in
+    let rows = JT.units ~min_keys:2 ~term_set ~initial ~refinements ks in
+    let offers = JT.classes ~boxes:true ~min_keys:2 ~term_set ~initial ~refinements ks in
+    if
+      List.exists offers ~f:(fun (_, o) ->
+          match o with JT.Boxes _ -> true | JT.Rows _ -> false)
+    then incr boxed;
+    (* [List.equal] needs both lists at one type: a unit list and an offer
+       list are compared pairwise instead *)
+    if
+      match
+        List.for_all2 rows offers ~f:(fun (ms, rows) (ms', o) ->
+            List.equal Ident.tvar_equal ms ms'
+            && Set.equal (Set.Poly.of_list rows) (vector_set o))
+      with
+      | List.Or_unequal_lengths.Ok b -> b
+      | List.Or_unequal_lengths.Unequal_lengths -> false
+    then incr same
+  done;
+  if !same = 300 && !boxed > 0 then
+    pass (sprintf "D3: boxes offer the rows' vectors on 300 histories (%d with boxes)" !boxed)
+  else fail (sprintf "D3: %d of 300 the same, %d with boxes" !same !boxed);
+  let ks = List.init 12 ~f:(fun i -> tv (sprintf "L%d" i)) in
+  let t0 = term 400 and t1 = term 401 and t2 = term 402 in
+  match
+    JT.classes ~boxes:true ~term_set:(fun _ -> Set.Poly.of_list [ t0; t1; t2 ])
+      ~initial:(fun _ -> Some [ t0 ])
+      ~refinements:(fun _ -> [ (1, [ t1; t2 ]) ])
+      ks
+  with
+  | [ (_, JT.Boxes [ b0; b1 ]) ]
+    when List.for_all b0 ~f:(fun l -> List.length l = 1)
+         && List.for_all b1 ~f:(fun l -> List.length l = 2) ->
+      pass "D3: twelve keys refined with two terms each: two boxes, 2^12 + 1 vectors unbuilt"
+  | _ -> fail "D3: twelve keys refined with two terms each are not offered as two boxes"
+
+(* ------------------------------------------------------------------ *)
+(* Part E, the [Bind] placement ([TA.of_clause ~bind:true],
+   [bind_term_alternatives]) and its naming ([CheckCnf.name_tree]): on
+   random small clauses of the one-point shape, two to four keys of two or
+   three terms each, some nested (a key's argument a result of another key),
+   the results meeting in one conjunctive body under the keys' literals,
+   (a) the [Bind] tree read as a formula is equivalent (Z3, universal
+       closures) to the copies' tree placed without [bind];
+   (b) a clause with a key of two or more terms gets a [Bind] node, and the
+       [Bind] tree has no more alternatives than the copies' tree;
+   (c) the named [Bind] tree with each new predicate [N] replaced by the
+       negation of its definition's body ([N := not B]) is equivalent to the
+       copies' tree (the witness half of exactness);
+   (d) the definitions and the named clause imply the copies' tree, the new
+       predicates uninterpreted (the soundness half);
+   (e) the [Bind] naming draws no more definitions than the copies' naming;
+   and a mutant dropping a row of the outermost [Bind] is told apart from
+   the copies' tree on at least one clause. *)
+
+module CC = MuStrat.Solver.CheckCnf
+
+(* a nested key's parameters: [p2] is the outer key's result *)
+let params2 = [ (tv "p1", lint); (tv "p2", lint); (tv "py", lint) ]
+let eq_q c = kterm (Formula.eq (v "py") (T_int.mk_add (v "p2") (n c)))
+
+let rec count_binds = function
+  | TA.Leaf _ -> 0
+  | TA.And ts | TA.Or ts | TA.Alts ts -> List.sum (module Int) ts ~f:count_binds
+  | TA.Bind { TA.body; _ } -> 1 + count_binds body
+
+(* the first [Bind] with two or more rows, reached outermost first, with its
+   last row dropped *)
+let rec drop_row = function
+  | TA.Leaf _ as t -> (t, false)
+  | TA.And ts ->
+      let ts, d = drop_list ts in
+      (TA.And ts, d)
+  | TA.Or ts ->
+      let ts, d = drop_list ts in
+      (TA.Or ts, d)
+  | TA.Alts ts ->
+      let ts, d = drop_list ts in
+      (TA.Alts ts, d)
+  | TA.Bind b when List.length b.TA.rows >= 2 ->
+      (TA.Bind { b with TA.rows = List.drop_last_exn b.TA.rows }, true)
+  | TA.Bind b ->
+      let body, d = drop_row b.TA.body in
+      (TA.Bind { b with TA.body }, d)
+
+and drop_list ts =
+  let d, ts =
+    List.fold_map ts ~init:false ~f:(fun d t ->
+        if d then (d, t)
+        else
+          let t, d = drop_row t in
+          (d, t))
+  in
+  (ts, d)
+
+let closure_with exi uni_senv phi =
+  Formula.forall
+    (List.map (Map.Poly.to_alist uni_senv) ~f:(fun (x, s) ->
+         (x, Logic.ExtTerm.to_old_sort s)))
+    (Logic.ExtTerm.to_old_fml exi uni_senv phi)
+
+(* [name_tree] with the leaves kept as they are and fresh names [Alt_<i>] *)
+let name uni_senv tree =
+  let new_senv = ref Map.Poly.empty in
+  let c = ref 0 in
+  let fresh sort =
+    incr c;
+    let n = tv (sprintf "Alt_%d" !c) in
+    new_senv := Map.Poly.set !new_senv ~key:n ~data:sort;
+    n
+  in
+  let exi_senv_of () =
+    Map.Poly.merge preds !new_senv ~f:(fun ~key:_ -> function
+      | `Left s | `Right s | `Both (s, _) -> Some s)
+  in
+  let (_, phi), defs = CC.name_tree ~fresh ~exi_senv_of Fn.id (uni_senv, tree) in
+  (phi, defs, exi_senv_of ())
+
+(* every new predicate replaced by the negation of its definition's body,
+   inner definitions (listed first) substituted into outer ones *)
+let unname news phi defs =
+  let sub =
+    List.fold defs ~init:Map.Poly.empty ~f:(fun sub (zs, d) ->
+        let is_napp t =
+          match Logic.Term.let_apps t with
+          | Logic.Var (n, _), _ -> Map.Poly.mem news n
+          | _ -> false
+        in
+        let napps, rest = List.partition_tf (Logic.BoolTerm.disjuncts_of d) ~f:is_napp in
+        match napps with
+        | [ napp ] -> (
+            match Logic.Term.let_apps napp with
+            | Logic.Var (n, _), args ->
+                let params =
+                  List.map args ~f:(function
+                    | Logic.Var (z, _) -> (z, Map.Poly.find_exn zs z)
+                    | _ -> failwith "a definition's argument is not a variable")
+                in
+                Map.Poly.set sub ~key:n
+                  ~data:
+                    (Logic.ExtTerm.mk_lambda params
+                       (Logic.BoolTerm.neg_of
+                          (Logic.ExtTerm.subst sub (Logic.BoolTerm.or_of rest))))
+            | _ -> failwith "unreachable")
+        | _ -> failwith "a definition without exactly one new atom")
+  in
+  Logic.ExtTerm.subst sub phi
+
+(* the applications [(N, args)] of a new predicate [N] in [t], outside binders
+   (the named clause and the definitions have none) *)
+let rec new_apps news t acc =
+  match t with
+  | Logic.App _ -> (
+      let h, args = Logic.Term.let_apps t in
+      let acc = List.fold args ~init:acc ~f:(fun acc a -> new_apps news a acc) in
+      match h with
+      | Logic.Var (n, _) when Map.Poly.mem news n -> (n, args) :: acc
+      | Logic.Var _ | Logic.Con _ -> acc
+      | h -> new_apps news h acc)
+  | _ -> acc
+
+(* The instances of the definitions [N(z) \/ B(z)] at the arguments of every
+   application of a new predicate reachable from [phi]: those in [phi], then
+   those in each instance drawn (an outer definition's body applies the inner
+   predicates).  Finite, since a definition's body applies only predicates
+   defined before it.  Each instance follows from its universally closed
+   definition, so a clause implied by [phi] and these instances is implied by
+   [phi] and the definitions: the same soundness half (d), asked without
+   quantifiers over the new predicates, which Z3 decides where the quantified
+   question can come back unknown. *)
+and def_instances news defs phi =
+  let def_of =
+    List.fold defs ~init:Map.Poly.empty ~f:(fun m (_, d) ->
+        List.fold (Logic.BoolTerm.disjuncts_of d) ~init:m ~f:(fun m a ->
+            match Logic.Term.let_apps a with
+            | Logic.Var (n, _), args when Map.Poly.mem news n ->
+                let params =
+                  List.map args ~f:(function
+                    | Logic.Var (z, _) -> z
+                    | _ -> failwith "a definition's argument is not a variable")
+                in
+                Map.Poly.set m ~key:n ~data:(params, d)
+            | _ -> m))
+  in
+  let rec go seen insts = function
+    | [] -> insts
+    | (n, args) :: rest ->
+        if List.mem seen (n, args) ~equal:Stdlib.( = ) then go seen insts rest
+        else
+          let seen = (n, args) :: seen in
+          match Map.Poly.find def_of n with
+          | None -> go seen insts rest
+          | Some (params, d) ->
+              let inst =
+                Logic.ExtTerm.subst
+                  (Map.Poly.of_alist_exn (List.zip_exn params args))
+                  d
+              in
+              go seen (inst :: insts) (new_apps news inst [] @ rest)
+  in
+  go [] [] (new_apps news phi [])
+
+let part_e () =
+  let rng = Random.State.make [| 482 |] in
+  let cases = 30 in
+  let told_apart = ref 0 and mutants = ref 0 in
+  let fails = ref 0 in
+  let bad_case what = incr fails; fail what in
+  for c = 1 to cases do
+    let nk = 2 + Random.State.int rng 3 in
+    let ks = List.init nk ~f:(fun i -> sprintf "K%d" (i + 1)) in
+    let ys = List.init nk ~f:(fun i -> sprintf "y%d" (i + 1)) in
+    (* key [i] nested in a later key [j]: its arguments [x] and [y_j], its
+       terms possibly reading [y_j]; every key reads [x], so that no
+       universal is inner to a key's choice and the one-point rule applies *)
+    let outer =
+      List.init nk ~f:(fun i ->
+          if i + 1 < nk && Random.State.int rng 3 = 0 then
+            Some (List.nth_exn ys (i + 1 + Random.State.int rng (nk - i - 1)))
+          else None)
+    in
+    let strat =
+      List.mapi ks ~f:(fun i k ->
+          let nt = 1 + Random.State.int rng 3 in
+          let nested = Option.is_some (List.nth_exn outer i) in
+          let terms =
+            List.init nt ~f:(fun j ->
+                let c = (10 * i) + j in
+                match Random.State.int rng (if nested then 3 else 2) with
+                | 0 -> eq_c c
+                | 1 -> eq_p c
+                | _ -> eq_q c)
+          in
+          (tv k, ((if nested then params2 else params1), Set.Poly.of_list terms)))
+    in
+    let lits =
+      List.mapi ks ~f:(fun i k ->
+          key_lit k
+            ("x" :: Option.to_list (List.nth_exn outer i))
+            (List.nth_exn ys i))
+    in
+    let pick () = v (List.nth_exn ("x" :: ys) (Random.State.int rng (nk + 1))) in
+    let neg a = Formula.mk_neg a in
+    let body =
+      Formula.and_of
+        ([
+           Formula.or_of
+             [ neg (papp "P" [ pick (); pick (); pick () ]); neg (papp "Q" [ pick () ]) ];
+           neg (papp "Q" [ pick () ]);
+           Formula.or_of [ neg (papp "H" [ pick () ]); Formula.geq (pick ()) (pick ()) ];
+         ]
+        @ List.map ys ~f:(fun y -> Formula.or_of [ neg (papp "Q" [ v y ]); Formula.leq (v y) (v "x") ])
+        @ if Random.State.int rng 4 = 0 then [ papp "H" [ pick () ] ] else [])
+    in
+    let phi =
+      Formula.or_of
+        (lits @ [ body ] @ if Random.State.bool rng then [ papp "H" [ v "x" ] ] else [])
+    in
+    let name_c = sprintf "E%d (%d keys)" c nk in
+    let uni_senv = senv_of ("x" :: ys) in
+    let phi = Logic.ExtTerm.of_old_formula phi in
+    let strat = Map.Poly.of_alist_exn strat in
+    let ub, tb, _ = TA.of_clause ~bind:true ~dedup strat (uni_senv, phi) in
+    let up, tp, _ = TA.of_clause ~dedup strat (uni_senv, phi) in
+    let cp = closure up (TA.to_term tp) in
+    (* (a) *)
+    (match valid (Formula.mk_iff (closure ub (TA.to_term tb)) cp) with
+    | Some true -> ()
+    | Some false -> bad_case (name_c ^ ": the Bind tree is NOT equivalent to the copies")
+    | None -> bad_case (name_c ^ ": (a) Z3 did not decide"));
+    (* (b) *)
+    let multi =
+      Map.Poly.exists strat ~f:(fun (_, ts) -> Set.length ts >= 2)
+    in
+    if multi && count_binds tb = 0 then
+      bad_case (name_c ^ ": a key of two or more terms and no Bind node");
+    if TA.num_alternatives tb > TA.num_alternatives tp then
+      bad_case
+        (sprintf "%s: the Bind tree has more alternatives (%d) than the copies (%d)"
+           name_c (TA.num_alternatives tb) (TA.num_alternatives tp));
+    (* (c), (d), (e) *)
+    let nphi, defs, exi = name ub tb in
+    let _, defs_p, _ = name up tp in
+    let news = Map.Poly.filter_keys exi ~f:(fun k -> not (Map.Poly.mem preds k)) in
+    (match valid (Formula.mk_iff (closure ub (unname news nphi defs)) cp) with
+    | Some true -> ()
+    | Some false -> bad_case (name_c ^ ": the named Bind tree with N := not B is NOT the clause")
+    | None -> bad_case (name_c ^ ": (c) Z3 did not decide"));
+    (let by_instances =
+       let senv =
+         Map.Poly.merge ub up ~f:(fun ~key:_ -> function
+           | `Left s | `Right s | `Both (s, _) -> Some s)
+       in
+       let hyp = Logic.BoolTerm.and_of (nphi :: def_instances news defs nphi) in
+       valid
+         (closure_with exi senv
+            (Logic.BoolTerm.or_of [ Logic.BoolTerm.neg_of hyp; TA.to_term tp ]))
+     in
+     match by_instances with
+     | Some true -> ()
+     | _ -> (
+         let hyp =
+           Formula.and_of
+             (closure_with exi ub nphi
+             :: List.map defs ~f:(fun (zs, d) -> closure_with exi zs d))
+         in
+         match valid (Formula.mk_imply hyp cp) with
+         | Some true -> ()
+         | Some false -> bad_case (name_c ^ ": the named Bind tree does NOT imply the clause")
+         | None -> bad_case (name_c ^ ": (d) Z3 did not decide")));
+    if List.length defs > List.length defs_p then
+      bad_case
+        (sprintf "%s: the Bind naming draws %d definitions, the copies' %d" name_c
+           (List.length defs) (List.length defs_p));
+    (* the mutant *)
+    let tm, dropped = drop_row tb in
+    if dropped then (
+      incr mutants;
+      match valid (Formula.mk_iff (closure ub (TA.to_term tm)) cp) with
+      | Some false -> incr told_apart
+      | _ -> ())
+  done;
+  if !fails = 0 then
+    pass
+      (sprintf
+         "E: %d random clauses, Bind placement and naming equivalent to the copies \
+          (expansion, N := not B, definitions imply the clause), no larger"
+         cases);
+  if !told_apart > 0 then
+    pass (sprintf "E: a row dropped from a Bind is told apart (%d of %d mutants)" !told_apart !mutants)
+  else fail (sprintf "E: no mutant of %d with a row dropped was told apart" !mutants)
+
 let () =
   part_a ();
   part_b ();
   part_b5 ();
   part_c ();
+  part_d1 ();
+  part_d2 ();
+  part_d3 ();
+  part_e ();
   printf "%d ok, %d violations\n" !ok !bad;
   if !bad > 0 then exit 1

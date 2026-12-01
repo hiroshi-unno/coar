@@ -535,19 +535,42 @@ module Make
       prop_count := !prop_count + 1;
       PropLogic.Formula.mk_atom ("A" ^ string_of_int !prop_count)
 
+  (* Each atom of [und] that is neither in [pos] nor in [neg] gets a fresh
+     proposition, drawn in ascending order of the atoms; [pos]'s atoms map to
+     [true] and [neg]'s to [false].  Requires [pos] and [neg] disjoint, so no
+     atom has two bindings.  The map is built by [Map.of_set_exn] from the
+     bindings in ascending order of their atoms, as the union of the three
+     binding sets lists them, but the sorted lists are merged directly instead
+     of being sorted into sets first (the same insertions, hence the same
+     tree). *)
   let mk_labels pos neg und =
     assert (Set.are_disjoint pos neg);
-    Map.of_set_exn
-    @@ Set.Poly.union_list
-         [
-           Set.Poly.filter_map und ~f:(fun atm ->
-               if Set.mem pos atm || Set.mem neg atm then
-                 (*ToDo: reachable?*)
-                 None
-               else Some (atm, gen_fresh_prop ()));
-           Set.Poly.map pos ~f:(fun atm -> (atm, PropLogic.Formula.mk_true ()));
-           Set.Poly.map neg ~f:(fun atm -> (atm, PropLogic.Formula.mk_false ()));
-         ]
+    let fresh =
+      List.filter_map (Set.to_list und) ~f:(fun atm ->
+          if Set.mem pos atm || Set.mem neg atm then (*ToDo: reachable?*) None
+          else Some (atm, gen_fresh_prop ()))
+    in
+    let bind prop atms =
+      List.map (Set.to_list atms) ~f:(fun atm -> (atm, prop ()))
+    in
+    let by_atom (a1, _) (a2, _) = Stdlib.compare a1 a2 in
+    let bindings =
+      List.merge ~compare:by_atom fresh
+      @@ List.merge ~compare:by_atom
+           (bind PropLogic.Formula.mk_true pos)
+           (bind PropLogic.Formula.mk_false neg)
+    in
+    let map = Map.Poly.of_alist_exn bindings in
+    (* COAR_EXACT_CROSSCHECK set: compared with the map the binding sets give *)
+    if PropLogic.Formula.crosscheck then (
+      PropLogic.Formula.crosscheck_tick ();
+      let reference = Map.of_set_exn @@ Set.Poly.of_list bindings in
+      if
+        Stdlib.compare (Map.Poly.to_alist reference) (Map.Poly.to_alist map)
+        <> 0
+      then
+        Stdlib.prerr_endline "exact-crosscheck: Labeler.mk_labels DIFFERS");
+    map
 
   (* The labelling [assign] gives the atoms of [map]: an atom labelled by a
      proposition goes to the side its value in [assign] says, the first
@@ -2405,15 +2428,15 @@ module Make
     TruthTable.with_policy TruthTablePolicy.policy (fun () ->
         if RLCfg.config.enable then (
           if RLCfg.config.show_elapsed_time then (
-            RLConfig.lock ();
+            RLConfig.with_lock (fun () ->
             Debug.print_stdout @@ lazy "begin labeler";
-            RLConfig.unlock ());
+            ()));
           let tm = Timer.make () in
           let res = run_phase iters e in
           if RLCfg.config.show_elapsed_time then (
-            RLConfig.lock ();
+            RLConfig.with_lock (fun () ->
             Debug.print_stdout @@ lazy (sprintf "end labeler: %f" (tm ()));
-            RLConfig.unlock ());
+            ()));
           res)
         else run_phase iters e)
 end

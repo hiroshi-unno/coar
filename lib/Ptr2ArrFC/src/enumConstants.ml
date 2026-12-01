@@ -44,7 +44,7 @@ let fits_int v = Z.leq int_min v && Z.leq v int_max
 
 (* The value of an integer literal's text: decimal, octal, hexadecimal or
    binary digits, then any of the suffixes u, l, ll in either case. *)
-let literal text =
+let literal_with convert text =
   let s = String.lowercase_ascii text in
   let n = String.length s in
   let rec digits_end i = if i > 0 && (s.[i - 1] = 'u' || s.[i - 1] = 'l') then digits_end (i - 1) else i in
@@ -55,7 +55,10 @@ let literal text =
     else if String.length d > 1 && d.[0] = '0' then (String.sub d 1 (String.length d - 1), 8)
     else (d, 10)
   in
-  if body = "" then None else try Some (Z.of_string_base base body) with _ -> None
+  if body = "" then None
+  else try Some (convert base body) with Invalid_argument _ -> None
+
+let literal = literal_with Z.of_string_base
 
 let bool b = if b then Z.one else Z.zero
 

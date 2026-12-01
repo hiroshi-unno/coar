@@ -1,0 +1,7 @@
+/* uninterpreted_function_declared_invalid.hes with its hypothesis on f stated as a law of the
+   declaration: an f that may keep its argument (f = identity satisfies the law) never iterates
+   from x past n > x: invalid. */
+declare-forall-fun (f: int ->> int) :law forall (y: int). f[y] >= y;
+forall (x: int) (n: int). Exceed x n
+s.t.
+Exceed (x: int) (n: int): bool =mu x >= n \/ Exceed (f[x]) n;

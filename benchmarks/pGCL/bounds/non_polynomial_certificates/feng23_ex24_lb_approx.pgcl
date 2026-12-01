@@ -1,0 +1,42 @@
+# Source: S. Feng, M. Chen, H. Su, B. L. Kaminski, J.-P. Katoen, N. Zhan, "Lower Bounds for Possibly Divergent
+# Probabilistic Programs", OOPSLA 2023 (PACMPL 7, OOPSLA1, Article 99), https://doi.org/10.1145/3586051:
+# Example 24 (3-D symmetric random walk on Z^3), written by hand from the example as an integer pGCL program.
+# Program: while (x != 0 or y != 0 or z != 0) { x := x - 1 (+) x := x + 1 (+) y := y - 1 (+) y := y + 1 (+)
+#   z := z - 1 (+) z := z + 1 }, x, y, z in Z, the iterated (+) a uniform choice (1/6 each); post-expectation 1.
+# Translation: the six-way uniform choice is nested binary choices of weights 1/6, 1/5, 1/4, 1/3, 1/2.
+# Value: from a neighbour of the origin, Polya's constant P = 0.3405373296... (as the example states).
+#
+# This file: the termination probability from (1, 0, 0), asked as a lower bound at 1/6, below the value (the
+# first step alone reaches the origin with probability 1/6).
+# Expected: valid.
+int x;
+int y;
+int z;
+
+x := 1;
+y := 0;
+z := 0;
+while (not (x = 0) || not (y = 0) || not (z = 0)) {
+	{
+		x := x - 1;
+	}[1 / 6]{
+		{
+			x := x + 1;
+		}[1 / 5]{
+			{
+				y := y - 1;
+			}[1 / 4]{
+				{
+					y := y + 1;
+				}[1 / 3]{
+					{
+						z := z - 1;
+					}[1 / 2]{
+						z := z + 1;
+					}
+				}
+			}
+		}
+	}
+}
+?Ex[1] >= 1 / 6

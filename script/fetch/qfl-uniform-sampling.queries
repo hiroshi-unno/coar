@@ -1,0 +1,18 @@
+# The programs of benchmarks/pGCL/bounds/uniform_sampling whose QFL problem script/fetch_benchmarks.sh
+# qfl-uniform-sampling generates (script/gen_qhes_from_pgcl.sh --queries): PATH relative to that directory, with no
+# query (each program states its own).  Listed: the programs whose printed problem was the hand-written .qhes of
+# benchmarks/QFL/bounds/uniform_sampling of the same stem, up to renaming, inlining and the association of sums, or
+# (feng23_ex25_lb) the same except a guard 0 <= p <= 1 under the integral over p, true on its whole range, and whose
+# printed problem is answered as the hand file was, in comparable time, under every configuration a check runs it with.
+# Not listed, and their hand files kept: chatterjee22_fig1_lb (the printed problem puts a min under the integral, and
+# the bound checker refuses it as not a QFL input), chatterjee22_fig5_lb and chatterjee22_fig12_lb (the same question,
+# but under muval_qfl_maxinv_polyqent_deg1 the hand file is valid in about 1 s and 11 s and the printed problem is
+# unknown), chatterjee22_fig10_lb (another program: the hand file tests x >= 100 before the step).
+chatterjee22_fig9_lb.pgcl
+chatterjee22_fig11_lb.pgcl
+chatterjee22_fig13_lb.pgcl
+chatterjee22_fig15_lb.pgcl
+chatterjee22_fig16_lb.pgcl
+chatterjee22_fig17_lb.pgcl
+chatterjee22_fig19_lb.pgcl
+feng23_ex25_lb.pgcl

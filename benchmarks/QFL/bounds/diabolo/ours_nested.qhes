@@ -1,5 +1,0 @@
-Z c 0.0 >= 0.0
-s.t.
-X (c:real) (x:real): real =mu if (x > 0.0) then Y c x else c;
-Y (c:real) (x:real): real =mu 1.0 / 4.0 * Y c (x + 1.0) + (1.0 - 1.0 / 4.0) * (if (x >= 1.0) then X (c + 1.0) (x - 1.0) else X (c + 1.0) 0.0);
-Z (c:real) (x:real): real =mu (1.0 - 1.0 / 2.0) * Z c (x + 1.0) + (1.0 - (1.0 - 1.0 / 2.0)) * X 0.0 x;

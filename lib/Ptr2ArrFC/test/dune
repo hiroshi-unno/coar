@@ -5,7 +5,7 @@
 
 (executable
  (name state)
- (libraries
+ (libraries CoAR.common
   (select
    state.ml
    from

@@ -113,6 +113,114 @@ type function_field_refinement =
   | Field_parameters
 [@@deriving yojson]
 
+(* How two calls of an external function relate (an OCaml [external], whose
+   body the verifier does not see; the per-declaration attribute [[@@pure]]
+   selects [Pure] for one external whatever this field says).
+   - [Oracle]: each call returns some value of the external's type,
+     independently of every other call, so a program is checked for every
+     implementation, effectful and nondeterministic ones included (the
+     [external nondet_int : unit -> int] idiom of a nondeterministic
+     choice).  Sound for every implementation, and incomplete for a
+     specification that needs two calls with equal arguments to agree.
+   - [Pure]: the external is a total function of its arguments, the same
+     one throughout the execution: it is a universally quantified function
+     ([declare-forall-fun] in SMT-LIB terms) of which every call denotes the
+     application, so [f x = f x] holds.  Exact for a pure total external
+     whose arguments and result are first-order values of base sort; wrong
+     (it proves too much) for an external that is not a function of its
+     arguments, such as [nondet_int].  Applied only to a monomorphic
+     external with first-order arguments of base sort; another external is
+     refused under [Pure], keyword externals ([raise], [perform], ...)
+     excepted, which are not unknown functions. *)
+module External_determinism = struct
+  type t = Oracle | Pure [@@deriving yojson]
+end
+
+(* How a call of an external function of unknown meaning may end, read only
+   by the temporal effects ([enable_temp_eff]); an external given a type by
+   an [[@@@rtype]] annotation has the annotation's effect instead.
+   - [May_not_return]: a call may return or run forever: its computation's
+     temporal effect admits every finite and every infinite trace.  Sound
+     for every implementation; a termination or temporal property then
+     fails at every reachable call of such an external, witnessed by the
+     library alone.
+   - [Returns]: every call returns: the infinite-trace part of the effect
+     of each computation along the external's curried result spine is
+     false (the finite traces stay unconstrained, as under
+     [May_not_return]).  Exact for an implementation that terminates on
+     every argument (C's reading of a function known only by its type);
+     wrong, it proves too much, for one that may diverge.  Safety and
+     partial-correctness answers are the same under both values, which
+     differ only in the infinite runs. *)
+module External_return = struct
+  type t = Returns | May_not_return [@@deriving yojson]
+end
+
+(* Which exceptions a call of an external function may raise (an OCaml
+   exception, read with OCaml's semantics: a handler that can catch it
+   receives it, and one that escapes every handler is a failure).
+   - [No_exceptions]: no call raises; the per-declaration attribute
+     [[@@raises E1, ..., En]] is not read.
+   - [Declared_exceptions]: a call of an external that carries
+     [[@@raises E1, ..., En]] (exception constructors of the program or
+     built-in ones) may, after the external's own step, raise any [Ei] with
+     any payload of its type, independently at each call; an external
+     without the attribute raises nothing.  There is no "any exception"
+     value: with no handler for it, every reachable call would be an
+     escape, which no source of a program intends.
+   Exact for an external whose implementation raises exactly the listed
+   exceptions (and wider than one that raises some of them, or raises them
+   only for some arguments, so sound for it); [No_exceptions] is wrong, it
+   proves too much, for an external that raises.  The choice of raising is
+   independent of the external's determinism reading: under [Pure] the
+   result is a function of the arguments but whether the call raises is
+   not, which is wider than a pure function, hence sound. *)
+module External_exceptions = struct
+  type t = No_exceptions | Declared_exceptions [@@deriving yojson]
+end
+
+(* What a call of an external function may write, among the mutable
+   locations of the program: OCaml's references ([ref], [!], [:=]) are the
+   one kind of location the generator models, each with a content
+   invariant, a refinement every value stored in it satisfies at every
+   point of the run (flow-insensitive).  An external reaches the program's
+   locations only through its arguments.
+   - [External_havoc_arguments]: the external may store any value of the
+     content's type in every reference passed to it: a reference argument
+     has the trivially refined content type, which, since a reference type
+     is invariant in its content, makes the content invariant of every
+     reference passed to the external trivial.  This is the reading before
+     the field existed.
+   - [External_havoc]: read as [External_havoc_arguments]; in OCaml an
+     external reaches nothing the program holds except through its
+     arguments.
+   - [External_no_effect]: the external stores nothing: each reference
+     argument [b ref] ([b] of base sort, passed directly as an argument of
+     the curried spine) has a content type polymorphic in its refinement,
+     [forall P. {v:b | P v} ref -> ...], instantiated at each call with the
+     content invariant of the reference passed, which the call then
+     preserves.  An external that has a reference anywhere else in its type
+     (in its result, inside a tuple, a datatype or a function-typed
+     argument, or as the content of a reference) is refused: the
+     reference it returns or hands to a callback may be one passed to it,
+     whose invariant the call must then preserve through a second name.
+     Only [enable_pred_poly_for_ref_types] gives a reference a content
+     invariant other than [true]; without it every reference's content is
+     trivially refined and the two readings coincide, so the polymorphic
+     type is built only under it.
+   - [External_refused]: a program with an external of unknown meaning is
+     refused (a strict mode).
+   Each reading is exact for the implementations it names, and
+   [External_havoc_arguments] is sound for every implementation. *)
+module External_calls = struct
+  type t =
+    | External_refused
+    | External_no_effect
+    | External_havoc
+    | External_havoc_arguments
+  [@@deriving yojson]
+end
+
 type config = {
   depend_on_func_args : bool; [@default false]
   depend_on_ref_args : bool; [@default false]
@@ -251,6 +359,17 @@ type config = {
      monomorphic solution), and where it fired it gained answers and lost
      none.  Off: a non-value binding keeps one monomorphic type *)
   generalize_nonvalue_bindings : bool; [@default true]
+  (* see [External_determinism] *)
+  external_determinism : External_determinism.t;
+      [@default External_determinism.Oracle]
+  (* see [External_return] *)
+  external_return : External_return.t; [@default External_return.May_not_return]
+  (* see [External_exceptions] *)
+  external_exceptions : External_exceptions.t;
+      [@default External_exceptions.No_exceptions]
+  (* see [External_calls] *)
+  external_calls : External_calls.t;
+      [@default External_calls.External_havoc_arguments]
 }
 [@@deriving yojson]
 
@@ -1001,6 +1120,125 @@ and simple_pure_comp_of_sort ~config ?(svmap = Map.Poly.empty) sort =
   simple_pure_comp_of_val ~config ~svmap
   @@ simple_val_of_sort ~config ~svmap sort
 
+(** Pure functions supplied from outside the program *)
+
+(* the curried argument sorts and the result sort of a function sort *)
+let rec args_ret_of_arrow_sort = function
+  | Sort.SArrow (s, c) ->
+      let args, ret = args_ret_of_arrow_sort c.val_type in
+      (s :: args, ret)
+  | s -> ([], s)
+
+(* [(x1:s1) -> ... -> {r:s | r = u[x1]...[xn]}] for the universal [u] of
+   array sort [usort]: the type of a function that is one function [u] for
+   the whole execution, so that calls with equal arguments return equal
+   results; each call is total and has no effect.  Requires: [usort] is the
+   curried array sort ([T_array.of_arrow]) of the function sort [sort]. *)
+let pure_function_rtype ~config sort u usort =
+  let rec go xs = function
+    | Sort.SArrow (s, c) ->
+        let x = mk_fresh_tvar_with "x" in
+        mk_rarrow x
+          (simple_val_of_sort ~config s)
+          (simple_comp_of_val ~config (go (xs @ [ Term.mk_var x s ]) c.val_type))
+          (mk_fresh_trivial_pred ())
+    | s ->
+        let r = mk_fresh_tvar_with "v" in
+        let app = T_array.mk_select_app (Term.mk_var u usort) xs in
+        mk_rbase s (r, Formula.eq (Term.mk_var r s) app)
+  in
+  go [] sort
+
+(* [t], the type of an external, with every call along its curried result
+   spine read as returning: each computation [c] of
+   [(x1:t1) -> c1], [c1 = ... (xn:tn) -> cn] gets the infinite-trace part
+   of its temporal effect false, its finite-trace part kept.  The argument
+   types are not touched: a function-typed argument is a closure of the
+   program, whose calls end as the program's code says.
+   Ensures: the result has the shape of [t] and differs only in those
+   infinite-trace predicates. *)
+let rec returning_calls = function
+  | RArrow (x, t, c, pred) ->
+      let fin, (y, _) = c.temp_eff in
+      RArrow
+        ( x,
+          t,
+          {
+            c with
+            val_type = returning_calls c.val_type;
+            temp_eff = (fin, (y, Formula.mk_false ()));
+          },
+          pred )
+  | RPoly (svs, c) -> RPoly (svs, { c with val_type = returning_calls c.val_type })
+  | RForall (penv, phis, c) ->
+      RForall (penv, phis, { c with val_type = returning_calls c.val_type })
+  | (RGeneral _ | RTuple _ | RRef _) as t -> t
+
+(* the type [t] of an external of unknown meaning as [external_return]
+   reads its calls' endings (see [External_return]) *)
+let external_rtype_by_return ~config t =
+  match config.external_return with
+  | External_return.Returns -> returning_calls t
+  | External_return.May_not_return -> t
+
+(* whether [x] names a universal function variable: the universal of a pure
+   external, of a [pure] binder or of a functor parameter's member.  Their
+   names start with [!], which no OCaml identifier and no name the
+   constraint generator draws does. *)
+let is_universal_function_var x =
+  String.is_prefix (Ident.name_of_tvar x) ~prefix:"!"
+
+(* The universals of the [pure] binders read so far ([pure_binder_type]), in
+   the order met, each with its array sort.  Per input file: the constraint
+   generator sets it before reading a file (to the universals an earlier
+   reading of the same file found, which it binds before the file's first
+   item), and constraint generation runs before any solver domain exists. *)
+let pure_binder_universals : (Ident.tvar * Sort.t) list ref = (* global-ok: per file *)
+  ref []
+
+(* The type of a parameter [x] declared [(x : pure t) -> ...] in an
+   annotation, or of an entry point's function-typed parameter read under
+   [external_determinism = Pure]: [t] a function type, read as one function
+   of the whole execution ([pure_function_rtype]) named by the universal
+   [!name], which is registered in [pure_binder_universals].  The binder
+   ranges over every total function of [t]'s sort: a constraint over it
+   holds for every value of the universal, and an unknown may depend on it
+   when the universal is in scope where the unknown is made.  Two binders
+   of one [name] denote one universal (so they must have one sort).
+   Requires: [t] is a function type whose arguments and result are of base
+   sort (integer, boolean, real, unit) and with no type variable; anything
+   else is refused, since a function-typed argument would need a universal
+   of higher order. *)
+let pure_binder_type ~config ~name t =
+  let refuse why =
+    Common.Refusal.refuse "the parameter %s cannot be read as pure: %s" name
+      why
+  in
+  let sort = sort_of_val t in
+  if not (Set.is_empty (Term.svs_of_sort sort)) then
+    refuse "its type has a type variable";
+  let args, ret = args_ret_of_arrow_sort sort in
+  if List.is_empty args then refuse "it is not a function";
+  let is_base s =
+    Term.is_int_sort s || Term.is_bool_sort s || Term.is_real_sort s
+    || Datatype.is_unit_sort s
+  in
+  List.iter (args @ [ ret ]) ~f:(fun s ->
+      if not (is_base s) then
+        refuse
+          (sprintf "an argument or the result is of sort %s, not of base sort"
+             (Term.str_of_sort s)));
+  let usort = T_array.of_arrow @@ Sort.mk_fun (args @ [ ret ]) in
+  let u = Ident.Tvar ("!" ^ name) in
+  (match
+     List.Assoc.find !pure_binder_universals u ~equal:Ident.tvar_equal
+   with
+  | Some usort' ->
+      if not (Stdlib.( = ) usort usort') then
+        refuse "another pure parameter of this name has another type"
+  | None -> pure_binder_universals := !pure_binder_universals @ [ (u, usort) ]);
+  pure_function_rtype ~config sort u usort
+
 (** Field parameters ([Field_parameters]) *)
 
 (* the sorts of the fields of [dt], constructors in declaration order and
@@ -1455,6 +1693,58 @@ and comp_of_sort ~config ?(refine = true) ?(svmap = Map.Poly.empty) ~temp ~opsig
 and pure_comp_of_sort ~config ?(refine = true) ?(svmap = Map.Poly.empty)
     ?(name = None) dom sort =
   pure_comp_of_val ~config @@ val_of_sort ~config ~refine ~svmap ~name dom sort
+
+(* The type [t] of an external of unknown meaning (its trivially refined
+   type, [simple_val_of_sort]) read as storing nothing in the references
+   passed to it: each argument of the curried spine of the shape
+   [{_:b | _} ref], [b] of base sort, gets the content type [{v:b | P v}]
+   for a fresh predicate variable [P], and the whole type is quantified over
+   those variables, [forall P1 ... Pn. t'] (inside the type quantifier when
+   [t] has one).  A use instantiates each [Pi] afresh, and since a
+   reference type is invariant in its content, the instance is the content
+   invariant of the reference passed, which the call therefore leaves as it
+   was.  The instance reads only the content (no variable of the use's
+   scope): a reference whose invariant relates its content to other
+   variables still passes when the relation is implied by the content
+   alone, and otherwise the problem asks for a predicate that does not
+   exist, an unknown answer, never a wrong one.
+   Requires: the caller has checked that no reference occurs in [t] other
+   than as such a direct argument (a reference elsewhere could reach the
+   same location under a second name).  Returns [t] unchanged when it has no
+   such argument. *)
+let no_effect_reference_arguments ~config t =
+  let is_base s =
+    Term.is_int_sort s || Term.is_bool_sort s || Term.is_real_sort s
+    || Datatype.is_unit_sort s
+  in
+  let penv = ref Map.Poly.empty in
+  let rec spine = function
+    | RArrow (x, t, c, pred) ->
+        let t =
+          match t with
+          | RRef (RGeneral ([], b, (v, _)), p) when is_base b ->
+              let pv = mk_fresh_pvar () in
+              penv := Map.Poly.set !penv ~key:pv ~data:[ b ];
+              RRef (RGeneral ([], b, (v, mk_refpred ~config pv [] v b)), p)
+          | t -> t
+        in
+        RArrow (x, t, { c with val_type = spine c.val_type }, pred)
+    | t -> t
+  in
+  let quantify t' =
+    if Map.Poly.is_empty !penv then None
+    else
+      Some
+        (mk_pred_poly ~config !penv Set.Poly.empty
+           (pure_comp_of_val ~config t'))
+  in
+  match t with
+  | RPoly (svs, c) -> (
+      let t' = spine c.val_type in
+      match quantify t' with
+      | None -> t
+      | Some q -> RPoly (svs, { c with val_type = q }))
+  | t -> ( match quantify (spine t) with None -> t | Some q -> q)
 
 (* [t] (an answer type of the shape [op_answer_scheme] makes) with its final
    result refinement [true] and its argument refinements kept *)
@@ -2511,8 +2801,23 @@ and instantiate_comp ~print ~config dom kind_map (sub, svmap) (c, c') =
 and instantiate_val ~print ~config dom kind_map (sub, svmap) = function
   | RGeneral ([], sort, pred), sort' -> (
       let sort_inst = Term.subst_sorts_sort sub sort in
+      let monomorphic_rank_at_instance_svar =
+        (* A sort variable of a type that is not quantified here (a member of
+           a recursive group kept monomorphic although the host compiler
+           generalised its result) meets a fresh variable of the use's
+           instance: the value has one rank, so the instance is that rank.
+           A variable [sub] already instantiates is never rebound to another
+           variable: that would split one instance of a scheme. *)
+        match (sort, sort') with
+        | Sort.SVar svar, Sort.SVar svar' ->
+            (not (Map.Poly.mem sub svar)) && not (Ident.svar_equal svar svar')
+        | _ -> false
+      in
       let sort_inst, sub =
-        if Sort.is_svar sort_inst && (not @@ Sort.is_svar sort' (*ToDo*)) then
+        if
+          Sort.is_svar sort_inst
+          && ((not @@ Sort.is_svar sort') || monomorphic_rank_at_instance_svar)
+        then
           (* A late concrete instance also fixes the predicate's argument
              rank; changing only the enclosing value sort leaves it generic. *)
           let sub =
@@ -3200,8 +3505,10 @@ let psym_of_str sort = function
       | T_int.SInt -> T_int.Leq
       | T_real.SReal -> T_real.RLeq
       | _ -> T_num.NLeq (mk_fresh_svar ()))
-  | "Stdlib.=" | "Stdlib.==" (* ToDo *) -> T_bool.Eq
-  | "Stdlib.<>" | "Stdlib.!=" (* ToDo *) -> T_bool.Neq
+  (* [==] and [!=] reach here only at an immediate sort, where they are [=]
+     and [<>] ([of_structural_comparison] types them everywhere else) *)
+  | "Stdlib.=" | "Stdlib.==" -> T_bool.Eq
+  | "Stdlib.<>" | "Stdlib.!=" -> T_bool.Neq
   | s -> failwith @@ "unknown psym: " ^ s
 
 let unop_of_str = function
@@ -3216,20 +3523,18 @@ let binop_of_str = function
 (* Library functions given by a refinement type of their own, because they
    are not functions of their arguments and so have no term to stand for them.
 
-   [Stdlib.Random.int : (n:int) -> {r:int | 0 <= r && r < n}].  OCaml's
-   [Random.int n] returns an integer drawn from [0, n) when [0 < n < 2^30] and
-   raises [Invalid_argument] otherwise; the draw is modelled as a
-   nondeterministic choice, which every run may make, so a property proved
-   holds for every outcome of the generator.  The bounds are an assumption
-   about the result and never an obligation on the argument: for [n <= 0] the
-   range is empty and the type says the call does not return, which is what
-   the raise does to the code after it; for [n >= 2^30] the type admits
-   results the library would not give (it raises instead), an
-   over-approximation of the values that reach the code after the call.  The
-   raise itself is not modelled as an escaping exception.  This is OCaml's
-   meaning: in the dialect of some verifiers' benchmark files, [Random.int 0]
-   stands for an arbitrary integer, and such a file is read here as a call
-   that never returns. *)
+   [Stdlib.Random.int : (n:{n:int | 0 < n <= 2^30 - 1}) ->
+   {r:int | 0 <= r && r < n}].  OCaml's [Random.int n] returns an integer
+   drawn from [0, n) when [0 < n < 2^30] and raises [Invalid_argument]
+   otherwise; the draw is modelled as a nondeterministic choice, which every
+   run may make, so a property proved holds for every outcome of the
+   generator.  The bound's range is an obligation on the argument: RCaml
+   reads an escaping exception as a failure, so a call outside it fails, as
+   a division by zero does (a program with a handler that can catch the
+   exception has each call rewritten to raise it before typing, and the
+   handler runs as in OCaml).  This is OCaml's meaning: in the dialect of
+   some verifiers' benchmark files, [Random.int 0] stands for an arbitrary
+   integer, and such a file is read here as a call that fails. *)
 let is_stdlib_model = function "Stdlib.Random.int" -> true | _ -> false
 
 let of_stdlib_model ~config name =
@@ -3267,12 +3572,225 @@ let of_stdlib_model ~config name =
       @@ mk_fresh_trivial_pred ()
   | _ -> failwith @@ "no refinement type for the library function " ^ name
 
+(* OCaml's polymorphic comparison at a datatype or tuple sort.
+
+   [<], [>], [<=], [>=] and [compare] at such a sort are given by
+   [Datatype.cmp_term], OCaml's structural order (constant constructors before
+   non-constant ones, each group in declaration order, then the arguments
+   lexicographically), whose definitions [Cmp_<dt>] are registered in the
+   function environment here, so that every later reader sees the applications
+   as defined functions rather than as free function variables.  At a
+   Peano-shaped datatype ([type nat = Z | S of nat]) the order is that of the
+   generated sizes, and the sizes are compared instead: the same answer, in
+   the terms PCSat's templates over datatype values are built from.
+
+   Outside the comparable sorts -- a sort that reaches a function, an
+   uninterpreted or abstract sort, an exception, a reference, a real, a
+   codatatype or a parametric datatype -- OCaml's comparison either raises
+   ([Invalid_argument] on a closure or an abstract value, but only when the
+   comparison reaches one, which depends on the values) or orders by
+   something this logic does not model (an exception's creation, a
+   reference's current contents, [nan]); the comparison is refused rather
+   than given an approximate meaning.  [=] and [<>] are SMT equality, which is
+   OCaml's on the comparable sorts; at a datatype or tuple sort reaching a
+   function they are refused for the same reason.
+
+   A comparison inside a polymorphic function, whose argument sort is still a
+   sort variable here, is left to the numeric reading as before. *)
+let is_structural_compare = String.equal "Stdlib.compare"
+
+let is_structured_sort = function
+  | T_dt.SDT _ | T_tuple.STuple _ -> true
+  | _ -> false
+
+(* whether a value of [sort] can contain a function *)
+let reaches_arrow sort =
+  let rec go visited = function
+    | Sort.SArrow _ -> true
+    | T_tuple.STuple sorts -> List.exists sorts ~f:(go visited)
+    | T_dt.SDT dt ->
+        let name = Datatype.name_of dt in
+        (not (Set.mem visited name))
+        &&
+        let visited = Set.add visited name in
+        List.exists (Datatype.conses_of dt) ~f:(fun cons ->
+            List.exists (Datatype.sorts_of_cons dt cons) ~f:(go visited))
+    | _ -> false
+  in
+  go Set.Poly.empty sort
+
+(* the datatype environment's own entry for [dt] when there is one, so that
+   the registered definitions are the ones the solvers' generators make *)
+let canonical_dt dt =
+  match DTEnv.look_up_dt (get_dtenv ()) (Datatype.name_of dt) with
+  | Some dt' when not (Datatype.is_poly dt') -> dt'
+  | _ -> dt
+
+(* registers [Cmp_<dt>] for every datatype a comparison at [sort] calls *)
+let register_cmp_funs sort =
+  let rec go visited = function
+    | T_tuple.STuple sorts -> List.fold sorts ~init:visited ~f:go
+    | T_dt.SDT dt ->
+        let dt = canonical_dt dt in
+        let name = Datatype.name_of dt in
+        if Set.mem visited name then visited
+        else (
+          update_fenv
+            (Map.Poly.of_alist_exn [ Datatype.cmp_fun_of dt ]);
+          List.fold (Datatype.conses_of dt) ~init:(Set.add visited name)
+            ~f:(fun visited cons ->
+              List.fold (Datatype.sorts_of_cons dt cons) ~init:visited ~f:go))
+    | _ -> visited
+  in
+  ignore (go Set.Poly.empty sort : string Set.Poly.t)
+
+let refuse_comparison name sort =
+  Common.Refusal.refuse
+    "the comparison %s at the type %s is not supported: OCaml compares such \
+     values by a representation this tool does not model, or raises when the \
+     comparison reaches a function"
+    name (Term.str_of_sort sort)
+
+(* [compare]: OCaml's runtime returns exactly -1, 0 or 1 *)
+let compare_term = Datatype.cmp_term
+
+(* the formula [a op b] for an ordering operator at a comparable structured
+   sort *)
+let structural_order_formula name sort a b =
+  let lhs, rhs =
+    match sort with
+    | T_dt.SDT dt when Datatype.is_peano dt ->
+        let dt = canonical_dt dt in
+        update_fenv (Map.Poly.of_alist_exn [ Datatype.size_fun_of dt ]);
+        (Datatype.app_size_fun dt a, Datatype.app_size_fun dt b)
+    | _ ->
+        register_cmp_funs sort;
+        (Datatype.cmp_term sort a b, T_int.zero ())
+  in
+  match name with
+  | "Stdlib.<" -> Formula.lt lhs rhs
+  | "Stdlib.>" -> Formula.gt lhs rhs
+  | "Stdlib.<=" -> Formula.leq lhs rhs
+  | "Stdlib.>=" -> Formula.geq lhs rhs
+  | _ -> failwith @@ "structural_order_formula: " ^ name
+
+(* the refinement type of a binary primitive whose result [v] satisfies
+   [result args v] *)
+let of_binary_primitive ~config sort result =
+  let args_sorts, ret_sort = Sort.args_ret_of sort in
+  let rec inner ts = function
+    | [] ->
+        mk_val ~config ret_sort
+        @@
+        let v = Ident.mk_fresh_tvar () in
+        (v, result (List.rev ts) (Term.mk_var v ret_sort))
+    | s :: tl ->
+        let x = mk_fresh_tvar_with "x" in
+        mk_rarrow x
+          (simple_val_of_sort ~config s)
+          (pure_comp_of_val ~config @@ inner (Term.mk_var x s :: ts) tl)
+        @@ mk_fresh_trivial_pred ()
+  in
+  inner [] args_sorts
+
+(* OCaml's physical equality [==] and its negation [!=].
+
+   On an immediate value -- an [int], a [bool], or a constructor of a
+   datatype whose constructors all take no argument ([unit], an enumeration)
+   -- OCaml represents the value by itself, so [x == y] is [x = y] exactly and
+   the structural reading is kept.  On any other value (a record, a tuple, a
+   list cell, a reference, a closure, a [float], a string, or a value whose
+   sort is still a sort variable here and may be instantiated by any of
+   these) [x == y] compares addresses: two separately built [[1]] are
+   structurally equal and physically different, and the answer depends on
+   sharing, which this logic does not model.  What holds of every value is
+   that [x == y] implies [x = y] (the same block has the same contents; [nan]
+   is the one exception in OCaml and has no counterpart in this logic's
+   reals), so the result is an otherwise unconstrained boolean [v] with
+   [v => x = y] for [==] and [x <> y => v] for [!=].  Each occurrence is a
+   choice of its own: [x == x] is not known to be [true], and [x == y] and
+   [x != y] are not known to be each other's negation -- facts lost, never a
+   wrong one assumed. *)
+let is_physical_equality = function
+  | "Stdlib.==" | "Stdlib.!=" -> true
+  | _ -> false
+
+(* whether OCaml represents every value of [sort] as an immediate word *)
+let is_immediate_sort = function
+  | T_int.SInt | T_bool.SBool -> true
+  | T_dt.SDT dt ->
+      Datatype.is_dt dt
+      && List.for_all (Datatype.conses_of dt) ~f:(fun cons ->
+             List.is_empty (Datatype.sorts_of_cons dt cons))
+  | _ -> false
+
+(* the refinement of the result [v] of [a == b] (or [a != b]) at a sort that
+   is not immediate *)
+let physical_equality_formula name v a b =
+  let v_true = Formula.eq v (T_bool.mk_true ()) in
+  match name with
+  | "Stdlib.==" -> Formula.mk_imply v_true (Formula.eq a b)
+  | "Stdlib.!=" -> Formula.mk_imply (Formula.neq a b) v_true
+  | _ -> assert false
+
+(* [None] when the primitive [name] at [sort] keeps its numeric reading *)
+let of_structural_comparison ~config name sort =
+  match Sort.args_of sort with
+  | arg_sort :: _ when is_physical_equality name ->
+      if is_immediate_sort arg_sort then None
+      else
+        Some
+          (of_binary_primitive ~config sort (fun args v ->
+               match args with
+               | [ a; b ] -> physical_equality_formula name v a b
+               | _ -> assert false))
+  | arg_sort :: _ when is_structural_compare name -> (
+      match arg_sort with
+      | T_int.SInt ->
+          Some
+            (of_binary_primitive ~config sort (fun args v ->
+                 match args with
+                 | [ a; b ] -> Formula.eq v (compare_term T_int.SInt a b)
+                 | _ -> assert false))
+      | _ when Datatype.is_structurally_comparable_sort arg_sort ->
+          register_cmp_funs arg_sort;
+          Some
+            (of_binary_primitive ~config sort (fun args v ->
+                 match args with
+                 | [ a; b ] -> Formula.eq v (compare_term arg_sort a b)
+                 | _ -> assert false))
+      | _ -> refuse_comparison name arg_sort)
+  | arg_sort :: _ when is_structured_sort arg_sort -> (
+      match name with
+      | "Stdlib.<" | "Stdlib.>" | "Stdlib.<=" | "Stdlib.>=" ->
+          if Datatype.is_structurally_comparable_sort arg_sort then
+            Some
+              (of_binary_primitive ~config sort (fun args v ->
+                   match args with
+                   | [ a; b ] ->
+                       Formula.eq v
+                         (T_bool.of_formula
+                            (structural_order_formula name arg_sort a b))
+                   | _ -> assert false))
+          else refuse_comparison name arg_sort
+      | ("Stdlib.=" | "Stdlib.<>") when reaches_arrow arg_sort ->
+          refuse_comparison name arg_sort
+      | _ -> None)
+  | _ -> None
+
 (** refinement types of constants *)
 let of_term ~print ~config term =
   let sort = Term.sort_of term in
   if Term.is_var term then
     let (tvar, sort), _ = Term.let_var term in
     let name = Ident.name_of_tvar tvar in
+    match
+      if is_psym name || is_structural_compare name then
+        of_structural_comparison ~config name sort
+      else None
+    with
+    | Some rty -> rty
+    | None -> (
     if is_fsym name then
       of_fsym ~print ~config
         (fsym_of_str (List.hd_exn @@ Sort.args_of sort) name)
@@ -3288,7 +3806,7 @@ let of_term ~print ~config term =
       mk_val ~config sort
       @@
       let v = mk_fresh_tvar_with "v" in
-      (v, Formula.eq (Term.mk_var v sort) term)
+      (v, Formula.eq (Term.mk_var v sort) term))
   else
     mk_val ~config sort
     @@
@@ -3333,6 +3851,10 @@ let default_cgen_config =
       dependency_by_scope = false;
       op_poly_bound_by_entry = false;
       generalize_nonvalue_bindings = true;
+      external_determinism = External_determinism.Oracle;
+      external_return = External_return.May_not_return;
+      external_exceptions = External_exceptions.No_exceptions;
+      external_calls = External_calls.External_havoc_arguments;
   }
 
 let cgen_config_key : config Domain.DLS.key =

@@ -8,6 +8,11 @@ reason):
   $ for f in intmodes/*.ll; do for m in bv int int-bitwise int-wrap-unsigned int-wrap-all; do llvm2lts --mode $m $f > /dev/null 2> err || echo "$(basename $f) $m: $(tail -1 err)"; done; done
   bitconst_false.ll int: UNKNOWN: main, line 11: a bitwise operation in Int mode
   bitconst_true.ll int: UNKNOWN: main, line 13: a bitwise operation in Int mode
+  checked_left_shift_term.ll bv: UNKNOWN: main, line 11: the intrinsic llvm.ubsantrap
+  checked_left_shift_term.ll int: UNKNOWN: main, line 11: the intrinsic llvm.ubsantrap
+  checked_left_shift_term.ll int-bitwise: UNKNOWN: main, line 11: the intrinsic llvm.ubsantrap
+  checked_left_shift_term.ll int-wrap-unsigned: UNKNOWN: main, line 11: the intrinsic llvm.ubsantrap
+  checked_left_shift_term.ll int-wrap-all: UNKNOWN: main, line 11: the intrinsic llvm.ubsantrap
   overflow_builtin_true.ll int: UNKNOWN: main, line 14: an overflow-checking intrinsic in Int mode
   overflow_builtin_true.ll int-bitwise: UNKNOWN: main, line 14: an overflow-checking intrinsic in Int mode
   sdiv_min.ll int: UNKNOWN: main: a bitwise operation in Int mode
@@ -216,6 +221,87 @@ int-wrap-unsigned, int-wrap-all) and with unbounded integers:
   INPUT_ERROR: --signed-overflow=stops is admitted only with --mode int or int-bitwise and integers bounded by their types (without --unbounded-nondet)
   exit 2
   INPUT_ERROR: --signed-overflow=stops is admitted only with --mode int or int-bitwise and integers bounded by their types (without --unbounded-nondet)
+  exit 2
+
+--signed-overflow=arbitrary reads a signed overflow as yielding an
+arbitrary value of its type: where the guard --signed-overflow=stops
+assumes fails, the result is a fresh value, confined to the signed range in
+int and int-bitwise, to the representatives in int-wrap-unsigned, and any
+vector in bv.  INT_MAX + 1 is then any int:
+
+  $ llvm2lts --mode int --signed-overflow=arbitrary intmodes/signed_overflow_true.ll | grep -B2 -A1 'v5 := nondet'
+  FROM: b3;
+  assume(!(((v2 + 1) >= (-2147483648) && (v2 + 1) < 2147483648)));
+  v5 := nondet();
+  assume((v5 >= (-2147483648) && v5 < 2147483648));
+
+  $ for m in bv int-bitwise int-wrap-unsigned; do echo "$m:"; llvm2lts --mode $m --signed-overflow=arbitrary intmodes/signed_overflow_true.ll | grep -A1 'v5 := nondet'; done
+  bv:
+  v5 := nondet();
+  TO: b3_6;
+  int-bitwise:
+  v5 := nondet();
+  assume((v5 >= (-2147483648) && v5 < 2147483648));
+  int-wrap-unsigned:
+  v5 := nondet();
+  assume((v5 >= 0 && v5 < 4294967296));
+
+INT_MIN / -1, INT_MIN % -1, an nsw shift and abs(INT_MIN) each get a
+choice; a zero divisor still stops the execution:
+
+  $ llvm2lts --mode int-bitwise --signed-overflow=arbitrary intmodes/sdiv_min.ll | grep -E 'assume|:=' | sed -n '8,36p'
+  assume(v3 != 0);
+  assume((v3 != (-1) || v2 != (-2147483648)));
+  v7 := (v2 / v3);
+  assume(v3 != 0);
+  assume(!((v3 != (-1) || v2 != (-2147483648))));
+  v7 := nondet();
+  assume((v7 >= (-2147483648) && v7 < 2147483648));
+  assume(v3 != 0);
+  assume((v3 != (-1) || v2 != (-2147483648)));
+  v9 := (v2 % v3);
+  assume(v3 != 0);
+  assume(!((v3 != (-1) || v2 != (-2147483648))));
+  v9 := nondet();
+  assume((v9 >= (-2147483648) && v9 < 2147483648));
+  assume(((v2 * 2) >= (-2147483648) && (v2 * 2) < 2147483648));
+  v11 := (v2 * 2);
+  assume(!(((v2 * 2) >= (-2147483648) && (v2 * 2) < 2147483648)));
+  v11 := nondet();
+  assume((v11 >= (-2147483648) && v11 < 2147483648));
+  assume((v2 != (-2147483648) && v2 < 0));
+  v13 := (-v2);
+  assume((v2 != (-2147483648) && !(v2 < 0)));
+  v13 := v2;
+  assume(!(v2 != (-2147483648)));
+  v13 := nondet();
+  assume((v13 >= (-2147483648) && v13 < 2147483648));
+  v15 := (v7 + v9);
+  v16 := (v11 + v13);
+  v17 := (v15 + v16);
+
+A C left shift carries no nsw: its overflow is seen through clang's
+-fsanitize=shift-base -fsanitize-trap=shift-base check, whose trap block
+becomes a choice between the shift and a __VERIFIER_nondet_s32().  Without
+the option the trap is refused as an intrinsic:
+
+  $ llvm2lts --mode int-bitwise --property termination intmodes/checked_left_shift_term.ll
+  UNKNOWN: main, line 11: the intrinsic llvm.ubsantrap
+  [1]
+  $ llvm2lts --mode int-bitwise --property termination --signed-overflow=arbitrary --dump-ll shift.ll intmodes/checked_left_shift_term.ll > /dev/null; grep -E 'shift_havoc|shift_value|ubsantrap' shift.ll
+    %shift_havoc = tail call i32 @__VERIFIER_nondet_s32(), !dbg !23
+    %shift_value = select i1 %9, i32 %11, i32 %shift_havoc, !dbg !23
+    tail call void @llvm.dbg.value(metadata i32 %shift_value, metadata !17, metadata !DIExpression()), !dbg !16
+    %13 = icmp sgt i32 %shift_value, 0, !dbg !25
+  declare void @llvm.ubsantrap(i8 immarg) #2
+
+It is refused in int-wrap-all, which defines signed overflow as wrapping,
+and with unbounded integers:
+
+  $ for o in "--mode int-wrap-all" "--mode int --unbounded-nondet"; do llvm2lts $o --signed-overflow=arbitrary intmodes/sdiv_min.ll; echo "exit $?"; done
+  INPUT_ERROR: --signed-overflow=arbitrary is not admitted with --mode int-wrap-all, which defines signed overflow as wrapping
+  exit 2
+  INPUT_ERROR: --signed-overflow=arbitrary is not admitted with --unbounded-nondet: unbounded integers have no range to leave
   exit 2
 
 In the non-wrapping modes an iN constant is read by the C type of the object

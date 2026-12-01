@@ -52,7 +52,24 @@
    equivalent formula defines the same monotone operator, so the nested
    fixpoints, and the query's value, are unchanged; [Decided b] keeps the
    guarantee above for both values of [b].  A binder with any variable of
-   another sort is still declined, as is one under [finite_combos = 0].  Anything else is [Declined] or [Over_budget] and says nothing
+   another sort is still declined, as is one under [finite_combos = 0].
+
+   DEFINITIONAL BINDERS (always on).  A [forall X. body] whose body is
+   [g => r] or has a disjunct [not g], or an [exists X. body] with a conjunct
+   [g], where [g] holds for exactly one value [v] of a variable [x] of [X]
+   ([x = t], or [(c /\ x = a) \/ (not c /\ x = b)] with value
+   [ite(c, a, b)]; [MuCLP.Util.definitional_binder]) and [v] mentions no
+   variable of [X], is in the class when the rest of the binder is, and is
+   read at a ground valuation as the rest at [x := v]'s value.  This is the
+   one-point rule, an equivalence under every valuation and every
+   interpretation of the predicates, so [Decided b] keeps the guarantee
+   above.  Why: a frontend that names a conditional value
+   [ite(c, a, b)] by such a binder instead of splitting the path (LLVMFront's
+   signedness conversion of an unreduced value, past its split limit) wrote
+   problems that are otherwise ground and were declined only for the binder.
+   The report line gives [def_binders=N def_read=R] when N > 0: N distinct
+   binders the class test admitted so, R of them read by the evaluation (the
+   rest sit behind guards the evaluation decided first).  Anything else is [Declined] or [Over_budget] and says nothing
    about the query: the caller hands the problem on unchanged.  An evaluation
    the theory leaves open (an integer division by zero, a read the theory does
    not fix) raises inside the evaluator and declines, so no answer rests on an
@@ -435,9 +452,14 @@ type stats = {
   atoms : int;  (** ground atoms reached (when declined, up to the refusal) *)
   sccs : int;  (** strongly connected components with a cycle *)
   largest_scc : int;
+  def_binders : int;
+      (** distinct binders the class test admitted as definitional
+          (DEFINITIONAL BINDERS at the head of this file) *)
+  def_read : int;  (** of those, the ones an evaluation read at their value *)
 }
 
-let empty_stats = { atoms = 0; sccs = 0; largest_scc = 0 }
+let empty_stats =
+  { atoms = 0; sccs = 0; largest_scc = 0; def_binders = 0; def_read = 0 }
 
 exception Decline of string
 exception Budget
@@ -501,14 +523,115 @@ let only_boolean_binders =
          method flet _tvar _sort def r1 = Term.is_quantifier_free def && r1
        end)
 
-(** [in_class ~finite_combos muclp]: the syntactic test, linear in the
+(* The binders a problem's class test and its evaluation read at their
+   defined value (DEFINITIONAL BINDERS at the head of this file), per node of
+   the formula graph, for the lifetime of one [decide]: [memo] maps a [Bind]
+   node, by physical identity, to [Some (x, v, rest)] -- [x] the variable its
+   guard defines, [v] the defining term, [rest] the binder without [x] and
+   without the guard -- or [None]; [admitted] holds the nodes the class test
+   admitted that way, [used] those an evaluation has read at their value. *)
+module PhysFormula = Stdlib.Hashtbl.Make (struct
+  type t = Formula.t
+
+  let equal = phys_equal
+  let hash = Common.Ext.Hashtbl.phys_hash
+end)
+
+type defs = {
+  memo : (Ident.tvar * Term.t * Formula.t) option PhysFormula.t;
+  admitted : unit PhysFormula.t;
+  used : unit PhysFormula.t;
+}
+
+let new_defs () =
+  {
+    memo = PhysFormula.create 64;
+    admitted = PhysFormula.create 64;
+    used = PhysFormula.create 64;
+  }
+
+(* [definitional defs phi]: for a [forall] or [exists] node [phi], the
+   variable one of its guards defines, the defining term and the rest
+   ([MuCLP.Util.definitional_binder]), memoised on [phi]; [None] for any
+   other node.  Guarantee: [phi] is equivalent to [rest] under [x := v], at
+   every valuation and every interpretation of the predicate variables. *)
+let definitional defs phi =
+  match phi with
+  | Formula.Bind (((Formula.Forall | Formula.Exists) as binder), senv, body, info)
+    -> (
+      match PhysFormula.find_opt defs.memo phi with
+      | Some r -> r
+      | None ->
+          let r =
+            Option.map (Util.definitional_binder binder senv body)
+              ~f:(fun (x, v, rest) ->
+                ( x,
+                  v,
+                  Formula.mk_bind_if_bounded ~info binder
+                    (List.filter senv ~f:(fun (y, _) ->
+                         not (Ident.tvar_equal x y)))
+                    (Lazy.force rest) ))
+          in
+          PhysFormula.replace defs.memo phi r;
+          r)
+  | _ -> None
+
+(* [definitional_ok defs ~finite_combos phi]: [phi]'s formula structure has
+   only binders [definitional] reads (with a quantifier-free defining term),
+   or, with [finite_combos > 0], Boolean binders, and no term or let
+   definition hides a quantifier; the class test with definitional binders
+   admitted.  Each node is answered once (by physical identity), so a shared
+   formula is walked as the graph it is. *)
+let definitional_ok defs ~finite_combos phi =
+  let seen = PhysFormula.create 256 in
+  let rec ok phi =
+    match phi with
+    | Formula.Atom (atom, _) -> Atom.is_quantifier_free atom
+    | _ -> (
+        match PhysFormula.find_opt seen phi with
+        | Some r -> r
+        | None ->
+            let r = node phi in
+            PhysFormula.replace seen phi r;
+            r)
+  and node phi =
+    match phi with
+    | Formula.Atom (atom, _) -> Atom.is_quantifier_free atom
+    | UnaryOp (_, p, _) -> ok p
+    | BinaryOp (_, p1, p2, _) -> ok p1 && ok p2
+    | Bind ((Formula.Forall | Formula.Exists), senv, body, _) -> (
+        match definitional defs phi with
+        | Some (_, v, rest) ->
+            let r = Term.is_quantifier_free v && ok rest in
+            if r then PhysFormula.replace defs.admitted phi ();
+            r
+        | None ->
+            finite_combos > 0
+            && List.for_all senv ~f:(fun (_, s) -> Term.is_bool_sort s)
+            && ok body)
+    | Bind (Formula.Random _, _, _, _) -> false
+    | LetRec (funcs, p, _) ->
+        List.for_all funcs ~f:(fun (def : Formula.t Formula.def) -> ok def.body)
+        && ok p
+    | LetFormula (_, _, def, body, _) ->
+        Term.is_quantifier_free def && ok body
+  in
+  ok phi
+
+(** [in_class ~finite_combos ?defs muclp]: the syntactic test, linear in the
     problem: the query and every predicate reachable from it are
     quantifier-free, or, with [finite_combos > 0], quantify Boolean variables
-    only (see FINITE BINDERS at the head of this file) *)
-let in_class ?(finite_combos = 0) (muclp : Problem.t) =
+    only (see FINITE BINDERS at the head of this file); with [defs], a binder
+    read at its defined value (DEFINITIONAL BINDERS) is admitted too *)
+let in_class ?(finite_combos = 0) ?defs (muclp : Problem.t) =
   let ok =
-    if finite_combos > 0 then only_boolean_binders
-    else Formula.is_quantifier_free
+    let base =
+      if finite_combos > 0 then only_boolean_binders
+      else Formula.is_quantifier_free
+    in
+    match defs with
+    | None -> base
+    | Some defs -> fun phi -> base phi || definitional_ok defs ~finite_combos phi
   in
   ok muclp.query
   &&
@@ -545,6 +668,10 @@ type instantiation = owner:string -> Ident.tvar -> Sort.t -> Value.t list option
    binder was met.  Any other binder, and a binder under [None] polarity,
    is refused.
 
+   A binder [definitional] reads (with [defs]) is first read at its
+   defined value, EXACTLY, whatever [inst] (DEFINITIONAL BINDERS at the
+   head of this file).
+
    With [finite_combos > 0], a binder (either kind, any polarity) whose
    variables are all Boolean is first expanded EXACTLY, whatever [inst]: the
    conjunction (for [forall]) or disjunction (for [exists]) of its body
@@ -552,9 +679,12 @@ type instantiation = owner:string -> Ident.tvar -> Sort.t -> Value.t list option
    expansion is equivalent to the binder under every valuation and every
    interpretation of the predicates (FINITE BINDERS at the head of this
    file), so it keeps an exact result exact and a weakening a weakening. *)
-let rec ground_bf ?inst ?(max_combos = 0) ?(finite_combos = 0) ~owner ~pol env
-    phi =
-  let recur = ground_bf ?inst ~max_combos ~finite_combos ~owner in
+let rec ground_bf ?inst ?(max_combos = 0) ?(finite_combos = 0) ?defs ~owner
+    ~pol env phi =
+  let recur = ground_bf ?inst ~max_combos ~finite_combos ?defs ~owner in
+  let definitional phi =
+    match defs with Some d -> definitional d phi | None -> None
+  in
   let flip = Option.map ~f:not in
   match phi with
   | Formula.Atom (Atom.True _, _) -> T
@@ -597,6 +727,17 @@ let rec ground_bf ?inst ?(max_combos = 0) ?(finite_combos = 0) ~owner ~pol env
       recur ~pol
         (Map.Poly.set env ~key:x ~data:(Evaluator.eval_term ~env def))
         body
+  | Formula.Bind ((Formula.Forall | Formula.Exists), _, _, _)
+    when Option.is_some (definitional phi) ->
+      (* the one-point rule: the binder holds exactly when [rest] holds at
+         the one value of [x] its guard admits, here the value of [v] under
+         [env]; an equivalence, so it keeps an exact result exact and a
+         weakening a weakening *)
+      let x, v, rest = Option.value_exn (definitional phi) in
+      Option.iter defs ~f:(fun d -> PhysFormula.replace d.used phi ());
+      recur ~pol
+        (Map.Poly.set env ~key:x ~data:(Evaluator.eval_term ~env v))
+        rest
   | Formula.Bind (((Formula.Forall | Formula.Exists) as binder), senv, body, _)
     when finite_combos > 0
          && List.for_all senv ~f:(fun (_, s) -> Term.is_bool_sort s) ->
@@ -677,14 +818,17 @@ and decide_gen ?(finite_combos = 0) ~atom_budget ~inst (muclp : Problem.t) :
 and decide_full ?(on_solution = fun ~query:_ ~body:_ ~atom:_ ~value:_ -> ())
     ?(finite_combos = 0) ~atom_budget ~inst (muclp : Problem.t) :
     outcome * stats * (Ident.pvar * Value.t list * bool) list option =
+  let defs = new_defs () in
+  let def_binders () = PhysFormula.length defs.admitted in
+  let def_read () = PhysFormula.length defs.used in
   let ground_bf ~owner env phi =
     match inst with
-    | None -> ground_bf ~finite_combos ~owner ~pol:(Some true) env phi
+    | None -> ground_bf ~finite_combos ~defs ~owner ~pol:(Some true) env phi
     | Some (inst, max_combos) ->
-        ground_bf ~inst ~max_combos ~finite_combos ~owner ~pol:(Some true) env
-          phi
+        ground_bf ~inst ~max_combos ~finite_combos ~defs ~owner
+          ~pol:(Some true) env phi
   in
-  if Option.is_none inst && not (in_class ~finite_combos muclp) then
+  if Option.is_none inst && not (in_class ~finite_combos ~defs muclp) then
     ( Declined
         (if finite_combos > 0 then
            "the query or a predicate reachable from it has a quantifier over \
@@ -771,6 +915,8 @@ and decide_full ?(on_solution = fun ~query:_ ~body:_ ~atom:_ ~value:_ -> ())
           sccs = List.length cyclic;
           largest_scc =
             List.fold cyclic ~init:0 ~f:(fun m c -> Int.max m (List.length c));
+          def_binders = def_binders ();
+          def_read = def_read ();
         }
       in
       let answer eqns =
@@ -808,12 +954,27 @@ and decide_full ?(on_solution = fun ~query:_ ~body:_ ~atom:_ ~value:_ -> ())
         (Decided b1, stats, valued ()))
     with
     | Budget ->
-        (Over_budget atom_budget, { empty_stats with atoms = count () }, None)
+        (Over_budget atom_budget, {
+            empty_stats with
+            atoms = count ();
+            def_binders = def_binders ();
+            def_read = def_read ();
+          }, None)
     | Decline reason ->
-        (Declined reason, { empty_stats with atoms = count () }, None)
+        (Declined reason, {
+            empty_stats with
+            atoms = count ();
+            def_binders = def_binders ();
+            def_read = def_read ();
+          }, None)
     | exn when not (Common.Timer.is_async exn) ->
         ( Declined ("an evaluation failed: " ^ Exn.to_string exn),
-          { empty_stats with atoms = count () },
+          {
+            empty_stats with
+            atoms = count ();
+            def_binders = def_binders ();
+            def_read = def_read ();
+          },
           None )
 
 (** [true_atoms ~atom_budget muclp]: when [decide ~atom_budget muclp]
@@ -1024,8 +1185,12 @@ let run ~phase ~report (config : Config.t) (muclp : Problem.t) :
       in
       report
         (sprintf
-           "ground-solve: %s atoms=%d cyclic_sccs=%d largest_scc=%d time=%.3f"
+           "ground-solve: %s atoms=%d cyclic_sccs=%d largest_scc=%d%s time=%.3f"
            what stats.atoms stats.sccs stats.largest_scc
+           (if stats.def_binders > 0 then
+              sprintf " def_binders=%d def_read=%d" stats.def_binders
+                stats.def_read
+            else "")
            (Common.PhaseTime.now () -. t0));
       (match outcome with
       | Decided true -> Some Problem.Valid

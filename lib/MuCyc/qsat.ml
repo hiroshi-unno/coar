@@ -28,7 +28,109 @@ open Ast.LogicOld
 type theory = QBF | LRA | LIA | BV | PLRA | PLIA
 type player = SAT | UNSAT
 
-let decide_theory quantifiers =
+(* The background solver answered [unknown] to a check the search needs
+   decided (a nonlinear subproblem, say): the search can neither go on nor
+   conclude, so the answer is [unknown], and the payload is the solver's
+   reason.  An answer, not an internal error, so it is not a [Failure], which a
+   caller cannot tell from a crash; not asynchronous either, so a caller that
+   hands any non-asynchronous exception to a fallback solver treats it as the
+   search declining. *)
+exception Undecided of string
+
+(* A census line on stderr each time [frames.model_after_lemma =
+   Keep_outer_levels] or [TermSelection]'s [instantiate_fresh] changes what the
+   search does (a resumption that keeps moves, an atom set that grows), and
+   each time [TermSelection] takes
+   virtual points (where [virtual_end] acts) or substitutes selected terms (with
+   how deep they nest integer [div]), only when the environment variable
+   [COAR_QSAT_CENSUS] is set: a measurement instrument that tells on which inputs
+   each switch acts, without the verbose trace whose printing changes a run's
+   timing.  A run where a switch never prints searches exactly as without it.
+   Nothing is printed otherwise. *)
+let census_enabled = lazy (Option.is_some (Sys.getenv "COAR_QSAT_CENSUS"))
+
+let census msg =
+  if Lazy.force census_enabled then (
+    Out_channel.output_string stderr ("QSATCENSUS " ^ msg ^ "\n");
+    Out_channel.flush stderr)
+
+(* A census line per refutation, only with [COAR_QSAT_CENSUS] set: does
+   [model], the model the refuted check at level [refuted] read its strategy
+   from, satisfy the lemmas already in the frame of the level [ret] the new
+   [lemma] returns to, and the lemma itself?  When the model a level resumes
+   with is the one it was entered with, no free variable of the lemma is
+   deeper than [ret], and every strategy atom has a value in the model, each
+   frame lemma is true there (the strategies of the levels between [ret] and
+   [refuted] fix every atom of the frame to the value it had when the frame's
+   model was found), so the new lemma excludes a point the frame still
+   allowed and the frame strictly shrinks.  A frame lemma false at [model]
+   marks a lemma that need not shrink its frame; with the model erased on a
+   return this can happen.  The frame's lemmas are its conjuncts minus those
+   of the frame the level started with, [matrix] or its negation by the
+   level's parity: a lemma equal to one of those conjuncts is not counted.
+   [lemma] is the condition the frame now excludes.  An empty [model] (a
+   check right after an erasing return) is reported as such.  Observation
+   only: nothing computed here reaches the search, and with the census off
+   nothing is computed. *)
+let census_frame_kept model ~refuted ~ret ~matrix frames lemma =
+  if Lazy.force census_enabled then
+    let initial = if Z.is_odd ret then matrix else Formula.negate matrix in
+    let frame = Map.Poly.find_exn frames ret in
+    let lemma = Lazy.force lemma in
+    let value phi =
+      match Evaluator.eval (Formula.subst model phi) with
+      | b -> `B b
+      | exception exn_ when not (Common.Timer.is_async exn_) -> `Undet
+    in
+    let lemmas =
+      Set.diff (Formula.conjuncts_of frame) (Formula.conjuncts_of initial)
+    in
+    let falses, undet =
+      Set.fold lemmas ~init:(0, 0) ~f:(fun (n, u) l ->
+          match value l with
+          | `B true -> (n, u)
+          | `B false -> (n + 1, u)
+          | `Undet -> (n, u + 1))
+    in
+    census
+      (sprintf
+         "frame-kept refuted=%s return=%s model=%s lemmas=%d false=%d \
+          undetermined=%d lemma_at_model=%s"
+         (Z.to_string refuted) (Z.to_string ret)
+         (if Map.Poly.is_empty model then "empty" else "some")
+         (Set.length lemmas) falses undet
+         (match value lemma with
+         | `B true -> "true"
+         | `B false -> "false"
+         | `Undet -> "undetermined"))
+
+(* The deepest nesting of integer [div] (any rounding mode) in [t], 0 when
+   there is none, and its number of [div] nodes counted as a tree: a subterm
+   occurring twice counts twice, so the count tracks the printed size.  [mod]
+   is not counted, and terms under an embedded formula are not looked at, so
+   both numbers are lower bounds there.  Read only by the census. *)
+let rec int_div_nesting = function
+  | Term.Var _ -> (0, 0)
+  | Term.FunApp (sym, args, _) -> (
+      let d, n =
+        List.fold args ~init:(0, 0) ~f:(fun (d, n) a ->
+            let d', n' = int_div_nesting a in
+            (Int.max d d', n + n'))
+      in
+      match sym with T_int.Div _ -> (d + 1, n + 1) | _ -> (d, n))
+  | Term.LetTerm (_, _, def, body, _) ->
+      let d1, n1 = int_div_nesting def in
+      let d2, n2 = int_div_nesting body in
+      (Int.max d1 d2, n1 + n2)
+
+(* [free]: the constants the input declared and the caller closed with an
+   outermost existential before splitting the prefix, with their sorts; [] when
+   the caller closed none.  Read only to word a refusal: a declared constant
+   is solved as a variable of the outermost existential block, so a sort or a
+   mix the solver refuses can come from a declaration alone, and a refusal
+   that said only "quantifies over" would point at a quantifier the input does
+   not have. *)
+let decide_theory ?(free = []) quantifiers =
   let sortlist =
     List.fold quantifiers ~init:[] ~f:(fun l (_binder, sortenv) ->
         let _, sort = List.unzip sortenv in
@@ -54,8 +156,30 @@ let decide_theory quantifiers =
        bit-vectors with each other; %s"
       what
   in
+  (* sorts are compared by their printed form: [Sort.t] is an extensible
+     variant, and polymorphic equality on it is not to be relied on *)
+  let declared_of pred =
+    List.filter_map free ~f:(fun (x, s) ->
+        if pred s then
+          Some (sprintf "%s : %s" (Ident.name_of_tvar x) (Term.str_of_sort s))
+        else None)
+  in
+  let closed_note = function
+    | [] -> ""
+    | decls ->
+        sprintf
+          " (counting the declared constant%s %s, which %s solved as \
+           existentially quantified in the outermost block)"
+          (if List.length decls > 1 then "s" else "")
+          (String.concat ~sep:", " decls)
+          (if List.length decls > 1 then "are" else "is")
+  in
   let mixed =
     "this prefix quantifies over more than one of Int, Real and bit-vectors"
+    ^ closed_note
+        (declared_of (function
+          | T_int.SInt | T_real.SReal | T_bv.SBV _ -> true
+          | _ -> false))
   in
   let rec loop theory = function
     | [] -> theory
@@ -72,9 +196,21 @@ let decide_theory quantifiers =
        [Mbp.ADT]) before the arithmetic one, so they do not choose it *)
     | (T_array.SArray _ | T_dt.SDT _ | Sort.SVar _ | T_dt.SUS _) :: tl ->
         loop theory tl
-    | sort :: _ ->
-        unsupported @@ sprintf "this one quantifies over %s"
-        @@ Term.str_of_sort sort
+    | sort :: _ -> (
+        let name = Term.str_of_sort sort in
+        match
+          declared_of (fun s -> String.equal (Term.str_of_sort s) name)
+        with
+        | [] -> unsupported @@ sprintf "this one quantifies over %s" name
+        | decls ->
+            unsupported
+            @@ sprintf
+                 "this one quantifies over %s through the declared \
+                  constant%s %s, since a declared constant is solved as \
+                  existentially quantified in the outermost block"
+                 name
+                 (if List.length decls > 1 then "s" else "")
+                 (String.concat ~sep:", " decls))
   in
   let theory = loop QBF sortlist in
   (* a prefix over arrays or datatypes and Bool alone still needs an
@@ -118,6 +254,50 @@ let rec level_j_atom j vlevel = function
   | UnaryOp (Not, phi, _) -> level_j_atom j vlevel phi
   | _ -> assert false
 
+(* The truth value [model] gives the equation or disequation [atom] when the
+   evaluator stops at an element of an uninterpreted sort, or [None].  A model
+   names such an element by a constant [<sort>!val!<k>], distinct names denoting
+   distinct elements of that model; the simplifier reads the constants as
+   variables and reduces an equation between constructor terms over them to
+   equations between the constants, which are decided here by name.  Correct for
+   [model] only, which is all a strategy asks: the atom it returns mentions the
+   variables, not the constants. *)
+let eval_by_element_names model atom =
+  match atom with
+  | Atom.App (Predicate.Psym (T_bool.Eq | T_bool.Neq), [ _; _ ], _) -> (
+      let element = function
+        | Term.Var (Ident.Tvar n, _, _)
+          when String.is_substring n ~substring:"!val!" ->
+            Some n
+        | _ -> None
+      in
+      let phi =
+        Evaluator.simplify
+        @@ Formula.map_atom ~f:(fun atm ->
+               match atm with
+               | Atom.App
+                   ( Predicate.Psym ((T_bool.Eq | T_bool.Neq) as op),
+                     [ t1; t2 ],
+                     _ ) -> (
+                   match (element t1, element t2) with
+                   | Some n1, Some n2 ->
+                       Formula.mk_bool
+                         (Bool.equal (String.equal n1 n2)
+                            (match op with T_bool.Eq -> true | _ -> false))
+                   | _ -> Formula.mk_atom atm)
+               | _ -> Formula.mk_atom atm)
+        @@ Evaluator.simplify @@ Formula.mk_atom @@ Atom.subst model atom
+      in
+      if Formula.is_true phi then Some true
+      else if Formula.is_false phi then Some false
+      else None)
+  | _ -> None
+
+let real_midpoint config =
+  match config.Config.innermost_projection with
+  | Config.TermSelection { real_midpoint; _ } -> real_midpoint
+  | Config.Resolve -> false
+
 let strategy ~print model j atoms vlevel =
   if Map.Poly.is_empty model then Set.Poly.singleton @@ Formula.mk_true ()
   else
@@ -125,14 +305,27 @@ let strategy ~print model j atoms vlevel =
         Z.Compare.(level_j j a vlevel <= Z.(j - Z.of_int 2)))
     (* An atom the model cannot evaluate -- a selector applied under a
        constructor the model does not give its argument, whose value the
-       theory leaves open; an equality between uninterpreted elements -- is
-       left out of the strategy.  The strategy only steers which counter-move
-       is found next: the verdict is read at levels one and two, whose
-       strategies hold ground atoms only, and assuming fewer atoms leaves
-       every unsat core a valid reason. *)
+       theory leaves open -- is left out of the strategy.  The strategy only
+       steers which counter-move is found next: the verdict is read at levels
+       one and two, whose strategies hold ground atoms only, and assuming fewer
+       atoms leaves every unsat core a valid reason.  It costs termination,
+       though: the next level is then free to undo the move the atom fixed, and
+       the lemma refuting that counter-move can be one the frame already holds,
+       so the search cycles.  An equation between elements of an uninterpreted
+       sort, which the evaluator does not decide, is therefore decided by the
+       elements' names first. *)
     |> Set.Poly.filter_map ~f:(fun atm ->
            try Some (Mbp.sign ~print model atm)
-           with exn_ when not (Common.Timer.is_async exn_) -> None)
+           with exn_ when not (Common.Timer.is_async exn_) -> (
+             match eval_by_element_names model atm with
+             | Some true ->
+                 print @@ lazy (sprintf "[sign] pos (by element names): %s" (Atom.str_of atm));
+                 Some (Formula.mk_atom @@ Normalizer.normalize_atom atm)
+             | Some false ->
+                 print @@ lazy (sprintf "[sign] neg (by element names): %s" (Atom.str_of atm));
+                 Option.map (Atom.negate atm) ~f:(fun neg ->
+                     Formula.mk_atom @@ Normalizer.normalize_atom neg)
+             | None -> None))
 
 module type MBP_TYPE = sig
   val let_sort : string Set.Poly.t -> TermSubst.t -> TermSubst.t
@@ -162,6 +355,109 @@ let rec bool_var_atom = function
         | Some neg_atm -> neg_atm)
   | _ -> assert false
 
+(* [purify_int_quotients ~vars model atoms]: each quotient [t div k]
+   (Euclidean or flooring, [k] a positive numeral, [t] valued by [model]) whose
+   dividend mentions a variable of [vars], or a fresh variable made earlier in
+   the same call, becomes a fresh integer variable [q] valued by its definition
+   in the model, with the bounds [k q <= t <= k q + k - 1] added.  Quotients are
+   replaced innermost first, so a nested one's dividend mentions the inner [q].
+   Binders are not entered: a quotient under one may mention its bound
+   variable.
+   Returns [None] when nothing was replaced, else the rewritten atoms with the
+   bounds, the fresh variables (outermost first), the extended model, and
+   whether the quotients were nested (some replaced dividend mentions a fresh
+   variable of this call).
+   Guarantees: the bounds determine each [q], so the existential closure of the
+   result over [vars] and the fresh variables equals that of [atoms] over
+   [vars], and the extended model satisfies the result wherever [model]
+   satisfies [atoms].  Where the variables then occur only linearly, the
+   arithmetic projection eliminates them instead of falling back to a model
+   value. *)
+(* [replace_int_quotients ~fresh ~vars model atoms] is the replacement step of
+   [purify_int_quotients] alone: the rewritten atoms, the definitions [(q, t,
+   k)] (outermost first), the extended model and the nesting flag, each [q]
+   drawn by [fresh]; no bounds, no normalization. *)
+let replace_int_quotients ~fresh ~vars model atoms =
+  let defs = (* global-ok: local to one call *) ref [] in
+  let model_r = (* global-ok: local to one call *) ref model in
+  let purified = (* global-ok: local to one call *) ref vars in
+  let nested = (* global-ok: local to one call *) ref false in
+  let purify = function
+    | Term.FunApp
+        ( T_int.Div (Value.Euclidean | Value.Flooring),
+          [ t; Term.FunApp (T_int.Int k, [], _) ],
+          _ ) as tm
+      when Z.(gt k zero)
+           && not (Set.is_empty (Set.inter (Term.fvs_of t) !purified)) -> (
+        match
+          Evaluator.simplify_term
+            (T_int.mk_div Value.Euclidean (Term.subst !model_r t)
+               (T_int.mk_int k))
+        with
+        | Term.FunApp (T_int.Int _, [], _) as v ->
+            let q = fresh () in
+            if
+              List.exists !defs ~f:(fun (q', _, _) ->
+                  Set.mem (Term.fvs_of t) q')
+            then nested := true;
+            defs := (q, t, k) :: !defs;
+            purified := Set.add !purified q;
+            model_r := Map.Poly.set !model_r ~key:q ~data:v;
+            Term.mk_var q T_int.SInt
+        | _ -> tm
+        | exception exn_ when not (Common.Timer.is_async exn_) -> tm)
+    | tm -> tm
+  in
+  let atms = Set.Poly.map atoms ~f:(Atom.map_term_no_binders ~f:purify) in
+  (atms, !defs, !model_r, !nested)
+
+let purify_int_quotients ~vars model atoms =
+  let atms, defs, model', nested =
+    replace_int_quotients
+      ~fresh:(fun () -> Ident.mk_fresh_tvar ())
+      ~vars model atoms
+  in
+  if List.is_empty defs then None
+  else
+    let bounds =
+      List.concat_map defs ~f:(fun (q, t, k) ->
+          let kq = T_int.mk_mul (T_int.mk_int k) (Term.mk_var q T_int.SInt) in
+          [
+            T_int.mk_leq kq t;
+            T_int.mk_leq t (T_int.mk_add kq (T_int.mk_int Z.(k - one)));
+          ])
+    in
+    Some
+      ( Set.Poly.map ~f:Normalizer.normalize_atom
+        @@ Set.union atms (Set.Poly.of_list bounds),
+        List.map defs ~f:(fun (q, _, _) -> q),
+        model',
+        nested )
+
+(* [probe_int_quotients ~vars model atoms] is the number of quotients
+   [purify_int_quotients ~vars model atoms] would replace and whether they would
+   be nested ([None] when it would replace nothing), drawing no fresh name.
+   A step that declines on these answers then leaves the fresh-name counter, and
+   with it every later name of the run, exactly as if the step had not been
+   tried.  The stand-in names are distinct from each other and from every
+   variable of [vars] and [atoms], so the replacement and the nesting test see
+   what the real call sees: each test only compares names for equality.  The
+   bounds and the normalization are skipped: the answers do not depend on them,
+   and the normalizer may draw fresh names of its own. *)
+let probe_int_quotients ~vars model atoms =
+  let taken =
+    Set.union vars (Set.concat_map atoms ~f:(fun atm -> Atom.fvs_of atm))
+  in
+  let n = (* global-ok: local to one call *) ref 0 in
+  let rec fresh () =
+    let v = Ident.Tvar (sprintf "#quotient_probe%d" !n) in
+    incr n;
+    if Set.mem taken v then fresh () else v
+  in
+  match replace_int_quotients ~fresh ~vars model atoms with
+  | _, [], _, _ -> None
+  | _, defs, _, nested -> Some (List.length defs, nested)
+
 (* The theory is a parameter: [A] eliminates every non-Bool variable and the Boolean
    projection every Bool one, so this solver covers whichever theories [A] can be
    instantiated with -- today Int, Real and bit-vectors. *)
@@ -190,7 +486,7 @@ module QSAT (A : MBP_TYPE) = struct
            those"
 
 
-  let rec mbp ~print ~config model j vlevel fmls =
+  let rec mbp ?(aux_depth = Map.Poly.empty) ~print ~config model j vlevel fmls =
     let mbp_main vs fmls =
       let non_bool_atms, bool_atms =
         Set.fold fmls ~init:(Set.Poly.empty, Set.Poly.empty)
@@ -224,9 +520,27 @@ module QSAT (A : MBP_TYPE) = struct
         | T_bool.SBool -> 3
         | _ -> 2
       in
+      (* Within a rank, a variable goes before the quotient and remainder
+         variables of the operations whose operands mention it ([aux_depth]:
+         0 for a variable no operation introduced, one more than the deepest
+         operand variable for one that was; empty unless the caller passed
+         the definitions).  Eliminating the dividend first substitutes it by
+         [k * q + r] through the definition's unit coefficient, so the
+         quotient then occurs only where the dividend did (and is dropped
+         when those occurrences bound it from one side only); eliminating the
+         remainder first can bound the quotient from both sides through
+         [0 <= r < k], and the integer projection of a quotient bounded from
+         both sides with coefficient [k] keeps a divisibility by [k] fixed by
+         the model, one residue class per lemma.  Any order gives a correct
+         projection; only the lemma's generality changes. *)
+      let depth (tvar, _) =
+        Option.value ~default:0 (Map.Poly.find aux_depth tvar)
+      in
       let ordered =
         List.stable_sort (Map.Poly.to_alist vs) ~compare:(fun a b ->
-            Int.compare (rank a) (rank b))
+            match Int.compare (rank a) (rank b) with
+            | 0 -> Int.compare (depth a) (depth b)
+            | c -> c)
       in
       (* Where a theory's projection cannot eliminate a variable -- an index
          under a read of an array the block does not bind, a variable under a
@@ -464,6 +778,18 @@ module QSAT (A : MBP_TYPE) = struct
             | _ -> None)
         | _ -> None
       in
+      (* A model names an element of an uninterpreted sort by a constant
+         [<sort>!val!<k>], which is not a term of the problem: a projection
+         holding one (the datatype projection substitutes a field's model value
+         where nothing else eliminates it) hands the next solver call an unbound
+         constant it is free to re-interpret, so the lemma blocks nothing and
+         the search repeats it for ever.  Such a projection is treated as a
+         failed one. *)
+      let mentions_element atoms =
+        Set.exists atoms ~f:(fun atm ->
+            Set.exists (Atom.fvs_of atm) ~f:(fun (Ident.Tvar n) ->
+                String.is_substring n ~substring:"!val!"))
+      in
       (* [project_with_fallbacks tvar sort project atoms]: [atoms] with the
          non-Boolean variable [tvar] of sort [sort] eliminated, by the steps of
          the configuration's [qsat_projections] in order; [project] is the
@@ -487,7 +813,10 @@ module QSAT (A : MBP_TYPE) = struct
                 | T_int.SInt when not (arith_atoms tvar atoms) ->
                     raise Mbp.NotNormalized
                 | _ -> ());
-                (Some (project atoms), atoms, failure)
+                let res = project atoms in
+                if mentions_element res && not (mentions_element atoms) then
+                  raise Mbp.NotNormalized
+                else (Some res, atoms, failure)
               with exn_ when not (Common.Timer.is_async exn_) ->
                 (None, atoms, Some (Option.value failure ~default:exn_)))
           | Config.Read_over_write -> (
@@ -510,6 +839,61 @@ module QSAT (A : MBP_TYPE) = struct
               | _ -> (None, atoms, failure))
           | Config.Formula_term ->
               (by_formula_term tvar sort atoms, atoms, failure)
+          | ( Config.Quotient_purify | Config.Quotient_purify_upto _
+            | Config.Quotient_purify_flat ) as s -> (
+              let max_fresh =
+                match s with
+                | Config.Quotient_purify_upto n -> Some n
+                | _ -> None
+              in
+              let flat_only =
+                match s with Config.Quotient_purify_flat -> true | _ -> false
+              in
+              let vars = Set.Poly.singleton tvar in
+              (* the declining variants decide on a probe that draws no fresh
+                 name, so that declining leaves the run's later names as if
+                 the step had not been tried *)
+              let declined () =
+                if Option.is_none max_fresh && not flat_only then None
+                else
+                  match probe_int_quotients ~vars model atoms with
+                  | Some (n_qs, _)
+                    when Option.exists max_fresh ~f:(fun n -> n_qs > n) ->
+                      Some (sprintf "quotient-purify declined=%d" n_qs)
+                  | Some (_, true) when flat_only ->
+                      Some "quotient-purify declined nested"
+                  | _ -> None
+              in
+              match sort with
+              | T_int.SInt -> (
+                  match declined () with
+                  | Some line ->
+                      census line;
+                      (None, atoms, failure)
+                  | None -> (
+                      match purify_int_quotients ~vars model atoms with
+                      | None -> (None, atoms, failure)
+                      | Some (atms, qs, model', _) -> (
+                          (* [tvar] first, then the fresh variables; any of
+                             them left in a non-arithmetic position declines
+                             the step *)
+                          try
+                            let res =
+                              List.fold (tvar :: qs) ~init:atms
+                                ~f:(fun atms x ->
+                                  if not (arith_atoms x atms) then
+                                    raise Mbp.NotNormalized
+                                  else
+                                    A.model_based_projection ~print model' x
+                                      atms)
+                            in
+                            census
+                              (sprintf "quotient-purify projections=%d"
+                                 (List.length qs));
+                            (Some res, atoms, failure)
+                          with exn_ when not (Common.Timer.is_async exn_) ->
+                            (None, atoms, failure))))
+              | _ -> (None, atoms, failure))
           | Config.Model_value -> (
               match (sort, Map.Poly.find model tvar) with
               | (Sort.SVar _ | T_dt.SUS _), _ ->
@@ -522,7 +906,17 @@ module QSAT (A : MBP_TYPE) = struct
                         variable of the uninterpreted sort %s that no term \
                         of the formula equals in the model"
                        (Ident.name_of_tvar tvar) (Term.str_of_sort sort)
+              | _, Some v
+                when Set.exists (Term.fvs_of v) ~f:(fun (Ident.Tvar n) ->
+                         String.is_substring n ~substring:"!val!") ->
+                  failwith
+                  @@ sprintf
+                       "MuCyc's QSAT solver has no projection for %s: its \
+                        model value %s names an element of an uninterpreted \
+                        sort, which is not a term of the problem"
+                       (Ident.name_of_tvar tvar) (Term.str_of v)
               | _, Some v ->
+                  census "model-value projection";
                   let sub = Map.Poly.singleton tvar v in
                   (Some (Set.Poly.map atoms ~f:(Atom.subst sub)), atoms, failure)
               | _, None -> (None, atoms, failure))
@@ -634,7 +1028,9 @@ module QSAT (A : MBP_TYPE) = struct
           (Formula.and_of @@ Set.to_list @@ mbp_main vs jformulas, index)
     | Deepest_own_variable_projected_repeatedly ->
         if Z.Compare.(index = Z.(j - Z.of_int 2)) then (jformula, index)
-        else mbp ~print ~config model Z.(index + Z.of_int 2) vlevel jformulas
+        else
+          mbp ~aux_depth ~print ~config model Z.(index + Z.of_int 2) vlevel
+            jformulas
     | Deepest_any_variable -> (jformula, any_variable_level ())
 
   let add_atoms atoms1 atoms2 =
@@ -688,7 +1084,8 @@ module QSAT (A : MBP_TYPE) = struct
      closure questions.  The questions asked are the
      same; only the collector's timing changes. *)
   let solve_qsat ?(collect = false) ?(pins = []) ?(on_refute = fun _ _ _ -> ())
-      ?(on_subst_lemma = fun _ _ -> ()) ~print ~config quantifiers f =
+      ?(on_subst_lemma = fun _ _ -> ()) ?(aux_depth = Map.Poly.empty) ~print
+      ~config quantifiers f =
     print
     @@ lazy
          (String.concat_map_list ~sep:" " quantifiers ~f:(fun (binder, senv) ->
@@ -713,28 +1110,51 @@ module QSAT (A : MBP_TYPE) = struct
     let fenv = (*TODO: generate fenv*) Map.Poly.empty in
     (* At level [max + 2] every atom is fixed by the strategy, so its check
        is unsatisfiable and the search backtracks; a level beyond that means
-       the strategy lost atoms it could not evaluate in the model (an
-       uninterpreted element compared by equality), and the search would
-       climb for ever instead of deciding. *)
+       the strategy lost atoms it could not evaluate in the model (one neither
+       [Mbp.sign] nor the element names decide, e.g. a selector under a
+       constructor the model leaves open), and the search would climb for ever
+       instead of deciding. *)
     let max_level =
       Map.Poly.fold vlevel ~init:Z.zero ~f:(fun ~key:_ ~data:(l, _) m ->
           Z.max l m)
     in
-    (* When the refuted level is the innermost one, every variable left belongs to the
-       refuted player, so that player's winning move can be replaced by terms and the whole
-       matrix instantiated with it: the instance stays quantifier-free and is implied by the
-       win at level [j - 2].  Negating the projected core instead loses the disjunctions of
-       the matrix, and where the core carries a divisibility constraint it describes one
+    (* The lemma the [TermSelection] projection builds, or [None] where it does not
+       apply and the caller projects by resolution instead.  When the refuted level is
+       the innermost one, every variable left belongs to the refuted player, so that
+       player's winning move can be replaced by terms and the whole matrix instantiated
+       with them: the instance stays quantifier-free and is implied by the win at level
+       [j - 2].  Negating the projected core instead loses the disjunctions of the
+       matrix, and where the core carries a divisibility constraint it describes one
        congruence class per refutation. *)
-    let subst_lemma ~print model j core =
+    (* The selection lemmas added so far, by the level of the frame holding them, each
+       with its fresh variables; read only with [instantiate_fresh]. *)
+    let fresh_lemmas = ref Map.Poly.empty in
+    let term_selection_lemma ~print model j core =
       let opp =
         Map.Poly.filter vlevel ~f:(fun (l, _) -> Z.Compare.(l = Z.(j - one)))
       in
       if
-        (not config.Config.subst_lemma)
-        || Z.Compare.(max_level > j)
-        || Map.Poly.exists opp ~f:(fun (_, s) ->
-               not (Term.is_int_sort s || Term.is_real_sort s))
+        match config.Config.innermost_projection with
+        | Config.Resolve -> true
+        | Config.TermSelection _ -> false
+      then None
+      else if Z.Compare.(max_level > j) then None
+      else if
+        Map.Poly.exists opp ~f:(fun (_, s) ->
+            not (Term.is_int_sort s || Term.is_real_sort s))
+      then None
+        (* A level holding a quotient or remainder variable ([aux_depth], only
+           with universally bound quotients) is projected instead.  Such a level
+           also holds the dividend, and the selection replaces the quotient by
+           [t ediv k] of the dividend's term [t]: the instance then fixes the
+           dividend at one point of the model's residue class (for
+           [mod v 299993] beside [v <> x], the terms [x + 1], [x + 2], ... one
+           per refutation), where the projection in the depth order of
+           [aux_depth] eliminates the dividend through the definition and keeps
+           no divisibility.  Without the option [aux_depth] is empty and this
+           branch is never taken. *)
+      else if
+        Map.Poly.existsi opp ~f:(fun ~key ~data:_ -> Map.Poly.mem aux_depth key)
       then None
       else
         match
@@ -745,7 +1165,7 @@ module QSAT (A : MBP_TYPE) = struct
                | _ -> None)
         with
         | None -> None
-        | Some atoms ->
+        | Some atoms -> (
             let atoms = Set.Poly.of_list atoms in
             (* A witness term for each of the refuted player's variables, chosen
                under the model by the selection of the strategy improvement
@@ -757,9 +1177,55 @@ module QSAT (A : MBP_TYPE) = struct
                one of them the caller projects instead.  That covers a level whose
                variables are not all of one arithmetic sort, and one carrying a
                sort the selection has no case for. *)
+            let xs = Map.Poly.to_alist @@ Map.Poly.map opp ~f:snd in
+            (* A point [u - eps] or [+oo] is put into the matrix with the refuted
+               level's variables left free (fresh below), so the lemma says that
+               one value of them wins for every small [eps] at once; the win at
+               level [j - 2] only gives a value for each [eps] (for [x = y],
+               [forall x. exists y. x = y] holds while no [y] equals [u - eps] for
+               every small [eps]).  The two agree when no atom of the matrix
+               mentions both a variable the points replace and a variable of the
+               refuted level: the atoms over the former are constant near the
+               point, so a value winning at one such [eps] wins at all of them.
+               Elsewhere, and where a [let] hides which atoms mention what, a
+               real term is selected instead. *)
+            let points_sound () =
+              Formula.is_let_free f
+              &&
+              let pos, neg = Formula.atoms_of f in
+              Set.for_all (Set.union pos neg) ~f:(fun atm ->
+                  let fvs = Atom.fvs_of atm in
+                  not
+                    (List.exists xs ~f:(fun (x, _) -> Set.mem fvs x)
+                    && Set.exists fvs ~f:(fun v ->
+                           match Map.Poly.find vlevel v with
+                           | Some (l, _) -> Z.Compare.(l = j)
+                           | None -> false)))
+            in
+            (* the ends of the cell the points are taken at, one instance per end *)
+            let lowers =
+              match config.Config.innermost_projection with
+              | Config.TermSelection { virtual_end = Config.Lower; _ } -> [ true ]
+              | Config.TermSelection { virtual_end = Config.Both; _ } ->
+                  [ false; true ]
+              | Config.TermSelection { virtual_end = Config.Upper; _ }
+              | Config.Resolve ->
+                  [ false ]
+            in
             match
-              StratSynth.Old.select_terms model (Map.Poly.to_alist
-                @@ Map.Poly.map opp ~f:snd) atoms
+              if
+                List.for_all xs ~f:(fun (_, s) -> Term.is_real_sort s)
+                && points_sound ()
+              then
+                Option.map
+                  (Option.all
+                  @@ List.map lowers ~f:(fun lower ->
+                         StratSynth.Old.select_points ~lower model xs atoms))
+                  ~f:(fun ptss -> `Points ptss)
+              else
+                Option.map
+                  (StratSynth.Old.select_terms ~midpoint:(real_midpoint config) model xs atoms) ~f:(fun sub ->
+                    `Terms sub)
             with
             | None ->
                 print
@@ -767,31 +1233,91 @@ module QSAT (A : MBP_TYPE) = struct
                      "[solve] no witness term for the refuted level; projecting \
                       instead";
                 None
-            | Some sub ->
-                Map.Poly.iteri sub ~f:(fun ~key:x ~data:t ->
-                    print
-                    @@ lazy
-                         (sprintf "[solve] %s := %s" (Ident.name_of_tvar x)
-                            (Term.str_of t)));
+            | Some sel -> (
+                (match sel with
+                | `Terms sub ->
+                    if Lazy.force census_enabled then (
+                      let depth, divs =
+                        Map.Poly.fold sub ~init:(0, 0)
+                          ~f:(fun ~key:_ ~data:t (d, n) ->
+                            let d', n' = int_div_nesting t in
+                            (Int.max d d', n + n'))
+                      in
+                      census
+                        (sprintf "select-terms level=%s vars=%d div_depth=%d divs=%d"
+                           (Z.to_string j) (Map.Poly.length sub) depth divs));
+                    Map.Poly.iteri sub ~f:(fun ~key:x ~data:t ->
+                        print
+                        @@ lazy
+                             (sprintf "[solve] %s := %s" (Ident.name_of_tvar x)
+                                (Term.str_of t)))
+                | `Points ptss ->
+                    census
+                      (sprintf "points level=%s ends=%d" (Z.to_string j)
+                         (List.length ptss));
+                    List.iter ptss ~f:(fun pts ->
+                        List.iter pts ~f:(fun (x, p) ->
+                            print
+                            @@ lazy
+                                 (sprintf "[solve] %s := %s"
+                                    (Ident.name_of_tvar x)
+                                    (StratSynth.Old.str_of_point p)))));
             (* the level being refuted keeps its own variables, fresh so that the instance
                constrains no earlier choice *)
-            let fresh =
+            let mk_fresh () =
               Map.Poly.filter_mapi vlevel ~f:(fun ~key:_ ~data:(l, s) ->
                   if Z.Compare.(l = j) then
                     Some (Term.mk_var (Ident.mk_fresh_tvar ()) s)
                   else None)
             in
             let base = if Z.is_odd j then f else Formula.negate f in
+            match
+              match sel with
+              | `Terms sub ->
+                  let fresh = mk_fresh () in
+                  Some
+                    ( Formula.subst (Map.force_merge sub fresh) base,
+                      Map.Poly.data fresh )
+              | `Points ptss ->
+                  (* put in after the renaming, so that a point's term keeps the
+                     refuted level's variables, as a selected term does.  Each end
+                     gets its own copy of them: the win gives a value of them per
+                     value of the points' variables, not one for both ends *)
+                  Option.map
+                    (Option.all
+                    @@ List.map ptss ~f:(fun pts ->
+                           let fresh = mk_fresh () in
+                           Option.map
+                             (StratSynth.Old.subst_points pts
+                                (Formula.subst fresh base))
+                             ~f:(fun inst -> (inst, Map.Poly.data fresh))))
+                    ~f:(fun l ->
+                      let insts, freshs = List.unzip l in
+                      (Formula.and_of insts, List.concat freshs))
+            with
+            | None -> None
+            | Some (instance, fresh) ->
             let lemma =
-              Evaluator.simplify @@ Normalizer.normalize
-              @@ Formula.subst (Map.force_merge sub fresh) base
+              Evaluator.simplify @@ Normalizer.normalize instance
             in
             print
             @@ lazy
                  (sprintf "[solve] subst lemma @ %s: %s"
                     (Z.to_string Z.(j - of_int 2))
                     (Formula.str_of lemma));
-            Some (lemma, Z.(j - of_int 2))
+            if
+              match config.Config.innermost_projection with
+              | Config.TermSelection { instantiate_fresh; _ } -> instantiate_fresh
+              | Config.Resolve -> false
+            then
+              fresh_lemmas :=
+                Map.Poly.add_multi !fresh_lemmas
+                  ~key:Z.(j - of_int 2)
+                  ~data:
+                    ( List.map fresh ~f:(fun t ->
+                          fst @@ Term.let_var t),
+                      lemma );
+            Some (lemma, Z.(j - of_int 2))))
     in
     (* The model the search resumes with at level [j] after a lemma: empty
        ([Reset]), so that level [j] proposes every earlier level's values afresh; or
@@ -804,34 +1330,42 @@ module QSAT (A : MBP_TYPE) = struct
        level deeper than [j] is stale after the return, but it is not read before it is
        overwritten: the search reaches level [i] again only through a satisfiable check
        at [i - 1], which writes the entry of [i]. *)
-    let resume_model entries model j =
+    let resume_model entries (model, filled) j =
       match config.Config.frames.model_after_lemma with
       | Config.Reset ->
           (* act census: [Entry_model] would resume with a non-empty model here
              ([entries] is kept under the census only, and read only here) *)
           if
             Common.ActCensus.on ()
-            && Option.exists (Map.Poly.find entries j) ~f:(fun m ->
+            && Option.exists (Map.Poly.find entries j) ~f:(fun (m, _) ->
                    not (Map.Poly.is_empty m))
           then Common.ActCensus.note "mucyc_qsat.resume.entry_model";
-          Map.Poly.empty
+          (Map.Poly.empty, Set.Poly.empty)
       | Config.Keep_outer_levels ->
-          Map.Poly.filter_keys model ~f:(fun x ->
-              match Map.Poly.find vlevel x with
-              | Some (l, _) -> Z.Compare.(l < j)
-              | None -> false)
+          let kept =
+            Map.Poly.filter_keys model ~f:(fun x ->
+                match Map.Poly.find vlevel x with
+                | Some (l, _) -> Z.Compare.(l < j)
+                | None -> false)
+          in
+          if not (Map.Poly.is_empty kept) then
+            census
+              (sprintf "backjump level=%s kept=%d" (Z.to_string j)
+                 (Map.Poly.length kept));
+          (kept, filled)
       | Config.Entry_model ->
-          let resumed =
-            Option.value ~default:Map.Poly.empty @@ Map.Poly.find entries j
+          let resumed, filled =
+            Option.value ~default:(Map.Poly.empty, Set.Poly.empty)
+            @@ Map.Poly.find entries j
           in
           print
           @@ lazy
                (sprintf "[solve] resume @ %s with the model it was entered with%s"
                   (Z.to_string j)
                   (if Map.Poly.is_empty resumed then " (none)" else ""));
-          resumed
+          (resumed, filled)
     in
-    let rec loop entries model j frames atoms names =
+    let rec loop entries (model, filled) j frames atoms names =
       if Z.Compare.(j > Z.(max_level + of_int 2)) then
         failwith
           "MuCyc's QSAT solver: the strategy could not fix every atom (an \
@@ -842,18 +1376,128 @@ module QSAT (A : MBP_TYPE) = struct
       @@ lazy
            (sprintf "\n[solve] current frame @ %s: %s" (Z.to_string j)
               (Formula.str_of frame_j));
+      (* [filled]: the variables [model] holds a default value for because the
+         solver's model gave them none *)
       let strat_j =
-        strategy ~print model j (Map.Poly.find_exn atoms j) vlevel
+        let atoms_j = Map.Poly.find_exn atoms j in
+        if
+          config.Config.frames.strategy_on_partial_model
+          && not (Set.is_empty filled)
+        then (
+          (* with COAR_MUCYC_PHASE_TIME set, counts the strategies computed
+             without the defaults; observation only *)
+          Common.PhaseTime.event "qsat-strategy-partial";
+          let strat =
+            strategy ~print
+              (Map.Poly.filter_keys model ~f:(fun x -> not (Set.mem filled x)))
+              j atoms_j vlevel
+          in
+          (* With COAR_MUCYC_PHASE_TIME set, also signs the atoms under the
+             defaulted model and counts, once per atom the defaults alone
+             signed, [qsat-strategy-partial-dropped], and once per strategy
+             that lost at least one, [qsat-strategy-partial-changed].
+             Observation only: the extra signing runs only when the account
+             is on, and its result is not used. *)
+          (if !Common.PhaseTime.on then
+             let dropped =
+               Set.length
+                 (Set.diff (strategy ~print:(fun _ -> ()) model j atoms_j vlevel) strat)
+             in
+             if dropped > 0 then (
+               Common.PhaseTime.event "qsat-strategy-partial-changed";
+               for _ = 1 to dropped do
+                 Common.PhaseTime.event "qsat-strategy-partial-dropped"
+               done));
+          strat)
+        else strategy ~print model j atoms_j vlevel
       in
       print
       @@ lazy
            (sprintf "[solve] strategy @ %s: %s" (Z.to_string j)
               (String.concat_map_set ~sep:", " ~f:Formula.str_of strat_j));
+      let labelled =
+        List.mapi (Set.to_list strat_j) ~f:(fun i fml ->
+            (sprintf "|#S_%s|" (string_of_int i), fml))
+      in
+      (* [pinned]: integer variables a lower and an upper bound among the
+         strategy atoms fix to one value, with that value and the labels of
+         the two atoms.  Empty unless [qsat_pin_bound_pairs] is on. *)
+      let pinned =
+        if not config.Config.qsat_pin_bound_pairs then []
+        else
+          (* [Some (x, `Lower v)] for an atom equivalent to [x >= v],
+             [Some (x, `Upper v)] for [x <= v]; [None] otherwise *)
+          let bound_of fml =
+            match fml with
+            | Formula.Atom
+                ( Atom.App
+                    ( Predicate.Psym ((T_int.Geq | T_int.Leq) as op),
+                      [ l; r ],
+                      _ ),
+                  _ )
+              when Term.is_int_sort (Term.sort_of l) -> (
+                match
+                  Normalizer.linear_int_monomials_of (Value.Int Z.one)
+                    (T_int.mk_sub l r)
+                with
+                | exception exn_ when not (Common.Timer.is_async exn_) -> None
+                | monomials -> (
+                    let k =
+                      match Map.Poly.find monomials None with
+                      | Some c -> Value.int_of c
+                      | None -> Z.zero
+                    in
+                    match Map.Poly.to_alist (Map.Poly.remove monomials None) with
+                    | [ (Some (Term.Var (x, _, _)), c) ] -> (
+                        (* c * x + k op 0 *)
+                        let c = Value.int_of c in
+                        match op with
+                        | T_int.Geq when Z.equal c Z.one -> Some (x, `Lower (Z.neg k))
+                        | T_int.Geq when Z.equal c Z.minus_one -> Some (x, `Upper k)
+                        | T_int.Leq when Z.equal c Z.one -> Some (x, `Upper (Z.neg k))
+                        | T_int.Leq when Z.equal c Z.minus_one -> Some (x, `Lower k)
+                        | _ -> None)
+                    | _ -> None))
+            | _ -> None
+          in
+          let bounds =
+            List.filter_map labelled ~f:(fun (name, fml) ->
+                Option.map (bound_of fml) ~f:(fun (x, b) -> (x, (b, name))))
+          in
+          List.filter_map
+            (Map.Poly.to_alist (Map.Poly.of_alist_multi bounds))
+            ~f:(fun (x, bs) ->
+              List.find_map bs ~f:(function
+                | `Lower v, lo ->
+                    List.find_map bs ~f:(function
+                      | `Upper w, hi when Z.equal v w -> Some (x, v, [ lo; hi ])
+                      | _ -> None)
+                | _ -> None))
+      in
+      let main =
+        let main = Formula.and_of (frame_j :: pins) in
+        if List.is_empty pinned then main
+        else (
+          print
+          @@ lazy
+               (sprintf "[solve] pinned by bound pairs @ %s: %s"
+                  (Z.to_string j)
+                  (String.concat_map_list ~sep:", " pinned
+                     ~f:(fun (x, v, _) ->
+                       sprintf "%s = %s" (Ident.name_of_tvar x) (Z.to_string v))));
+          (* with the phase-time account on, one [qsat-bound-pair-pinned]
+             per variable substituted; observation only *)
+          List.iter pinned ~f:(fun _ ->
+              Common.PhaseTime.event "qsat-bound-pair-pinned");
+          Formula.subst
+            (Map.Poly.of_alist_exn
+               (List.map pinned ~f:(fun (x, v, _) -> (x, T_int.mk_int v))))
+            main)
+      in
       let pvar_clause_map, names =
-        List.foldi (Set.to_list strat_j)
-          ~init:(Map.Poly.singleton "main" (Formula.and_of (frame_j :: pins)), names)
-          ~f:(fun i (map, names) fml ->
-            let name = sprintf "|#S_%s|" (string_of_int i) in
+        List.fold labelled
+          ~init:(Map.Poly.singleton "main" main, names)
+          ~f:(fun (map, names) (name, fml) ->
             (Map.Poly.add_exn map ~key:name ~data:fml, Set.add names name))
       in
       if collect then Z3Smt.Z3interface.full_major_if_resident_grew ();
@@ -864,6 +1508,15 @@ module QSAT (A : MBP_TYPE) = struct
           if Z.Compare.(j = Z.one) then UNSAT
           else if Z.Compare.(j = Z.of_int 2) then SAT
           else
+            (* the core was refuted with the pinned variables substituted;
+               with their bound pairs added it is refuted by the original
+               main formula *)
+            let core =
+              core
+              @ List.filter
+                  (List.concat_map pinned ~f:(fun (_, _, names) -> names))
+                  ~f:(fun name -> not (List.mem core name ~equal:String.equal))
+            in
             let core =
               List.filter_opt
               @@ List.map core ~f:(function
@@ -876,10 +1529,12 @@ module QSAT (A : MBP_TYPE) = struct
                  @@ String.concat_map_list ~sep:", " ~f:Formula.str_of core);
             print @@ lazy (sprintf "[solve] model: %s" (TermSubst.str_of model));
             on_refute j model core;
-            (match subst_lemma ~print model j core with
-            | Some (lemma, j) ->
+            (match term_selection_lemma ~print model j core with
+            | Some (lemma, j_sel) ->
+                census_frame_kept model ~refuted:j ~ret:j_sel ~matrix:f frames
+                  (lazy (Formula.negate lemma));
                 let frames =
-                  Map.Poly.update frames j ~f:(function
+                  Map.Poly.update frames j_sel ~f:(function
                     | Some frame -> Formula.mk_and frame lemma
                     | None -> assert false)
                 in
@@ -892,19 +1547,25 @@ module QSAT (A : MBP_TYPE) = struct
                   Map.Poly.mapi atoms ~f:(fun ~key ~data ->
                       if
                         (not config.Config.frames.update_only_atoms_j_and_before)
-                        || Z.Compare.(key <= j)
+                        || Z.Compare.(key <= j_sel)
                       then add_atoms data lemma_atoms
                       else data)
                 in
-                on_subst_lemma j lemma;
-                loop entries (resume_model entries model j) j frames atoms names
+                on_subst_lemma j_sel lemma;
+                loop entries
+                  (resume_model entries (model, filled) j_sel)
+                  j_sel frames atoms names
             | None ->
+                let refuted = j in
                 let jformula, j =
-                  mbp ~print ~config model j vlevel (Set.Poly.of_list core)
+                  mbp ~aux_depth ~print ~config model j vlevel
+                    (Set.Poly.of_list core)
                 in
                 let jformula =
                   Evaluator.simplify @@ Normalizer.normalize jformula
                 in
+                census_frame_kept model ~refuted ~ret:j ~matrix:f frames
+                  (lazy jformula);
                 print
                 @@ lazy
                      (sprintf "[solve] jformula: %s @ %s"
@@ -912,11 +1573,20 @@ module QSAT (A : MBP_TYPE) = struct
                 let frames, atoms =
                   update_frames ~config frames atoms j jformula
                 in
-                loop entries (resume_model entries model j) j frames atoms names)
+                loop entries
+                  (resume_model entries (model, filled) j)
+                  j frames atoms names)
       | `Sat model ->
-          let model =
+          let model, filled =
             let model =
               let model = Map.Poly.of_alist_exn @@ remove_dontcare model in
+              (* a pinned variable takes its pinned value, the only one its
+                 bound pair allows, also where the model leaves it out *)
+              let model =
+                List.fold pinned ~init:model ~f:(fun model (x, v, _) ->
+                    if Map.Poly.mem model x then model
+                    else Map.Poly.set model ~key:x ~data:(T_int.mk_int v))
+              in
               (* a function the model reader lists without a value (a solver
                  helper, an array read through an auxiliary function) is no
                  use to a substitution; an element of an uninterpreted sort has
@@ -936,11 +1606,29 @@ module QSAT (A : MBP_TYPE) = struct
                       if Set.mem names (Ident.name_of_tvar key) then None
                       else Some data)
             in
-            Map.Poly.fold vlevel ~init:model
-              ~f:(fun ~key ~data:(_, sort) model ->
+            (* With COAR_MUCYC_PHASE_TIME set, a census of the variables
+               given a default value here because the solver's model gives
+               them none: [qsat-fill-in-query] those the query mentions (Z3's
+               relevancy left them unvalued: a projection or strategy reading
+               their value reads an arbitrary one), [qsat-fill-not-in-query]
+               the others.  Observation only. *)
+            let query_fvs =
+              lazy
+                (Set.Poly.union_list
+                   (List.map ~f:Formula.fvs_of
+                      (frame_j :: pins @ Set.to_list strat_j)))
+            in
+            Map.Poly.fold vlevel ~init:(model, Set.Poly.empty)
+              ~f:(fun ~key ~data:(_, sort) (model, filled) ->
                 match Map.Poly.find model key with
-                | Some _ -> model
-                | None -> Map.Poly.add_exn model ~key ~data:(Term.mk_dummy sort))
+                | Some _ -> (model, filled)
+                | None ->
+                    Common.PhaseTime.event
+                      (if Set.mem (Lazy.force query_fvs) key then
+                         "qsat-fill-in-query"
+                       else "qsat-fill-not-in-query");
+                    ( Map.Poly.add_exn model ~key ~data:(Term.mk_dummy sort),
+                      Set.add filled key ))
           in
           print
           @@ lazy (sprintf "[solve] new model: %s" (TermSubst.str_of model));
@@ -960,24 +1648,85 @@ module QSAT (A : MBP_TYPE) = struct
                   if config.Config.frames.update_only_atoms_j_and_before then atoms0
                   else Map.Poly.find_exn atoms j)
           in
+          let atoms =
+            if
+              match config.Config.innermost_projection with
+              | Config.TermSelection { instantiate_fresh; _ } -> not instantiate_fresh
+              | Config.Resolve -> true
+            then atoms
+            else
+              (* each selection lemma of this frame holds at the model; the literals
+                 of its atoms there imply it, so terms selected for its fresh
+                 variables against them give an instance the model satisfies, over
+                 quantified variables only *)
+              let inst_atoms =
+                List.fold
+                  (Option.value ~default:[] @@ Map.Poly.find !fresh_lemmas j)
+                  ~init:Set.Poly.empty ~f:(fun acc (ys, lemma) ->
+                    let cube =
+                      let pos, neg = Formula.atoms_of lemma in
+                      Set.Poly.filter_map (Set.union pos neg) ~f:(fun atm ->
+                          match Mbp.sign ~print model atm with
+                          | Formula.Atom (a, _) -> Some a
+                          | UnaryOp (Not, Atom (a, _), _) -> Atom.negate a
+                          | _ -> None
+                          | exception exn_ when not (Common.Timer.is_async exn_)
+                            ->
+                              None)
+                    in
+                    match
+                      StratSynth.Old.select_terms ~midpoint:(real_midpoint config) model ys cube
+                    with
+                    | None -> acc
+                    | Some sub ->
+                        let inst =
+                          Evaluator.simplify @@ Normalizer.normalize
+                          @@ Formula.subst sub lemma
+                        in
+                        let pos, neg = Formula.atoms_of inst in
+                        Set.union acc
+                        @@ Set.filter (Set.union pos neg) ~f:(fun atm ->
+                               Set.for_all (Atom.fvs_of atm)
+                                 ~f:(Map.Poly.mem vlevel)))
+              in
+              if Set.is_empty inst_atoms then atoms
+              else
+                let atoms' =
+                  Map.Poly.mapi atoms ~f:(fun ~key ~data ->
+                      if
+                        (not config.Config.frames.update_only_atoms_j_and_before)
+                        || Z.Compare.(key <= Z.succ j)
+                      then add_atoms data inst_atoms
+                      else data)
+                in
+                (if Lazy.force census_enabled then
+                   let size m =
+                     Map.Poly.fold m ~init:0 ~f:(fun ~key:_ ~data n ->
+                         n + Set.length data)
+                   in
+                   let added = size atoms' - size atoms in
+                   if added > 0 then
+                     census
+                       (sprintf "fresh level=%s added=%d" (Z.to_string j)
+                          added));
+                atoms'
+          in
           let entries =
             match config.Config.frames.model_after_lemma with
-            | Config.Entry_model -> Map.Poly.set entries ~key:(Z.succ j) ~data:model
+            | Config.Entry_model ->
+                Map.Poly.set entries ~key:(Z.succ j) ~data:(model, filled)
             | Config.Reset | Config.Keep_outer_levels ->
                 (* kept under the act census only, for its report in
                    [resume_model]; never read otherwise *)
                 if Common.ActCensus.on () then
-                  Map.Poly.set entries ~key:(Z.succ j) ~data:model
+                  Map.Poly.set entries ~key:(Z.succ j) ~data:(model, filled)
                 else entries
           in
-          loop entries model (Z.succ j) frames atoms names
-      | `Unknown reason ->
-          failwith
-          @@ sprintf "MuCyc's QSAT solver: the SMT solver answered unknown (%s)"
-               reason
+          loop entries (model, filled) (Z.succ j) frames atoms names
+      | `Unknown reason -> raise (Undecided reason)
       | `Timeout -> raise Common.Timer.Timeout
     in
-    loop Map.Poly.empty Map.Poly.empty Z.one frames atoms names
+    loop Map.Poly.empty (Map.Poly.empty, Set.Poly.empty) Z.one frames atoms names
 
   (* Abstraction refinement over the outermost block of a prefix
      exists X1. forall X2. exists X3. ...  A candidate for X1 has to satisfy every instance
@@ -987,7 +1736,7 @@ module QSAT (A : MBP_TYPE) = struct
      instantiated with it becomes the next instance.  Substituting any term for X2 is
      sound, since the universal implies each of its instances, so the choice of term
      decides only whether the loop terminates. *)
-  let solve_fwd ?(collect = false) ~print ~config quantifiers f =
+  let solve_fwd ?(collect = false) ?aux_depth ~print ~config quantifiers f =
     let vlevel = level_of Z.one quantifiers in
     let at l =
       Map.Poly.filter vlevel ~f:(fun (l', _) -> Z.Compare.(l' = Z.of_int l))
@@ -1071,7 +1820,8 @@ module QSAT (A : MBP_TYPE) = struct
             if Z.Compare.(j = Z.of_int 3) then last := Some (m, core)
           in
           (match
-             solve_qsat ~collect ~pins ~on_refute ~print ~config quantifiers f
+             solve_qsat ~collect ~pins ~on_refute ?aux_depth ~print ~config
+               quantifiers f
            with
           | SAT -> SAT
           | UNSAT ->
@@ -1094,7 +1844,7 @@ module QSAT (A : MBP_TYPE) = struct
                               term costs generality rather than sense *)
                            let t =
                              match
-                               StratSynth.Old.select_terms m [ (y, s) ] atoms
+                               StratSynth.Old.select_terms ~midpoint:(real_midpoint config) m [ (y, s) ] atoms
                              with
                              | Some sub' -> (
                                  match Map.Poly.find sub' y with
@@ -1125,11 +1875,12 @@ module QSAT (A : MBP_TYPE) = struct
               print
               @@ lazy (sprintf "[fwd] instance: %s" (Formula.str_of inst));
               loop ((inst :: extra) @ insts))
-      | _ -> assert false
+      | `Unknown reason -> raise (Undecided reason)
+      | `Timeout -> raise Common.Timer.Timeout
     in
     loop []
 
-  let solve ?(collect = false) ~print ~config quantifiers f =
+  let solve ?(collect = false) ?aux_depth ~print ~config quantifiers f =
     let vlevel = level_of Z.one quantifiers in
     let levels = Set.Poly.of_list @@ List.map (Map.Poly.data vlevel) ~f:fst in
     if
@@ -1140,6 +1891,6 @@ module QSAT (A : MBP_TYPE) = struct
          generalize, which is what the substituted lemma already does, and with no variable
          at the outermost level there is no candidate to refine, so every round would pin
          nothing and repeat the same game *)
-    then solve_fwd ~collect ~print ~config quantifiers f
-    else solve_qsat ~collect ~print ~config quantifiers f
+    then solve_fwd ~collect ?aux_depth ~print ~config quantifiers f
+    else solve_qsat ~collect ?aux_depth ~print ~config quantifiers f
 end

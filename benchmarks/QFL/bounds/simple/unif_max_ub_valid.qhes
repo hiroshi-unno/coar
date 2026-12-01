@@ -1,0 +1,5 @@
+// The integral of max(r, 1 - r) over [0, 1] is 3/4, so Y 0 = 21/16, below 1.4: the maximum under the integral is
+// read as the conditional it equals, never as one of its arguments; the bound is not proved within 60 s.
+Y 0.0 <= 1.4
+s.t.
+Y (x : real) : real =mu if x >= 3.0 then 0.0 else (unif r. max r (1.0 - r)) + 0.5 * Y (x + 1.0);

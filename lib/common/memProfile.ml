@@ -1,3 +1,91 @@
+(* Every profile-table critical section goes through this operation: an
+   exception from stack processing or diagnostic I/O must not leave the
+   process-wide profile mutex held. *)
+let with_profile_lock = Stdlib.Mutex.protect
+
+(* Counter updates in a Memprof callback are transactional.  In particular,
+   an exception after updating only a prefix must not leave that prefix in a
+   different state.  The signals used for the process timeouts and break
+   paths are blocked while the counters are changing; restoring the previous
+   mask is inside the protected region, so a pending exception is caught and
+   rolls the prefix back before the callback can lose its tracking token. *)
+let profile_async_signals = [ Sys.sigalrm; Sys.sigvtalrm; Sys.sigint ]
+
+let with_counter_deltas ?(after_delta = fun _ -> ()) lock counters delta f =
+  let counters = Array.of_list counters in
+  with_profile_lock lock (fun () ->
+      let old_mask = Unix.sigprocmask Unix.SIG_BLOCK [] in
+      let applied = ref 0 in
+      let committed = ref false in
+      Timer.protect
+        ~finally:(fun () ->
+          if not !committed then (
+            ignore (Unix.sigprocmask Unix.SIG_BLOCK profile_async_signals);
+            for i = !applied - 1 downto 0 do
+              let counter = counters.(i) in
+              counter := !counter - delta
+            done;
+            ignore (Unix.sigprocmask Unix.SIG_SETMASK old_mask)))
+        (fun () ->
+          ignore (Unix.sigprocmask Unix.SIG_BLOCK profile_async_signals);
+          for i = 0 to Array.length counters - 1 do
+            let counter = counters.(i) in
+            counter := !counter + delta;
+            applied := i + 1;
+            after_delta !applied
+          done;
+          let result = f () in
+          ignore (Unix.sigprocmask Unix.SIG_SETMASK old_mask);
+          (* No allocation or callback follows this commit point. *)
+          committed := true;
+          result))
+
+type full_major_state = {
+  mutable last : float;
+  mutable due : (float * float) option;
+  mutable busy : bool;
+}
+
+type full_major_admission = Full_major_idle | Full_major_dump of float | Full_major_collect
+
+(* Every read and write of the scheduling state is made under [lock].  The
+   caller performs the collection after [Full_major_collect] outside the
+   lock, then publishes its result (or cancels ownership) with the operations
+   below. *)
+let admit_full_major lock state ~secs ~now =
+  with_profile_lock lock (fun () ->
+      match state.due with
+      | Some (due, took) when now >= due ->
+          state.due <- None;
+          Full_major_dump took
+      | _ when (not state.busy) && Option.is_none state.due && now -. state.last >= secs ->
+          state.busy <- true;
+          Full_major_collect
+      | _ -> Full_major_idle)
+
+let publish_full_major lock state ~started ~finished =
+  with_profile_lock lock (fun () ->
+      state.last <- finished;
+      state.due <- Some (finished +. 2., finished -. started);
+      state.busy <- false)
+
+let cancel_full_major lock state =
+  with_profile_lock lock (fun () -> state.busy <- false)
+
+(* Run a collection after [admit_full_major] returned [Full_major_collect].
+   Publication and cancellation use the same lock as admission, and the
+   ownership bit is released even when collection or the clock raises. *)
+let run_full_major_collection lock state ~started ~now collect =
+  let published = ref false in
+  Timer.protect
+    ~finally:(fun () ->
+      if not !published then cancel_full_major lock state)
+    (fun () ->
+      collect ();
+      let finished = now () in
+      publish_full_major lock state ~started ~finished;
+      published := true)
+
 (* An allocation profile of the live heap, for hosts without memtrace: with
    COAR_MEMPROF naming a file, [install] starts a [Gc.Memprof] profile (every
    domain spawned later joins it) that samples allocations at
@@ -33,7 +121,18 @@
 let install () =
   match Stdlib.Sys.getenv_opt "COAR_MEMPROF" with
   | None | Some "" -> ()
-  | Some file ->
+  | Some file0 ->
+      (* a forked copy (a raced solver, the explicit search's child) that
+         the runtime keeps sampling writes to the file with suffix
+         [.pid<its pid>], so that two copies alive at once never rewrite one
+         file and each copy's own growth is read apart from the other's.  The
+         inherited counts of the parent's blocks stay in the copy's tables
+         until the copy frees them. *)
+      let pid0 = Unix.getpid () in
+      let path () =
+        let p = Unix.getpid () in
+        if p = pid0 then file0 else Printf.sprintf "%s.pid%d" file0 p
+      in
       let rate =
         match Stdlib.Sys.getenv_opt "COAR_MEMPROF_RATE" with
         | Some s -> ( try float_of_string s with Failure _ -> 1e-5)
@@ -139,6 +238,7 @@ let install () =
         let mb c = float_of_int c /. rate *. 8. /. 1e6 in
         let total = List.fold_left (fun a (_, c) -> a + c) 0 rows in
         let heap = (Gc.quick_stat ()).Gc.heap_words * 8 / 1_000_000 in
+        let file = path () in
         (try
            let oc = open_out (file ^ ".tmp") in
            Printf.fprintf oc "t=%.1f live_est_mb=%.0f heap_mb=%d rate=%g\n" (now -. t0) (mb total) heap rate;
@@ -187,9 +287,10 @@ let install () =
         | Some s -> (
             match float_of_string_opt s with Some x when x > 0. -> Some x | _ -> None)
       in
-      let fm_last = ref t0 and fm_due = ref None and fm_busy = Atomic.make false in
+      let fm_state = { last = t0; due = None; busy = false } in
       let mb c = float_of_int c /. rate *. 8. /. 1e6 in
       let dump_fm took =
+        let file = path () in
         try
           let oc = open_out_gen [ Open_append; Open_creat; Open_wronly ] 0o644 (file ^ "_fm.txt") in
           let rows = rows_of live in
@@ -215,21 +316,12 @@ let install () =
         | None -> ()
         | Some secs ->
             let now = Unix.gettimeofday () in
-            (match !fm_due with
-            | Some (due, took) when now >= due ->
-                Stdlib.Mutex.lock lock;
-                if Option.is_some !fm_due then (
-                  fm_due := None;
-                  dump_fm took);
-                Stdlib.Mutex.unlock lock
-            | _ -> ());
-            if Option.is_none !fm_due && now -. !fm_last >= secs
-               && Atomic.compare_and_set fm_busy false true then (
-              Gc.full_major ();
-              let after = Unix.gettimeofday () in
-              fm_last := after;
-              fm_due := Some (after +. 2., after -. now);
-              Atomic.set fm_busy false)
+            match admit_full_major lock fm_state ~secs ~now with
+            | Full_major_idle -> ()
+            | Full_major_dump took -> with_profile_lock lock (fun () -> dump_fm took)
+            | Full_major_collect ->
+                run_full_major_collection lock fm_state ~started:now
+                  ~now:Unix.gettimeofday Gc.full_major
       in
       let alloc (a : Gc.Memprof.allocation) =
         full_major_tick ();
@@ -261,20 +353,21 @@ let install () =
               let tail = List.filteri (fun j _ -> j >= i) frames in
               Some (p ^ ": " ^ String.concat " < " (List.filteri (fun j _ -> j < 30) (compress tail)))
         in
-        Stdlib.Mutex.lock lock;
-        let cs = counter live k :: counter outer_live ok :: counter phase_live pk
-                 :: (match fk with Some fk -> [ counter focus_live fk ] | None -> [])
-                 @ List.map (counter incl_live) fs in
-        List.iter (fun c -> c := !c + a.n_samples) cs;
-        let now = Unix.gettimeofday () in
-        if now -. !last > 10. then (last := now; dump now);
-        Stdlib.Mutex.unlock lock;
-        Some (cs, a.n_samples)
+        let cs =
+          with_profile_lock lock (fun () ->
+              counter live k :: counter outer_live ok :: counter phase_live pk
+              :: (match fk with Some fk -> [ counter focus_live fk ] | None -> [])
+              @ List.map (counter incl_live) fs)
+        in
+        with_counter_deltas lock cs a.n_samples (fun () ->
+              let now = Unix.gettimeofday () in
+              if now -. !last > 10. then (
+                dump now;
+                last := now);
+              Some (cs, a.n_samples))
       in
       let dealloc (cs, n) =
-        Stdlib.Mutex.lock lock;
-        List.iter (fun c -> c := !c - n) cs;
-        Stdlib.Mutex.unlock lock
+        with_counter_deltas lock cs (-n) (fun () -> ())
       in
       ignore
         (Gc.Memprof.start ~sampling_rate:rate ~callstack_size:depth

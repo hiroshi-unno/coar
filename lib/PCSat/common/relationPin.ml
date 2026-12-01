@@ -222,9 +222,6 @@ let with_policy ~functional_witnesses ~fixed_length_binders f =
 
 let max_fixed_length = 4
 
-(* the binders [expand_fixed_length_binders] has expanded in this process *)
-let fixed_length_expanded = ref 0 (* global-ok: an event counter, read only as a difference around one call *)
-
 (* the value of an integer numeral, also one spelled as a negation *)
 let rec num = function
   | t when T_int.is_int t -> Some (T_int.let_int t)
@@ -289,11 +286,11 @@ let fixed_length_of ~positive s d =
     Z3 5.1.0 (30 s) on a relation pin's pinned negation, and the same query
     with the sequence written as the unit of an integer binder is [sat] in
     0.04 s.  The fresh names are drawn with [Ident.mk_fresh_tvar]. *)
-let rec expand_fixed_length_binders (phi : Formula.t) : Formula.t =
+let rec expand_fixed_length_binders_changed (phi : Formula.t) : Formula.t * bool =
   match phi with
   | Formula.Bind (((Formula.Forall | Formula.Exists) as b), senv, body, info)
     -> (
-      let body = expand_fixed_length_binders body in
+      let body, body_changed = expand_fixed_length_binders_changed body in
       let positive = Stdlib.( = ) b Formula.Exists in
       let parts =
         if positive then Formula.conjuncts_list_of body
@@ -309,9 +306,8 @@ let rec expand_fixed_length_binders (phi : Formula.t) : Formula.t =
             | _ -> None)
       in
       match fixed with
-      | None -> Formula.mk_bind ~info b senv body
+      | None -> (Formula.mk_bind ~info b senv body, body_changed)
       | Some (x, se, k) ->
-          incr fixed_length_expanded;
           let cs =
             List.init k ~f:(fun _ -> (Ast.Ident.mk_fresh_tvar (), se))
           in
@@ -333,17 +329,26 @@ let rec expand_fixed_length_binders (phi : Formula.t) : Formula.t =
             Ast.Evaluator.simplify
               (Formula.subst (Map.Poly.singleton x lit) body)
           in
-          expand_fixed_length_binders
-            (if List.is_empty senv' then body'
-             else Formula.mk_bind ~info b senv' body'))
+          let phi', _ =
+            expand_fixed_length_binders_changed
+              (if List.is_empty senv' then body'
+               else Formula.mk_bind ~info b senv' body')
+          in
+          (phi', true))
   | Formula.Bind (b, senv, body, info) ->
-      Formula.mk_bind ~info b senv (expand_fixed_length_binders body)
+      let body, changed = expand_fixed_length_binders_changed body in
+      (Formula.mk_bind ~info b senv body, changed)
   | Formula.UnaryOp (op, p, info) ->
-      Formula.mk_unop ~info op (expand_fixed_length_binders p)
+      let p, changed = expand_fixed_length_binders_changed p in
+      (Formula.mk_unop ~info op p, changed)
   | Formula.BinaryOp (op, p, q, info) ->
-      Formula.mk_binop ~info op (expand_fixed_length_binders p)
-        (expand_fixed_length_binders q)
-  | Formula.Atom _ | Formula.LetRec _ | Formula.LetFormula _ -> phi
+      let p, p_changed = expand_fixed_length_binders_changed p in
+      let q, q_changed = expand_fixed_length_binders_changed q in
+      (Formula.mk_binop ~info op p q, p_changed || q_changed)
+  | Formula.Atom _ | Formula.LetRec _ | Formula.LetFormula _ -> (phi, false)
+
+let expand_fixed_length_binders phi =
+  fst (expand_fixed_length_binders_changed phi)
 
 (** [Some (u[t/y])] for a conjunct of [N] stating [forall ys. r(u) => y = t]:
     [neg] its one negated relation literal, [others] its other disjuncts, one
@@ -658,9 +663,8 @@ let pinned_negation ~log rels seqs lengths piece =
                     (String.concat ~sep:", " (List.map v ~f:Term.str_of))));
         let expanded =
           if (current_policy ()).fixed_length_binders then (
-            let before = !fixed_length_expanded in
-            let p' = expand_fixed_length_binders pinned in
-            if !fixed_length_expanded > before then (
+            let p', changed = expand_fixed_length_binders_changed pinned in
+            if changed then (
               Common.PhaseTime.event_here "relation-pin-fixed-length";
               (* the expanded binders' applications of counted functions
                  are at literal sequences and numeral counters: unfolded,

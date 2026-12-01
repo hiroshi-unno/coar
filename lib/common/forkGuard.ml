@@ -28,6 +28,10 @@
 external set_pdeathsig_kill : unit -> bool = "coar_set_pdeathsig_kill"
 [@@noalloc]
 
+(* [set_comm name]: the name /proc/self/comm shows for this process (Linux; at
+   most 15 bytes kept); [false] where it is not set *)
+external set_comm : string -> bool = "coar_set_comm"
+
 (* this process's id (a forked copy's own, not its parent's) *)
 let self_pid () = Unix.getpid ()
 
@@ -104,13 +108,20 @@ let term_first ?(group = false) ?(grace = copy_report_grace) pids =
       List.iter (send Sys.sigkill) pids;
       raise e)
 
-(* SIGKILL every registered copy; never raises.  With [copy_report], after
-   [term_first] on them all, which can pass on an asynchronous exception
-   raised during its grace, only once it has SIGKILLed every copy itself. *)
+(* Ignore only an operating-system refusal of a best-effort signal.  Process
+   control and resource exceptions belong to the caller and must escape. *)
+let ignore_unix_error f =
+  try f () with Unix.Unix_error _ -> ()
+
+(* SIGKILL every registered copy.  With [copy_report], after [term_first] on
+   them all.  Operating-system refusals are ignored; an asynchronous exception
+   is preserved, after [term_first] has killed every copy when it was raised
+   during the reporting grace. *)
+
 let kill_live () =
   term_first (Atomic.get live);
   List.iter
-    (fun pid -> try Unix.kill pid Sys.sigkill with _ -> ())
+    (fun pid -> ignore_unix_error (fun () -> Unix.kill pid Sys.sigkill))
     (Atomic.get live)
 
 (* Set once, when this process has handed the rest of the run to a forked
@@ -213,6 +224,15 @@ let park_if_stopped () =
     in
     sleep ()
 
+(* [park_hook]: run by [park_if_handed] on the main thread after [kill_live]
+   and before it sleeps; [ignore] by default.  A racing library sets it
+   ([ParallelRace] of PCSat: it replaces the parked image by a small waiter
+   that keeps this pid, so that the parked process stops holding its heap).
+   It either returns, and the main thread sleeps as before, or never returns.
+   It must not print to the standard channels outside a capture of its own,
+   since the process's output after a hand-over is only its report. *)
+let park_hook : (unit -> unit) ref = ref (fun () -> ()) (* global-ok: per-process hook, set once at module initialisation *)
+
 let park_if_handed () =
   if
     Atomic.get handed
@@ -220,6 +240,7 @@ let park_if_handed () =
     && Thread.id (Thread.self ()) = main_thread
   then (
     kill_live ();
+    !park_hook ();
     let rec sleep () =
       Thread.delay 1.;
       sleep ()
@@ -332,6 +353,13 @@ let vm_hwm_kb () =
       close_in_noerr ic;
       !r
 
+(* What a forked copy does first, before [fork] returns in it: modules that
+   hold a per-process resource the copy must not share (a log a library writes
+   to from both sides of the fork) register a hook at start-up.  Run in the
+   child only, newest registration first; the parent runs none.  Empty unless
+   a diagnostic registers one. *)
+let in_child_hooks : (unit -> unit) list ref = ref [] (* global-ok: per-process hooks, registered once at module initialisation *)
+
 (* [fork ()] is [Core_unix.fork ()] whose child dies with its parent *)
 let fork () =
   let parent = Unix.getpid () in
@@ -361,6 +389,7 @@ let fork () =
       (* nor is a hand-over of the parent the child's: a child forked while
          the parent was being handed over must not park its own main thread *)
       Atomic.set handed false;
+      List.iter (fun h -> h ()) !in_child_hooks;
       `In_the_child
   | `In_the_parent _ as p -> p
 
@@ -576,6 +605,16 @@ let cgroup_headroom_bytes_at ~root () =
 
 let cgroup_headroom_bytes () = cgroup_headroom_bytes_at ~root:"" ()
 
+(* [is_systemd_slice rel]: the cgroup path [rel] names a systemd slice -- its
+   last component, a trailing "/" ignored, ends in ".slice" (user.slice,
+   system.slice, user-1000.slice).  A slice is a grouping unit that holds the
+   cgroups of many services and sessions, never one process tree's own;
+   systemd places processes only in scopes and services below it. *)
+let is_systemd_slice rel =
+  let n = String.length rel in
+  let r = if n > 1 && rel.[n - 1] = '/' then String.sub rel 0 (n - 1) else rel in
+  Filename.check_suffix r ".slice"
+
 (* [cgroup_cpu_s_at ~root ()]: the processor seconds the cgroup holding this
    process has used, over every process it has held (its own, its siblings',
    its children's, dead or alive), every absolute path prefixed by [root] as
@@ -591,6 +630,11 @@ let cgroup_headroom_bytes () = cgroup_headroom_bytes_at ~root:"" ()
      namespace's root, a real cgroup with its own [cgroup.type].
    - else cgroup v1 (a line "N:CONTROLLERS:PATH" naming [cpuacct], PATH not
      "/"): [cpuacct.usage] (nanoseconds) of PATH in the [cpuacct] hierarchy.
+   Neither version is read at a systemd slice ([is_systemd_slice]): a slice
+   groups every service or login session below it, so its count is many
+   runs' (a host whose processes sat in v1's "cpu,cpuacct:/user.slice" read
+   about 34,700 s there).  A v2 slice falls through to v1, whose path may be
+   a run's own cgroup on a hybrid system.
    [None] when neither is readable.  Never raises. *)
 let cgroup_cpu_s_at ~root () =
   match read_lines (root ^ "/proc/self/cgroup") with
@@ -608,7 +652,8 @@ let cgroup_cpu_s_at ~root () =
             let dir =
               root ^ "/sys/fs/cgroup" ^ if rel = "/" then "" else rel
             in
-            if not (Sys.file_exists (dir ^ "/cgroup.type")) then None
+            if is_systemd_slice rel then None
+            else if not (Sys.file_exists (dir ^ "/cgroup.type")) then None
             else
               match read_lines (dir ^ "/cpu.stat") with
               | None -> None
@@ -635,6 +680,7 @@ let cgroup_cpu_s_at ~root () =
           in
           match List.find_map cpuacct_path lines with
           | None | Some "/" -> None
+          | Some rel when is_systemd_slice rel -> None
           | Some rel -> (
               match v1_dir_at ~controller:"cpuacct" ~root rel with
               | None -> None
@@ -650,27 +696,52 @@ let cgroup_cpu_s_at ~root () =
    start *)
 let cgroup_cpu_s_at_start = cgroup_cpu_s_at ~root:"" ()
 
+(* The most processor seconds a cgroup may have used when this program starts
+   for its count to be taken as the run's.  A harness that gives each run a
+   cgroup of its own (BenchExec, systemd-run) creates it empty just before
+   the run, so at this program's start it holds only what the harness and a
+   wrapper script did before starting CoAR -- under a second for the SV-COMP
+   wrapper's first CoAR run, which does its compiling inside CoAR.  A cgroup
+   that is not a slice but is still shared (a login session's scope, a
+   container's or a service's cgroup) has normally run far longer.  The same
+   bound, 30 s, is what the SV-COMP wrapper applies to its own reading. *)
+let cgroup_start_max_s = 30.
+
+(* [run_cpu_used_with ~own ~at_start ~now ~limit_s]: the decision of
+   [run_cpu_used_s], apart from the readings so that it can be tested: [own]
+   is the process's own count, [at_start] the cgroup's reading at the
+   program's start and [now ()] its reading now.  The cgroup's count is used,
+   as the larger of it and [own], only when [at_start] is [Some s0] with
+   [s0 <= cgroup_start_max_s] and [s0 < limit_s], and [now ()] is read only
+   then; otherwise the result is [own].  So the result is never below [own]. *)
+let run_cpu_used_with ~own ~at_start ~now ~limit_s =
+  match at_start with
+  | Some s0 when s0 <= cgroup_start_max_s && s0 < limit_s -> (
+      match now () with Some n -> Float.max own n | None -> own)
+  | Some _ | None -> own
+
 (* [run_cpu_used_s ~limit_s]: the processor seconds the run this process
    belongs to has used, as close to a harness's count as the process can see:
    the larger of this process's own time (every domain) plus the children it
    has waited for ([Unix.times]), and its cgroup's count
-   ([cgroup_cpu_s_at]).  The cgroup's count is believed only when at this
-   program's start it was below [limit_s]: a cgroup that had already used the
-   whole limit before the run began is not a cgroup of one run limited to it
-   (a login session's, a service's), and its count says nothing about this
-   run.  Never below the process's own reading, so a deadline computed from it
-   is never later than one computed from [Unix.times] alone. *)
+   ([cgroup_cpu_s_at], which never reads a systemd slice).  The cgroup's count
+   is believed only when at this program's start it was at most
+   [cgroup_start_max_s] and below [limit_s] ([run_cpu_used_with]): a cgroup
+   that had already been running a while before this program began is not a
+   cgroup of one run started with it (a login session's, a service's), and its
+   count would include other processes' time and bring the deadline forward.
+   The price: a CoAR started late inside a run's own cgroup (a second CoAR run
+   after a first one, by a wrapper) is not believed either, and counts only its
+   own time, as it did before cgroups were read.  Never below the process's
+   own reading, so a deadline computed from it is never later than one
+   computed from [Unix.times] alone. *)
 let run_cpu_used_s ~limit_s =
   let t = Unix.times () in
   let own =
     t.Unix.tms_utime +. t.Unix.tms_stime +. t.Unix.tms_cutime +. t.Unix.tms_cstime
   in
-  match cgroup_cpu_s_at_start with
-  | Some s0 when s0 < limit_s -> (
-      match cgroup_cpu_s_at ~root:"" () with
-      | Some now -> Float.max own now
-      | None -> own)
-  | Some _ | None -> own
+  run_cpu_used_with ~own ~at_start:cgroup_cpu_s_at_start
+    ~now:(cgroup_cpu_s_at ~root:"") ~limit_s
 
 let fork_fits ~heap_bytes ~headroom =
   match headroom with None -> true | Some h -> heap_bytes <= h

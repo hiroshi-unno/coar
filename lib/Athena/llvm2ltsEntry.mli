@@ -41,6 +41,7 @@ val translate :
   ?assume_exits:bool ->
   ?external_may_not_return:bool ->
   ?signed_overflow_stops:bool ->
+  ?signed_overflow_arbitrary:bool ->
   ?hoist:bool ->
   ?accumulator_recursion:bool ->
   ?simplifycfg:bool ->
@@ -64,7 +65,11 @@ val translate :
     looping ([--assume=exit]); [external_may_not_return] (default false) lets
     an external call also never return ([--external-return=may-not-return]); [signed_overflow_stops] (default false) reads a
     signed overflow in the Int mode as undefined behaviour that stops the
-    execution, with bounded integers only ([--signed-overflow=stops]); [hoist] (default false) reads a loop's reads of an
+    execution, with bounded integers only ([--signed-overflow=stops]);
+    [signed_overflow_arbitrary] (default false) reads it, in every mode but
+    [Int_wrap_all] and with bounded integers, as yielding an arbitrary value
+    of its type, a left shift clang's shift-base check rejects included
+    ([--signed-overflow=arbitrary]); [hoist] (default false) reads a loop's reads of an
     array cell the loop never writes once before it ([--hoist=yes]);
     [accumulator_recursion] (default false) also turns [return n + f(x);]
     and [return n * f(x);] into loops, admitted with [unbounded_nondet] in

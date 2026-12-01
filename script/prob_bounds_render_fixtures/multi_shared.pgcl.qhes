@@ -1,0 +1,7 @@
+// component 1 of 2
+#tvar1 0.0 >= 0.25;
+// component 2 of 2
+#tvar1 0.0 <= 0.75
+where
+#tvar1 (x : real) : real =mu
+  (if x >= 3.0 then 1.0 else ((0.5 * (#tvar1 (x + 1.0))) + (0.5 * 0.0)));

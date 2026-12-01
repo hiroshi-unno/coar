@@ -1,0 +1,18 @@
+# A nondeterministic choice made after a sample s is drawn, whose branches depend on s: the
+# scheduler sees the sample.  Almost-sure termination then asks for the integral of a minimum
+# over the branches.  The bound checker splits a minimum into one constraint per branch, which is
+# sound only outside an integral, so the reduction names the continuation of the sample by an
+# equation of its own (G(x, s) =mu min (...) (...), applied under the integral): the minimum is at
+# the top of G's body and the integral is that of the pointwise minimum, the same value.  The .qhes
+# benchmarks/QFL/termination/simple/ast_choice_after_sample_rejected.qhes writes the minimum under
+# the integral itself and is refused with one line.
+# Expected: valid (the program terminates almost surely: every branch decreases x by s or by
+# 1 - s, and the sum of those decrements diverges with probability 1); no answer is found yet, and
+# a refutation would be wrong.
+real x;
+real s;
+while (x > 0.0) {
+	s := unif_c(0.0, 1.0);
+	{ x := x - s; }[]{ x := (x - 1.0) + s; }
+}
+?Ex [1] >= 1

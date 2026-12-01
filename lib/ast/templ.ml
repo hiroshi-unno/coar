@@ -158,9 +158,11 @@ let l1_box_of cs ub =
    of over if-then-else absolute values -- the branch below that
    [avoid_ite_coeffs] selects for every L1 bound, here selected per call and
    only where the rewrite is exact and was measured to matter: an L1 bound with
-   an upper bound and no lower bound, over at least [l1_box_min] coefficients.
-   Exact there: the parts' sum bounds [|c_i|] from above, and [p_i =
-   max(c_i, 0)], [n_i = max(-c_i, 0)] attain it, so the coefficients satisfying
+   an upper bound and no lower bound, over at least [l1_split_min]
+   coefficients (by default [l1_box_min]).
+   Exact there, whatever the upper bound and however many coefficients: the
+   parts' sum bounds [|c_i|] from above, and [p_i = max(c_i, 0)],
+   [n_i = max(-c_i, 0)] attain it, so the coefficients satisfying
    the split bound are exactly those satisfying the sum of absolute values (the
    parts are template parameters of their own, returned in the first
    component, and no template term reads them).  Not exact with a LOWER bound
@@ -173,18 +175,38 @@ let l1_box_of cs ub =
    run, three seeds, 20 s) answered -- while the same questions with the
    split bound answered 14 of 18; the question with the bound alone answered
    in under 0.7 s at every seed, where the absolute values did not answer in
-   20 s. *)
-let mk_coeffs_bounds ?(l1_box = false) ?(l1_split = false) norm_type ts lb ub
-    be =
-  let split_here =
+   20 s.
+   Why a size threshold at all: below [l1_box_min] coefficients the bound alone
+   was answered within a second, so by default a small template keeps the
+   question it always asked.  That measurement was of the bound alone; with
+   example constraints over the same coefficients, smaller sums can be slow
+   too: replaying the synthesis questions of two relational Horn problems
+   (function templates with sums of 49 and 73 coefficients at a bound of 1;
+   Z3 5.1.0, three rounds each), the absolute-value form took up to about 10 s
+   a question and the split form of every sum up to about 2 s.  So
+   [l1_split_min] lets a configuration split smaller sums; since the split is
+   exact at every size, the threshold chooses only how the question is
+   stated, never its answer.
+   Contract: [l1_split_min] is any integer (values of 1 or less split every
+   eligible sum, the empty one included); the returned formula, with the
+   returned parameters existentially quantified, has the same models over the
+   coefficients [ts] whichever branch is taken.
+   Counters: "l1-coefficient-split" for each sum stated over signed parts, and
+   "l1-coefficient-split-below-min" for each sum that would have been split but
+   for [l1_split_min], so that a run says how many sums the threshold kept. *)
+let mk_coeffs_bounds ?(l1_box = false) ?(l1_split = false)
+    ?(l1_split_min = l1_box_min) norm_type ts lb ub be =
+  let split_eligible =
     l1_split
     && (match (norm_type, lb, ub) with
        | L1, None, Some _ -> true
        | _ -> false)
-    && List.length ts >= l1_box_min
     && List.for_all ts ~f:(fun t -> Term.is_var t && T_int.is_sint t)
   in
-  if split_here then Common.PhaseTime.event "l1-coefficient-split";
+  let split_here = split_eligible && List.length ts >= l1_split_min in
+  if split_here then Common.PhaseTime.event "l1-coefficient-split"
+  else if split_eligible then
+    Common.PhaseTime.event "l1-coefficient-split-below-min";
   if
     (avoid_ite_coeffs || split_here)
     && match norm_type with L1 -> true | L2_squared -> false
@@ -448,6 +470,10 @@ type fun_tfsp = {
       (** state the expression coefficients' L1 bound over their signed parts
           ([mk_coeffs_bounds ~l1_split]) *)
   spcc : bool;  (** the same for the condition coefficients *)
+  spmec : int;
+      (** the fewest expression coefficients whose L1 bound [spec] states over
+          signed parts ([mk_coeffs_bounds ~l1_split_min]) *)
+  spmcc : int;  (** the same for the condition coefficients *)
 }
 
 (* [extra_terms] are further candidate results, appended after the
@@ -544,7 +570,8 @@ let gen_cond_and_exps_of_fun ?(extra_terms = []) ~print tf_params tf_sub_params
             List.unzip
             @@ List.init (List.nth_exn tf_params.shp i) ~f:(fun j ->
                 mk_coeffs_bounds ~l1_box:tf_sub_params.bxcc
-                  ~l1_split:tf_sub_params.spcc L1
+                  ~l1_split:tf_sub_params.spcc
+                  ~l1_split_min:tf_sub_params.spmcc L1
                   (Array.to_list
                   @@ Array.slice dc.(i).(j) 1 (Array.length dc.(i).(j)))
                   tf_sub_params.lbcc tf_params.ubcc tf_sub_params.becc))
@@ -773,7 +800,8 @@ let gen_irb_fun ?(linear_own_args_only = false) ?(real_const = false) ~print
         List.unzip
         @@ List.init nd ~f:(fun i ->
             mk_coeffs_bounds ~l1_box:tf_sub_params.bxec
-              ~l1_split:tf_sub_params.spec L1
+              ~l1_split:tf_sub_params.spec
+              ~l1_split_min:tf_sub_params.spmec L1
               (Array.to_list @@ Array.slice rc.(i) 1 (Array.length rc.(i)))
               tf_sub_params.lbec tf_params.ubec tf_sub_params.beec)
       in
@@ -795,7 +823,8 @@ let gen_irb_fun ?(linear_own_args_only = false) ?(real_const = false) ~print
             List.unzip
             @@ List.init (List.nth_exn tf_params.shp i) ~f:(fun j ->
                 mk_coeffs_bounds ~l1_box:tf_sub_params.bxcc
-                  ~l1_split:tf_sub_params.spcc L1
+                  ~l1_split:tf_sub_params.spcc
+                  ~l1_split_min:tf_sub_params.spmcc L1
                   (Array.to_list
                   @@ Array.slice dc.(i).(j) 1 (Array.length dc.(i).(j)))
                   tf_sub_params.lbcc tf_params.ubcc tf_sub_params.becc))
@@ -1058,7 +1087,8 @@ let gen_prop_fun ~print ~is_integ tf_params tf_sub_params params (vret, sret) :
         List.unzip
         @@ List.init nd ~f:(fun i ->
             mk_coeffs_bounds ~l1_box:tf_sub_params.bxec
-              ~l1_split:tf_sub_params.spec L1
+              ~l1_split:tf_sub_params.spec
+              ~l1_split_min:tf_sub_params.spmec L1
               (Array.to_list @@ Array.slice rc.(i) 1 (Array.length rc.(i)))
               tf_sub_params.lbec tf_params.ubec tf_sub_params.beec)
       in
@@ -1570,6 +1600,10 @@ type templ_pred = {
   coeffs_bounds : Formula.t;
   consts_bounds : Formula.t;
   quals_bounds : Formula.t;
+  single_term_atoms : bool;
+      (* some affine atom of [pred] chooses its one term by a chain
+         ([T_irb.affine_exp_of ~single_term]): [pred] then means the summed
+         atoms only where [coeffs_bounds] holds *)
 }
 
 type pred_tfp = {
@@ -1591,11 +1625,13 @@ type pred_tfsp = { bec : Z.t option }
 let soft_bounds_arity_limit = 64
 
 (* [single_term_atoms]: the caller asserts every coefficient bound this
-   returns ([coeffs_bounds]) beside every use of the template, so where that
-   bound is an L1 bound of at most 1 the affine atoms may choose their one term
-   by a chain instead of summing a term per coefficient
-   ([T_irb.affine_exp_of ~single_term], which says when the two are equal).
-   It changes nothing elsewhere: real coefficients, a larger or no bound. *)
+   returns ([coeffs_bounds]) beside every use of the template, and adds it to
+   any unsat core it reads that rests on the template, so where that bound is
+   an L1 bound of at most 1 the affine atoms may choose their one term by a
+   chain instead of summing a term per coefficient
+   ([T_irb.affine_exp_of ~single_term], which says when the two are equal);
+   the result's [single_term_atoms] then says so.  It changes nothing
+   elsewhere: real coefficients, a larger or no bound. *)
 let gen_dnf ~print ?(eq_atom = false) ?(real_coeff = false)
     ?(ignore_hole = false) ?(hidden = Set.Poly.empty)
     ?(single_term_atoms = false) ~br_bools ~only_bools tf_params tfs_params
@@ -1653,6 +1689,9 @@ let gen_dnf ~print ?(eq_atom = false) ?(real_coeff = false)
     if only_bools then List.filter terms ~f:(snd >> Term.is_bool_sort)
     else terms
   in
+  (* whether the affine atoms are built in the chain form: decided once, with
+     [gen_atom_templ] below, and true only where the shape has an atom *)
+  let chain_atoms = ref false in
   let gen_atom_templ =
     (* generate template affine equality (if eq_atom) or inequality (otherwise) *)
     let sort =
@@ -1663,8 +1702,12 @@ let gen_dnf ~print ?(eq_atom = false) ?(real_coeff = false)
       single_term_atoms && (not real_coeff)
       && match tf_params.ubc with Some ubc -> Z.leq ubc Z.one | None -> false
     in
-    if single_term && Term.is_bv_sort sort then
-      Common.PhaseTime.event "single-term-bv-atoms";
+    if
+      single_term && Term.is_bv_sort sort
+      && List.exists tf_params.shp ~f:(fun n -> n > 0)
+    then (
+      chain_atoms := true;
+      Common.PhaseTime.event "single-term-bv-atoms");
     T_irb.(
       if eq_atom then eq_of ~real_coeff ~single_term
       else ineq_of ~real_coeff ~single_term)
@@ -1739,6 +1782,7 @@ let gen_dnf ~print ?(eq_atom = false) ?(real_coeff = false)
     coeffs_bounds = Formula.and_of coeffs_bounds;
     consts_bounds = Formula.and_of consts_bounds;
     quals_bounds = Formula.and_of quals_bounds;
+    single_term_atoms = !chain_atoms;
   }
 
 (** Templates for functional predicate variables *)
@@ -2208,7 +2252,7 @@ let gen_adm_predicate ~print ~adm ~ignore_bool ~enable_lhs_param tf_params
     List.map pxs ~f:(fun _ ->
         gen_prop ~print ~ignore_bool tf_params
           { lbec = None; lbcc = None; beec = None; becc = None; bxec = false; bxcc = false;
-            spec = false; spcc = false }
+            spec = false; spcc = false; spmec = l1_box_min; spmcc = l1_box_min }
           params ret)
   in
   let templ_params, pred =
@@ -2327,7 +2371,7 @@ let gen_integ_predicate ~print ~ignore_bool ~enable_lhs_param tf_params params :
     List.map pxs ~f:(fun _ ->
         gen_prop ~print ~ignore_bool ~is_integ:true tf_params
           { lbec = None; lbcc = None; beec = None; becc = None; bxec = false; bxcc = false;
-            spec = false; spcc = false }
+            spec = false; spcc = false; spmec = l1_box_min; spmcc = l1_box_min }
           params ret)
   in
   let templ_params, pred =
@@ -3747,6 +3791,122 @@ let terms_of degree args =
        (Set.subsets_with_duplicates (Term.of_sort_env args) degree)
        ~f:(function [] -> None | t :: ts -> Some (T_real.mk_rprod t ts))
 
+(* [ite_cond_decided path c]: [Some b] when the if-then-else condition [c]
+   takes the value [b] at every state where all the formulas of [path] hold,
+   as seen by one of two cheap sound tests, and [None] otherwise (also when
+   the tests cannot tell).  The tests: [c], or its negation, is one of
+   [path]'s formulas; or substituting for each variable [x] that a formula
+   [x = t] of [path] pins to a variable-free [t] makes [c] simplify to a
+   truth value.  Assumes [path]'s formulas are over the same variables as
+   [c] and none binds them.  Why: a body that tests one variable against
+   constants as a product or sum of indicator conditionals
+   ([(if x = 2 then 1 else 0) * a + (if x != 2 then 1 else 0) * b]) lifts to
+   a tree that tests the same condition again under each of its own
+   branches, whose leaves double with every test; the decided tests are the
+   ones whose other branch no state reaches. *)
+let ite_cond_decided path c =
+  let same phi psi =
+    phys_equal phi psi
+    || try Stdlib.(phi = psi) with Invalid_argument _ -> false
+  in
+  match c with
+  | Term.FunApp (T_bool.Formula phi, [], _) -> (
+      let nphi = Formula.negate phi in
+      if List.exists path ~f:(same phi) then Some true
+      else if List.exists path ~f:(same nphi) then Some false
+      else
+        let pins =
+          List.filter_map path ~f:(function
+            | Formula.Atom
+                (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _) -> (
+                match (t1, t2) with
+                | Term.Var (x, _, _), t when Set.is_empty (Term.fvs_of t) ->
+                    Some (x, t)
+                | t, Term.Var (x, _, _) when Set.is_empty (Term.fvs_of t) ->
+                    Some (x, t)
+                | _ -> None)
+            | _ -> None)
+        in
+        match Map.Poly.of_alist_reduce pins ~f:(fun t _ -> t) with
+        | sub when Map.is_empty sub -> None
+        | sub
+          when not
+                 (Set.exists (Formula.fvs_of phi) ~f:(Map.Poly.mem sub)) ->
+            None
+        | sub -> (
+            match Evaluator.simplify (Formula.subst sub phi) with
+            | phi' when Formula.is_true phi' -> Some true
+            | phi' when Formula.is_false phi' -> Some false
+            | _ -> None
+            | exception exn_ when not (Common.Timer.is_async exn_) -> None))
+  | _ -> None
+
+(* [path_push path c b]: [path] extended with the fact that the condition
+   [c] took the value [b]; unchanged when [c] is not a formula term *)
+let path_push path c b =
+  match c with
+  | Term.FunApp (T_bool.Formula phi, [], _) ->
+      (if b then phi else Formula.negate phi) :: path
+  | _ -> path
+
+(* [lift_ites_over_arith argvars t]: [t] with every if-then-else whose condition
+   mentions only [argvars] and that is an operand of real negation, addition,
+   subtraction or multiplication moved above that operation,
+   [f (.., if c then a else b, ..) = if c then f (.., a, ..) else f (.., b, ..)],
+   until no such operand is left.  Exact: both sides take the same value at
+   every state.  Only those four symbols are crossed: none binds a variable,
+   so a condition means the same above them.  Every other subterm (a
+   function application, an integral, an ite whose condition mentions
+   another variable) is left as it is.  An argument-only condition that the
+   conditions above it decide ([ite_cond_decided]) is replaced by the branch
+   it selects, which is exact on every state reaching it; so the number of
+   leaves of the result is at most the product, over each crossed
+   operation, of its operands' leaf counts, and a condition is tested at
+   most once on a path when the tests above can tell. *)
+let lift_ites_over_arith argvars t =
+  let liftable c = Set.is_subset (Term.fvs_of c) ~of_:argvars in
+  let rec lift path t =
+    match t with
+    | Term.FunApp (T_bool.IfThenElse, [ c; t1; t2 ], info) -> (
+        match if liftable c then ite_cond_decided path c else None with
+        | Some true -> lift path t1
+        | Some false -> lift path t2
+        | None ->
+            let p1, p2 =
+              if liftable c then (path_push path c true, path_push path c false)
+              else (path, path)
+            in
+            Term.mk_fsym_app ~info T_bool.IfThenElse
+              [ c; lift p1 t1; lift p2 t2 ])
+    | Term.FunApp
+        ( ((T_real.RNeg | T_real.RAdd | T_real.RSub | T_real.RMul) as sym),
+          ts,
+          info ) ->
+        (* [go path pre rest]: [sym] applied to [List.rev pre @ rest], whose
+           operands in [pre] are not liftable ites, on the states where
+           [path] holds *)
+        let rec go path pre = function
+          | [] -> Term.mk_fsym_app ~info sym (List.rev pre)
+          | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], info') :: rest
+            when liftable c -> (
+              match ite_cond_decided path c with
+              | Some true -> go path pre (a :: rest)
+              | Some false -> go path pre (b :: rest)
+              | None ->
+                  Common.ActCensus.note "templ.lift_arith_ites";
+                  Term.mk_fsym_app ~info:info' T_bool.IfThenElse
+                    [
+                      c;
+                      go (path_push path c true) pre (a :: rest);
+                      go (path_push path c false) pre (b :: rest);
+                    ])
+          | t :: rest -> go path (t :: pre) rest
+        in
+        go path [] (List.map ts ~f:(lift path))
+    | _ -> t
+  in
+  lift [] t
+
 (* With [use_orig_ite], [body]'s if-then-else structure is kept and each leaf
    becomes an affine template; [annot_branches_follow_ite] and
    [cond_branches_follow_ite] say whether the branches an annotation or one of
@@ -3755,10 +3915,16 @@ let terms_of degree args =
    the two flags change nothing.  With [use_orig_ite], a non-ite subterm of
    [body] that [fixed_leaf] accepts is kept as itself (no parameter) instead of
    becoming an affine template; the default accepts none.  Assumes such a leaf
-   is a real-sorted term over [args]. *)
+   is a real-sorted term over [args].  With [use_orig_ite] and
+   [lift_arith_ites], the structure kept is that of [body] after
+   [lift_ites_over_arith], so a condition that is an operand of arithmetic (a
+   weight times a conditional) splits the template as a top-level one does;
+   off, such a conditional is inside a leaf and the template does not depend
+   on its condition. *)
 let gen_quant_template ?(coeffs = None) ?(annot_branches_follow_ite = false)
     ?(cond_branches_follow_ite = true) ?(fixed_leaf = fun _ -> false)
-    ~use_orig_ite ~num_conds ~cond_degree ~term_degree args body annots :
+    ?(lift_arith_ites = false) ~use_orig_ite ~num_conds ~cond_degree
+    ~term_degree args body annots :
     templ_quant_pred =
   (* a body's condition over a variable that is not an argument (a sample
      of an integral, a let-bound name, a universally quantified variable of
@@ -3766,20 +3932,34 @@ let gen_quant_template ?(coeffs = None) ?(annot_branches_follow_ite = false)
      it would make the template depend on that variable, so the subterm is a
      leaf *)
   let argvars = Set.Poly.of_list (List.map args ~f:fst) in
-  let rec aux = function
+  let body =
+    if use_orig_ite && lift_arith_ites then lift_ites_over_arith argvars body
+    else body
+  in
+  (* [path]: the conditions taken above, true on every state reaching the
+     subterm; a condition they decide keeps only the branch it selects
+     ([ite_cond_decided]), since no state reaches the other one and its leaf
+     would only add parameters that no constraint can use *)
+  let rec aux_under path = function
     | Term.FunApp (T_bool.IfThenElse, [ cond; t1; t2 ], _)
-      when use_orig_ite && Set.is_subset (Term.fvs_of cond) ~of_:argvars ->
-        let t1' = aux t1 in
-        let t2' = aux t2 in
-        {
-          templ_params = Map.force_merge t1'.templ_params t2'.templ_params;
-          templ_constrs = t1'.templ_constrs @ t2'.templ_constrs;
-          quant_pred = T_bool.mk_if_then_else cond t1'.quant_pred t2'.quant_pred;
-        }
+      when use_orig_ite && Set.is_subset (Term.fvs_of cond) ~of_:argvars -> (
+        match ite_cond_decided path cond with
+        | Some true -> aux_under path t1
+        | Some false -> aux_under path t2
+        | None ->
+            let t1' = aux_under (path_push path cond true) t1 in
+            let t2' = aux_under (path_push path cond false) t2 in
+            {
+              templ_params = Map.force_merge t1'.templ_params t2'.templ_params;
+              templ_constrs = t1'.templ_constrs @ t2'.templ_constrs;
+              quant_pred =
+                T_bool.mk_if_then_else cond t1'.quant_pred t2'.quant_pred;
+            })
     | t when use_orig_ite && fixed_leaf t ->
         { templ_params = Map.Poly.empty; templ_constrs = []; quant_pred = t }
     | _ -> mk_affine ~coeffs @@ terms_of term_degree args
   in
+  let aux = aux_under [] in
   let init =
     List.fold_right annots ~init:(aux body) ~f:(fun cond t ->
         let t' =

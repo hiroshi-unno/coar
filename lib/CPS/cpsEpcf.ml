@@ -123,14 +123,26 @@ let op_kinds (prog : program) =
     List.filter ops ~f:(fun op -> Stdlib.( = ) (kind op) ATP),
     fun op -> Option.value ~default:0 (Hashtbl.Poly.find params op) )
 
-let epcf_of_program (prog : program) n_items : Epcf.program =
+let epcf_of_program ?(coerce_branches = true) ?(answer_coercion = true)
+    ?(narrow_rec_sig = false) (prog : program) n_items :
+    Epcf.program =
   let prog_vars = vars_program prog in
   let fresh prefix =
     Ident.mk_fresh_tvar_avoiding ~prefix ~taken:(Set.mem prog_vars) ()
   in
   let atm_ops, atp_ops, n_of = op_kinds prog in
   let st0 =
-    SchemeO25.{ venv = []; fresh; atm_ops; atp_ops; n_params = n_of }
+    SchemeO25.
+      {
+        venv = [];
+        fresh;
+        atm_ops;
+        atp_ops;
+        n_params = n_of;
+        coerce_branches;
+        answer_coercion;
+        narrowed_body = false;
+      }
   in
   let params op = List.init (max 1 (n_of op)) ~f:(fun _ -> fresh "x") in
   let real_args op xs =
@@ -178,13 +190,48 @@ let epcf_of_program (prog : program) n_items : Epcf.program =
         let x = fresh (Ident.name_of_tvar it.name) in
         let st' = { st with SchemeO25.venv = (it.name, Epcf.Var x) :: st.SchemeO25.venv } in
         if it.is_pure then
-          let v =
+          (* under [narrow_rec_sig], a recursive function whose latent
+             signature is larger than what escapes its body is translated at
+             the smaller one, and every use of it, here and in the later
+             items, reads its own sort narrowed
+             ([SchemeO25.narrowed_sig]) *)
+          let narrowed =
             match it.body.desc with
-            | Return v -> T.value (if it.is_rec then st' else st) v
-            | _ -> refuse "[O25] a pure item that is not a value"
+            | Return (Fun (b, m)) when it.is_rec && narrow_rec_sig ->
+                Option.map
+                  (SchemeO25.narrowed_sig st ~self:it.name
+                     it.body.ty.val_type m)
+                  ~f:(fun sg -> (b, m, sg))
+            | _ -> None
           in
-          let v = if it.is_rec then Epcf.Fix (x, v) else v in
-          Epcf.Let (x, Epcf.Ret v, go st' rest)
+          (match narrowed with
+          | Some (b, m, sg) ->
+              eprintf "[O25] narrowed the signature of %s from %s to %s\n%!"
+                (Ident.name_of_tvar it.name)
+                (LogicOld.Term.str_of_opsig m.ty.op_sig)
+                (LogicOld.Term.str_of_opsig sg);
+              let m = SchemeO25.narrow_own ~self:it.name sg m in
+              let rest =
+                List.map rest ~f:(fun (it' : item) ->
+                    { it' with body = SchemeO25.narrow_own ~self:it.name sg it'.body })
+              in
+              let xb, st_b = SchemeO25.bind st' b in
+              let c = T.comp { st_b with SchemeO25.narrowed_body = true } m in
+              let v =
+                Epcf.lams [ xb ]
+                  (Epcf.Ret
+                     (SchemeO25.narrowed_thunk st' c
+                        ~pure:(SchemeO25.pure_c m.ty) ~sg:m.ty.op_sig ~small:sg))
+              in
+              Epcf.Let (x, Epcf.Ret (Epcf.Fix (x, v)), go st' rest)
+          | None ->
+              let v =
+                match it.body.desc with
+                | Return v -> T.value (if it.is_rec then st' else st) v
+                | _ -> refuse "[O25] a pure item that is not a value"
+              in
+              let v = if it.is_rec then Epcf.Fix (x, v) else v in
+              Epcf.Let (x, Epcf.Ret v, go st' rest))
         else if it.is_rec then refuse "[O25] a recursive impure top-level item"
         else
           let c = T.comp st it.body in
@@ -211,11 +258,43 @@ let rec has_lam = function
   | TApp (a, b) -> has_lam a || has_lam b
   | TVar _ | TNt _ | TTerm _ -> false
 
+(* the variables a target term mentions free once lifted: a [TLam] is lifted
+   to its nonterminal applied to its captured list, so it contributes exactly
+   that list and its body is not entered (the body's other free variables
+   are its parameters, by construction below) *)
+let rec fv_tterm acc = function
+  | TVar x -> Set.add acc x
+  | TNt _ | TTerm _ -> acc
+  | TApp (a, b) -> fv_tterm (fv_tterm acc a) b
+  | TLam (_, captured, _, _) -> List.fold captured ~init:acc ~f:Set.add
+
+(* [captured_of scope params body]: the variables of [scope], in scope order,
+   that occur free in [body] and are not among [params].
+   Claim: lifting [TLam (h, captured_of scope params body, params, body)]
+   denotes the same tree as lifting [TLam (h, scope, params, body)].  Why: the
+   lifted rule's body is unchanged, every variable it mentions free is a
+   parameter or a kept captured variable, and a dropped variable occurs free
+   nowhere in it, so dropping its parameter and the matching argument at the
+   one call site changes no reduction; a variable that is also a parameter
+   is dropped from the captured part because an occurrence denotes the
+   innermost binder (the parameter); a name repeated in [scope] keeps every
+   copy, as before, for [CpsHors.lift] to disambiguate.  Capturing the whole
+   scope gave rules of 45-47 parameters where 9 sufficed, which the model
+   checker could not decide within 300 s. *)
+let captured_of scope params body =
+  let fvs = fv_tterm Set.Poly.empty body in
+  List.filter scope ~f:(fun v ->
+      Set.mem fvs v && not (List.mem params v ~equal:Ident.tvar_equal))
+
 (* [hors_of_epcf ~fresh ~results p]: the rules of the recursion scheme, the
    start symbol's first; [results op] lists the values of [op]'s result sort
-   as trees *)
+   as trees.  Each dynamic abstraction and each recursive rule captures only
+   the variables of its scope that its body mentions free ([captured_of]). *)
 let hors_of_epcf ~fresh ~results (p : Epcf.program) =
   let rules = ref [] in
+  let lam hint scope params body =
+    TLam (hint, captured_of scope params body, params, body)
+  in
   let globals =
     List.map p.globals ~f:(fun (g, _) -> (g, Ident.Tvar ("G" ^ Ident.name_of_tvar g)))
   in
@@ -230,14 +309,29 @@ let hors_of_epcf ~fresh ~results (p : Epcf.program) =
     | Lam (x, e) ->
         let k = fresh "k" in
         let scope' = scope @ [ x; k ] in
-        TLam ("Lam", scope, [ x; k ], comp scope' env e (Dyn (TVar k)))
+        lam "Lam" scope [ x; k ] (comp scope' env e (Dyn (TVar k)))
     | Fix (f, Lam (x, e)) ->
+        (* the rule's captured variables are those its body mentions, but the
+           body mentions the rule itself applied to them: the body is built
+           once with the bare nonterminal for [f] to find them (its rules are
+           discarded), then again with [f] applied to them.  The two builds
+           have the same shape (an application of a nonterminal holds no
+           abstraction either way), and the second mentions no variable the
+           first did not, so the found list is closed under the second. *)
         let nt = fresh "Fix" in
-        let self = tapps (TNt nt) (List.map scope ~f:tvar) in
-        let env = Map.Poly.set env ~key:f ~data:self in
         let k = fresh "k" in
         let scope' = scope @ [ x; k ] in
-        rules := (nt, (scope', comp scope' env e (Dyn (TVar k)))) :: !rules;
+        let build captured =
+          let self = tapps (TNt nt) (List.map captured ~f:tvar) in
+          let env = Map.Poly.set env ~key:f ~data:self in
+          (self, comp scope' env e (Dyn (TVar k)))
+        in
+        let saved = !rules in
+        let _, body0 = build [] in
+        rules := saved;
+        let captured = captured_of scope [ x; k ] body0 in
+        let self, body = build captured in
+        rules := (nt, (captured @ [ x; k ], body)) :: !rules;
         self
     | Fix _ -> refuse "[hors] a recursive value that is not a function"
     | Tuple vs ->
@@ -256,7 +350,7 @@ let hors_of_epcf ~fresh ~results (p : Epcf.program) =
                else
                  let env' = Map.Poly.remove env x in
                  TApp
-                   ( TLam ("Klet", scope', [ x ], comp (scope' @ [ x ]) env' e2 k),
+                   ( lam "Klet" scope' [ x ] (comp (scope' @ [ x ]) env' e2 k),
                      t )))
     | App (v, w) ->
         tapps (value scope env v) [ value scope env w; reify scope k ]
@@ -277,7 +371,7 @@ let hors_of_epcf ~fresh ~results (p : Epcf.program) =
     | Dyn t -> t
     | Static f ->
         let r = fresh "r" in
-        TLam ("K", scope, [ r ], f (scope @ [ r ]) (TVar r))
+        lam "K" scope [ r ] (f (scope @ [ r ]) (TVar r))
   and share scope k = match k with Dyn _ -> k | Static _ -> Dyn (reify scope k)
   and apply scope k t =
     match k with Dyn d -> TApp (d, t) | Static f -> f scope t
@@ -301,12 +395,20 @@ let results_of (prog : program) op =
   | Some s -> CpsHors.enum_values ~complete:false s
   | None -> [ TTerm "unit" ]
 
-(* [of_program ~print prog n]: the recursion scheme of the first [n] items of
-   [prog] under scheme O25 followed by the call-by-value CPS *)
-let of_program ?(print = fun _ -> ()) (prog : program) n_items :
-    (HOMC.RSFD.t, string) Result.t =
+(* [of_program ~print ?coerce_branches ?answer_coercion prog n]: the recursion
+   scheme of the first [n] items of [prog] under scheme O25 followed by the
+   call-by-value CPS; [coerce_branches] (default on) is [SchemeO25]'s
+   coercion of an [if] branch to the [if]'s computation type, and
+   [answer_coercion] (default on) its coercion of a handling construct's
+   answer, and [narrow_rec_sig] (default off) the narrowing of a recursive
+   function's signature to what escapes its body ([SchemeO25.narrowed_sig]) *)
+let of_program ?(print = fun _ -> ()) ?coerce_branches ?answer_coercion
+    ?narrow_rec_sig (prog : program) n_items : (HOMC.RSFD.t, string) Result.t =
   try
-    let p = epcf_of_program prog n_items in
+    let p =
+      epcf_of_program ?coerce_branches ?answer_coercion ?narrow_rec_sig prog
+        n_items
+    in
     print (lazy ("[O25] EPCF image:\n" ^ Epcf.str_of_program p));
     let prog_vars = vars_program prog in
     let fresh prefix =
@@ -319,7 +421,14 @@ let of_program ?(print = fun _ -> ()) (prog : program) n_items :
     let rsfd = CpsHors.lift ~taken:(Set.mem names) rules in
     match CpsHors.check_sorts rsfd with
     | Ok _ -> Ok rsfd
-    | Error m -> Error ("[O25] the recursion scheme is ill-sorted: " ^ m)
+    | Error m ->
+        (* the scheme the sort check refused, under its own nonterminal
+           names (those the message gives), for the trace *)
+        print
+          (lazy
+            (Format.asprintf "[O25] ill-sorted recursion scheme:@\n@[<v>%a@]"
+               (HOMC.RSFD.pr_rules []) rsfd));
+        Error ("[O25] the recursion scheme is ill-sorted: " ^ m)
   with
   | Refused msg | SchemeO25.Refused msg | CpsHors.Refused msg -> Error msg
   | Failure msg -> Error ("[O25] " ^ msg)

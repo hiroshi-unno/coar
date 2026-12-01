@@ -1,34 +1,46 @@
 (* Does qualifier term extraction survive a quantifier-elimination answer this
-   tree cannot read back, and does a cancelled elimination give its solver
-   instance back?
+   tree cannot read back, does an answer holding Z3's internal halves of
+   [seq.nth] read back exactly inside the elimination and only there, and does
+   a cancelled elimination give its solver instance back?
 
    Z3's [qe] tactic answers [exists r. r = s[i - 1] /\ r > 0] with
-   [ite (in range) (seq.nth_i s (i - 1)) (seq.nth_u s (i - 1)) > 0], and
-   [seq.nth_u] -- [seq.nth] outside the bounds, an uninterpreted function --
-   has no term here, so reading the answer raises [Failure "[z3:term_of]
-   unsupported Z3 operator ..."].  Held here:
-     (a) [Z3interface.qelim] on that formula still raises that [Failure] (if Z3
-         or the reader changes, the case below stops exercising anything and
-         this says so);
-     (b) [Qual.extract_terms_from_quals] with the real [qelim], over a [Bool]
-         return parameter (so the affine extraction is skipped and [qelim] is
-         asked), does not raise, drops the unreadable qualifier, and keeps the
-         qualifiers that do not mention the return parameter;
+   [ite (in range) (seq.nth_i s (i - 1)) (seq.nth_u s (i - 1)) > 0].  The
+   halves are read back as [seq.nth] inside [Z3interface.qelim]: its answer is
+   equivalent to its question in every interpretation of the halves, and the
+   question (written with [seq.nth] only) depends on them only through
+   [seq.nth_u]'s out-of-range values, so setting both to [seq.nth] changes no
+   answer's truth value.  Outside that scope they are still refused: a model's
+   [seq.nth_u] at an in-range index is a value of its own.  Held here:
+     (a) [Z3interface.qelim] on that formula answers a quantifier-free formula
+         that Z3 finds equivalent to the question (if Z3 stops writing the
+         halves, (g) says so);
+     (b) [Qual.extract_terms_from_quals] with a [qelim] that raises the
+         unreadable-operator [Failure] (the shape any other operator this tree
+         has no term for still takes), over a [Bool] return parameter (so the
+         affine extraction is skipped and [qelim] is asked), does not raise,
+         drops the unreadable qualifier, and keeps the qualifiers that do not
+         mention the return parameter; with the real [qelim] it does not
+         raise either;
      (c) with a [qelim] that raises any other [Failure], the exception still
          propagates (the catch is exactly the unreadable-operator case);
      (d) after a [qelim] call cancelled by a 1 ms tactic budget on a fresh
          instance id, the pool holds an instance for that id, as after an
          answered call;
-     (e) over a sequence of Booleans the out-of-range read is an atom, and
-         the atom decoder re-raises the term decoder's message inside its own
-         ("[z3:atom_of] unsupported Z3 operator in <expr> caused ..."): [qelim]
-         on that shape raises such a [Failure], [UnreadableAnswer.is_failure]
-         recognises it, and [Qual.extract_terms_from_quals] drops the
-         qualifier instead of raising;
+     (e) over a sequence of Booleans the read is an atom: the real [qelim]
+         reads it back as well; and the atom decoder's wrapping of the term
+         decoder's message ("[z3:atom_of] unsupported Z3 operator in <expr>
+         caused ...") is recognised by [UnreadableAnswer.is_failure], and
+         [Qual.extract_terms_from_quals] drops the qualifier instead of
+         raising;
      (f) [UnreadableAnswer.is_failure] on fixed texts: the atom decoder's
          wrapping of a different term-decoder failure, and a text that only
          mentions the operator message after another prefix, are not
-         recognised.
+         recognised;
+     (g) Z3's simplifier writes [seq.nth s (i - 1)] with both halves, the term
+         decoder refuses that expression outside [with_nth_halves_as_nth]
+         with the unreadable-operator message and reads it inside as
+         [seq.nth], and a user's uninterpreted function named [seq.nth_u] is
+         not taken for the half inside the scope.
      dune build test/qelim_unreadable.exe && ./_build/default/test/qelim_unreadable.exe *)
 open Core
 open Ast
@@ -68,8 +80,13 @@ let () =
       (Formula.and_of
          [ Formula.eq vr read; Formula.gt vr (T_int.mk_int Z.zero) ])
   in
-  check "(a) qelim of the nth_u shape raises the unreadable-operator Failure"
-    (raises_unreadable (fun () -> qelim phi));
+  (match qelim phi with
+  | res ->
+      check "(a) the answer is quantifier-free" (Formula.is_quantifier_free res);
+      check "(a) Z3 finds the answer equivalent to the question"
+        (Z3Smt.Z3interface.is_valid ~id:None Map.Poly.empty
+           (Formula.mk_iff phi res))
+  | exception e -> check ("(a) qelim raised " ^ Exn.to_string e) false);
   (* (b) *)
   let vb = Term.mk_var b T_bool.SBool in
   let params = [ (s, T_seq.SSeq int); (i, int); (b, T_bool.SBool) ] in
@@ -79,7 +96,17 @@ let () =
   in
   let q_rest = Formula.geq vi (T_int.mk_int Z.zero) in
   let quals = Set.Poly.of_list [ q_ret; q_rest ] in
+  let unreadable_msg = unreadable_prefix ^ " seq.nth_u in (seq.nth_u s 0)" in
   (match Qual.extract_terms_from_quals ~qelim params quals with
+  | _ -> incr ok
+  | exception e ->
+      check ("(b) with the real qelim, extract_terms_from_quals raised "
+            ^ Exn.to_string e) false);
+  (match
+     Qual.extract_terms_from_quals
+       ~qelim:(fun _ -> failwith unreadable_msg)
+       params quals
+   with
   | quals', terms ->
       check "(b) the unreadable qualifier is dropped"
         (not (Set.exists quals' ~f:(fun q -> Set.mem (Formula.tvs_of q) b)));
@@ -149,20 +176,28 @@ let () =
   in
   (match qelim phi_b with
   | res ->
-      printf "note: (e) the Bool-sequence elimination was read back: %s\n"
-        (Formula.str_of res)
-  | exception Failure msg ->
-      check
-        ("(e) the Bool-sequence failure is recognised as unreadable: " ^ msg)
-        (Common.Util.UnreadableAnswer.is_failure msg);
-      if not (String.is_prefix msg ~prefix:unreadable_prefix) then
-        printf "note: (e) raised in the atom decoder's wrapping\n");
+      check "(e) the Bool-sequence answer is quantifier-free"
+        (Formula.is_quantifier_free res);
+      check "(e) Z3 finds the Bool-sequence answer equivalent to the question"
+        (Z3Smt.Z3interface.is_valid ~id:None Map.Poly.empty
+           (Formula.mk_iff phi_b res))
+  | exception e ->
+      check ("(e) the Bool-sequence elimination raised " ^ Exn.to_string e)
+        false);
+  let atom_msg =
+    Common.Util.UnreadableAnswer.atom_prefix ^ " in (seq.nth_u bs 0) caused "
+    ^ unreadable_msg
+  in
+  check "(e) the atom decoder's wrapping is recognised as unreadable"
+    (Common.Util.UnreadableAnswer.is_failure atom_msg);
   let params_b = [ (bs, T_seq.SSeq bool); (i, int); (b, T_bool.SBool) ] in
   let q_ret_b =
     Formula.and_of [ Formula.of_bool_term vb; Formula.of_bool_term bread ]
   in
   (match
-     Qual.extract_terms_from_quals ~qelim params_b
+     Qual.extract_terms_from_quals
+       ~qelim:(fun _ -> failwith atom_msg)
+       params_b
        (Set.Poly.of_list [ q_ret_b; q_rest ])
    with
   | quals', _ ->
@@ -219,5 +254,54 @@ let () =
          with
         | _ -> false
         | exception Failure actual -> String.equal msg actual));
+  (* (g) *)
+  let ctx = Z3.mk_context [] in
+  let seq_int = Z3.Seq.mk_seq_sort ctx (Z3.Arithmetic.Integer.mk_sort ctx) in
+  let zs = Z3.Expr.mk_const_s ctx "s" seq_int in
+  let zi = Z3.Arithmetic.Integer.mk_const_s ctx "i" in
+  let simplified =
+    Z3.Expr.simplify
+      (Z3.Seq.mk_seq_nth ctx zs
+         (Z3.Arithmetic.mk_sub ctx
+            [ zi; Z3.Arithmetic.Integer.mk_numeral_i ctx 1 ]))
+      None
+  in
+  let printed = Z3.Expr.to_string simplified in
+  check ("(g) Z3's simplifier writes both halves: " ^ printed)
+    (String.is_substring printed ~substring:"seq.nth_i"
+    && String.is_substring printed ~substring:"seq.nth_u");
+  let senv = [] and dtenv = Z3Smt.Z3interface.z3_dtenv_of_dtenv ctx (get_dtenv ()) in
+  let decode () = Z3Smt.Z3interface.term_of ctx senv [] dtenv simplified in
+  check "(g) outside the scope the halves are refused as unreadable"
+    (raises_unreadable decode);
+  (match Z3Smt.Z3interface.with_nth_halves_as_nth decode with
+  | t ->
+      let reads =
+        Set.count (Term.funsyms_of t) ~f:(function
+          | T_seq.SqNth _ -> true
+          | _ -> false)
+      in
+      check "(g) inside the scope both halves read as seq.nth" (reads >= 1);
+      check "(g) the read-back term is s[i - 1] in both branches"
+        (Z3Smt.Z3interface.is_valid ~id:None Map.Poly.empty
+           (Formula.eq t read))
+  | exception e -> check ("(g) inside the scope decoding raised " ^ Exn.to_string e) false);
+  let user_nth_u =
+    Z3.FuncDecl.mk_func_decl_s ctx "seq.nth_u"
+      [ seq_int; Z3.Arithmetic.Integer.mk_sort ctx ]
+      (Z3.Arithmetic.Integer.mk_sort ctx)
+  in
+  (match
+     Z3Smt.Z3interface.with_nth_halves_as_nth (fun () ->
+         Z3Smt.Z3interface.term_of ctx senv [] dtenv
+           (Z3.Expr.mk_app ctx user_nth_u [ zs; zi ]))
+   with
+  | t ->
+      check "(g) a user's function named seq.nth_u is not read as seq.nth"
+        (not
+           (Set.exists (Term.funsyms_of t) ~f:(function
+             | T_seq.SqNth _ -> true
+             | _ -> false)))
+  | exception e when not (Common.Timer.is_async e) -> incr ok);
   printf "qelim_unreadable: %d ok, %d violations\n" !ok !bad;
   if !bad > 0 then exit 1

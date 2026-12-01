@@ -1,0 +1,62 @@
+# Expected result and objective class of each of the 47 games of benchmarks/muCLP/popl2024 (script/fetch/popl2024.manifest),
+# transcribed from Table 1 of Heim and Dimitrova, "Solving Infinite-State Games via Acceleration" (POPL 2024), full
+# version arXiv:2305.16118v3, p. 26.  The artifact (Zenodo 8424953) carries no expected results; its README says to
+# check against Table 1's column Win.
+# Columns: file (benchmarks/muCLP/popl2024/<file>.hes) <TAB> Table 1 row name, as printed <TAB> objective (Table 1's
+# Omega: S = safety, R = reachability, B = Buechi) <TAB> variable domains beyond Boolean (ST: Z = integer, R = real)
+# <TAB> |L| <TAB> |X| <TAB> |I| (locations, system-controlled and environment-controlled variables, as printed)
+# <TAB> Win (the player Table 1 expects to win: Sys = realizable, a correct muCLP answer is valid; Env = unrealizable,
+# invalid).
+# Rows map to files by name, except the paper's three examples (Example-Figure 1a = running-example-normal, Figure 2 =
+# running-example-double-x, Figure 3 = running-example-buechi) and the misprint "Solitrary" (= neider-solitary).  The
+# map is checked against the artifact's games by script/popl2024_labels.py --rpg: Omega against each .rpg's `type`
+# line and |X|, |I| against its output and input declarations agree on all 47; |L| differs on 16 rows, by one or two
+# locations (2026-11-28; counted as `loc` lines of the .rpg).
+# Read by script/popl2024_labels.py, which writes docs/data/popl2024_labels.tsv and docs/data/popl2024_classes.tsv.
+cinderella-14	Cinderella 1.4	S	R	4	5	5	Env
+cinderella-15	Cinderella 1.5	S	R	4	5	5	Env
+cinderella-16	Cinderella 1.6	S	R	4	5	5	Env
+cinderella-18	Cinderella 1.8	S	R	4	5	5	Env
+cinderella-19	Cinderella 1.9	S	R	4	5	5	Env
+cinderella-20	Cinderella 2.0	S	R	4	5	5	Sys
+cinderella-25	Cinderella 2.5	S	R	4	5	5	Sys
+cinderella-30	Cinderella 3.0	S	R	4	5	5	Sys
+neider-box	Box	S	Z	4	2	4	Sys
+neider-box-limited	BoxLimited	S	Z	4	2	2	Env
+neider-diagonal	Diagonal	S	Z	4	2	2	Sys
+neider-evasion	Evasion	S	Z	4	4	4	Sys
+neider-follow	Follow	S	Z	4	4	4	Sys
+neider-solitary	Solitrary	S	Z	3	2	0	Sys
+neider-square-5x5	Square-5x5	S	Z	4	2	4	Sys
+bloem-watertank-double-safety	Watertank Double	S	R	4	2	0	Sys
+bloem-watertank-single-liveness	Watertank Single	B	R	5	1	0	Sys
+bloem-elevator-simple-3	Elevator Simple 3	B	Z	4	4	0	Sys
+bloem-elevator-simple-4	Elevator Simple 4	B	Z	4	5	0	Sys
+bloem-elevator-simple-5	Elevator Simple 5	B	Z	4	6	0	Sys
+bloem-elevator-simple-8	Elevator Simple 8	B	Z	4	9	0	Sys
+bloem-elevator-simple-10	Elevator Simple 10	B	Z	4	11	0	Sys
+bloem-elevator-signal-3	Elevator Signal3	B	Z	3	2	1	Sys
+bloem-elevator-signal-4	Elevator Signal4	B	Z	3	2	1	Sys
+bloem-elevator-signal-5	Elevator Signal5	B	Z	3	2	1	Sys
+running-example-normal	Example-Figure 1a	R	Z	2	1	1	Sys
+running-example-double-x	Example-Figure 2	R	Z	4	2	0	Sys
+robot-grid-reach-1d	Rob-Grid-1d-Reach	R	Z	2	1	0	Sys
+robot-grid-reach-2d	Rob-Grid-2d-Reach	R	Z	2	2	0	Sys
+robot-continuous-reach-1d	Rob-Cont-1d-Reach-Real	R	R	2	1	1	Sys
+robot-continuous-reach-2d	Rob-Cont-2d-Reach-Real	R	R	2	2	2	Sys
+robot-continuous-reach-unreal-1d	Rob-Cont-1d-Reach-Unreal	R	R	2	1	1	Env
+robot-continuous-reach-unreal-2d	Rob-Cont-2d-Reach-Unreal	R	R	2	2	2	Env
+robot-cat-real-1d	Rob-Cat-1d-Real	R	Z	3	2	2	Sys
+robot-cat-real-2d	Rob-Cat-2d-Real	R	Z	5	4	3	Sys
+robot-cat-unreal-1d	Rob-Cat-1d-Unreal	R	Z	3	2	2	Env
+robot-cat-unreal-2d	Rob-Cat-2d-Unreal	R	Z	5	4	3	Env
+running-example-buechi	Example-Figure 3	B	Z	5	2	1	Sys
+robot-grid-comute-1d	Rob-Grid-1d-Commute	B	Z	4	2	1	Sys
+robot-grid-comute-2d	Rob-Grid-2d-Commute	B	Z	4	4	2	Sys
+robot-continuous-comute-1d	Rob-Cont-1d-Commute	B	R	4	2	2	Sys
+robot-continuous-comute-2d	Rob-Cont-2d-Commute	B	R	4	4	4	Sys
+robot-resource-1d	Rob-Resource-1d	B	Z	4	2	1	Env
+robot-resource-2d	Rob-Resource-2d	B	Z	4	3	2	Env
+warehouse-empty	Warehouse-Empty	B	R,Z	9	2	1	Sys
+warehouse-stock	Warehouse-Stock	B	R,Z	10	3	2	Sys
+warehouse-clean	Warehouse-Clean	B	R,Z	13	6	5	Sys

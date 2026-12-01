@@ -638,6 +638,11 @@ let count_spellings t examples =
          @@ List.sort ~compare:Stdlib.compare
          @@ Hashtbl.to_alist by_rule)
 
+let report_ill_sorted_example message =
+  Out_channel.eprintf "[ill-sorted example] %s\n%s\n%!" message
+    (Stdlib.Printexc.raw_backtrace_to_string
+    @@ Stdlib.Printexc.get_callstack 24)
+
 let add_examples t examples =
   let report =
     if exdedup_count then Some (count_spellings t examples) else None
@@ -654,11 +659,7 @@ let add_examples t examples =
               | None -> ill_sorted_cons_in_formula phi
             with
             | None -> ()
-            | Some m ->
-                print_endline
-                @@ sprintf "[ill-sorted example] %s\n%s" m
-                @@ Stdlib.Printexc.raw_backtrace_to_string
-                @@ Stdlib.Printexc.get_callstack 24));
+            | Some m -> report_ill_sorted_example m));
   if count_example_multiplicity then count_examples examples;
   Set.iter examples ~f:(fun (ex, srcs) ->
       ClauseGraph.add_ex_from t.examples ex srcs);

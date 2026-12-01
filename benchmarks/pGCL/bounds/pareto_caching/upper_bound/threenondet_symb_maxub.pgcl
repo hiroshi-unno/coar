@@ -1,0 +1,14 @@
+# A query with one bound per post-condition, written in-house from Kazuki Watanabe's hand-written QFL problem
+# upper_bound/threenondet_symb_maxub by its structure: one loop, a tick for each constant reward, a nondeterministic
+# choice for max (min against a lower bound), a diverging branch for missing probability mass, and the
+# post-expectation and the bound as vectors (one query per index, as the QFL problem's lists are read).
+real x;
+real y;
+
+x := 3;
+y := 6;
+while (x >= 3) {
+	{ { tick(1); { x := x - 3 } [2/3] { x := x + 3 } } [] { tick(3); { x := x - 2 } [2/3] { skip } } } [] { x := 0 }
+}
+
+?Ert[[not (x >= 3)] * ([not (y = 0)] * ([y = 1] * ([x = 0] * 10) + [not (y = 1)] * ([y = 2] * ([not (x = 0)] * ([x = 2] * 6)) + [not (y = 2)] * ([(y >= 3) & (y <= 5)] * ([x = 0] * (3 * y) + [not (x = 0)] * ([x = 2] * 15)) + [not ((y >= 3) & (y <= 5))] * ([x = 0] * 2 + [not (x = 0)] * ([x = 2] * 7))))))] <= 8

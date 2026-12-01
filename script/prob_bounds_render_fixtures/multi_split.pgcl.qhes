@@ -1,0 +1,11 @@
+// component 1 of 2
+#tvar1 10.0 >= 1.0;
+// component 2 of 2
+#tvar3 10.0 <= 1.0
+where
+#tvar1 (x : real) : real =mu
+  (if ((- 1.0) + x) >= 0.0 then ((0.75 * (#tvar1 ((- 1.0) + x))) + (0.25 * (#tvar1 (1.0 + x)))) else 1.0);
+#tvar3 (x : real) : real =mu
+  (if ((- 1.0) + x) >= 0.0 then ((0.75 * (#tvar3 ((- 1.0) + x))) + (0.25 * (#tvar5 (1.0 + x)))) else 1.0);
+#tvar5 (x : real) : real =mu
+  (#tvar3 x);

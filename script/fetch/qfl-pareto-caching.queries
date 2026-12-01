@@ -1,0 +1,57 @@
+# The programs of benchmarks/pGCL/bounds/pareto_caching whose QFL problem script/fetch_benchmarks.sh qfl-pareto-caching
+# generates (script/gen_qhes_from_pgcl.sh --queries): PATH relative to that directory, with no query (each program
+# states its own).  All 47 programs are listed: each was written from a hand-written .qhes of
+# benchmarks/QFL/bounds/pareto_caching of the same path, and its printed problem asks that file's questions, one
+# component per post-condition, up to renaming and normalisation, except where the source is wrong (rwalk_maxub's
+# `y = 0.0`, written `x = 0`) or carries equations or arguments the query never reads (rw1_maxub, rw6_maxub_inv,
+# regressionChain_maxub) or a free variable where the program quantifies it (branch_minlb, rand_minlb).
+# MultiplePostConditions/rw6_maxub and rw6_maxub_inv are the two queries of the one hand file rw6_maxub.qhes (in the
+# 2026-11-24 release).
+# The output stem is PATH with `/` read as `_` (upper_bound/rwalk_maxub.pgcl -> upper_bound_rwalk_maxub.qhes).
+MultiplePostConditions/WangPLDI19BitcoinMining_maxub.pgcl
+MultiplePostConditions/advancedCache_maxub.pgcl
+MultiplePostConditions/decay2_maxub.pgcl
+MultiplePostConditions/decay_maxub.pgcl
+MultiplePostConditions/exponentialChain_maxub.pgcl
+MultiplePostConditions/highDimension_maxub.pgcl
+MultiplePostConditions/randomwalk2_maxub.pgcl
+MultiplePostConditions/randomwalk_maxub.pgcl
+MultiplePostConditions/rw1_maxub.pgcl
+MultiplePostConditions/rw2_maxub.pgcl
+MultiplePostConditions/rw4_maxub.pgcl
+MultiplePostConditions/rw6_maxub.pgcl
+MultiplePostConditions/rw6_maxub_inv.pgcl
+MultiplePostConditions/rw7_maxub.pgcl
+MultiplePostConditions/rw8_maxub.pgcl
+MultiplePostConditions/safety.pgcl
+MultiplePostConditions/serverAndDatabase_maxub.pgcl
+MultiplePostConditions/simpleChain2_maxub.pgcl
+MultiplePostConditions/simpleChain3_maxub.pgcl
+MultiplePostConditions/simpleChain_maxub.pgcl
+MultiplePostConditions/simpleLoop_maxub.pgcl
+RegressionVerification/regressionChain_maxub.pgcl
+RegressionVerification/serverAndDatabase1.pgcl
+lower_bound/branch_minlb.pgcl
+lower_bound/rand_minlb.pgcl
+upper_bound/bigstep10_maxub.pgcl
+upper_bound/bigstep15_maxub.pgcl
+upper_bound/bigstep5_maxub.pgcl
+upper_bound/diffstep10_maxub.pgcl
+upper_bound/diffstep2-10_maxub.pgcl
+upper_bound/diffstep2-15_maxub.pgcl
+upper_bound/diffstep2-5_maxub.pgcl
+upper_bound/diffstep5_maxub.pgcl
+upper_bound/diffstep_maxub.pgcl
+upper_bound/diffstep_symb_maxub.pgcl
+upper_bound/overview10_maxub.pgcl
+upper_bound/overview15_maxub.pgcl
+upper_bound/overview5_maxub.pgcl
+upper_bound/overview_maxub.pgcl
+upper_bound/overview_symb_maxub.pgcl
+upper_bound/randomwalk10_maxub.pgcl
+upper_bound/randomwalk15_maxub.pgcl
+upper_bound/randomwalk5_maxub.pgcl
+upper_bound/rwalk_maxub.pgcl
+upper_bound/rwalk_symb_maxub.pgcl
+upper_bound/threenondet_maxub.pgcl
+upper_bound/threenondet_symb_maxub.pgcl

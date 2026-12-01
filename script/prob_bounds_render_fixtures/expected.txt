@@ -1,0 +1,19 @@
+nu_mu_across	nu_mu_across	differs: 1 equations against 2 after inlining
+alias_across	alias_across	differs: 1 equations against 2 after inlining
+mu_not_zero	mu_not_zero	differs: no matching of functions makes every body equal
+nu_not_zero	nu_not_zero	differs: arities/kinds [(('real',), 'mu')] against [(('real',), 'nu')]
+mu_zero_both	mu_zero_both	identical modulo normalisation after the exact rewrites (12)-(14): (13) pGCL: X least solution 0; (13) source: X least solution 0
+truth_only	truth_only	differs: no matching of functions makes every body equal
+lift_fails_bound	lift_fails_bound	differs: no matching of functions makes every body equal
+lift_meets_bound	lift_meets_bound	identical modulo normalisation after the exact rewrites (12)-(14): (14) pGCL: X unfolded into the query; (14) source: X unfolded into the query; (14b) source: 1 guard(s) lifted into the precondition
+multi_split	multi_split_lb	identical modulo normalisation
+multi_split	multi_split_ub	identical modulo normalisation
+multi_cross	multi_cross_1	differs: no matching of functions makes every body equal
+multi_cross	multi_cross_2	differs: no matching of functions makes every body equal
+multi_shared	multi_shared_lb	identical modulo normalisation
+multi_shared	multi_shared_ub	identical modulo normalisation
+vector_form	vector_form_1	identical modulo normalisation
+vector_form	vector_form_2	identical modulo normalisation
+vector_length	*	unparsed: vector form of 2 problems with vectors of lengths [3]
+COMPARED 16
+MISMATCHED 9

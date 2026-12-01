@@ -214,11 +214,83 @@ let unfold_and_induct ~print ~config unfolded depth defs lemmas sequent pvam =
       in
       (mk_induct_pt, mk_unfold_pt, subgoals)
 
+(* [invariant_positions defs pvar]: the argument positions [i] of a least
+   fixpoint predicate [pvar] at which every occurrence of [pvar] in its own
+   body repeats the formal parameter [i] unchanged (a context argument the
+   recursion carries along).  Empty when [pvar] has no definition, is not a
+   least fixpoint, or does not occur in its own body (a non-recursive
+   definition has no recursion to carry anything).  Only self-occurrences are
+   read: through a mutually recursive partner the position may change, which
+   affects only which atoms [weakening_candidates] proposes, never soundness. *)
+let invariant_positions defs pvar =
+  match MuCLP.Pred.lookup defs pvar with
+  | Some (Mu, fargs, body) -> (
+      let pos, neg = Formula.atoms_of body in
+      let selfs =
+        Set.to_list (Set.union pos neg)
+        |> List.filter ~f:(fun atm ->
+            Atom.is_pvar_app atm && Ident.pvar_equal (Atom.pvar_of atm) pvar)
+      in
+      match selfs with
+      | [] -> []
+      | _ ->
+          List.filter_mapi fargs ~f:(fun i (x, _) ->
+              if
+                List.for_all selfs ~f:(fun atm ->
+                    let _, _, args, _ = Atom.let_pvar_app atm in
+                    match List.nth args i with
+                    | Some (Term.Var (y, _, _)) -> Ident.tvar_equal x y
+                    | _ -> false)
+              then Some i
+              else None))
+  | _ -> []
+
+(* [weakening_candidates defs unfolded sequent]: the left atoms [A] of
+   [sequent] not in [unfolded] (the atoms unfolded on this branch and those
+   Apply added, neither of which enters an induction hypothesis) such that, for some position [i] invariant in
+   [A]'s predicate ([invariant_positions]), [A]'s argument at [i] is a
+   variable [x] that occurs in an argument of ANOTHER left atom [B], not in
+   [unfolded], at a position not invariant in [B]'s predicate.  Why: an Induct
+   on [B] puts [A] into the induction hypothesis; unfolding [B] recurses on a
+   part of [x] while every [A]-atom the recursion produces stays on [x]
+   itself, so no subgoal ever holds an [A]-atom on the smaller argument and
+   the hypothesis never applies; and when [A] is unfolded first, its
+   recursion never reaches [B]'s smaller argument either.  This only
+   proposes atoms; dropping them is sound whatever is proposed. *)
+let weakening_candidates defs unfolded (sequent : Sequent.t) =
+  let open_atms =
+    List.filter sequent.left_atms ~f:(fun ((atm, _) as gatm) ->
+        Atom.is_pvar_app atm && not (Sequent.mem_gatom unfolded gatm))
+  in
+  let moving (atm, _) =
+    let pv, _, args, _ = Atom.let_pvar_app atm in
+    let inv = invariant_positions defs pv in
+    Set.Poly.union_list
+    @@ List.filter_mapi args ~f:(fun j t ->
+        if List.mem inv j ~equal:Int.equal then None else Some (Term.tvs_of t))
+  in
+  let movings = List.map open_atms ~f:(fun b -> (b, moving b)) in
+  List.filter open_atms ~f:(fun ((atm, _) as a) ->
+      let pv, _, args, _ = Atom.let_pvar_app atm in
+      List.exists (invariant_positions defs pv) ~f:(fun i ->
+          match List.nth args i with
+          | Some (Term.Var (x, _, _)) ->
+              List.exists movings ~f:(fun (b, m) ->
+                  (not (Sequent.equal_gatom a b)) && Set.mem m x)
+          | _ -> false))
+
+(* These two syntactic filters may see [SPoly], whose set comparator makes
+   polymorphic equality raise.  A conservative mismatch is harmless: the
+   first repeats a validity query and the second keeps an additional atom. *)
+let cached_formula_mem cache formula =
+  List.mem ~equal:Sequent.safe_structural_equal cache formula
+
+let dedup_folded_atoms atoms =
+  List.dedup_keep_last ~equal:Sequent.safe_structural_equal atoms
+
 let filter_consistent ~print phi sigmas =
   let checked_true = ref [] in
-  (* Memoize checked equality *)
   let checked_false = ref [] in
-  (* Memoize checked equality *)
 
   (* Check the consistency of a given substitution sigma (Optimized for speed).
       e.g. Given phi and [(x,t1); (y,t2); (x,t3)], check phi |= t1=t3. *)
@@ -242,13 +314,13 @@ let filter_consistent ~print phi sigmas =
             Formula.eq (List.Assoc.find_exn ~equal:Stdlib.( = ) rest x) t
           in
           if
-            List.mem ~equal:Stdlib.( = ) !checked_true eq
-            || List.mem ~equal:Stdlib.( = ) !checked_true eq'
+            cached_formula_mem !checked_true eq
+            || cached_formula_mem !checked_true eq'
             || Formula.is_true eq
           then is_consistent rest
           else if
-            List.mem ~equal:Stdlib.( = ) !checked_false eq
-            || List.mem ~equal:Stdlib.( = ) !checked_false eq'
+            cached_formula_mem !checked_false eq
+            || cached_formula_mem !checked_false eq'
             || Formula.is_false eq
           then false
           else
@@ -336,7 +408,7 @@ let fold ~print ~config defs lemmas sequent =
           | None -> raise UnfoldFailed
           | Some atms_phi_list ->
               List.map ~f:Sequent.guard
-              @@ List.dedup_keep_last ~equal:Stdlib.( = )
+              @@ dedup_folded_atoms
               @@ apply_defs ~print preds_senv
                    (List.map ~f:fst @@ sequent.left_atms, sequent.left_phi)
                    (fst gatm) atms_phi_list)
@@ -776,8 +848,12 @@ let counterexample_of defs (seq : Sequent.t) =
     in
     go 1
 
-(* proof search strategy *)
-let rec strategy unfolded depth ~print ~config ~solve_chc defs lemmas sequent =
+(* proof search strategy.  [may_weaken] (default [true]): whether the left
+   weakening of [weaken_invariant_context] may still be tried on this branch;
+   it is tried at most once on every path from a goal's root, so that a
+   failed weakened attempt is never repeated inside the attempt that follows
+   it (see the weakening below). *)
+let rec strategy ?(may_weaken = true) unfolded depth ~print ~config ~solve_chc defs lemmas sequent =
   print
   @@ lazy (Format.asprintf ":: Proof tree overview:@.   %a@." LivePT.pr (proof_tree_snapshot ()));
   let init_seq = Sequent.simplify sequent in
@@ -786,6 +862,27 @@ let rec strategy unfolded depth ~print ~config ~solve_chc defs lemmas sequent =
   try valid ~print ~config ~solve_chc depth defs init_seq
   with ValidRuleUnknown -> (
     print @@ lazy ":: Unknown@.";
+    (* Refute the goal before searching for its proof.  The search below is
+       depth-first and tries [counterexample_of] only at a leaf where every
+       left atom has been unfolded; a recursive case that grows a term (a
+       list one cell longer per unfolding) gives a branch with no such leaf,
+       and a goal refuted by a two-element list was then never refuted.  At
+       the root ([depth = 0], nothing unfolded) the sequent is the goal
+       itself, so [counterexample_of]'s guarantee -- [Some m] only if the
+       sequent fails in the least model of [defs] -- is exactly that the goal
+       is false, with no condition on the search's invariants; [None] decides
+       nothing and the search runs as before.  The check is deterministic and
+       bounded by [counterexample_max_height]. *)
+    match
+      if config.refute_goal_first && depth = 0 && List.is_empty unfolded then
+        counterexample_of defs init_seq
+      else None
+    with
+    | Some model ->
+        update_proof_tree LivePT.mk_invalid;
+        print @@ lazy ":: Invalid (bounded derivations of the goal)@.";
+        InValid (init_seq, model)
+    | None ->
     let mk_apply_pt, applied_seq, added_atms =
       apply ~print ~config lemmas init_seq
     in
@@ -833,22 +930,77 @@ let rec strategy unfolded depth ~print ~config ~solve_chc defs lemmas sequent =
                         select_pvam rest
                       else pvam
               in
-              let pvam = select_pvam folded_seq.left_atms in
-              let unfolded' = (pvam :: unfolded) @ added_atms in
-              let mk_induct_pt, mk_unfold_pt, subgoals =
-                unfold_and_induct ~print ~config unfolded' depth defs lemmas
-                  folded_seq pvam
+              (* select an atom of [seq] and unfold it with Induct *)
+              let unfold_step ~may_weaken seq =
+                let pvam = select_pvam seq.left_atms in
+                let unfolded' = (pvam :: unfolded) @ added_atms in
+                let mk_induct_pt, mk_unfold_pt, subgoals =
+                  unfold_and_induct ~print ~config unfolded' depth defs lemmas
+                    seq pvam
+                in
+                mk_induct_pt @@ mk_unfold_pt @@ List.rev @@ fst
+                @@ List.fold_left subgoals ~init:([], false)
+                     ~f:(fun (lst, is_invalid) (lems, seq) ->
+                       if is_invalid then (EntailmentProofTree.Abort seq :: lst, is_invalid)
+                       else
+                         let pt =
+                           strategy ~may_weaken unfolded' (depth + 1) ~print ~config ~solve_chc
+                             defs lems seq
+                         in
+                         (pt :: lst, Fn.non EntailmentProofTree.is_valid pt))
               in
-              mk_induct_pt @@ mk_unfold_pt @@ List.rev @@ fst
-              @@ List.fold_left subgoals ~init:([], false)
-                   ~f:(fun (lst, is_invalid) (lems, seq) ->
-                     if is_invalid then (EntailmentProofTree.Abort seq :: lst, is_invalid)
-                     else
-                       let pt =
-                         strategy unfolded' (depth + 1) ~print ~config ~solve_chc defs lems
-                           seq
-                       in
-                       (pt :: lst, Fn.non EntailmentProofTree.is_valid pt))
+              (* Left weakening before Unfold and Induct: [G, A |- psi]
+                 follows from [G |- psi], so proving the sequent without the
+                 atoms [weakening_candidates] proposes proves the sequent.
+                 Such an atom carries along its recursion an argument that
+                 another atom's recursion takes apart, so an induction
+                 hypothesis that contains it asks for an atom on the smaller
+                 argument that no subgoal ever holds and never applies.  The
+                 weakened sequent is tried first (the atom to unfold chosen
+                 from it, hypothesis and subgoals built from it); a proof of
+                 it is returned as the proof (its tree's root is the weakened
+                 sequent).  Anything else -- a refuted or abandoned branch of
+                 the weakened sequent says nothing about the full one --
+                 falls back to the full sequent, with the live proof tree
+                 restored.  Neither attempt weakens again below this node:
+                 with a weakening allowed at every node, a weakened attempt
+                 that fails and the full attempt after it would each retry
+                 every node beneath twice, a cost exponential in the depth of
+                 the search.  Once per path, the attempts at a node cost at most
+                 a search of the weakened sequent plus the plain search of the
+                 full one.  A weakened search that does not terminate is
+                 still not caught: the full sequent is then never tried; the
+                 search has no depth or size bound of its own to stop it by. *)
+              (match
+                if config.weaken_invariant_context && may_weaken then
+                  weakening_candidates defs (unfolded @ added_atms) folded_seq
+                else []
+              with
+              | [] -> unfold_step ~may_weaken folded_seq
+              | drop -> (
+                  let snapshot = proof_tree_snapshot () in
+                  let weak_seq =
+                    {
+                      folded_seq with
+                      left_atms =
+                        List.filter folded_seq.left_atms
+                          ~f:(Fn.non @@ Sequent.mem_gatom drop);
+                    }
+                  in
+                  Common.PhaseTime.event_here "mucyc-weaken-invariant-context";
+                  print
+                  @@ lazy
+                       (sprintf ":: Weakened (dropped %s)@."
+                          (String.concat ~sep:", "
+                             (List.map drop ~f:(fun (a, _) -> Atom.str_of a))));
+                  match unfold_step ~may_weaken:false weak_seq with
+                  | pt when EntailmentProofTree.is_valid pt -> pt
+                  | _ ->
+                      Domain.DLS.set livept_key snapshot;
+                      unfold_step ~may_weaken:false folded_seq
+                  | exception exn_ when not (Common.Timer.is_async exn_) ->
+                      Domain.DLS.set livept_key snapshot;
+                      unfold_step ~may_weaken:false folded_seq))
             with PickPvamFailed -> (
               (* Every left atom has been unfolded on this branch (or was
                  added by Apply from a hypothesis's right-hand atoms, and is
@@ -978,7 +1130,16 @@ let solve ~print ~config pcsp_solver problem =
                 if proved then Set.add lems (EntailmentLemma.of_sequent seq)
                 else lems
               in
-              (pt, is_hard) :: solve_aux (Problem.make env new_lems defs rest)
+              if is_hard && not proved then
+                (* A hard goal whose tree is not valid already makes the
+                   problem [Invalid] below, whatever the later goals give; an
+                   attempt at a later hard goal could only abandon the run
+                   ([Unkown], or an outer budget's [Timeout]) and lose that
+                   answer, and a later soft goal decides nothing.  So the
+                   remaining goals are not attempted. *)
+                [ (pt, is_hard) ]
+              else
+                (pt, is_hard) :: solve_aux (Problem.make env new_lems defs rest)
           | `Dropped why ->
               report (sprintf "not proved (%s), not used" why);
               solve_aux (Problem.make env lems defs rest))

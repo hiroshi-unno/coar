@@ -26,11 +26,18 @@ type options = {
           absolute value of INT_MIN) is UB and stops the execution, as in bv
           and int-wrap-unsigned, rather than going on with the mathematical
           value *)
+  signed_overflow_arbitrary : bool;
+      (** in bv, int-wrap-unsigned and the bounded int and int-bitwise: a
+          signed overflow (nsw, INT_MIN / -1 and INT_MIN % -1, the absolute
+          value of INT_MIN) yields an arbitrary value of its type rather than
+          stopping the execution, and a left shift clang's shift-base check
+          rejects does too (Passes.havoc_rejected_shifts) *)
   wrap_cases : bool;
       (** in int and int-bitwise: Ptr2Arr's reductions of values already in
-          range are the identity, and of such a value plus or minus a
-          constant a test against one bound (Translate.wrap_by_cases),
-          rather than the remainder formula *)
+          range are the identity, of such a value plus or minus a constant a
+          test against one bound, and of any other value whose bounds lie
+          within one period of the range at most three cases by those bounds
+          (Translate.wrap_route), rather than the remainder formula *)
   floats_havoc : bool;
       (** a [float] or [double] SSA value is held and arbitrary: every float
           operation, comparison of floats and conversion to an integer gives
@@ -59,6 +66,7 @@ let default ~mode ~property =
     external_may_not_return = false;
     hoist = false;
     signed_overflow_stops = false;
+    signed_overflow_arbitrary = false;
     wrap_cases = false;
     floats_havoc = false;
     external_no_effect = false;
@@ -90,7 +98,9 @@ let check_accumulator options =
    overflow stops anyway, in Wrap_all it wraps, and unbounded integers have
    no range to leave. *)
 let check_signed_overflow options =
-  if options.signed_overflow_stops then
+  if options.signed_overflow_stops && options.signed_overflow_arbitrary then
+    Some "a signed overflow cannot both stop the execution and yield a value"
+  else if options.signed_overflow_stops then
     match options.mode with
     | Lts.Int (Plain | Bitwise) when not options.unbounded_nondet -> None
     | _ ->
@@ -98,6 +108,20 @@ let check_signed_overflow options =
           "--signed-overflow=stops is admitted only with --mode int or \
            int-bitwise and integers bounded by their types (without \
            --unbounded-nondet)"
+  else if options.signed_overflow_arbitrary then
+    (* an arbitrary value needs a range to draw it from and a breach to
+       draw it at: int-wrap-all defines signed overflow as wrapping, and
+       unbounded integers have no range *)
+    match options.mode with
+    | Lts.Int Wrap_all ->
+        Some
+          "--signed-overflow=arbitrary is not admitted with --mode \
+           int-wrap-all, which defines signed overflow as wrapping"
+    | Lts.Int (Plain | Bitwise) when options.unbounded_nondet ->
+        Some
+          "--signed-overflow=arbitrary is not admitted with \
+           --unbounded-nondet: unbounded integers have no range to leave"
+    | Lts.Bv | Lts.Int (Plain | Bitwise | Wrap_unsigned) -> None
   else None
 
 let check_options options =
@@ -150,6 +174,7 @@ and run_checked ?report_fatal options path =
         in
         let result =
           match
+            if options.signed_overflow_arbitrary then Passes.havoc_rejected_shifts llmodule;
             Passes.run options.passes llmodule;
             Allowlist.check llmodule;
             let lts =
@@ -158,6 +183,7 @@ and run_checked ?report_fatal options path =
                 ~nondet_any:options.nondet_any ~assume_exits:options.assume_exits
                 ~external_may_not_return:options.external_may_not_return
                 ~signed_overflow_stops:options.signed_overflow_stops
+                ~signed_overflow_arbitrary:options.signed_overflow_arbitrary
                 ~wrap_cases:options.wrap_cases llmodule
             in
             if options.hoist then Hoist.run lts else lts

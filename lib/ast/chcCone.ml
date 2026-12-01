@@ -55,10 +55,36 @@ let fixpoint init step =
   in
   go init
 
-let derivable (cs : Clause.t list) =
-  fixpoint Set.Poly.empty (fun d ->
-      List.fold cs ~init:d ~f:(fun d c ->
-          if Set.is_subset (bodies c) ~of_:d then Set.union d (heads c) else d))
+(* [derivable ?init cs]: the least superset of [init] closed under the
+   clauses; [init] stands for unknowns taken as derivable by other means (a
+   kind that forces a non-empty solution, an unknown owned by another
+   solver), and is empty in the contract above.  Computed by counting, per
+   clause, the distinct body unknowns not yet derived, and putting a
+   clause's heads in when its count reaches zero: each clause is visited once
+   per body unknown, where rounds over all the clauses would visit it once per
+   round, and the least fixpoint is the same *)
+let derivable ?(init = Set.Poly.empty) (cs : Clause.t list) =
+  let cs = Array.of_list cs in
+  let missing = Array.map cs ~f:(fun c -> Set.length (Set.diff (bodies c) init)) in
+  let users = Hashtbl.Poly.create () in
+  Array.iteri cs ~f:(fun i c ->
+      Set.iter (bodies c) ~f:(fun pv ->
+          if not (Set.mem init pv) then Hashtbl.add_multi users ~key:pv ~data:i));
+  let derived = ref init in
+  let queue = Queue.create () in
+  let add pv =
+    if not (Set.mem !derived pv) then (
+      derived := Set.add !derived pv;
+      Queue.enqueue queue pv)
+  in
+  Array.iteri cs ~f:(fun i c -> if missing.(i) = 0 then Set.iter (heads c) ~f:add);
+  while not (Queue.is_empty queue) do
+    let pv = Queue.dequeue_exn queue in
+    List.iter (Hashtbl.find_multi users pv) ~f:(fun i ->
+        missing.(i) <- missing.(i) - 1;
+        if missing.(i) = 0 then Set.iter (heads cs.(i)) ~f:add)
+  done;
+  !derived
 
 let needed ~derivable (cs : Clause.t list) =
   let fires c = Set.is_subset (bodies c) ~of_:derivable in

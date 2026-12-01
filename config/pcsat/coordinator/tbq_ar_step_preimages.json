@@ -91,6 +91,9 @@
               },
               "candidates": {
                      "relational_pointwise": true
+              },
+              "seq_instantiation": {
+                     "window_element_instances": true
               }
        }
 }

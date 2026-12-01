@@ -1,0 +1,27 @@
+# Source: A. Abate, A. Edwards, M. Giacobbe, H. Punchihewa, D. Roy, "Quantitative Verification with Neural
+# Networks", LMCS 22(2:4), 2026, doi:10.46298/lmcs-22(2:4)2026: Listing 2 (repulse100) (p. 4:21), Table 1 (p. 4:17), written by hand
+# from the listing as an integer pGCL program (see README.md in this directory).
+# Translation: `while G do assert (A); body od` is `while (G & A) { body }`, and the probability that the assertion
+# fails is the expectation of [G & not A] when that loop exits; `p ~ Bernoulli(r); if p == 1 then S else T` is the
+# probabilistic choice {S}[r]{T}.
+# Listing: x = 10; while x >= 0 do assert (x <= 100); p ~ Bernoulli(0.5); if p == 1 then x -= 2 else x += 1 fi od.
+# Value: the probability that the assertion fails, i.e. that the walk exceeds 100 before it falls below 0.
+# As an equation P(x) = 0 for x < 0, 1 for x > 100, else 1/2 P(x - 2) + 1/2 P(x + 1); on the integers -2..101 the
+# recurrence f(x + 1) = 2 f(x) - f(x - 2) with f(-2) = f(-1) = 0 and f(101) = 1 has one solution, computed in exact
+# rational arithmetic (characteristic roots 1 and (1 +- sqrt 5)/2): P(10) = 58/606973307099993770613 ~ 9.555610e-20.
+# The loop terminates almost surely (drift -1/2).  Certificate by hand: c t^x with t = (1 + sqrt 5)/2 is a
+# martingale on the loop's states, so an upper bound of order t^(10 - 100) exists in that family.
+#
+# This file: asked an upper bound at 99/100 of the exact value, <= (2871.0 / 30348665354999688530650.0).
+# Expected: invalid.
+int x;
+
+x := 10;
+while ((x >= 0) & (x <= 100)) {
+	{
+		x := x - 2;
+	}[(1.0 / 2.0)]{
+		x := x + 1;
+	}
+}
+?Ex [[(x >= 0) & (x > 100)]] <= (2871.0 / 30348665354999688530650.0)

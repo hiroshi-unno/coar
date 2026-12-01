@@ -18,6 +18,7 @@
   phaseTime
   forkGuard
   processExit
+  parkedWaiter
   fixedLayout
   sequentialPortfolio
   debug

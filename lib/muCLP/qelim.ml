@@ -50,6 +50,11 @@ module Config = struct
             existential gets an integer witness [i] like any other, read as
             [i = 1], instead of being expanded into the disjunction of the
             body at [true] and at [false]; off by default *)
+    keep_pure_exists : bool; [@default false]
+        (** an existential whose body, after its own inner existentials are
+            eliminated, applies no predicate of the problem and no unknown is
+            left as it is instead of being eliminated by any [elimination];
+            off by default *)
     verbose : bool; [@default false]
   }
   [@@deriving yojson]
@@ -505,11 +510,16 @@ module Make (Cfg : Config.ConfigType) = struct
     mutable members : ((bool * int) list * Formula.t) list;
   }
 
-  let canon_body bounds body =
+  (* Alpha-normalize the bound variables positionally for witness-class
+     equality.  The canonical names avoid the complete root namespace:
+     capturing a free or enclosing variable here can make different bodies
+     equal and incorrectly license one functional witness for both. *)
+  let canon_body ~reserved bounds body =
+    let fresh = name_allocator body reserved in
     Formula.rename
       (Map.Poly.of_alist_exn
          (List.mapi bounds ~f:(fun i (x, _) ->
-              (x, Ident.Tvar (sprintf "#share%d" i)))))
+              (x, fresh (sprintf "#share%d" i)))))
       body
 
   (* a structural equality that refuses, rather than raises, on a value
@@ -568,6 +578,16 @@ module Make (Cfg : Config.ConfigType) = struct
     | Nu range -> encode_exists_nu (Z.of_int range)
     | SkolemFun -> encode_exists_skolem_fun
     | SkolemPred -> encode_exists_skolem_pred
+
+  (* [pure_exists bound_pvars unknowns phi]: whether [phi] applies none of
+     the predicates [bound_pvars] and none of the unknowns of [unknowns]
+     (anywhere, terms included).  Other predicate symbols are interpreted
+     (declared symbols of the input) and count as pure. *)
+  let pure_exists bound_pvars unknowns phi =
+    let known =
+      Set.union (Set.Poly.of_list bound_pvars) (Kind.pvars_of unknowns)
+    in
+    Set.is_empty (Set.inter (Formula.pvs_of phi) known)
 
   let rec encode_exists_reserved ~reserved ?(conv_forall = false)
       ?(classes = ref []) ?(path = []) prefix bound_tvars bound_pvars unknowns
@@ -655,7 +675,25 @@ module Make (Cfg : Config.ConfigType) = struct
           unknowns fml
       in
       let fml' = Formula.exists bounds fml ~info in
-      if Formula.is_exists fml' then
+      if Formula.is_exists fml' && config.keep_pure_exists
+         && pure_exists bound_pvars unknowns fml'
+      then (
+        (* [keep_pure_exists]: the formula is returned unchanged, so the
+           problem is the same problem.  What the reduction downstream makes
+           of it: an existential in negation normal form that applies no
+           predicate and no unknown is a pure subformula, which the clausal
+           form keeps whole as part of a clause's pure part (a universal in
+           the clause's premise), so the constraint problem keeps the
+           question exactly and has no Skolem witness unknown for it.  A
+           witness unknown would make the problem one whose unknowns are not
+           all ordinary, and the solver's pre-pass that checks declared
+           candidate invariants by a fixed point runs only on problems whose
+           unknowns are all ordinary. *)
+        Common.PhaseTime.event "qelim/kept-pure";
+        Debug.print
+        @@ lazy (sprintf "pure existential kept: %s" (Formula.str_of fml'));
+        (preds, fml', bound_pvars, unknowns))
+      else if Formula.is_exists fml' then
         let add_preds, fml, unknowns =
           (match (config.elimination, config.share_witnesses) with
            | SkolemFun, _ -> encode_exists_skolem_fun_reserved ~reserved prefix
@@ -680,7 +718,7 @@ module Make (Cfg : Config.ConfigType) = struct
                          stem
                      | _ -> n)
                in
-               let canon = canon_body bounds body in
+               let canon = canon_body ~reserved bounds body in
                let fits c =
                  safe_equal c.ctx bound_tvars
                  && safe_equal c.sorts sorts

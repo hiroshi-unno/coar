@@ -27,6 +27,9 @@ type elim_reason =
   | OneSidedNoLB  (** [P := false]: no positive occurrence, so [P] may shrink *)
   | OneSidedNoUB  (** [P := true]: no negative occurrence, so [P] may grow *)
   | TrivKind  (** [P := true]: an NWF/Parity family member on no cycle *)
+  | Underivable
+      (** [P := false]: an ordinary or well-founded unknown that no clause can
+          derive, read syntactically from the clauses' atoms *)
   | FnOneSided
       (** an [FN] predicate that every clause used only as a premise, replaced
           by an existential over its result: no definition is recorded, because
@@ -42,6 +45,7 @@ let str_of_elim_reason = function
   | OneSidedNoLB -> "no positive occurrence"
   | OneSidedNoUB -> "no negative occurrence"
   | TrivKind -> "family member on no cycle"
+  | Underivable -> "no clause derives it"
   | FnOneSided -> "one-sided functional predicate, replaced by an existential"
   | Unused -> "unconstrained residue"
 
@@ -53,6 +57,7 @@ type t = {
   (* defined *)
   id : int option;
   fenv : LogicOld.FunEnv.t;
+  declared_measures : (Ident.tvar, LogicOld.Term.t) Map.Poly.t;
   dtenv : LogicOld.DTEnv.t;
   sol_space : SolSpace.t;
   messenger : Common.Messenger.t option;
@@ -66,10 +71,19 @@ type t = {
          mentioning its predicate, so the condition of a later one is visible
          only once those clauses are gone.  A missing entry means the step did
          not record one. *)
-  (* definitions of the predicates removed by resolution; unlike
-     [sol_for_eliminated] they mention other predicates and are only used to
-     complete the final answer *)
+  (* definitions of the predicates removed by resolution or renamed to their
+     complement ([p := fun x. not p'(x)]); unlike [sol_for_eliminated] they
+     mention other predicates and are only used to complete the final answer,
+     never folded into a candidate, whose entries must be closed formulas *)
   sol_for_resolved : (Ident.tvar, Logic.term Lazy.t) Map.Poly.t;
+  complements : (Ident.tvar, Ident.tvar * Logic.term) Map.Poly.t;
+      (* each unknown [p] renamed to its complement, with its copy [p'] and
+         the definition [fun x. not p'(x)] recorded for it in
+         [sol_for_resolved].  Read where a candidate of the renamed problem
+         leaves the solver (the partial-solution exchange), which translates
+         it back to [p]'s name so that the receiver, which relates unknowns
+         to its own predicates by name, sees what it would see without the
+         renaming.  Empty for every problem nothing renamed. *)
   erasure_trail : (Ident.pvar, ([ `RAF | `FAR ] * int list) list) Map.Poly.t;
       (* the dimension reducer's committed erasures per predicate, in order:
          the phase (RAF: the predicate is only queried at fresh values there,
@@ -82,6 +96,22 @@ type t = {
   candidate_atoms : (Ident.tvar, candidate_atoms) Map.Poly.t;
       (* atoms the input declared as candidates for an unknown (hints for the
          hypothesis space, never constraints); see [candidate_atoms_at] *)
+  late_candidate_atoms : (Ident.tvar, candidate_atoms) Map.Poly.t;
+      (* atoms a caller generated from the input for an unknown, beside the
+         declared ones (hints like them, never constraints): every reader of
+         [candidate_atoms_at] sees them after the declared atoms, and only
+         [declared_candidate_atoms_at] leaves them out, for a consumer that
+         tries the declared atoms alone first (the Houdini pre-pass).  Kept,
+         moved and read exactly as [candidate_atoms]; empty for every
+         problem no caller generated atoms for *)
+  later_candidate_atoms : (Ident.tvar, candidate_atoms) Map.Poly.t list;
+      (* further tiers of generated atoms, in order, after
+         [late_candidate_atoms] (its tier 1; these are tiers 2, 3, ...):
+         hints like them, kept and moved alike, read by [candidate_atoms_at]
+         after the tiers before them, and left out by [candidate_atoms_upto]
+         below their level, for a consumer that tries the smaller tiers alone
+         first (the Houdini pre-pass).  Empty for every problem no caller
+         split its generated atoms into tiers *)
   template_tiers : (Ident.tvar, int list) Map.Poly.t;
       (* a tier per argument position of an unknown, lower to be read first by
          the first candidate solutions (a hint for the hypothesis space, never
@@ -203,16 +233,20 @@ let empty =
     sol_space = Map.Poly.empty;
     kind_map = Map.Poly.empty;
     fenv = Map.Poly.empty;
+    declared_measures = Map.Poly.empty;
     dtenv = Map.Poly.empty;
     args_record = Map.Poly.empty;
     sol_for_eliminated = Map.Poly.empty;
     elimination_reasons = Map.Poly.empty;
     sol_for_resolved = Map.Poly.empty;
+    complements = Map.Poly.empty;
     erasure_trail = Map.Poly.empty;
     stable_clauses = Set.Poly.empty;
     partial_sol_targets = Map.Poly.empty;
     dep_graph = Map.Poly.empty;
     candidate_atoms = Map.Poly.empty;
+    late_candidate_atoms = Map.Poly.empty;
+    later_candidate_atoms = [];
     template_tiers = Map.Poly.empty;
     template_shapes = Map.Poly.empty;
     dq_universals = empty_dq_universals;
@@ -221,12 +255,15 @@ let empty =
 
 let make ?(arg_original_names = Map.Poly.empty) ?(kind_map = Map.Poly.empty)
     ?(fenv = Map.Poly.empty) ?(dtenv = Map.Poly.empty) ?(id = None)
+    ?(declared_measures = Map.Poly.empty)
     ?(messenger = None) ?(sol_space = Map.Poly.empty)
     ?(args_record = Map.Poly.empty) ?(sol_for_eliminated = Map.Poly.empty)
     ?(elimination_reasons = Map.Poly.empty) ?(sol_for_resolved = Map.Poly.empty)
     ?(erasure_trail = Map.Poly.empty) ?(stable_clauses = Set.Poly.empty)
     ?(partial_sol_targets = Map.Poly.empty) ?(dep_graph = Map.Poly.empty)
-    ?(candidate_atoms = Map.Poly.empty) ?(template_tiers = Map.Poly.empty)
+    ?(candidate_atoms = Map.Poly.empty)
+    ?(late_candidate_atoms = Map.Poly.empty) ?(later_candidate_atoms = [])
+    ?(template_tiers = Map.Poly.empty)
     ?(template_shapes = Map.Poly.empty) ?(dq_universals = empty_dq_universals) ?(refuted_leaf = None) senv =
   let kind_map =
     Map.Poly.fold senv ~init:kind_map ~f:(fun ~key ~data:_ acc ->
@@ -241,16 +278,20 @@ let make ?(arg_original_names = Map.Poly.empty) ?(kind_map = Map.Poly.empty)
     messenger;
     sol_space;
     fenv;
+    declared_measures;
     dtenv;
     args_record;
     sol_for_eliminated;
     elimination_reasons;
     sol_for_resolved;
+    complements = Map.Poly.empty;
     erasure_trail;
     stable_clauses;
     partial_sol_targets;
     dep_graph;
     candidate_atoms;
+    late_candidate_atoms;
+    later_candidate_atoms;
     template_tiers;
     template_shapes;
     dq_universals;
@@ -281,15 +322,29 @@ let restrict_candidate_atoms ((xs, atoms) : candidate_atoms) ~(keep : int -> boo
     List.filter atoms ~f:(fun phi ->
         Set.are_disjoint dropped (LogicOld.Formula.tvs_of phi)) )
 
-(* The candidate atoms of [p] read against its current argument sorts
-   [sorts]: [args_record] (positions a reducer erased, by position in the
-   signature the entry was made for) applied first, then the sorts compared.
-   [None] when there is no entry, and also when the sorts disagree -- a
-   signature change nothing recorded, after which reading the atoms
-   positionally would put them at the wrong arguments. *)
-let candidate_atoms_at t (p : Ident.tvar) (sorts : LogicOld.Sort.t list) :
+(* Sorts in candidate entries can contain collection-bearing extensible
+   constructors such as [SPoly], so polymorphic equality is not total on this
+   public boundary.  The structural key is exact for the built-in sorts; an
+   unsupported extension is conservatively treated as different. *)
+let candidate_sort_equal s1 s2 =
+  phys_equal s1 s2
+  ||
+  try
+    Sexp.equal
+      (LogicOld.Datatype.structural_sort_key s1)
+      (LogicOld.Datatype.structural_sort_key s2)
+  with exn_ when not (Common.Timer.is_async exn_) -> false
+
+(* [p]'s entry in [map] ([candidate_atoms] or [late_candidate_atoms]) read
+   against its current argument sorts [sorts]: [args_record] (positions a
+   reducer erased, by position in the signature the entry was made for)
+   applied first, then the sorts compared.  [None] when there is no entry,
+   and also when the sorts disagree -- a signature change nothing recorded,
+   after which reading the atoms positionally would put them at the wrong
+   arguments. *)
+let entry_at map t (p : Ident.tvar) (sorts : LogicOld.Sort.t list) :
     candidate_atoms option =
-  match Map.Poly.find t.candidate_atoms p with
+  match Map.Poly.find map p with
   | None -> None
   | Some ((xs, _) as entry) ->
       let ((xs', _) as entry) =
@@ -301,24 +356,187 @@ let candidate_atoms_at t (p : Ident.tvar) (sorts : LogicOld.Sort.t list) :
       if
         List.length xs' = List.length sorts
         && List.for_all2_exn xs' sorts ~f:(fun (_, s1) s2 ->
-               Stdlib.(s1 = s2))
+               candidate_sort_equal s1 s2)
       then Some entry
       else None
 
+(* [p]'s declared atoms alone ([candidate_atoms]), read as
+   [candidate_atoms_at] reads them, without the generated ones
+   ([late_candidate_atoms]) *)
+let declared_candidate_atoms_at t p sorts = entry_at t.candidate_atoms t p sorts
+
+(* The late entry's atoms over the declared entry's parameters [xs]: renamed
+   positionally when the two lists name them differently (both entries are
+   made over one signature and moved together, so their lists agree in length
+   and sorts; an entry that does not is not read). *)
+let late_atoms_over xs (ys, late) =
+  if List.equal (fun (x, _) (y, _) -> Ident.tvar_equal x y) xs ys then Some late
+  else if
+    List.length xs = List.length ys
+    && List.for_all2_exn xs ys ~f:(fun (_, s1) (_, s2) ->
+           candidate_sort_equal s1 s2)
+  then
+    let map =
+      Map.Poly.of_alist_reduce ~f:(fun t _ -> t)
+      @@ List.map2_exn ys xs ~f:(fun (y, _) (x, s) ->
+             (y, LogicOld.Term.mk_var x s))
+    in
+    Some (List.map late ~f:(LogicOld.Formula.subst map))
+  else None
+
+(* The generated tiers of [t] in order: [late_candidate_atoms] (tier 1),
+   then each of [later_candidate_atoms] *)
+let generated_tiers t = t.late_candidate_atoms :: t.later_candidate_atoms
+
+(* The candidate atoms of [p] read against its current argument sorts
+   [sorts]: [args_record] (positions a reducer erased, by position in the
+   signature the entry was made for) applied first, then the sorts compared.
+   [None] when there is no entry, and also when the sorts disagree -- a
+   signature change nothing recorded, after which reading the atoms
+   positionally would put them at the wrong arguments.  The declared atoms
+   come first, then the generated ones tier by tier ([late_candidate_atoms],
+   then [later_candidate_atoms]); [~upto:k] reads the generated tiers 1 .. k
+   only ([0]: the declared atoms alone), and without it every tier is read.
+   With no generated entry for [p] in the tiers read, the result is the
+   declared entry itself (physically), so a problem without generated atoms
+   reads exactly what it read before they existed. *)
+let candidate_atoms_upto ?upto t (p : Ident.tvar) (sorts : LogicOld.Sort.t list) :
+    candidate_atoms option =
+  let tiers =
+    match upto with
+    | None -> generated_tiers t
+    | Some k -> List.take (generated_tiers t) k
+  in
+  List.fold tiers ~init:(declared_candidate_atoms_at t p sorts)
+    ~f:(fun acc tier ->
+      match (acc, entry_at tier t p sorts) with
+      | acc, None -> acc
+      | None, (Some _ as late) -> late
+      | Some (xs, atoms), Some late_entry -> (
+          match late_atoms_over xs late_entry with
+          | Some late -> Some (xs, atoms @ late)
+          | None -> Some (xs, atoms)))
+
+let candidate_atoms_at t p sorts = candidate_atoms_upto t p sorts
+
+(* whether any unknown has generated atoms ([late_candidate_atoms] or a later
+   tier) *)
+let has_late_candidate_atoms t =
+  List.exists (generated_tiers t) ~f:(Fn.non Map.Poly.is_empty)
+
+(* the number of generated tiers ([1 + List.length later_candidate_atoms]),
+   [0] when there is no generated atom at all *)
+let generated_tier_count t =
+  if has_late_candidate_atoms t then List.length (generated_tiers t) else 0
+
+(* The atoms of [p]'s entry that [candidate_atoms_at t p sorts] does not
+   return: those mentioning a position [args_record] erased, or every atom
+   when the sorts disagree.  Read only to report what a reader loses; empty
+   when there is no entry.  ([candidate_atoms_at] filters without rebuilding,
+   so the atoms it returns are physically those of the entry.) *)
+let candidate_atoms_unread_at t (p : Ident.tvar) (sorts : LogicOld.Sort.t list)
+    : LogicOld.Formula.t list =
+  let unread map =
+    match Map.Poly.find map p with
+    | None -> []
+    | Some (_, atoms) -> (
+        match entry_at map t p sorts with
+        | None -> atoms
+        | Some (_, read) ->
+            List.filter atoms ~f:(fun a ->
+                not (List.mem read a ~equal:phys_equal)))
+  in
+  unread t.candidate_atoms @ List.concat_map (generated_tiers t) ~f:unread
+
+(* Carry an entry across a step that drops the positions [keep] rejects when
+   the dropped arguments are determined by the kept ones.  [defs ys], given
+   the entry's parameters as terms [ys], lists [(i, t)] for dropped positions
+   [i] whose argument equals [t] in every model of the new problem's
+   definition of the old unknown ([t] closed, or over other parameters of
+   [ys]).  Under that contract [S'(kept) = S(xs[t/x_i])] maps solutions to
+   solutions and back, so an atom [phi] of the old unknown is the atom
+   [phi[t/x_i]] of the new one, implied by every solution exactly when [phi]
+   was.  [t] may mention a parameter that is itself dropped and defined: the
+   substitution is applied until no defined parameter is left, at most once
+   per definition, which terminates whenever the definitions are acyclic (the
+   callers' definitions are).  Returns the restricted entry and the atoms that
+   still mention a dropped parameter -- those with no definition -- which are
+   not carried.  An atom mentioning no dropped parameter is unchanged. *)
+let carry_candidate_atoms ((xs, atoms) : candidate_atoms) ~(keep : int -> bool)
+    ~(defs : LogicOld.Term.t list -> (int * LogicOld.Term.t) list) :
+    candidate_atoms * LogicOld.Formula.t list =
+  let ys = List.map xs ~f:(fun (x, s) -> LogicOld.Term.mk_var x s) in
+  let map =
+    List.filter_map (defs ys) ~f:(fun (i, t) ->
+        if keep i then None
+        else Option.map (List.nth xs i) ~f:(fun (x, _) -> (x, t)))
+    |> Map.Poly.of_alist_reduce ~f:(fun t _ -> t)
+  in
+  let dom = Map.key_set map in
+  let rec go n phi =
+    if n <= 0 || Set.are_disjoint dom (LogicOld.Formula.tvs_of phi) then phi
+    else go (n - 1) (LogicOld.Formula.subst map phi)
+  in
+  let atoms =
+    if Map.Poly.is_empty map then atoms
+    else List.map atoms ~f:(go (Map.Poly.length map))
+  in
+  let ((_, kept) as entry) = restrict_candidate_atoms (xs, atoms) ~keep in
+  (* [restrict_candidate_atoms] filters without rebuilding, so the atoms it
+     keeps are physically those of [atoms] *)
+  (entry, List.filter atoms ~f:(fun a -> not (List.mem kept a ~equal:phys_equal)))
+
 (* [q] replaces [p] over the positions of [p]'s current signature that [keep]
-   accepts, in order: [q]'s entry is [p]'s, restricted.  [p]'s current sorts
-   are needed to read its entry ([candidate_atoms_at]). *)
-let move_candidate_atoms t ~(from : Ident.tvar) ~(sorts : LogicOld.Sort.t list)
-    ~(to_ : Ident.tvar) ~(keep : int -> bool) =
-  match candidate_atoms_at t from sorts with
-  | None -> t
-  | Some entry ->
-      {
-        t with
-        candidate_atoms =
-          Map.Poly.set t.candidate_atoms ~key:to_
-            ~data:(restrict_candidate_atoms entry ~keep);
-      }
+   accepts, in order: [q]'s entry is [p]'s, carried across the drop
+   ([carry_candidate_atoms] with [defs], by default none: an atom over a
+   dropped position is then lost).  [p]'s current sorts are needed to read its
+   entry ([candidate_atoms_at]).  [on_lost] receives the atoms that could not
+   be carried (called only when there are some), so that a caller can say so
+   in its trace rather than drop them silently. *)
+let move_candidate_atoms ?(defs = fun _ -> []) ?(on_lost = fun _ -> ()) t
+    ~(from : Ident.tvar) ~(sorts : LogicOld.Sort.t list) ~(to_ : Ident.tvar)
+    ~(keep : int -> bool) =
+  (* the declared and the generated entries ([late_candidate_atoms]) are
+     moved alike, each on its own *)
+  let move map =
+    match entry_at map t from sorts with
+    | None -> map
+    | Some ((xs, atoms) as entry) ->
+        (* the phase account's act counters: an atom over a dropped position
+           that was substituted ("cand-carry/carried") or lost
+           ("cand-carry/lost"); nothing reads them to decide *)
+        let dropped =
+          Set.Poly.of_list
+          @@ List.filter_mapi xs ~f:(fun i (x, _) ->
+                 if keep i then None else Some x)
+        in
+        let over_dropped =
+          List.count atoms ~f:(fun phi ->
+              not (Set.are_disjoint dropped (LogicOld.Formula.tvs_of phi)))
+        in
+        let entry, lost = carry_candidate_atoms entry ~keep ~defs in
+        for _ = 1 to over_dropped - List.length lost do
+          Common.PhaseTime.event "cand-carry/carried"
+        done;
+        List.iter lost ~f:(fun _ -> Common.PhaseTime.event "cand-carry/lost");
+        if not (List.is_empty lost) then on_lost lost;
+        Map.Poly.set map ~key:to_ ~data:entry
+  in
+  let candidate_atoms = move t.candidate_atoms in
+  let late_candidate_atoms = move t.late_candidate_atoms in
+  let later = List.map t.later_candidate_atoms ~f:move in
+  if
+    phys_equal candidate_atoms t.candidate_atoms
+    && phys_equal late_candidate_atoms t.late_candidate_atoms
+    && List.for_all2_exn later t.later_candidate_atoms ~f:phys_equal
+  then t
+  else
+    {
+      t with
+      candidate_atoms;
+      late_candidate_atoms;
+      later_candidate_atoms = later;
+    }
 
 (* The tiers of [p] read against its current arity [arity]: as for
    [candidate_atoms_at], the positions a reducer erased ([args_record], by

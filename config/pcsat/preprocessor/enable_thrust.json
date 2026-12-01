@@ -37,5 +37,13 @@
     },
     "unknown_free_clauses": {
         "sweep_fork_seq_unreturning": true
+    },
+    "argument_reduction": {
+        "share_determined": [
+            "Share_determined",
+            {
+                "invalid_first_reached_ms": 100
+            }
+        ]
     }
 }

@@ -76,8 +76,10 @@ type signed_overflow =
   | Arbitrary_value
       (** any value of the type, each to be covered: a YES holds for every
           implementation in which an overflowing operation yields some value of
-          its type or ends the program; a NO may rest on such a choice. The
-          direct route only *)
+          its type or ends the program; a NO may rest on such a choice. Both
+          routes: the direct route's translation chooses it, llvm2lts's
+          [--signed-overflow=arbitrary] on the other, and with [Modulo]
+          integers the rewriting's [--wrap-integers=arbitrary] before either *)
 [@@deriving yojson]
 
 (* What an execution that reaches undefined behaviour means *)
@@ -264,6 +266,24 @@ type assume =
           only checked on traces where all assumptions hold") *)
 [@@deriving yojson]
 
+(* How the direct route writes a reduction into a type's range in Int mode
+   (the LLVM frontend's [wrap_reduction]); the two mean the same *)
+type direct_wrap_reduction =
+  | Remainder  (** the remainder, everywhere *)
+  | One_period
+      (** where the translation's interval analysis places the reduced value
+          within one period of the range, the identity or a choice between
+          two linear terms (the value or it plus or minus 2^N); the
+          remainder elsewhere *)
+  | Unguarded_only
+      (** in the wrapping reading with [Undefined] signed overflow, reduce
+          only an [add], [sub] or [mul] that no [nsw] or [nuw] guard keeps in
+          range (C's unsigned arithmetic), as [One_period] writes it, and
+          hold every other value as the mathematical reading does (a guarded
+          result lies in its range on every execution that continues); under
+          any other reading, as [Remainder] (the frontend file's own form) *)
+[@@deriving yojson]
+
 (* How a reduction the rewriting places for [Modulo], [Wrapping] and
    [Unbounded]'s Int reading is written on the llvm2lts route (llvm2lts's
    [--wrap-form]); the two mean the same *)
@@ -274,8 +294,12 @@ type wrap_form =
           reduction, a nondeterministic value of that type, a phi of those) or
           such a value plus or minus a constant that the branches taken to
           reach it keep in range (a counter tested [i < 6] before [i + 1]),
-          and one test against the range's bound for any other such value
-          plus or minus a constant; the remainder formula elsewhere *)
+          one test against the range's bound for any other such value plus
+          or minus a constant, and at most three cases for any other value
+          whose bounds lie within one period of the range (a sum or
+          difference of two such values, [0 - x], a reduction into the other
+          signedness, which is also read through to the value it reduces);
+          the remainder formula elsewhere *)
 [@@deriving yojson]
 
 (* How a [float] or [double] value is read: llvm2lts's [--floats] on the
@@ -324,6 +348,21 @@ type allocation =
           the old block as it was (the rewriting's [--allocation-may-fail]; C
           allows it, and SV-COMP's conventions assume it after SV-COMP 2026).
           alloca and variable-length arrays never fail *)
+[@@deriving yojson]
+
+(* Which functions a call through a function pointer may reach. *)
+type indirect_calls =
+  | Compatible_types
+      (** a function whose type is compatible with the pointer's (C11
+          6.7.6.3p15); a call of another one is undefined behaviour, and no
+          execution that reaches it is considered (the rewriting's default) *)
+  | Excess_arguments_dropped
+      (** also a function with fewer parameters whose type agrees with the
+          pointer's on them, called with the extra arguments dropped, as the
+          common calling conventions do (the rewriting's
+          [--drop-excess-arguments]).  lazy-cseq's sequentialised programs
+          start threads written [void *t()] through a [void *( * )(void * )];
+          under [Compatible_types] none of those threads runs *)
 [@@deriving yojson]
 
 (* How a memory-safety question checks valid-memtrack *)
@@ -392,10 +431,20 @@ module Solver = FixpointSolver.Config
 
 type t = {
   route : route; [@default Direct]
-  integers : integers; [@default Mathematical]
+  integers : integers; [@default Wrapping]
+      (** by default C's own reading: with [signed_overflow] absent (so
+          [Undefined]), unsigned arithmetic and the narrowing and
+          sign-changing conversions wrap and a signed overflow ends the
+          execution, so a YES holds for every compiler.  The mathematical
+          reading bounded by the type's range is no build's reading (an [nsw]
+          signed operation is guarded while an unsigned one, which clang never
+          flags [nuw], continues with a value outside its range), and [Wraps]
+          reads only a [-fwrapv] build *)
   signed_overflow : signed_overflow option; [@default None]
       (** when absent, [Wraps] for [Wrap_all] and [Undefined] otherwise; refused
-          where it means nothing or is not built ([reading]) *)
+          where it means nothing or is not built ([reading]).  Absent rather
+          than [Some Undefined] by default, since a stated value is refused
+          with [Unbounded] integers and contradicts [Wrap_all] *)
   undefined_behaviour : undefined_behaviour; [@default Path_stops]
   progress_rule : progress_rule; [@default Off]
   solver : Solver.t ext_file;
@@ -413,7 +462,20 @@ type t = {
           the C program and which C variable each predicate parameter holds, and
           after a YES print, one line per loop head, the invariant the solution
           gives it (for a correctness witness), whatever the LLVM frontend's
-          configuration says *)
+          configuration says; under [Three_valued],
+          the verdict is decided by the two runs as without [witness], and
+          only after a UB-DEPENDENT answer is printed is the run reading
+          undefined behaviour as anything started again, under
+          [witness_solver], with each undefined operation's failure named as
+          an error event: its certificate lines follow the verdict, so the path
+          of the answer says which operation it reaches and where (a solver
+          configuration that prints certificates is needed for any line) *)
+  witness_solver : string option; [@default None]
+      (** under [Three_valued] with [witness]: the solver configuration file of
+          the run that writes a UB-DEPENDENT answer's certificate (a run of its
+          own, started after the verdict is printed); when absent, [solver]'s.
+          The verdict runs read [solver], so the verdict is the one without
+          [witness] *)
   clang : string; [@default "clang-19"]
       (** clang 19, a path or a name looked up in PATH *)
   preprocessor : preprocessor; [@default Clang]
@@ -439,10 +501,23 @@ type t = {
           programs whose translation it changes under [Auto] it answered as
           many.  It is not better on every program: one FSE 2022 program under
           [Modulo] was answered less often with it *)
+  direct_wrap_reduction : direct_wrap_reduction; [@default Unguarded_only]
+      (** the direct route's form of [wrap_form]: under the wrapping readings
+          every [add], [sub], [mul] result and every load is reduced, and
+          [Modulo] reduces the rewriting's wraps; passed to the LLVM frontend
+          as [wrap_reduction] ([One_period_all], [Unguarded_only]) whatever
+          its file says, except [Remainder], which leaves the file's own, and
+          [Unguarded_only] outside the wrapping reading with [Undefined],
+          where it too leaves the file's own.  [Unguarded_only] by default:
+          the same meaning as reducing every value, with the problem as
+          small as the mathematical reading's (on termination programs,
+          nearly every answer the remainder everywhere lost came back, at
+          the mathematical reading's median time) *)
   memory : memory; [@default Unchecked]
       (** [-p cterm]; the termination side of [-p ctermmemsafe] always assumes
           it *)
   allocation : allocation; [@default Never_fails]
+  indirect_calls : indirect_calls; [@default Compatible_types]
   print_strings : print_strings; [@default Read_strings]
   memtrack : memtrack; [@default Halting]
       (** [-p cmemsafe] and the safety side of [-p ctermmemsafe] *)
@@ -452,6 +527,12 @@ type t = {
   memsafety_target : memsafety_target; [@default Any_check]
       (** [-p cmemsafe]: which check's violation is the error; the safety side
           of [-p ctermmemsafe] always asks [Any_check] *)
+  overflow_lines : int list; [@default []]
+      (** [-p cnooverflow]: when not empty, only the signed operations on these
+          input lines are checked, and an overflow on another line ends the
+          execution, so [NO] says an overflow on a listed line is reachable
+          with none before it.  Used to find which of several operations a
+          violation is at; [[]] checks every operation *)
   bv_fallback : bv_fallback; [@default No_fallback]
   clang_flags : string list; [@default []]
       (** further options for clang's compilation of the rewritten program, such
@@ -496,8 +577,8 @@ type t = {
    mathematical reading has no wrap-around, so wrapping needs the reduction
    the wrapping representation makes ([wraps_mathematical] says when this
    happens, for the caller's note).
-   - [Arbitrary_value], [Is_violation] and [Three_valued] on the llvm2lts
-     route, which implements none of them;
+   - [Is_violation] and [Three_valued] on the llvm2lts route, which
+     implements neither ([Arbitrary_value] it implements);
    - [progress_rule] [Silent_divergence_is_ub] other than on the direct
      route with [Is_violation] or [Three_valued].
    [Three_valued] with [Arbitrary_value] is accepted: its run with
@@ -541,10 +622,6 @@ let reading cfg =
         return (ints, Some (Option.value so ~default:Undefined)))
   >>= fun ((_, so) as result) ->
   match (cfg.route, so, cfg.undefined_behaviour) with
-  | Llvm2lts, Some Arbitrary_value, _ ->
-      error_string
-        "Athena: signed_overflow Arbitrary_value is implemented on the direct \
-         route only (route Direct)"
   | Llvm2lts, _, Is_violation ->
       error_string
         "Athena: undefined_behaviour Is_violation is implemented on the direct \

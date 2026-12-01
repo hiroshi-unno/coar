@@ -1,5 +1,5 @@
-# cav2015ltl-mucal: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.7.16 (branch benchauto-1122).
+# cav2015ltl-mucal: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.7.16.
 gen_cav2015ltl_mucal.py	benchmarks/LTS/mucal/cav2015ltl/STATUS.tsv	4c9b62e84400721ce4ad48ec6c138c76d146c834c6a055221a19ef6eef5dcf6d
 gen_cav2015ltl_mucal.py	benchmarks/LTS/mucal/cav2015ltl/coolant/coolant_basis_1_neg.mucal	0002831c46011a39875e4ab17ae9a35990e78e2bb07484e6f2d64916b25bf725
 gen_cav2015ltl_mucal.py	benchmarks/LTS/mucal/cav2015ltl/coolant/coolant_basis_1_safe_sfty.mucal	437b545e79f8be2ed223ec94abc10a33cc7fb85655d163f9987f5d030f8b759c

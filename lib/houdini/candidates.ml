@@ -2349,6 +2349,78 @@ let concatenated_elem_sorts (phis : Formula.t list) : Sort.t list =
   |> List.dedup_and_sort ~compare:(fun a b ->
       String.compare (Term.str_of_sort a) (Term.str_of_sort b))
 
+(* Whether [phis] take a remainder or a quotient by the literal [2] (any
+   rounding mode: [mod], [rem], [div] of SMT-LIB, the frontends' [%] and
+   [/]): the seed of [parity_atoms].  A function of the formulas only; terms
+   under binders and inside formulas embedded in terms are read too. *)
+let mentions_parity (phis : Formula.t list) =
+  let two = Z.of_int 2 in
+  List.exists phis ~f:(fun phi ->
+      not
+      @@ Set.is_empty
+      @@ Formula.filtered_terms_of phi ~f:(function
+        | Term.FunApp
+            (T_int.(Rem _ | Div _), [ _; Term.FunApp (T_int.Int k, [], _) ], _)
+          ->
+            Z.equal k two
+        | _ -> false))
+
+(* Parity atoms: [t mod 2 = 0] and [t mod 2 = 1] (Euclidean remainder, so
+   the two are complementary for every integer [t]) for [t] a reached
+   integer term [x] or a sum [x + y] of two distinct ones -- the invariant
+   of a loop that moves two counters by steps whose sum is even while the
+   step taken depends on the parity of their sum ([(x + y) mod 2 = 0] when
+   either [x] grows by two or both grow by one, chosen by [(x + y + 1) mod
+   2]), which no linear family states.  A difference [x - y] has the parity
+   of [x + y] and is not built; sums of three terms and moduli other than 2
+   are not built either.
+
+   Offered only when [seeded] (the problem's clauses take a remainder or a
+   quotient by 2, [mentions_parity]): an input that never asks about parity
+   is offered nothing and asks exactly the questions it asks without the
+   family.  With [n] reached integer terms the family builds [n (n + 1)]
+   atoms before the cut, so the bound matters on a wide signature.
+
+   Contract: [limit <= 0] or [not seeded] gives [[]]; otherwise at most
+   [limit] atoms, in a fixed order -- the single terms in [reached]'s order,
+   then the pairs [(x_i, x_j)], [i < j], lexicographically, each term's
+   residue [0] before its residue [1] -- without repetition by printed form;
+   every atom is quantifier-free, its free variables among [params].  A
+   function of [params]' names and sorts and of [seeded] only; [stop] is
+   polled once per atom considered.  Like every family, the atoms are
+   candidates only: the pre-pass keeps an atom only while the clauses prove
+   it inductive, and reports a fixed point only after checking it against
+   every clause, so the family can cost questions and never make an answer
+   wrong. *)
+let parity_atoms ?(stop = fun () -> false) ~limit ~seeded
+    (params : sort_env_list) =
+  if limit <= 0 || not seeded then []
+  else
+    let ints = List.mapi (fst (ints_and_seqs params)) ~f:(fun i t -> (i, t)) in
+    let terms =
+      List.map ints ~f:snd
+      @ List.concat_map ints ~f:(fun (i, x) ->
+          List.filter_map ints ~f:(fun (j, y) ->
+              if i < j then Some (T_int.mk_add x y) else None))
+    in
+    let two = T_int.from_int 2 in
+    let seen = Hash_set.create (module String) in
+    let rec take n acc = function
+      | [] -> List.rev acc
+      | _ when n <= 0 -> List.rev acc
+      | phi :: rest ->
+          poll stop;
+          let key = Formula.str_of phi in
+          if Hash_set.mem seen key then take n acc rest
+          else (
+            Hash_set.add seen key;
+            take (n - 1) (phi :: acc) rest)
+    in
+    take limit []
+    @@ List.concat_map terms ~f:(fun t ->
+        let r = T_int.mk_rem Value.Euclidean t two in
+        [ Formula.eq r (T_int.zero ()); Formula.eq r (T_int.one ()) ])
+
 (* Shifted elements: [forall i. 0 <= i < len b => a[len c + i] = b[i]] for
    three pairwise distinct reached sequences [a], [b], [c] of one sort
    [Seq e], with [e] among [elem_sorts] -- [v[len v0 + i] = pushed[i]]: a
@@ -2740,6 +2812,204 @@ let constructor_cases ?(stop = fun () -> false) ~limit
           else (
             Hash_set.add seen key;
             true))
+
+(* Single-index clauses: the vocabulary they are written in, read from the
+   problem's formulas [phis]: (1) the integer literals in a value position
+   (an argument of an application that is not a datatype constructor, or of
+   an atom), each once, the smallest in absolute value first, at most [n]:
+   the values a state cell or a scalar is compared with, stored or started
+   at, without the dummy arguments of a constructor ([Commit(1)] for a
+   message without a resource); (2) the ground constructor applications
+   (closed terms of a datatype sort: the messages a protocol sends with no
+   index), each once by printed form; (3) the names of the constructors some
+   formula applies to an open argument ([Prepared(r)]): the ones whose
+   instance at a fresh index is a cell of the index's own.  A function of
+   [phis] only. *)
+let single_index_vocabulary ~n (phis : Formula.t list) =
+  let value_lits =
+    List.concat_map phis ~f:(fun phi ->
+        let in_terms =
+          Formula.filtered_terms_of phi ~f:(function
+            | Term.FunApp (_, args, _) as t ->
+                (not (T_dt.is_cons t)) && List.exists args ~f:T_int.is_int
+            | _ -> false)
+          |> Set.to_list
+          |> List.concat_map ~f:(function
+            | Term.FunApp (_, args, _) -> List.filter args ~f:T_int.is_int
+            | _ -> [])
+        in
+        let pos, neg = Formula.atoms_of phi in
+        let in_atoms =
+          Set.to_list (Set.union pos neg)
+          |> List.concat_map ~f:(function
+            | Atom.App (_, args, _) -> List.filter args ~f:T_int.is_int
+            | _ -> [])
+        in
+        in_terms @ in_atoms)
+    |> List.dedup_and_sort ~compare:(fun t1 t2 ->
+        let n1 = T_int.let_int t1 and n2 = T_int.let_int t2 in
+        match Z.compare (Z.abs n1) (Z.abs n2) with
+        | 0 -> Z.compare n1 n2
+        | c -> c)
+    |> Fn.flip List.take (max 0 n)
+  in
+  let conses =
+    List.concat_map phis ~f:(fun phi ->
+        Set.to_list (Formula.filtered_terms_of phi ~f:T_dt.is_cons))
+  in
+  let ground =
+    List.filter conses ~f:(fun t -> Set.is_empty (Term.tvs_of t))
+    |> List.dedup_and_sort ~compare:(fun t1 t2 ->
+        String.compare (Term.str_of t1) (Term.str_of t2))
+  in
+  let open_names =
+    List.filter_map conses ~f:(function
+      | Term.FunApp (T_dt.DTCons (name, _, _), _, _) as t
+        when not (Set.is_empty (Term.tvs_of t)) ->
+          Some name
+      | _ -> None)
+    |> List.dedup_and_sort ~compare:String.compare
+  in
+  (value_lits, ground, open_names)
+
+(* Single-index clauses: universally quantified disjunctions over the cells of
+   the unknown's arrays at one fresh integer index [r] and over its scalars,
+   [forall r. l1(r) \/ l2(r)], [forall r. l1(r) \/ s], [forall r. l1(r) \/
+   l2(r) \/ s] and [s1 \/ s2], i.e. the implications [l1(r) [/\ l2] => l3(r)]
+   with a premise at the index -- the per-resource facts of a protocol
+   ([forall r. Prepared(r) in msgs => rmState[r] /= working]), which no other
+   family states: their literals read two different cells at one index.
+
+   The literals, over the terms [reached] from [params] (each once by printed
+   form): for a term [a] of an [Int]-indexed array sort, the cell [a[r]] in
+   both polarities when its elements are Boolean and [a[r] /= c] for each
+   literal [c] of [consts] when they are integers; for an array indexed by a
+   datatype with Boolean elements, the cell [a[K(r)]] in both polarities for
+   each constructor [K] of exactly one integer field among [open_conses], and
+   the scalar [a[g]] in both polarities for each term [g] of [ground] of the
+   index sort; for an integer term [x], the scalar [x /= c] for each [c]; for a
+   Boolean term, the term in both polarities.  An equation with a literal is
+   offered only negated: under a typing fact [x in {c1, ..., ck}] (which the
+   pre-pass keeps beside them, being inductive), [x = c \/ phi] is the
+   conjunction of the [x /= c' \/ phi] for [c' /= c], so the conjunction of
+   the offered clauses expresses each positive one and the fixed point keeps
+   the pieces exactly when it keeps their conjunction.  No two literals of a
+   clause read one cell or one scalar: [x /= a \/ x /= b] and [l \/ not l]
+   are valid and [l \/ l] is shorter.
+
+   Contract: [limit <= 0] gives [[]]; otherwise at most [limit] atoms without
+   repetition by printed normal form, in the order of the shapes above
+   ([s1 \/ s2] first, then the two-literal and then the three-literal clauses
+   over the index, each in the order of the literals), so the bound keeps the
+   smaller shapes; every atom's free variables are among [params], and the
+   bound index's name is chosen apart from them.  The number built is at most
+   [limit] however many literals there are: generation stops at the bound.  A
+   function of [params]' names and sorts, [consts], [ground] and
+   [open_conses] only; [stop] is polled once per atom built.  The atoms are
+   candidates only, which the pre-pass keeps or drops, so they can cost
+   questions and never an answer. *)
+let single_index_clauses ?(stop = fun () -> false) ~limit
+    ~(consts : Term.t list) ~(ground : Term.t list) ~(open_conses : string list)
+    (params : sort_env_list) =
+  if limit <= 0 then []
+  else
+    let pset = Set.Poly.of_list (List.map params ~f:fst) in
+    let rec pick name =
+      if Set.mem pset (Ident.Tvar name) then pick (name ^ "_")
+      else Ident.Tvar name
+    in
+    let r = (pick "hsi", T_int.SInt) in
+    let rv = Term.mk_var (fst r) T_int.SInt in
+    let terms =
+      let seen = Hash_set.create (module String) in
+      List.filter_map (reached params) ~f:(fun (_, t) ->
+          let k = Term.str_of t in
+          if Hash_set.mem seen k then None
+          else (
+            Hash_set.add seen k;
+            Some t))
+    in
+    let both key t =
+      [ (key, Formula.of_bool_term t); (key, Formula.of_neg_bool_term t) ]
+    in
+    (* (key, literal): [key] names the cell or scalar the literal reads *)
+    let cells, scalars =
+      List.fold terms ~init:([], []) ~f:(fun (cells, scalars) t ->
+          let k = Term.str_of t in
+          match Term.sort_of t with
+          | T_array.SArray (si, se) when Term.is_int_sort si ->
+              let cell = T_array.mk_select si se t rv in
+              if Term.is_bool_sort se then (cells @ both k cell, scalars)
+              else if Term.is_int_sort se then
+                ( cells @ List.map consts ~f:(fun c -> (k, Formula.neq cell c)),
+                  scalars )
+              else (cells, scalars)
+          | T_array.SArray ((T_dt.SDT dt as si), se) when Term.is_bool_sort se
+            ->
+              let at_index =
+                List.concat_map (Datatype.conses_of dt) ~f:(fun cons ->
+                    let name = Datatype.name_of_cons cons in
+                    match Datatype.sorts_of_cons dt cons with
+                    | [ s ]
+                      when Term.is_int_sort s
+                           && List.mem open_conses name ~equal:String.equal ->
+                        both (k ^ "@" ^ name)
+                          (T_array.mk_select si se t (T_dt.mk_cons dt name [ rv ]))
+                    | _ -> [])
+              in
+              let at_ground =
+                List.concat_map ground ~f:(fun g ->
+                    if
+                      String.equal
+                        (Term.str_of_sort (Term.sort_of g))
+                        (Term.str_of_sort si)
+                    then
+                      both (k ^ "@" ^ Term.str_of g) (T_array.mk_select si se t g)
+                    else [])
+              in
+              (cells @ at_index, scalars @ at_ground)
+          | s when Term.is_int_sort s ->
+              (cells, scalars @ List.map consts ~f:(fun c -> (k, Formula.neq t c)))
+          | s when Term.is_bool_sort s -> (cells, scalars @ both k t)
+          | _ -> (cells, scalars))
+    in
+    let seen = Hash_set.create (module String) in
+    let out = ref [] and count = ref 0 in
+    let exception Full in
+    let emit lits =
+      poll stop;
+      let keys = List.map lits ~f:fst in
+      if
+        not
+          (List.contains_dup keys ~compare:String.compare)
+      then (
+        let body = Formula.or_of (List.map lits ~f:snd) in
+        let phi =
+          normal
+          @@
+          if Set.mem (Formula.tvs_of body) (fst r) then Formula.forall [ r ] body
+          else body
+        in
+        let key = Formula.str_of phi in
+        if not (literal phi || Hash_set.mem seen key) then (
+          Hash_set.add seen key;
+          out := phi :: !out;
+          incr count;
+          if !count >= limit then raise Full))
+    in
+    let rec pairs = function
+      | [] -> []
+      | x :: rest -> List.map rest ~f:(fun y -> (x, y)) @ pairs rest
+    in
+    (try
+       List.iter (pairs scalars) ~f:(fun (s1, s2) -> emit [ s1; s2 ]);
+       List.iter (pairs cells) ~f:(fun (c1, c2) -> emit [ c1; c2 ]);
+       List.iter cells ~f:(fun c ->
+           List.iter scalars ~f:(fun s -> emit [ c; s ]));
+       List.iter (pairs cells) ~f:(fun (c1, c2) ->
+           List.iter scalars ~f:(fun s -> emit [ c1; c2; s ]))
+     with Full -> ());
+    List.rev !out
 
 (* the keys a declared atom and a generated one are compared by in the
    census, so that two atoms that differ only in the names of their bound

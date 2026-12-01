@@ -1,4 +1,4 @@
-# benchmarks/pGCL/bounds/<first>.pgcl renders benchmarks/QFL/bounds/<rest>.qhes (a path under QFL/bounds, e.g. pldi2026/<name> for the PLDI 2026 lower-bound paper's inputs), its queries in this order (script/check_prob_bounds_render.sh)
+# benchmarks/pGCL/bounds/pldi2026/<first>.pgcl renders benchmarks/QFL/bounds/<rest>.qhes (a path under QFL/bounds, e.g. pldi2026/<name> for the PLDI 2026 lower-bound paper's inputs), its queries in this order (script/check_prob_bounds_render.sh)
 chatterjee22_fig14 pldi2026/chatterjee22_fig14_lb
 chatterjee22_fig14_lb_branch_on_sum_decreasing_moves_only pldi2026/chatterjee22_fig14_lb_branch_on_sum_decreasing_moves_only
 chatterjee22_fig18 pldi2026/chatterjee22_fig18_lb

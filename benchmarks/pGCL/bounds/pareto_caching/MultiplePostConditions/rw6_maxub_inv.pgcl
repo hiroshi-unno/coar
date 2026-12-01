@@ -1,0 +1,11 @@
+# Written in-house by hand from the second query (Inv 4.0 <= [[10.0; 8.0; 6.0]; [20.0; 15.0]]) of Kazuki Watanabe's
+# hand-written QFL problem MultiplePostConditions/rw6_maxub. The nested bound is read by index paths: three bounds
+# on the first component and two on the second, five queries in that order (our reading of the nested list).
+real x;
+
+x := 4;
+while (x >= 2) {
+	{ tick(1); { x := x - 1 } [2/3] { x := x + 1 } } [] { x := 0 }
+}
+
+?Ert[(0, [x = 0] * 10)] <= ((10, 8, 6), (20, 15))

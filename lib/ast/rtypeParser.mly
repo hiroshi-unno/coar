@@ -61,6 +61,7 @@ let refinement phi =
 %token PROJ ABS SQRT ToInt ToReal
 
 %token FORALL EXISTS //MU NU
+%token PURE // "pure", before a dependent arrow binder's type
 %token DOT
 %token AND OR IMP IFF NOT
 %token LT GT LEQ GEQ
@@ -459,6 +460,18 @@ val_ty:
     let x = Ident.Tvar $2 in
     let t = $4 env in
     let c = $7 (Map.Poly.set env ~key:x ~data:(Rtype.sort_of_val t)) in
+    Rtype.mk_rarrow x t c @@ Rtype.mk_fresh_trivial_pred ()
+  }
+  /* [(x : pure t) -> c]: the parameter [x] is a pure total function of the
+     function type [t], one universally quantified function for the whole
+     execution (Rtype.pure_binder_type) */
+  | LPAREN IDENT COLON PURE val_ty RPAREN ARROW comp_ty /*%prec prec_tyarrow*/ {
+    fun env ->
+    let x = Ident.Tvar $2 in
+    let t =
+      Rtype.pure_binder_type ~config:(Rtype.get_cgen_config ()) ~name:$2 ($5 env)
+    in
+    let c = $8 (Map.Poly.set env ~key:x ~data:(Rtype.sort_of_val t)) in
     Rtype.mk_rarrow x t c @@ Rtype.mk_fresh_trivial_pred ()
   }
   | val_tys_ast %prec prec_typair {

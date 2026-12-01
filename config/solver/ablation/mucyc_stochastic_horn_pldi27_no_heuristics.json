@@ -1,0 +1,40 @@
+[
+    "MuCyc",
+    {
+        "pcsp_solver": [
+            "Filename",
+            "./config/solver/spacer_sol.json"
+        ],
+        "refinement_strategy": [
+            "Solve"
+        ],
+        "stochastic_horn": true,
+        "stochastic_horn_lower": false,
+        "stochastic_horn_budget_strict": false,
+        "stochastic_horn_zero_induct": true,
+        "stochastic_horn_closure_uncalled": false,
+        "stochastic_horn_compose_calls": true,
+        "stochastic_horn_template_regions": false,
+        "stochastic_horn_template_sup_draws": true,
+        "stochastic_horn_template_region_ends": true,
+        "stochastic_horn_cancel": true,
+        "stochastic_horn_query_lemma": true,
+        "stochastic_horn_query_lemma_learnt": true,
+        "stochastic_horn_box_integrate": true,
+        "stochastic_horn_template": false,
+        "stochastic_horn_template_lower": false,
+        "stochastic_horn_tighten": false,
+        "stochastic_horn_tighten_calls": false,
+        "stochastic_horn_interpolant": [
+            "Strongest_interpolant"
+        ],
+        "backtrack_strategy": [
+            "Deepest_own_variable"
+        ],
+        "frames": {
+            "model_after_lemma": [
+                "Reset"
+            ]
+        }
+    }
+]

@@ -88,6 +88,7 @@ let solver ~on () =
               {
                 sweep_before_finite_instances = false;
                 sweep_before_elimination = false;
+                sweep_case_split_equation_binders = false;
                 sweep_fork_margin_ms = None;
                 sweep_fresh_context = false;
                 sweep_fork_seq_unreturning = false;

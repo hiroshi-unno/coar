@@ -411,7 +411,9 @@ module Config = struct
             of the unknown in one clause's premise whose arguments there
             differ by a nonzero constant ([I i /\ I (i + 1) => false]), or a
             premise application and a conclusion application that differ there
-            by a nonzero even constant ([I i => I (i + 2)]).  Such a clause
+            by a nonzero even constant ([I i => I (i + 2)]), the conclusion's
+            argument read through a machine-word wrap
+            ([I i => I ((i - 16) erem 2^32)], [Qual.strip_word_wrap]).  Such a clause
             separates values of that argument by their parity, which no linear
             atom states, while an ordinary step by one relates no two values
             of the same parity.  The same atom for every integer argument of
@@ -452,6 +454,19 @@ module Config = struct
             their sum does, and no clause states the sum: the range check
             mentions the counter alone. Two atoms for one such pair. It adds
             vocabulary only. *)
+    conserved_sums_word_bound : bool; [@default false]
+        (** with [conserved_sums], offer also [x_i + x_j <= 2^k - 1] for a
+            pair of opposite constant strides when the conclusion or premise
+            argument of either position is read through a wrap by the word
+            modulus [2^k] ([u erem 2^k], or the conversion
+            [if c then u - 2^k else u] a frontend writes for one period of an
+            unsigned step). The two variables of such a pair are unsigned
+            words of [k] bits, both in [[0, 2^k)]; a loop that moves one down
+            and the other up by the same constant keeps their sum, and when
+            the sum starts at most [2^k - 1] it stays there, which keeps the
+            increment from wrapping. Neither [2^31 - 1] nor [2^63 - 1] states
+            that bound for [k = 32] or [k = 64]. One atom for one pair and
+            modulus. It adds vocabulary only. *)
     conserved_differences : bool; [@default false]
         (** with [conserved_sums], pair also two positions one clause steps by
             the same constant, and offer [x_i - x_j <= 2^31 - 1],
@@ -563,6 +578,40 @@ module Config = struct
             cannot bear on the soundness of a verdict; a candidate that uses
             one asks quantified validation questions, which want a budget
             ([quantified_timeout_ms] of the validator).  [0]: none *)
+    bounded_universal_offsets : bool; [@default false]
+        (** read the cell facts of [bounded_universals] and
+            [wf_split_universals] also at an index [c + i], [c] an integer
+            constant and [i] an integer variable, as facts about [a[c + j]],
+            so that the qualifiers are [forall j. lo <= j < hi => f(a[c + j], j)];
+            read a read of a write at the same index as the stored value
+            before reading atoms; and keep a read's guard whole when it holds
+            an if-then-else.  Why: a C array in a flat memory reaches the
+            reduced problem with every access at the block's base plus the
+            counter (the base a constant once the allocator's result is
+            propagated), so no index is a variable and the family reads no
+            fact at all; the guard a reading loop steps on is then the signed
+            reading of a cell, whose decomposition the type-range filter
+            drops.  Vocabulary only, like [bounded_universals]: every
+            candidate is checked, so it cannot bear on the soundness of a
+            verdict.  Off by default with the family it serves. *)
+    wf_split_universals : bool; [@default false]
+        (** offer each WELL-FOUNDED unknown, a relation over two states whose
+            first half of parameters is the first state, the bounded
+            universals [forall j. lo <= j < hi => f(a[j], j)] over the first
+            state's parameters alone whose range is split at a position [p]
+            or one past it ([BoundedUniversals.split_qualifiers]: [0 <= j < p],
+            [0 <= j < p + 1], [p <= j < hi], [p + 1 <= j < hi]; [f] a cell
+            fact as for [bounded_universals]).  These reach the piece guards
+            of the well-founded template, each with its negation.  Why: a
+            ranking whose cases are where the cells with a fact lie relative
+            to a moving position (a token that has passed the cells above [p]
+            and will visit [0 .. p]) is affine in each case, and its case
+            guards are these universals' negations; [bounded_universals]
+            never ends a range one past a parameter and, over a pair of
+            states, mixes the two states' parameters in a range, which the
+            template drops.  Vocabulary only: every candidate is checked, so
+            it cannot bear on the soundness of a verdict; a candidate that
+            uses one asks quantified validation questions. *)
     ground_open_terms : bool; [@default true]
         (** offer a GROUND atom as a qualifier to every unknown applied in the
             clause, when the background theory does not fix its value. The
@@ -1795,7 +1844,7 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                 (pos, neg)
             in
             let heads = apps_of pos_papps and bodies = apps_of neg_papps in
-            let pairs ~ok xs ys =
+            let pairs ?(strip = Fn.id) ~ok xs ys =
               List.concat_map xs ~f:(fun (p1, a1) ->
                   List.concat_map ys ~f:(fun (p2, a2) ->
                       if
@@ -1805,7 +1854,7 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                       else
                         List.filter_mapi (List.zip_exn a1 a2)
                           ~f:(fun i (t1, t2) ->
-                            match const_offset t1 t2 with
+                            match const_offset (strip t1) t2 with
                             | Some c when ok c -> Some (p1, i)
                             | _ -> None)))
             in
@@ -1816,12 +1865,28 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
               in
               go bodies
             in
-            let step = pairs ~ok:Z.is_even heads bodies in
+            (* a step's conclusion argument is read through a machine-word
+               wrap ([Qual.strip_word_wrap]): [I x => I ((x - 16) erem 2^32)]
+               and its one-period form [I x => I (ite(x - 16 < 0, x - 16 +
+               2^32, x - 16))] step [x] by 16 as [I x => I (x - 16)] does, and
+               a word modulus is even, so the wrap keeps the parity the step
+               keeps *)
+            let step =
+              pairs ~strip:Qual.strip_word_wrap ~ok:Z.is_even heads bodies
+            in
+            (* the last count is of the steps that only the word-wrap reading
+               finds; it is computed only when the trace is on, and a positive
+               count is the evidence that the reading acted on this clause *)
             Debug.print
             @@ lazy
-                 (sprintf "[parity] clause %s: %d premise pair(s), %d step(s)"
+                 (let plain = pairs ~ok:Z.is_even heads bodies in
+                  sprintf
+                    "[parity] clause %s: %d premise pair(s), %d step(s), %d \
+                     through a word wrap only"
                     (Formula.str_of phi) (List.length within_premise)
-                    (List.length step));
+                    (List.length step)
+                    (List.count step ~f:(fun s ->
+                         not (List.mem plain s ~equal:Stdlib.( = )))));
             Set.union acc (Set.Poly.of_list (within_premise @ step)))
     in
     (* the (unknown, argument position, stride) triples
@@ -1955,8 +2020,16 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
           in
           fix stepping
     in
-    (* the (unknown, position, position) triples [families.conserved_sums]
-       asks for *)
+    (* a census line per offered word bound, read by nothing: with
+       [COAR_WORD_SUM_CENSUS] set, [families.conserved_sums_word_bound] prints
+       the unknown, the two positions and the modulus of each atom it adds,
+       and [word-sum-scan] each time it has read the pairs (the run reached
+       the family) *)
+    let word_sum_census = Option.is_some (Sys.getenv "COAR_WORD_SUM_CENSUS") in
+    (* the pairs [families.conserved_sums] asks for: (unknown, position,
+       position, a, b, zero, word moduli), the term [a * x_i - b * x_j], whether
+       it is kept at zero, and the moduli [conserved_sums_word_bound] bounds a
+       plain sum by (empty on every other pair) *)
     let sum_positions =
       if not config.families.conserved_sums then Set.Poly.empty
       else
@@ -2020,11 +2093,29 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                             leaves (depth + 1) a @ leaves (depth + 1) b
                         | t -> [ t ]
                       in
+                      (* the word moduli of the wraps [leaves] removes on its
+                         way down [t], with [families.conserved_sums_word_bound]
+                         only *)
+                      let rec wrap_moduli depth t =
+                        if not config.families.conserved_sums_word_bound then []
+                        else
+                          let u, m = Qual.strip_word_wrap_modulus t in
+                          Option.to_list m
+                          @
+                          match u with
+                          | Term.FunApp (T_bool.IfThenElse, [ _; a; b ], _)
+                            when depth < 4 ->
+                              wrap_moduli (depth + 1) a
+                              @ wrap_moduli (depth + 1) b
+                          | _ -> []
+                      in
                       let steps =
                         List.concat_mapi (List.zip_exn a1 a2)
                           ~f:(fun i (t1, t2) ->
+                            let moduli = wrap_moduli 0 t1 @ wrap_moduli 0 t2 in
                             List.filter_map (leaves 0 t1) ~f:(fun t1 ->
-                                Option.map (offset t1 t2) ~f:(fun c -> (i, c))))
+                                Option.map (offset t1 t2) ~f:(fun c ->
+                                    (i, c, moduli))))
                       in
                       (* the integer positions this clause changes by an
                          amount that is not a constant *)
@@ -2109,25 +2200,37 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                                               && Z.equal (Z.mul a c1)
                                                    (Z.mul b c2)))
                                   then None
-                                  else Some (p1, i, j, Z.to_int a, Z.to_int b, true)))
+                                  else Some (p1, i, j, Z.to_int a, Z.to_int b, true, [])))
                       in
                       proportional
-                      @ List.concat_map steps ~f:(fun (i, ci) ->
-                          List.filter_map steps ~f:(fun (j, cj) ->
+                      @ List.concat_map steps ~f:(fun (i, ci, mi) ->
+                          List.filter_map steps ~f:(fun (j, cj, mj) ->
                               if i < j && Z.equal (Z.add ci cj) Z.zero then
-                                Some (p1, i, j, 1, -1, false)
+                                Some
+                                  ( p1,
+                                    i,
+                                    j,
+                                    1,
+                                    -1,
+                                    false,
+                                    List.dedup_and_sort ~compare:Z.compare
+                                      (mi @ mj) )
                               else if
                                 config.families.conserved_differences && i < j
                                 && Z.equal ci cj
-                              then Some (p1, i, j, 1, 1, false)
+                              then Some (p1, i, j, 1, 1, false, [])
                               else None)
                           @
                           if config.families.counter_sums then
                             List.filter_map moved ~f:(fun j ->
                                 if i = j then None
-                                else Some (p1, min i j, max i j, 1, -1, false))
+                                else Some (p1, min i j, max i j, 1, -1, false, []))
                           else []))))
         |> Set.Poly.of_list
+        |> fun pairs ->
+        if word_sum_census && config.families.conserved_sums_word_bound then
+          eprintf "[word-sum-scan] pairs=%d\n%!" (Set.length pairs);
+        pairs
     in
     (* [families.store_readbacks]: for each unknown and array position, the
        cells its conclusion arguments write, each as (index, value, the
@@ -2902,7 +3005,7 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                                 (T_int.from_int r) ))));
               Set.Poly.of_list
               @@ List.concat_map (Set.to_list sum_positions)
-                   ~f:(fun (p, i, j, a, b, zero) ->
+                   ~f:(fun (p, i, j, a, b, zero, words) ->
                      if not (Ident.pvar_equal p pvar) then []
                      else
                        match (List.nth params i, List.nth params j) with
@@ -2937,6 +3040,13 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
                                (Set.Poly.empty, Formula.geq t (T_int.zero ()));
                              ]
                            else []
+                           @ (* [families.conserved_sums_word_bound]: the
+                                pair's word moduli, on a plain sum only *)
+                           List.map words ~f:(fun w ->
+                               if word_sum_census then
+                                 eprintf "[word-sum] %s %d %d %s\n%!"
+                                   (Ident.name_of_pvar p) i j (Z.to_string w);
+                               (Set.Poly.empty, Formula.leq t (T_int.mk_int (Z.pred w))))
                        | _ -> []);
               Set.Poly.of_list
               @@ List.filter_map store_cells ~f:(fun (p, k, i, v, held) ->
@@ -3560,6 +3670,7 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
       (Common.PhaseTime.with_phase "bounded-universals" @@ fun () ->
        let facts, bounds =
          BoundedUniversals.facts_of
+           ~offsets:config.families.bounded_universal_offsets
            (Set.to_list (PCSP.Problem.old_formulas_of APCSP.problem))
        in
        Debug.print
@@ -3586,6 +3697,37 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
           @@ lazy
                (sprintf "[bounded-universals] %s: %s"
                   (Ident.name_of_pvar pvar) (Formula.str_of q)));
+      Set.Poly.of_list @@ List.map quals ~f:(fun q -> (params, q))
+
+  (* the qualifiers of [families.wf_split_universals] for one unknown: none
+     unless it is well-founded, then those over the first half of [params]
+     (the first state), each counted as the phase-report event
+     [qualifier/wf-split-universal] *)
+  let wf_split_universal_quals pvar params =
+    if
+      (not config.families.wf_split_universals)
+      ||
+      match
+        Map.Poly.find
+          (PCSP.Problem.kind_map_of APCSP.problem)
+          (Ident.pvar_to_tvar pvar)
+      with
+      | Some k -> not (Kind.is_wf k || Kind.is_dwf k)
+      | None -> true
+    then Set.Poly.empty
+    else
+      let params_x, _ = List.split_n params (List.length params / 2) in
+      let quals =
+        BoundedUniversals.split_qualifiers
+          (Lazy.force bounded_universal_facts)
+          params_x
+      in
+      List.iter quals ~f:(fun q ->
+          Common.PhaseTime.event "qualifier/wf-split-universal";
+          Debug.print
+          @@ lazy
+               (sprintf "[wf-split-universals] %s: %s" (Ident.name_of_pvar pvar)
+                  (Formula.str_of q)));
       Set.Poly.of_list @@ List.map quals ~f:(fun q -> (params, q))
 
   let generate pvar params labeled_atoms examples n =
@@ -3810,6 +3952,7 @@ module Make (Cfg : Config.ConfigType) (APCSP : Problem.ProblemType) :
         (* whole and unnormalised: each is a quantified formula the families
            above would split or rewrite *)
         |> Set.union (bounded_universal_quals pvar params)
+        |> Set.union (wf_split_universal_quals pvar params)
         |> elim_neg
   (*|> (fun quals -> if config.reduce then Q.reduce_qualifiers quals neg_ex pos_ex else quals)*)
 

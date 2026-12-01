@@ -102,13 +102,142 @@ let veq a b =
   || String.equal (Value.str_of (canon_value a)) (Value.str_of (canon_value b))
 let has_pvar phi = not (Set.is_empty (Formula.pvs_of phi))
 
+(* ---- Ground values of array lambdas ----
+
+   [Evaluator.eval_term] has no case for an array lambda [lambda j. b], so a
+   body that passes one as an argument (a frontend writes an array whose cells
+   are drawn in a type's range as [lambda j. lo + erem(x[j] - lo, n)]) could
+   never be replayed: every application carrying it read as "cannot be shown
+   false".  A lambda whose binder [j] (an integer) occurs in [b] only as the
+   index of reads [a[j]] of arrays [a] free of [j] is a finite object at
+   ground values: every such [a] differs from its default at finitely many
+   indices [K], so [b] takes at each index outside [K] the value it takes at
+   one index outside [K], and the lambda is the array with that default and,
+   at each [k] in [K], the value of [b] at [k].
+
+   [lambda_value env (j, si) b]: that array value under [env], or [None]
+   when the lambda is not of that shape or something in [b] cannot be
+   evaluated (the caller then leaves the lambda as it is, which fails as
+   before). *)
+let lambda_value env (j, si) body =
+  match si with
+  | T_int.SInt -> (
+      (* the arrays read at [j]; [None] if [j] occurs elsewhere *)
+      let rec reads acc = function
+        | Term.FunApp (T_array.ASelect _, [ a; Term.Var (j', _, _) ], _)
+          when Ident.tvar_equal j j' ->
+            if Set.mem (Term.tvs_of a) j then None else Some (a :: acc)
+        | Term.Var (j', _, _) when Ident.tvar_equal j j' -> None
+        | Term.Var _ -> Some acc
+        | Term.FunApp (T_bool.Formula phi, [], _) ->
+            if Set.mem (Formula.tvs_of phi) j then None else Some acc
+        | Term.FunApp (_, ts, _) ->
+            List.fold ts ~init:(Some acc) ~f:(fun acc t ->
+                Option.bind acc ~f:(fun acc -> reads acc t))
+        | Term.LetTerm _ as t ->
+            if Set.mem (Term.tvs_of t) j then None else Some acc
+      in
+      try
+        match reads [] body with
+        | None -> None
+        | Some arrays ->
+            let keys =
+              List.concat_map arrays ~f:(fun a ->
+                  match Evaluator.eval_term ~env a with
+                  | Value.Arr (_, _, m) -> Map.Poly.keys m
+                  | _ -> failwith "not an array value")
+            in
+            let outside =
+              List.fold keys ~init:Z.zero ~f:(fun m -> function
+                | Value.Int k -> Z.max m (Z.succ k)
+                | _ -> failwith "a non-integer index")
+            in
+            let at k = Evaluator.eval_term ~env:(Map.Poly.set env ~key:j ~data:k) body in
+            let default = at (Value.Int outside) in
+            let cells =
+              List.fold keys ~init:Map.Poly.empty ~f:(fun m k ->
+                  let v = at k in
+                  if Value.eq v default then m else Map.Poly.set m ~key:k ~data:v)
+            in
+            Some
+              (Value.Arr
+                 (Evaluator.eval_term ~env (Term.mk_dummy si), default, cells))
+      with exn_ when not (Common.Timer.is_async exn_) -> None)
+  | _ -> None
+
+(* [lower_term env t] and [lower_formula env phi]: [(env', x')], where [x']
+   is the term [t] (the formula [phi]) with every array lambda that
+   [lambda_value] gives a value under [env] replaced by a variable of its own,
+   which [env'] binds to that value.  Only lambdas outside every binder are
+   replaced (the walk does not enter a quantifier, a [let], an embedded
+   formula's binders or a lambda's body), so every variable a replaced lambda
+   mentions is one [env] gives the value of.  The variables are named
+   [#replay_lam<i>], a name no frontend produces, so they capture nothing.
+   Evaluating [x'] under [env'] is evaluating [x] under [env], wherever the
+   evaluator reads the lambda at all. *)
+let lower_term_formula env =
+  let env = ref env in
+  let count = ref 0 in
+  let rec term t =
+    match t with
+    | Term.FunApp (T_array.ALambda ((j, si), se), [ body ], _) -> (
+        match lambda_value !env (j, si) body with
+        | Some v ->
+            let y = Ident.Tvar (sprintf "#replay_lam%d" !count) in
+            incr count;
+            env := Map.Poly.set !env ~key:y ~data:v;
+            Term.mk_var y (T_array.SArray (si, se))
+        | None -> t)
+    | Term.FunApp (T_bool.Formula phi, [], info) ->
+        Term.mk_fsym_app ~info (T_bool.Formula (formula phi)) []
+    | Term.FunApp ((T_array.ALambda _ | T_bool.Formula _), _, _)
+    | Term.Var _ | Term.LetTerm _ ->
+        t
+    | Term.FunApp (fsym, ts, info) -> Term.mk_fsym_app ~info fsym (List.map ts ~f:term)
+  and formula phi =
+    match phi with
+    | Formula.Atom (Atom.App (p, ts, i), info) ->
+        Formula.mk_atom ~info (Atom.mk_app ~info:i p (List.map ts ~f:term))
+    | Formula.Atom _ -> phi
+    | Formula.UnaryOp (op, a, info) -> Formula.mk_unop ~info op (formula a)
+    | Formula.BinaryOp (op, a, b, info) ->
+        Formula.mk_binop ~info op (formula a) (formula b)
+    | Formula.Bind _ | Formula.LetFormula _ | Formula.LetRec _ -> phi
+  in
+  (env, term, formula)
+
+let lower_term env t =
+  let env, term, _ = lower_term_formula env in
+  let t = term t in
+  (!env, t)
+
+let lower_formula env phi =
+  let env, _, formula = lower_term_formula env in
+  let phi = formula phi in
+  (!env, phi)
+
+(* [eval_term env t]: [Evaluator.eval_term ~env t], with array lambdas read as
+   [lambda_value] reads them *)
+let eval_term env t =
+  if Set.is_empty (Term.filtered_terms_of ~f:T_array.is_lambda t) then
+    Evaluator.eval_term ~env t
+  else
+    let env, t = lower_term env t in
+    Evaluator.eval_term ~env t
+
 (* [ground_eval env phi]: [Some b] when the predicate-free [phi] evaluates to
-   [b] under [env]; [None] when it cannot be evaluated (a free variable
-   without a value, a quantifier, an operator the evaluator refuses) *)
+   [b] under [env] (array lambdas read as [lambda_value] reads them); [None]
+   when it cannot be evaluated (a free variable without a value, a
+   quantifier, an operator the evaluator refuses) *)
 let ground_eval env phi =
   if has_pvar phi then None
   else
-    try Some (Evaluator.eval ~env phi)
+    try
+      if Set.is_empty (Formula.filtered_terms_of ~f:T_array.is_lambda phi) then
+        Some (Evaluator.eval ~env phi)
+      else
+        let env, phi = lower_formula env phi in
+        Some (Evaluator.eval ~env phi)
     with exn_ when not (Common.Timer.is_async exn_) -> None
 
 (* [falsify ~binders ~child env base phi]: [Some (events, final)] when [phi]
@@ -130,7 +259,7 @@ let rec falsify_gen ~choose ~child env base phi =
   | Formula.Atom (Atom.False _, _) -> Some ([], Leaf (Some base))
   | Formula.Atom (Atom.App (Predicate.Var (pvar, _), args, _), _) -> (
       match
-        try Some (List.map args ~f:(Evaluator.eval_term ~env))
+        try Some (List.map args ~f:(eval_term env))
         with exn_ when not (Common.Timer.is_async exn_) -> None
       with
       | None -> None
@@ -180,7 +309,7 @@ let rec falsify_gen ~choose ~child env base phi =
           | Some (e, f) -> Some (List.rev evs @ e, f)))
   | Formula.LetFormula (x, _, def, body, _) -> (
       match
-        try Some (Evaluator.eval_term ~env def)
+        try Some (eval_term env def)
         with exn_ when not (Common.Timer.is_async exn_) -> None
       with
       | None -> None

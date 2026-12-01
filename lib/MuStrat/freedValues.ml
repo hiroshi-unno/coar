@@ -61,7 +61,8 @@ let log msg =
 
 (* [negative_only key t]: [t], a formula in negation normal form, mentions
    [key] only as literals [not key(args)] with [key] absent from [args], below
-   [and] and [or] only. *)
+   [and] and [or] only.  The specification of [negative_bad], which answers it
+   for every key at once. *)
 let rec negative_only key t =
   let mentions t = Set.mem (Logic.ExtTerm.fvs_of t) key in
   match Logic.Term.let_apps t with
@@ -79,6 +80,36 @@ let rec negative_only key t =
          | Logic.Var (v, _), args ->
              Ident.tvar_equal v key && not (List.exists args ~f:mentions)
          | _ -> false
+
+(* [negative_bad t]: the variables [v] for which [negative_only v t] is false,
+   computed in one walk of [t] instead of one walk per variable asked.
+   Post: for every [v], [Set.mem (negative_bad t) v] iff
+   [not (negative_only v t)].  Case for case: an [and]/[or] node of two or
+   more children fails for [v] iff some child does, so its set is the union of
+   its children's; a literal [not v'(args)] with a variable head fails for [v]
+   iff [v] is free in [args] -- [v = v'] with [v] absent from [args] passes, and
+   any other [v] absent from [args] is absent from the literal (its free
+   variables are [v'] and those of [args], when [v'] counts at all); any other
+   leaf fails for exactly its free variables.  Why: the tagging below needs
+   [negative_only] for every key against every formula mentioning it, and with
+   hundreds of keys over formulas of thousands of nodes asking it per key, a
+   walk that also rebuilds a leaf's free-variable set at every leaf, took about
+   28 s of a lustre contract's check (0.24 s this way). *)
+let rec negative_bad t =
+  match Logic.Term.let_apps t with
+  | Logic.Con ((Logic.BoolTerm.And | Logic.BoolTerm.Or), _), _ :: _ :: _ ->
+      Set.Poly.union_list
+        (List.map ~f:negative_bad
+           (match Logic.Term.let_apps t with
+           | Logic.Con (Logic.BoolTerm.And, _), _ -> Logic.BoolTerm.conjuncts_of t
+           | _ -> Logic.BoolTerm.disjuncts_of t))
+  | _ -> (
+      if not (Logic.BoolTerm.is_not t) then Logic.ExtTerm.fvs_of t
+      else
+        match Logic.Term.let_apps (Logic.BoolTerm.let_not t) with
+        | Logic.Var (_, _), args ->
+            Set.Poly.union_list (List.map args ~f:Logic.ExtTerm.fvs_of)
+        | _ -> Logic.ExtTerm.fvs_of t)
 
 (* [has_head ~is_pred t]: [t], a co-CHC formula in negation normal form,
    becomes a clause with a head in CHC form -- it has a literal [not p(args)]
@@ -162,7 +193,8 @@ let tag_with_translation ?(query_keys = false) ~dedup ~taken ~is_pred formulas
     translation := Map.Poly.add_multi !translation ~key ~data:(term, app);
     app
   in
-  (* each formula's free variables, negation normal form and [has_head],
+  (* each formula's free variables, the keys it does not mention only
+     negatively ([negative_bad] of its negation normal form) and [has_head],
      computed once rather than once per key: an integer transition system's
      check has hundreds of keys, and recomputing them per key was a visible
      part of building the tagged check *)
@@ -170,7 +202,7 @@ let tag_with_translation ?(query_keys = false) ~dedup ~taken ~is_pred formulas
     List.map formulas ~f:(fun (_, phi) ->
         let nnf = lazy (Logic.ExtTerm.nnf_of phi) in
         ( Logic.ExtTerm.fvs_of phi,
-          nnf,
+          lazy (negative_bad (Lazy.force nnf)),
           lazy (has_head ~is_pred (Lazy.force nnf)) ))
   in
   let strat_fn, defs, senv =
@@ -187,8 +219,8 @@ let tag_with_translation ?(query_keys = false) ~dedup ~taken ~is_pred formulas
            && not
                 (List.exists mentioning ~f:(fun (_, _, head) -> Lazy.force head))
         || (not
-              (List.for_all mentioning ~f:(fun (_, nnf, _) ->
-                   negative_only key (Lazy.force nnf))))
+              (List.for_all mentioning ~f:(fun (_, bad, _) ->
+                   not (Set.mem (Lazy.force bad) key))))
         || Set.exists terms ~f:(fun t ->
                not (Set.is_subset (Logic.ExtTerm.fvs_of t) ~of_:param_names))
       then (strat_fn, defs, senv)

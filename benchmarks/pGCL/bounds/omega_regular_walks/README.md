@@ -6,10 +6,11 @@ The nine Markov chains of the case studies of
 > arXiv:2504.05065, Appendix I (equations 157-174), Tables 1 and 2.
 > Artifact: doi:10.5281/zenodo.15315525.
 
-re-encoded by hand from the paper's equations, once as a `.qhes` fixed-point equation system (`-p qfl`, in
-`benchmarks/QFL/bounds/omega_regular_walks/`) and once as a `.pgcl` program (`-p pgcl`, in
-`benchmarks/pGCL/bounds/omega_regular_walks/`), with the same file stems. The artifact holds Python scripts that state
-the authors' certificate constraints, not benchmark files; no file of it is copied here.
+re-encoded from the paper's equations as `.pgcl` programs (`-p pgcl`, in this directory). Their `.qhes` fixed-point
+equation systems (`-p qfl`) are not kept: `script/fetch_benchmarks.sh qfl-omega-regular-walks` writes them, with the
+same file stems, into `benchmarks/QFL/bounds/omega_regular_walks/` as CoAR's pGCL frontend reduces each program
+(`main.exe -c ./config/solver/printer.json -p pgcl`). The artifact holds Python scripts that state the authors'
+certificate constraints, not benchmark files; no file of it is copied here.
 
 Each specification (GF, until, or a GF-to-GF implication) is reduced to the probability of reaching a set of states,
 and each file's header states the reduction, the exact satisfaction probability with its derivation from the

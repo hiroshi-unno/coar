@@ -22,6 +22,9 @@
 set -u
 export LC_ALL=C
 OUT=${1:-benchmarks/LTS/termination/fse2026_llvm2lts}
+# GEN_CHECK_ONLY=1 generates nothing: it compares an OUT placed earlier with the pin by gen_termcomp_t2.sh's check mode
+# (exit 0 agree, 3 differ, 1 no OUT/MANIFEST.tsv); the programs are not materialised.
+if [ -n "${GEN_CHECK_ONLY:-}" ]; then PINNED=script/fetch/fse2026-t2.pinned exec script/gen_termcomp_t2.sh "$OUT"; fi
 SRC=benchmarks/C/termination/fse2026
 [ -d "$SRC" ] || { echo "gen_fse2026_t2: no $SRC (run from the repository root)" >&2; exit 1; }
 L=$(mktemp "${TMPDIR:-/tmp}/fse2026_list.XXXXXX") || exit 1

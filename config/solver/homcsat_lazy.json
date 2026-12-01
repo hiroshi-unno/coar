@@ -1,0 +1,9 @@
+[
+    "HOMCSat",
+    {
+        "solver": [
+            "Filename",
+            "./config/solver/horsat2_lazy.json"
+        ]
+    }
+]

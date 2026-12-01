@@ -45,6 +45,25 @@ val penv_of : ?init:pred_sort_env_map -> t -> pred_sort_env_map
 val get_depth_ht : t -> (Ident.pvar, int) Hashtbl.Poly.t
 val avoid_dup : Ident.pvar -> Ident.pvar list -> Ident.pvar
 val bind_fvs_with_forall : t -> t
+val thread_universals :
+  fail:(string -> unit) ->
+  sort_env_list ->
+  laws:Formula.t list ->
+  Pred.t list ->
+  query ->
+  Pred.t list * query
+(** [thread_universals ~fail decls ~laws preds query]: the functions [decls]
+    universally quantified over the whole problem, with the laws [laws] assumed
+    of them.  Every predicate gains [decls] as its first parameters and every
+    application of a predicate of [preds] passes them on; the conjunction of
+    [laws] is a premise of every body and of the query; the query is closed by
+    [forall] over [decls].  The query of the result is valid iff the original
+    holds in every interpretation of [decls] satisfying [laws].  The identity
+    without declarations and laws.  An ill-formed declaration or law (a name
+    declared twice or used as a predicate, parameter or bound variable; a law
+    that applies a predicate or has a free variable other than a declared
+    function) is reported through [fail]. *)
+
 val refuse_free_body_vars : t -> t
 (** the problem unchanged when every term variable free in a predicate's body
     is one of that predicate's parameters; otherwise raises
@@ -56,9 +75,13 @@ val refuse_free_body_vars : t -> t
     are unchanged.  The [.hes] reader applies it, so a problem read from a file
     reaches every engine with a closed query. *)
 val aconv_tvar : t -> t
-val rename_binders_apart : t -> t
-(** every binder renamed to a name no other binder or variable of the problem
-    spells ([x] to [x_k]); alpha-equivalent to the input, and deterministic *)
+val rename_canonically : t -> t
+(** every defined predicate renamed to [P_i] (its equation's position) and every
+    binder to [v_k] (its position in a left-to-right walk of the query, then
+    of each equation's parameters and body), indices padded so that names sort
+    by position; a nondeterministic-choice or don't-care prefix is kept.
+    Alpha-equivalent to the input up to the predicate renaming, binders apart,
+    and the same for any two problems that differ only by such a renaming *)
 
 val move_quantifiers_to_front : t -> t
 val rm_forall : t -> t

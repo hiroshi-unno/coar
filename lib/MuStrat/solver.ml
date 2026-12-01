@@ -120,7 +120,13 @@ end
    untouched keys contributing their whole term sets) only grows when a
    refinement is recorded, and contains the tuple that refinement proposed.
    The restriction of a class's rows to the keys present in a clause is the
-   class computed on those keys alone, since every block is a product. *)
+   class computed on those keys alone, since every block is a product.
+   Because every block is a product, a class may also be handed over as its
+   blocks ("boxes", [Boxes]) instead of their rows: the same set of vectors,
+   of a size that is the sum of the blocks' term counts instead of the sum of
+   their products.  A block where a refinement proposed two terms for each of
+   24 keys is 2^24 rows and 48 terms; every consumer of the offer reads the
+   boxes without building that product. *)
 module JointTerms = struct
   (* the cartesian product of the lists [ls], in order: the first list's
      element varies slowest *)
@@ -145,18 +151,93 @@ module JointTerms = struct
           (List.mem initial t ~equal:equal_terms
           || List.mem attributed t ~equal:equal_terms))
 
-  (* [units ~term_set ~initial ~refinements keys]: the classes of the keys
-     [keys] (pairwise distinct) with at least two members, each with its rows
-     aligned with its members; members keep the order of [keys], classes are
-     listed by their first member.  [term_set k] is [k]'s current term set,
-     [initial k] is [Some I(k)] for a key some refinement has touched and
-     [None] otherwise, [refinements k] the pairs [(r, S_r(k))], [r] distinct
-     identifiers.  A class with fewer than [min_keys] of the keys (default 2)
-     is not returned, so its keys are offered their whole term sets.  Rows: the initial block first, then one block per
-     refinement in increasing identifier order; rows keep their first
-     occurrence. *)
-  let units ?(min_keys = 2) ?(distinct = false) ~term_set ~initial
-      ~refinements keys =
+  (* A class's offer.  [Rows rows]: its vectors, a term per member in the
+     order of the members.  [Boxes boxes]: its blocks, each a list of term
+     lists, one per member, every list non-empty and without repeats; the
+     offer is the union over the boxes of their products, which is never
+     built (a box of 24 two-term members is 2^24 rows and 48 terms). *)
+  type offer =
+    | Rows of Logic.term list list
+    | Boxes of Logic.term list list list
+
+  (* [l] with each term [equal_terms] to an earlier one dropped, in order *)
+  let distinct_list l =
+    List.fold l ~init:[] ~f:(fun acc t ->
+        if List.mem acc t ~equal:equal_terms then acc else t :: acc)
+    |> List.rev
+
+  module IndexRow = struct
+    type t = int list
+
+    let compare = List.compare Int.compare
+    let sexp_of_t = List.sexp_of_t Int.sexp_of_t
+
+    (* every index enters the hash, unlike a polymorphic hash, which reads
+       the first ten of a long row only *)
+    let hash l =
+      List.fold l ~init:17 ~f:(fun h x -> Stdlib.Hashtbl.hash (h, x))
+  end
+
+  (* [dedup_rows rows]: [rows] (of one width) with every row [List.equal
+     equal_terms] to an earlier one dropped, first occurrences kept in order:
+     what folding with [List.mem] gives, in time linear in the rows.  Each
+     term is replaced by the index of the first term of its position that is
+     [equal_terms] to it, and rows are compared as index lists in a hash
+     table.  Exact because [equal_terms] (structural equality, [false] where
+     it raises) is symmetric and transitive: two terms get one index iff they
+     are equal, and a term not equal to itself (it holds a closure) gets an
+     index of its own at every occurrence and so, as under [List.mem], never
+     makes its row a repeat. *)
+  let dedup_rows rows =
+    match rows with
+    | [] | [ _ ] -> rows
+    | first :: _ ->
+        let width = List.length first in
+        let seen = Array.init width ~f:(fun _ -> ref []) in
+        let count = Array.create ~len:width 0 in
+        let index i t =
+          match List.find !(seen.(i)) ~f:(fun (t', _) -> equal_terms t t') with
+          | Some (_, n) -> n
+          | None ->
+              let n = count.(i) in
+              count.(i) <- n + 1;
+              seen.(i) := (t, n) :: !(seen.(i));
+              n
+        in
+        let table = Hashtbl.create (module IndexRow) in
+        List.filter rows ~f:(fun row ->
+            match Hashtbl.add table ~key:(List.mapi row ~f:index) ~data:() with
+            | `Ok -> true
+            | `Duplicate -> false)
+
+  (* saturating arithmetic for offer sizes *)
+  let cap = 1_000_000_000
+  let sat_add a b = Int.min cap (a + b)
+  let sat_mul a b = if a = 0 || b = 0 then 0 else if a > cap / b then cap else a * b
+
+  (* the number of vectors a box's product holds (saturating) *)
+  let box_size box = List.fold box ~init:1 ~f:(fun acc l -> sat_mul acc (List.length l))
+
+  (* [classes ~boxes ~term_set ~initial ~refinements keys]: the classes of the
+     keys [keys] (pairwise distinct) with at least two members, each with its
+     offer, aligned with its members; members keep the order of [keys],
+     classes are listed by their first member.  [term_set k] is [k]'s current
+     term set, [initial k] is [Some I(k)] for a key some refinement has
+     touched and [None] otherwise, [refinements k] the pairs [(r, S_r(k))],
+     [r] distinct identifiers.  A class with fewer than [min_keys] of the keys
+     (default 2) is not returned, so its keys are offered their whole term
+     sets.  The blocks are the initial block and one block per refinement in
+     increasing identifier order, each restricted to current terms.
+     [Rows]: the blocks' rows, each kept at its first occurrence.  With
+     [boxes], a class whose blocks' products hold more vectors in all than
+     the blocks hold terms in all (both counted without building a product)
+     is offered [Boxes] instead: its blocks with each member's terms
+     distinct, a block with a member holding no current term dropped (its
+     product is empty).  The two describe one set of vectors.  Either way a
+     class is returned only when its offer covers every member: the terms at
+     a member's position (of a row, or of a box) are its current term set. *)
+  let classes ?(min_keys = 2) ?(distinct = false) ?(boxes = false) ~term_set
+      ~initial ~refinements keys =
     let touched =
       List.filter_map keys ~f:(fun k ->
           Option.map (initial k) ~f:(fun i ->
@@ -185,58 +266,141 @@ module JointTerms = struct
           let current (k, _, _, _) ts =
             let tset = term_set k in
             let ts = List.filter ts ~f:(Set.mem tset) in
-            if not distinct then ts
-            else
-              List.fold ts ~init:[] ~f:(fun acc t ->
-                  if List.mem acc t ~equal:equal_terms then acc else t :: acc)
-              |> List.rev
+            if not distinct then ts else distinct_list ts
           in
-          let initial_block =
-            product (List.map es ~f:(fun ((_, i, _, _) as e) -> current e i))
+          let initial_lists =
+            List.map es ~f:(fun ((_, i, _, _) as e) -> current e i)
           in
-          let ref_blocks =
-            List.concat_map sg ~f:(fun r ->
-                product
-                  (List.map es ~f:(fun ((_, _, rs, _) as e) ->
-                       current e
-                         (List.concat_map rs ~f:(fun (r', ts) ->
-                              if r = r' then ts else [])))))
+          let ref_lists =
+            List.map sg ~f:(fun r ->
+                List.map es ~f:(fun ((_, _, rs, _) as e) ->
+                    current e
+                      (List.concat_map rs ~f:(fun (r', ts) ->
+                           if r = r' then ts else []))))
           in
-          let rows =
-            List.fold (initial_block @ ref_blocks) ~init:[] ~f:(fun acc row ->
-                if List.mem acc row ~equal:(List.equal equal_terms) then acc
-                else row :: acc)
-            |> List.rev
+          let members = List.map es ~f:(fun (k, _, _, _) -> k) in
+          let box_list =
+            List.map (initial_lists :: ref_lists) ~f:(List.map ~f:distinct_list)
           in
-          if LoopPhase.timeline then
-            eprintf
-              "mustrat-joint-class: members=%d sig=%d initial_rows=%d \
-               ref_rows=%d rows=%d listed_ref_rows=%d\n%!"
-              (List.length es) (List.length sg)
-              (List.length initial_block)
-              (List.length ref_blocks) (List.length rows)
-              (* the refinement blocks' size before any reduction to distinct
-                 terms, as a product of list lengths (saturating) *)
-              (List.sum (module Int) sg ~f:(fun r ->
-                   List.fold es ~init:1 ~f:(fun acc ((k, _, rs, _)) ->
-                       let tset = term_set k in
-                       let n =
-                         List.count
-                           (List.concat_map rs ~f:(fun (r', ts) ->
-                                if r = r' then ts else []))
-                           ~f:(Set.mem tset)
-                       in
-                       if n > 0 && acc > 1_000_000_000 / n then 1_000_000_000
-                       else acc * n)));
-          let covered =
-            List.for_alli es ~f:(fun i (k, _, _, _) ->
-                Set.equal
-                  (Set.Poly.of_list
-                     (List.map rows ~f:(fun row -> List.nth_exn row i)))
-                  (term_set k))
+          let vectors =
+            List.fold box_list ~init:0 ~f:(fun acc b -> sat_add acc (box_size b))
           in
-          if covered then Some (List.map es ~f:(fun (k, _, _, _) -> k), rows)
-          else None)
+          let terms =
+            List.fold box_list ~init:0 ~f:(fun acc b ->
+                sat_add acc (List.sum (module Int) b ~f:List.length))
+          in
+          if boxes && vectors > terms then (
+            let bxs =
+              List.filter box_list ~f:(List.for_all ~f:(Fn.non List.is_empty))
+            in
+            if LoopPhase.timeline then
+              eprintf
+                "mustrat-joint-class-boxes: members=%d sig=%d boxes=%d \
+                 box_terms=%d box_vectors=%d\n%!"
+                (List.length es) (List.length sg) (List.length bxs) terms
+                vectors;
+            let covered =
+              List.for_alli es ~f:(fun i (k, _, _, _) ->
+                  Set.equal
+                    (Set.Poly.of_list
+                       (List.concat_map bxs ~f:(fun b -> List.nth_exn b i)))
+                    (term_set k))
+            in
+            if covered then Some (members, Boxes bxs) else None)
+          else
+            let initial_block = product initial_lists in
+            let ref_blocks = List.concat_map ref_lists ~f:product in
+            let rows = dedup_rows (initial_block @ ref_blocks) in
+            if LoopPhase.timeline then
+              eprintf
+                "mustrat-joint-class: members=%d sig=%d initial_rows=%d \
+                 ref_rows=%d rows=%d listed_ref_rows=%d\n%!"
+                (List.length es) (List.length sg)
+                (List.length initial_block)
+                (List.length ref_blocks) (List.length rows)
+                (* the refinement blocks' size before any reduction to
+                   distinct terms, as a product of list lengths (saturating) *)
+                (List.sum (module Int) sg ~f:(fun r ->
+                     List.fold es ~init:1 ~f:(fun acc ((k, _, rs, _)) ->
+                         let tset = term_set k in
+                         let n =
+                           List.count
+                             (List.concat_map rs ~f:(fun (r', ts) ->
+                                  if r = r' then ts else []))
+                             ~f:(Set.mem tset)
+                         in
+                         if n > 0 && acc > 1_000_000_000 / n then 1_000_000_000
+                         else acc * n)));
+            let arrays = List.map rows ~f:Array.of_list in
+            let covered =
+              List.for_alli es ~f:(fun i (k, _, _, _) ->
+                  Set.equal
+                    (Set.Poly.of_list (List.map arrays ~f:(fun a -> a.(i))))
+                    (term_set k))
+            in
+            if covered then Some (members, Rows rows) else None)
+
+  (* [units ~term_set ~initial ~refinements keys]: [classes] without boxes,
+     each class with its rows *)
+  let units ?min_keys ?distinct ~term_set ~initial ~refinements keys =
+    classes ?min_keys ?distinct ~boxes:false ~term_set ~initial ~refinements
+      keys
+    |> List.map ~f:(fun (members, offer) ->
+        match offer with
+        | Rows rows -> (members, rows)
+        | Boxes _ -> assert false (* not built without [boxes] *))
+
+  (* the rows of an offer, every vector of every box listed (a box's first
+     member varies slowest), repeats dropped *)
+  let rows_of_offer = function
+    | Rows rows -> rows
+    | Boxes bxs -> dedup_rows (List.concat_map bxs ~f:product)
+
+  (* the vectors an offer holds, saturating *)
+  let offer_size = function
+    | Rows rows -> List.length rows
+    | Boxes bxs -> List.fold bxs ~init:0 ~f:(fun acc b -> sat_add acc (box_size b))
+
+  (* [block_in_boxes ~str lists bxs]: whether every vector of the block
+     [prod lists] (distinct strings per member) lies in the union of the
+     products of the boxes [bxs] (terms per member, member [i]'s terms
+     compared as [str i] gives them), decided without building either
+     product.  [inside i a]: every vector of the block from member [i] on is,
+     after any prefix that every box of [a] holds, in some box of [a]; the
+     question is [inside 0] of all boxes.  [inside n a] iff [a] is non-empty,
+     and [inside i a] iff for every string [s] of member [i], [inside (i + 1)]
+     holds of the boxes of [a] whose member [i] holds [s] (by induction on
+     [n - i]: a vector is in the union iff one box holds each of its
+     positions).  Memoised on [(i, a)]: at most [n * 2^#boxes] cases, each
+     over one member's strings. *)
+  let block_in_boxes ~str lists bxs =
+    let bxs =
+      Array.of_list
+        (List.map bxs ~f:(fun box ->
+             Array.of_list
+               (List.mapi box ~f:(fun i ts ->
+                    String.Set.of_list (List.map ts ~f:(str i))))))
+    in
+    let lists = Array.of_list lists in
+    let n = Array.length lists in
+    let memo = Hashtbl.Poly.create () in
+    let rec inside i a =
+      match a with
+      | [] -> false
+      | _ when i = n -> true
+      | _ -> (
+          match Hashtbl.find memo (i, a) with
+          | Some b -> b
+          | None ->
+              let b =
+                List.for_all lists.(i) ~f:(fun s ->
+                    inside (i + 1)
+                      (List.filter a ~f:(fun j -> Set.mem bxs.(j).(i) s)))
+              in
+              Hashtbl.set memo ~key:(i, a) ~data:b;
+              b)
+    in
+    inside 0 (List.init (Array.length bxs) ~f:Fn.id)
 end
 
 (* Which ordinary strategy checks [race_check_plain_spacer] and
@@ -347,16 +511,9 @@ module SteerAudit = struct
 
   let enabled = lazy (Option.is_some (Sys.getenv "COAR_MUSTRAT_STEER_AUDIT"))
 
-  (* per ranking key (by name), the pairs of the plays the run's joint
-     answers ended at *)
-  let moved :
-      (string, (Ast.LogicOld.Term.t list * Ast.LogicOld.Term.t list) list)
-      Hashtbl.t =
-    Hashtbl.create (module String)
+  let reset moved = Hashtbl.clear moved
 
-  let reset () = Hashtbl.clear moved
-
-  let answer ~source ~own ~contained per_key =
+  let answer ~moved ~source ~own ~contained per_key =
     if Lazy.force enabled then (
       let own =
         match own () with
@@ -374,7 +531,7 @@ module SteerAudit = struct
         source own contained
         (List.sum (module Int) per_key ~f:(fun (_, qs) -> List.length qs)))
 
-  let install ~key ~contains ~demand =
+  let install ~moved ~key ~contains ~demand =
     if Lazy.force enabled then
       match Hashtbl.find moved key with
       | None | Some [] -> ()
@@ -487,19 +644,81 @@ module NestedKeys = struct
     in
     List.rev (go [] t)
 
+  (* [index ~keys t]: what [apps_of k t] returns for every key [k] of [keys],
+     read by [apps_in], from one traversal of [t] instead of one per key.
+     Exact, the same lists in the same order: [apps_of k] visits the subterms
+     of [t] left to right and records an application of [k] without entering
+     it, and enters every other node structurally.  This traversal enters
+     every node in that same order, applications of a key included, and
+     records an application of a key [k] only when no enclosing node is an
+     application of [k] it recorded; those are exactly the applications
+     [apps_of k] reaches, met in the order it meets them (the nodes it does
+     not enter are those below an application of [k]).  An application
+     without arguments (the key alone) is recorded by neither.  An application
+     whose last argument is not a variable raises in [apps_of k] and is
+     stored here unconverted, so it raises the same exception in
+     [apps_in idx k], and only there.  A clause placed by footprints holds
+     hundreds of keys, and the per-key traversals of the whole clause, once
+     per substituted key, were its placing time. *)
+  let index ~keys t =
+    let is_key = Hash_set.Poly.of_list keys in
+    let idx = Hashtbl.Poly.create () in
+    let rec go inside t =
+      let descend inside =
+        match t with
+        | Logic.Var (_, _) | Logic.Con (_, _) -> ()
+        | Logic.App (t1, t2, _) | Logic.Let (_, _, t1, t2, _) ->
+            go inside t1;
+            go inside t2
+        | Logic.Bin (_, _, _, t1, _)
+        | Logic.TyApp (t1, _, _)
+        | Logic.TyLam (_, t1, _) ->
+            go inside t1
+      in
+      if Logic.Term.is_var_app t then
+        let h = Logic.Term.pvar_of_atom t in
+        if
+          Hash_set.mem is_key h
+          && not (List.mem inside h ~equal:Ident.tvar_equal)
+        then (
+          let _, args = Logic.Term.let_var_app t in
+          if not (List.is_empty args) then
+            Hashtbl.add_multi idx ~key:h ~data:args;
+          descend (h :: inside))
+        else descend inside
+      else descend inside
+    in
+    go [] t;
+    idx
+
+  (* [apps_in (index ~keys t) k] is [apps_of k t] for [k] in [keys]. *)
+  let apps_in idx key =
+    match Hashtbl.find idx key with
+    | None -> []
+    | Some l ->
+        List.map (List.rev l) ~f:(fun args ->
+            match List.rev args with
+            | ret :: rargs ->
+                (List.rev rargs, fst (Logic.Term.let_var ret))
+            | [] -> assert false (* only non-empty argument lists are stored *))
+
+  let rets_of_apps apps =
+    List.map apps ~f:snd |> List.dedup_and_sort ~compare:Ident.tvar_compare
+
   (* The results of the applications of [key] in [t], each once. *)
-  let rets_of key t =
-    List.map (apps_of key t) ~f:snd
-    |> List.dedup_and_sort ~compare:Ident.tvar_compare
+  let rets_of key t = rets_of_apps (apps_of key t)
+
+  (* [rets_of] read from an [index] holding [key] *)
+  let rets_in idx key = rets_of_apps (apps_in idx key)
 
   (* The results of the applications of the keys [keys] in [t] that are
      nested, transitively, in a variable of [rets]: an application is nested
      when one of its arguments mentions [rets] or a nested result.
      Postcondition: disjoint from [rets]. *)
-  let nested_rets ~keys t rets =
+  let nested_rets_with ~apps:apps_of_key ~keys rets =
     let apps =
       List.concat_map keys ~f:(fun k ->
-          List.map (apps_of k t) ~f:(fun (args, ret) ->
+          List.map (apps_of_key k) ~f:(fun (args, ret) ->
               ( Set.Poly.union_list (List.map args ~f:Logic.ExtTerm.fvs_of),
                 ret )))
     in
@@ -513,6 +732,53 @@ module NestedKeys = struct
     in
     let rets = Set.Poly.of_list rets in
     Set.diff (fix rets) rets |> Set.to_list
+
+  let nested_rets ~keys t rets =
+    nested_rets_with ~apps:(fun k -> apps_of k t) ~keys rets
+
+  (* [nested_rets] read from an [index] holding [keys] *)
+  let nested_rets_in idx ~keys rets =
+    nested_rets_with ~apps:(apps_in idx) ~keys rets
+
+  (* The nesting graph of [nested_rets_with ~apps ~keys]: an edge from each
+     free variable of an application's arguments to the application's result,
+     over the applications [apps k] of every key [k] of [keys]. *)
+  let nest_graph ~apps:apps_of_key ~keys =
+    let succ = Hashtbl.Poly.create () in
+    List.iter keys ~f:(fun k ->
+        List.iter (apps_of_key k) ~f:(fun (args, ret) ->
+            Set.iter
+              (Set.Poly.union_list (List.map args ~f:Logic.ExtTerm.fvs_of))
+              ~f:(fun v -> Hashtbl.add_multi succ ~key:v ~data:ret)));
+    succ
+
+  (* [nested_rets_from (nest_graph ~apps ~keys) rets] is
+     [nested_rets_with ~apps ~keys rets], the same list: the fixpoint there
+     adds an application's result once a variable of its arguments is in
+     scope, so it is the set of variables reachable from [rets] by these
+     edges, and both return that set less [rets] as a sorted list of a
+     [Set.Poly].  The graph is built once for any number of [rets]; the
+     fixpoint rescans every application of every key per round and per call,
+     which a clause with thousands of keys asked once per key. *)
+  let nested_rets_from succ rets =
+    let seen = Hash_set.Poly.of_list rets in
+    let rec visit = function
+      | [] -> ()
+      | v :: todo ->
+          let next =
+            List.filter
+              (Option.value ~default:[] (Hashtbl.find succ v))
+              ~f:(fun w ->
+                if Hash_set.mem seen w then false
+                else (
+                  Hash_set.add seen w;
+                  true))
+          in
+          visit (next @ todo)
+    in
+    visit rets;
+    Set.diff (Set.Poly.of_list (Hash_set.to_list seen)) (Set.Poly.of_list rets)
+    |> Set.to_list
 
   (* [keys] reordered so that a key comes after every key it is nested in
      (in [t]); keys unrelated by nesting keep their relative order, and a
@@ -708,11 +974,90 @@ module TermAlternatives = struct
     | And of t list
     | Or of t list
     | Alts of t list  (** one disjunct per term of a key (alternatives) *)
+    | Bind of bind
+        (** the alternatives of one key (or unit) without copying: the
+            disjunction, over the rows, of [body] with the results [ys]
+            replaced by the row's terms ([bind_term_alternatives]) *)
+
+  (* A [Bind] node: [ys] are pairwise distinct result variables bound by the
+     node (a universal of the clause before placement, eliminated from its
+     environment, hence their sorts are kept here), [rows] are lists of terms
+     aligned with [ys], at least one, none of which mentions a variable of
+     [ys] (a row is closed under itself, as the one-point rule's row maps
+     are), and [body] mentions [ys] freely.  Its meaning is
+     [\/_{rho in rows} body[rho/ys]]; the variables of [ys] are not free in
+     the node.  No variable bound by a [Bind] inside [body] is free in a row
+     of an enclosing [Bind] or in a substitution applied to the node, so
+     substituting under the node captures nothing (the one-point rule's
+     results are distinct universals, and a key whose arguments mention a
+     result is placed inside the key of that result). *)
+  and bind = { ys : Logic.sort_env_list; rows : Logic.term list list; body : t }
+
+  (* [subst_tree sub t]: [t] with the variables of [sub] replaced, leaves and
+     rows alike; a [Bind] node's own [ys] are removed from [sub] below it.
+     Precondition: the terms of [sub] mention no variable a [Bind] of [t]
+     binds (see [bind]), so nothing is captured. *)
+  let rec subst_tree sub = function
+    | Leaf t -> Leaf (Logic.ExtTerm.subst sub t)
+    | And ts -> And (List.map ts ~f:(subst_tree sub))
+    | Or ts -> Or (List.map ts ~f:(subst_tree sub))
+    | Alts ts -> Alts (List.map ts ~f:(subst_tree sub))
+    | Bind { ys; rows; body } ->
+        let inner = List.fold ys ~init:sub ~f:(fun m (y, _) -> Map.Poly.remove m y) in
+        Bind
+          {
+            ys;
+            rows = List.map rows ~f:(List.map ~f:(Logic.ExtTerm.subst sub));
+            body = (if Map.Poly.is_empty inner then body else subst_tree inner body);
+          }
+
+  (* The substitution of a [Bind]'s row. *)
+  let row_sub ys row =
+    Map.Poly.of_alist_exn (List.map2_exn ys row ~f:(fun (y, _) t -> (y, t)))
+
+  (* [expand t]: [t] with every [Bind] node replaced by the [Alts] of one copy
+     of its (expanded) body per row, the row substituted -- the tree as the
+     copying placement builds it; a copy that is itself an [Alts] is spliced
+     in ([or] is associative).  The formula it denotes is unchanged. *)
+  let rec expand = function
+    | Leaf _ as t -> t
+    | And ts -> And (List.map ts ~f:expand)
+    | Or ts -> Or (List.map ts ~f:expand)
+    | Alts ts -> Alts (List.map ts ~f:expand)
+    | Bind { ys; rows; body } ->
+        let body = expand body in
+        Alts
+          (List.concat_map rows ~f:(fun row ->
+               match subst_tree (row_sub ys row) body with
+               | Alts cs -> cs
+               | c -> [ c ]))
 
   let rec to_term = function
     | Leaf t -> t
     | And ts -> Logic.BoolTerm.and_of (List.map ts ~f:to_term)
     | Or ts | Alts ts -> Logic.BoolTerm.or_of (List.map ts ~f:to_term)
+    | Bind _ as t -> to_term (expand t)
+
+  (* [to_term_keep t]: the formula [to_term t] denotes, built without
+     dropping anything: [to_term] goes through [BoolTerm.and_of]/[or_of],
+     which absorb a conjunction holding [false] and a disjunction holding
+     [true], so a leaf beside such a constant -- a key literal among them --
+     is absent from [to_term t] although the tree (and the clause it was read
+     from) still holds it.  Guarantees: every leaf of [t] (of [expand t]) is a
+     subterm of the result, so its free variables are [fvs_of t]'s; the
+     result is equivalent to [to_term t]. *)
+  let rec to_term_keep t =
+    let join op unit ts =
+      match List.map ts ~f:to_term_keep with
+      | [] -> Logic.BoolTerm.mk_bool unit
+      | t0 :: rest ->
+          List.fold rest ~init:t0 ~f:(fun acc u -> Logic.Term.mk_apps (op ()) [ acc; u ])
+    in
+    match t with
+    | Leaf t -> t
+    | And ts -> join Logic.BoolTerm.mk_and true ts
+    | Or ts | Alts ts -> join Logic.BoolTerm.mk_or false ts
+    | Bind _ -> to_term_keep (expand t)
 
   (* The tree of the connectives [and]/[or] of an NNF formula; everything else
      (a literal, a quantifier, an equality between Booleans, an if-then-else)
@@ -725,15 +1070,22 @@ module TermAlternatives = struct
         Or (List.map (Logic.BoolTerm.disjuncts_of t) ~f:of_nnf)
     | _ -> Leaf t
 
+  (* [f] on every leaf; a [Bind] node is expanded first, since [f] may
+     rewrite variables its rows bind. *)
   let rec map_leaves ~f = function
     | Leaf t -> Leaf (f t)
     | And ts -> And (List.map ts ~f:(map_leaves ~f))
     | Or ts -> Or (List.map ts ~f:(map_leaves ~f))
     | Alts ts -> Alts (List.map ts ~f:(map_leaves ~f))
+    | Bind _ as t -> map_leaves ~f (expand t)
 
   let rec fvs_of = function
     | Leaf t -> Logic.ExtTerm.fvs_of t
     | And ts | Or ts | Alts ts -> Set.Poly.union_list (List.map ts ~f:fvs_of)
+    | Bind { ys; rows; body } ->
+        Set.Poly.union_list
+          (Set.diff (fvs_of body) (Set.Poly.of_list (List.map ys ~f:fst))
+          :: List.concat_map rows ~f:(List.map ~f:Logic.ExtTerm.fvs_of))
 
   (* [mem_fv x t] is [Set.mem (Logic.ExtTerm.fvs_of t) x], case for case:
      a variable counts unless it is a dummy term or a name of the function
@@ -758,9 +1110,24 @@ module TermAlternatives = struct
      of a tree is the union of its leaves' sets, so the intersection is
      non-empty iff some leaf has some member of [ys] free.  Allocation-free,
      stopping at the first such leaf. *)
+  (* The results bound by the [Bind] nodes of a tree: with [fvs_of], every
+     name a fresh name drawn for the tree's clause must avoid. *)
+  let rec bound_of = function
+    | Leaf _ -> Set.Poly.empty
+    | And ts | Or ts | Alts ts -> Set.Poly.union_list (List.map ts ~f:bound_of)
+    | Bind { ys; body; _ } ->
+        Set.union (Set.Poly.of_list (List.map ys ~f:fst)) (bound_of body)
+
   let rec tree_meets ys = function
     | Leaf t -> Set.exists ys ~f:(fun y -> mem_fv y t)
     | And ts | Or ts | Alts ts -> List.exists ts ~f:(tree_meets ys)
+    | Bind { ys = bs; rows; body } ->
+        List.exists rows ~f:(List.exists ~f:(fun t ->
+            Set.exists ys ~f:(fun y -> mem_fv y t)))
+        || tree_meets
+             (Set.filter ys ~f:(fun y ->
+                  not (List.exists bs ~f:(fun (b, _) -> Ident.tvar_equal b y))))
+             body
 
   (* [inner_vars ~uni_senv ~is_key ~heads tree]: for each key with a
      literal [not K(a, r)] in the NNF tree [tree] of a clause, the universals
@@ -773,7 +1140,18 @@ module TermAlternatives = struct
      side's choices), but with the results of the keys whose arguments mention
      an inner universal, transitively.  The set may also hold a variable bound in a branch
      beside the binder inside the node; renaming that apart per copy is
-     exact too, and only widens the placement. *)
+     exact too, and only widens the placement.
+
+     Contract.  Assumes [is_key] recognises the keys, and that a key
+     literal's last argument, when a variable, is its result.  Guarantees:
+     the result's domain is exactly the keys with a literal [not K(a, r)]
+     reachable in [tree] through [And]/[Or]/[Alts] nodes (not under a
+     [Bind]), a literal beside a constant included.  The keys, their results
+     and their nesting are read from [to_term_keep tree], which holds every
+     leaf, so each key of the domain has its entry there; [to_term tree]
+     would not do: it drops a key whose literals all lie under a
+     disjunction with a [true] disjunct or a conjunction with a [false]
+     conjunct, and the lookup of that key's results would raise. *)
   let inner_vars ~uni_senv ~is_key ~heads tree =
     let key_lit = function
       | Leaf l when Logic.BoolTerm.is_not l -> (
@@ -810,7 +1188,7 @@ module TermAlternatives = struct
           List.iteri ts ~f:(fun i d ->
               if Option.is_none (key_lit d) then collect (path @ [ i ]) d)
       | And ts | Alts ts -> List.iteri ts ~f:(fun i d -> collect (path @ [ i ]) d)
-      | Leaf _ -> (
+      | Leaf _ | Bind _ -> (
           match key_lit t with
           | Some (k, args, y) ->
               note k path args
@@ -823,7 +1201,7 @@ module TermAlternatives = struct
       match (path, t) with
       | [], _ -> t
       | i :: rest, (And ts | Or ts | Alts ts) -> subtree rest (List.nth_exn ts i)
-      | _ :: _, Leaf _ -> t
+      | _ :: _, (Leaf _ | Bind _) -> t
     in
     (* the free variables of the leaves outside the nodes at [paths] *)
     let outside paths =
@@ -833,6 +1211,7 @@ module TermAlternatives = struct
         else
           match t with
           | Leaf l -> Logic.ExtTerm.fvs_of l
+          | Bind _ -> fvs_of t
           | And ts | Or ts | Alts ts ->
               Set.Poly.union_list
                 (List.mapi ts ~f:(fun i d -> go (path @ [ i ]) d))
@@ -840,21 +1219,37 @@ module TermAlternatives = struct
       go [] tree
     in
     let memo = Hashtbl.Poly.create () in
-    let whole = to_term tree in
+    (* [to_term_keep], not [to_term]: a key literal under a disjunction
+       with a [true] disjunct (a conjunction with a [false] conjunct) is in
+       [binders] but absent from [to_term tree] *)
+    let whole = to_term_keep tree in
     let all_keys = Set.to_list (Set.filter (Logic.ExtTerm.fvs_of whole) ~f:is_key) in
+    (* every key's applications in [whole] from one traversal
+       ([NestedKeys.index]: the same lists as one traversal per key), and the
+       nesting graph over them built once for every binder key below *)
+    let idx = NestedKeys.index ~keys:all_keys whole in
     let rets_of = Hashtbl.Poly.create () in
     List.iter all_keys ~f:(fun k ->
-        Hashtbl.set rets_of ~key:k ~data:(NestedKeys.rets_of k whole));
+        Hashtbl.set rets_of ~key:k ~data:(NestedKeys.rets_in idx k));
+    let nest =
+      lazy (NestedKeys.nest_graph ~apps:(NestedKeys.apps_in idx) ~keys:all_keys)
+    in
+    (* [owners v]: the keys one of whose results is [v] ([all_keys] has no
+       duplicates, so the union over the keys other than [key] holds [v]
+       exactly when some owner of [v] is not [key]) *)
+    let owners = Hashtbl.Poly.create () in
+    List.iter all_keys ~f:(fun k ->
+        List.iter (Hashtbl.find_exn rets_of k) ~f:(fun v ->
+            Hashtbl.add_multi owners ~key:v ~data:k));
     Hashtbl.fold binders ~init:Map.Poly.empty
       ~f:(fun ~key ~data:(paths, afvs, sibs) acc ->
         (* the results of the other keys: the same side's choices, which the
            key may depend on unless they owe something to an inner universal
            (added back below) *)
-        let other_rets =
-          Set.Poly.of_list
-            (List.concat_map all_keys ~f:(fun k ->
-                 if Ident.tvar_equal k key then []
-                 else Hashtbl.find_exn rets_of k))
+        let is_other_ret v =
+          List.exists
+            (Option.value ~default:[] (Hashtbl.find owners v))
+            ~f:(fun k -> not (Ident.tvar_equal k key))
         in
         let own_rets = Set.Poly.of_list (Hashtbl.find_exn rets_of key) in
         let paths = List.dedup_and_sort paths ~compare:(List.compare Int.compare) in
@@ -872,14 +1267,14 @@ module TermAlternatives = struct
               && (not (Set.mem heads v))
               && (not (Set.mem sibs v))
               && (not (Set.mem own_rets v))
-              && not (Set.mem other_rets v))
+              && not (is_other_ret v))
         in
         let inner =
           if Set.is_empty inner then inner
           else
             Set.union inner
               (Set.Poly.of_list
-                 (NestedKeys.nested_rets ~keys:all_keys whole
+                 (NestedKeys.nested_rets_from (Lazy.force nest)
                     (Set.to_list inner)))
         in
         Map.Poly.set acc ~key ~data:inner)
@@ -890,6 +1285,7 @@ module TermAlternatives = struct
     | Leaf _ -> 0
     | And ts | Or ts -> List.sum (module Int) ts ~f:num_alternatives
     | Alts ts -> List.length ts + List.sum (module Int) ts ~f:num_alternatives
+    | Bind { rows; body; _ } -> List.length rows + num_alternatives body
 
   (* A key to place: its name, its parameters, its terms (already
      deduplicated by the caller), its footprint and every key of the clause.
@@ -933,6 +1329,13 @@ module TermAlternatives = struct
 
   let meets k fvs = not (Set.is_empty (Set.inter k.footprint fvs))
 
+  (* With COAR_MUSTRAT_NKINDEX_TRACE set, one line per [NestedKeys.index]
+     built by [substitute] or a batched run, with the number of keys the run
+     substitutes: the firing count of the one-traversal index. *)
+  let nkindex_trace =
+    let on = Option.is_some (Sys.getenv "COAR_MUSTRAT_NKINDEX_TRACE") in
+    fun site n -> if on then eprintf "mustrat-nkindex: site=%s steps=%d\n%!" site n
+
   (* [substitute ~uni_senv ~taken k tree]: [Alts] of one copy of [tree] per
      term of [k] (per row of a unit, every member replaced by its term of the
      row at once), the key replaced by the term and the results of its
@@ -946,12 +1349,20 @@ module TermAlternatives = struct
   let substitute ~uni_senv ~taken ~inner ~heads ~outside k tree =
     let whole = to_term tree in
     let members = members_of k in
+    let nest_keys = List.filter k.all_keys ~f:(Set.mem k.footprint) in
+    (* the applications of the members and of [nest_keys], read in one
+       traversal of [whole] ([NestedKeys.index]: the same lists as one
+       traversal per key) *)
+    let idx =
+      NestedKeys.index ~keys:(List.map members ~f:fst @ nest_keys) whole
+    in
+    nkindex_trace "substitute" 1;
     let rets =
       match members with
-      | [ (key, _) ] -> NestedKeys.rets_of key whole
+      | [ (key, _) ] -> NestedKeys.rets_in idx key
       | _ ->
           List.concat_map members ~f:(fun (key, _) ->
-              NestedKeys.rets_of key whole)
+              NestedKeys.rets_in idx key)
           |> List.dedup_and_sort ~compare:Ident.tvar_compare
     in
     (* Only the keys of [k]'s footprint can have an application nested in a
@@ -963,8 +1374,7 @@ module TermAlternatives = struct
        each substitution scan the applications of all of them, and a clause
        with hundreds of keys placed by footprints (a check whose terms are not
        of the one-point form) spent minutes here. *)
-    let nest_keys = List.filter k.all_keys ~f:(Set.mem k.footprint) in
-    let local = rets @ NestedKeys.nested_rets ~keys:nest_keys whole rets in
+    let local = rets @ NestedKeys.nested_rets_in idx ~keys:nest_keys rets in
     (* with two copies or more, also the universals the choice may not
        depend on ([ChoiceScope]); one copy needs no renaming *)
     let local =
@@ -1068,22 +1478,34 @@ module TermAlternatives = struct
           Array.iteri leaves ~f:(fun i leaf ->
               Set.iter (Logic.ExtTerm.fvs_of leaf) ~f:(fun v ->
                   Hashtbl.add_multi occurrences ~key:v ~data:i));
+          (* every step of the run reads the applications of its members and
+             of its footprint's keys in the same [whole] (the steps rewrite
+             [leaves], never [whole]), so one traversal indexes them all
+             ([NestedKeys.index]: the same lists as one traversal per key and
+             per step) *)
+          let nest_keys_of k = List.filter k.all_keys ~f:(Set.mem k.footprint) in
+          let idx =
+            NestedKeys.index
+              ~keys:
+                (List.concat_map run_ks ~f:(fun k ->
+                     List.map (members_of k) ~f:fst @ nest_keys_of k))
+              whole
+          in
+          nkindex_trace "run" (List.length run_ks);
           let uni_senv =
             List.fold run_ks ~init:uni_senv ~f:(fun uni_senv k ->
                 let members = members_of k in
                 let rets =
                   match members with
-                  | [ (key, _) ] -> NestedKeys.rets_of key whole
+                  | [ (key, _) ] -> NestedKeys.rets_in idx key
                   | _ ->
                       List.concat_map members ~f:(fun (key, _) ->
-                          NestedKeys.rets_of key whole)
+                          NestedKeys.rets_in idx key)
                       |> List.dedup_and_sort ~compare:Ident.tvar_compare
                 in
-                let nest_keys =
-                  List.filter k.all_keys ~f:(Set.mem k.footprint)
-                in
+                let nest_keys = nest_keys_of k in
                 let local =
-                  rets @ NestedKeys.nested_rets ~keys:nest_keys whole rets
+                  rets @ NestedKeys.nested_rets_in idx ~keys:nest_keys rets
                 in
                 let row = List.hd_exn (rows_of k) in
                 let term_fvs =
@@ -1202,7 +1624,7 @@ module TermAlternatives = struct
                     ~outside:(outside_of idxs) spanning (rebuild sub))
         in
         (uni_senv, rebuild parts)
-    | _, (Leaf _ | Alts _) -> subst_all uni_senv tree
+    | _, (Leaf _ | Alts _ | Bind _) -> subst_all uni_senv tree
 
   (* [one_point ~uni_senv ks tree]: the placement of the keys [ks] (terms
      already deduplicated) in the NNF tree [tree] of a clause by the one-point
@@ -1251,7 +1673,11 @@ module TermAlternatives = struct
      Postcondition: the tree read as a formula ([to_term]) is equivalent,
      under the returned environment (the clause's without the eliminated
      results), to the substitution of the strategy into the whole clause.  No
-     variable is renamed, since no result survives. *)
+     variable is renamed, since no result survives.  With [bind], a record of
+     two or more alternatives is placed as a [Bind] node (its results bound
+     there, its rows the alternatives' substitutions) rather than as copies;
+     the postcondition holds with [to_term] expanding each node, and the size
+     is the sum, not the product, of the nested records' alternatives. *)
   (* how many clauses [of_clause] has placed by [one_point] in this process;
      read only by the trace of a strategy check *)
   let one_point_count = Atomic.make 0
@@ -1262,7 +1688,7 @@ module TermAlternatives = struct
   let unit_count = Atomic.make 0
   let unit_rows_count = Atomic.make 0
 
-  let one_point ~uni_senv ks tree =
+  let one_point ?(bind = false) ~uni_senv ks tree =
     let exception Fallback in
     try
       (* the record substituting the key [v] (a single key, or the unit [v]
@@ -1304,7 +1730,7 @@ module TermAlternatives = struct
             | [ d ] -> d
             | ds -> Or ds)
         | And ts -> And (List.mapi ts ~f:(fun i d -> strip (path @ [ i ]) d))
-        | Leaf _ | Alts _ -> t
+        | Leaf _ | Alts _ | Bind _ -> t
       in
       let body =
         match tree with
@@ -1326,6 +1752,7 @@ module TermAlternatives = struct
           else
             match t with
             | Leaf l -> mem_fv y l
+            | Bind _ -> tree_meets (Set.Poly.singleton y) t
             | And ts | Or ts | Alts ts ->
                 List.existsi ts ~f:(fun i d -> go (p @ [ i ]) d)
         in
@@ -1413,6 +1840,7 @@ module TermAlternatives = struct
       let rec impure_leaves acc = function
         | Leaf t -> if pure_leaf t then acc else t :: acc
         | And ts | Or ts | Alts ts -> List.fold ts ~init:acc ~f:impure_leaves
+        | Bind { body; _ } -> impure_leaves acc body
       in
       (* [k], with its applications [kapps] (member, arguments and result),
          substituted at the smallest subformula of [tree] holding the results
@@ -1452,12 +1880,33 @@ module TermAlternatives = struct
                       (List.Assoc.find_exn alt ~equal:Ident.tvar_equal m) )))
         in
         let meets t = tree_meets ys t in
+        (* With [bind], a record of two or more alternatives becomes one
+           [Bind] node over [t], its rows the substitutions [subs], instead of
+           one copy of [t] per alternative: the same disjunction, and a key
+           placed later at a node holding this one wraps it in its own [Bind]
+           (a chain) instead of copying every copy.  No result of [ys] is
+           bound by a [Bind] inside [t] (each binds the results of an earlier
+           key, distinct universals), and no term of [subs] mentions one (a
+           key whose arguments mention a result is taken before that result's
+           key), so [subst_tree] captures nothing. *)
         let subst_here t =
-          Alts
-            (List.concat_map subs ~f:(fun sub ->
-                 match map_leaves t ~f:(Logic.ExtTerm.subst sub) with
-                 | Alts cs -> cs
-                 | c -> [ c ]))
+          match subs with
+          | _ :: _ :: _ when bind ->
+              let ys = Set.to_list ys in
+              Bind
+                {
+                  ys = List.map ys ~f:(fun y -> (y, Map.Poly.find_exn uni_senv y));
+                  rows =
+                    List.map subs ~f:(fun sub ->
+                        List.map ys ~f:(Map.Poly.find_exn sub));
+                  body = t;
+                }
+          | _ ->
+              Alts
+                (List.concat_map subs ~f:(fun sub ->
+                     match subst_tree sub t with
+                     | Alts cs -> cs
+                     | c -> [ c ]))
         in
         let rec go t =
           if not (meets t) then t
@@ -1470,7 +1919,7 @@ module TermAlternatives = struct
                     rebuild (List.map ts ~f:(fun u -> if meets u then go u else u))
                 | _, [] -> subst_here t
                 | ms, others -> rebuild (others @ [ subst_here (rebuild ms) ]))
-            | Leaf _ | Alts _ -> subst_here t
+            | Leaf _ | Alts _ | Bind _ -> subst_here t
         in
         go tree
       in
@@ -1517,14 +1966,24 @@ module TermAlternatives = struct
               (List.map pending ~f:(fun ((k, _, _, _), _) -> k))
           in
           let allowed = List.filter keys ~f:is_allowed in
-          let impure = impure_leaves [] tree in
+          (* the results of any key free in an impure leaf, from one walk of
+             the impure leaves: a key's results occur only in predicate-free
+             leaves iff none of them is in this set ([fvs_within]'s
+             postcondition, every result being a key's).  Asking [mem_fv] per
+             allowed key, result and impure leaf made each step a walk of the
+             impure leaves per key, about 150 s of a lustre contract's
+             placement (about 50 s this way) *)
+          let impure_rets =
+            lazy
+              (Set.Poly.union_list
+                 (List.map (impure_leaves [] tree)
+                    ~f:(Logic.Term.fvs_within (Hashtbl.mem owner))))
+          in
           let k =
             match
               List.find allowed ~f:(fun k ->
                   let rets = Hashtbl.find_exn key_rets k.key in
-                  not
-                    (List.exists impure ~f:(fun t ->
-                         Set.exists rets ~f:(fun y -> mem_fv y t))))
+                  not (Set.exists rets ~f:(Set.mem (Lazy.force impure_rets))))
             with
             | Some k -> k
             | None -> ( match allowed with k :: _ -> k | [] -> raise Fallback)
@@ -1560,8 +2019,9 @@ module TermAlternatives = struct
      each key's applications for every pair of keys they compare, which is
      cubic in the number of keys, each step a traversal of [t]; a clause of a
      transition system with several hundred keys then never finished.  Here
-     each key's applications are read once ([NestedKeys.apps_of], one
-     traversal per key), the nesting of results is reachability in the graph
+     each key's applications are read once, all of them from one traversal
+     of [t] ([NestedKeys.index]; one traversal per key was still the time of
+     a clause with thousands of keys), the nesting of results is reachability in the graph
      with an edge from each variable of an application's arguments to its
      result, the classes are the components of a union-find, and the order is
      the same greedy choice (the first remaining key nested in no remaining
@@ -1577,11 +2037,15 @@ module TermAlternatives = struct
      in a result of [k] (the keys [k]'s substitution renames with its copies),
      read off the same reachability. *)
   and nesting_with_below ~keys t =
+    (* every key's applications from one traversal of [t]
+       ([NestedKeys.index]: the same lists, in the same order, as
+       [NestedKeys.apps_of k t] per key) *)
+    let idx = NestedKeys.index ~keys t in
     let keys = Array.of_list keys in
     let n = Array.length keys in
     let apps =
       Array.map keys ~f:(fun k ->
-          List.map (NestedKeys.apps_of k t) ~f:(fun (args, ret) ->
+          List.map (NestedKeys.apps_in idx k) ~f:(fun (args, ret) ->
               ( Set.Poly.union_list (List.map args ~f:Logic.ExtTerm.fvs_of),
                 ret )))
     in
@@ -1697,7 +2161,10 @@ module TermAlternatives = struct
      Keys are substituted outer ones first ([NestedKeys.order]), as in the
      whole-clause substitution, so the two read one strategy the same way;
      where [one_point] applies, no result survives and no order between
-     unrelated keys is needed.
+     unrelated keys is needed.  With [bind] ([bind_term_alternatives]),
+     [one_point] places a record of several alternatives as a [Bind] node,
+     not as copies (the footprint placement never does); every consumer
+     either reads such nodes or expands them ([expand]).
 
      With [joint] ([joint_term_alternatives]), [joint lone] gives the units
      among the keys [lone] (those related by nesting to no other key of the
@@ -1724,8 +2191,11 @@ module TermAlternatives = struct
       ref =
     ref (fun ~dedup:_ _ _ -> ())
 
-  let of_clause ?joint ~dedup strat_fn (uni_senv, phi) =
-    !clause_observer ~dedup strat_fn (uni_senv, phi);
+  (* how many clauses [of_clause] has split at the root over a unit's boxes
+     in this process; read only by tests *)
+  let box_splits = Atomic.make 0 (* global-ok: a process-wide counter that no solving path reads, only tests *)
+
+  let rec place_clause ?(bind = false) ~fixed ?joint ~dedup strat_fn (uni_senv, phi) =
     let fvs = Logic.ExtTerm.fvs_of phi in
     let present, footprint_of, below_of =
       Common.PhaseTime.with_phase "nesting" @@ fun () ->
@@ -1760,7 +2230,9 @@ module TermAlternatives = struct
       Common.PhaseTime.with_phase "dedup" @@ fun () ->
       List.map present ~f:(fun key ->
           let params, terms = Map.Poly.find_exn strat_fn key in
-          (key, (params, terms, dedup params terms)))
+          match Map.Poly.find fixed key with
+          | Some ts -> (key, (params, Set.Poly.of_list ts, ts))
+          | None -> (key, (params, terms, dedup params terms)))
     in
     let kept_map = Map.Poly.of_alist_exn kept in
     let kept_of key = Map.Poly.find_exn kept_map key in
@@ -1798,11 +2270,13 @@ module TermAlternatives = struct
       | None -> []
       | Some joint -> (
           let joint_classes =
-            Common.PhaseTime.with_phase "classes" @@ fun () -> joint present
+            Common.PhaseTime.with_phase "classes" @@ fun () ->
+            joint
+              (List.filter present ~f:(fun k -> not (Map.Poly.mem fixed k)))
           in
           Common.PhaseTime.with_phase "reps" @@ fun () ->
           let class_units =
-            List.map joint_classes ~f:(fun (members, rows) ->
+            List.map joint_classes ~f:(fun (members, offer) ->
                 let reps =
                   List.map members ~f:(fun m ->
                       let params, _, kept_terms = kept_of m in
@@ -1816,19 +2290,23 @@ module TermAlternatives = struct
                                    (dedup params (Set.Poly.of_list [ t'; t ]))
                                  = 1)))
                 in
-                let rows =
-                  List.fold rows ~init:[] ~f:(fun acc row ->
-                      let row =
-                        List.map2_exn reps row ~f:(fun rep t -> rep t)
-                      in
-                      if
-                        List.mem acc row
-                          ~equal:(List.equal JointTerms.equal_terms)
-                      then acc
-                      else row :: acc)
-                  |> List.rev
-                in
-                (members, rows))
+                match offer with
+                | JointTerms.Rows rows ->
+                    ( members,
+                      JointTerms.Rows
+                        (JointTerms.dedup_rows
+                           (List.map rows ~f:(fun row ->
+                                List.map2_exn reps row ~f:(fun rep t -> rep t))))
+                    )
+                | JointTerms.Boxes bxs ->
+                    (* the image of a box under a map per position is the box
+                       of the positions' images *)
+                    ( members,
+                      JointTerms.Boxes
+                        (List.map bxs ~f:(fun box ->
+                             List.map2_exn reps box ~f:(fun rep ts ->
+                                 JointTerms.distinct_list (List.map ts ~f:rep))))
+                    ))
           in
           match class_units with
           | [] -> []
@@ -1843,12 +2321,33 @@ module TermAlternatives = struct
                     if Set.mem in_class k then None
                     else
                       let _, _, terms = kept_of k in
-                      Some ([ k ], List.map terms ~f:(fun t -> [ t ])))
+                      Some
+                        ( [ k ],
+                          JointTerms.Rows (List.map terms ~f:(fun t -> [ t ])) ))
               in
+              (* rows of one position are one box; wider rows are a box each *)
+              let boxes_of = function
+                | JointTerms.Boxes bxs -> bxs
+                | JointTerms.Rows [] -> []
+                | JointTerms.Rows ([ _ ] :: _ as rows) ->
+                    [ [ List.map rows ~f:List.hd_exn ] ]
+                | JointTerms.Rows rows ->
+                    List.map rows ~f:(List.map ~f:(fun t -> [ t ]))
+              in
+              (* rows with rows: the product of the rows, as before boxes;
+                 otherwise the union of the pairwise products of the boxes,
+                 which is the product of the two unions *)
               let merge g1 g2 =
                 ( fst g1 @ fst g2,
-                  List.concat_map (snd g1) ~f:(fun r1 ->
-                      List.map (snd g2) ~f:(fun r2 -> r1 @ r2)) )
+                  match (snd g1, snd g2) with
+                  | JointTerms.Rows rows1, JointTerms.Rows rows2 ->
+                      JointTerms.Rows
+                        (List.concat_map rows1 ~f:(fun r1 ->
+                             List.map rows2 ~f:(fun r2 -> r1 @ r2)))
+                  | o1, o2 ->
+                      JointTerms.Boxes
+                        (List.concat_map (boxes_of o1) ~f:(fun b1 ->
+                             List.map (boxes_of o2) ~f:(fun b2 -> b1 @ b2))) )
               in
               let mem_group (ms, _) k = List.mem ms k ~equal:Ident.tvar_equal in
               (* the keys outside [g] between two of its members *)
@@ -1907,15 +2406,74 @@ module TermAlternatives = struct
               in
               settle groups
               |> List.filter ~f:(fun (ms, _) -> List.length ms >= 2)
-              |> List.map ~f:(fun (ms, rows) ->
+              |> List.map ~f:(fun (ms, offer) ->
                   (* the members in the clause's nesting order *)
                   let idx =
                     List.filter_map present ~f:(fun k ->
                         List.findi ms ~f:(fun _ m -> Ident.tvar_equal m k)
                         |> Option.map ~f:fst)
                   in
+                  let reorder l = List.map idx ~f:(List.nth_exn l) in
                   ( List.map idx ~f:(List.nth_exn ms),
-                    List.map rows ~f:(fun row -> List.map idx ~f:(List.nth_exn row)) )))
+                    match offer with
+                    | JointTerms.Rows rows -> JointTerms.Rows (List.map rows ~f:reorder)
+                    | JointTerms.Boxes bxs -> JointTerms.Boxes (List.map bxs ~f:reorder) )))
+    in
+    let no_inner = Map.Poly.for_all (Lazy.force inner) ~f:Set.is_empty in
+    let whole =
+      if List.is_empty kept then 1
+      else
+        List.fold kept ~init:1 ~f:(fun acc (_, (_, _, terms)) ->
+            let n = List.length terms in
+            if acc > 1_000_000_000 / Int.max 1 n then 1_000_000_000 else acc * n)
+    in
+    (* A unit offered as boxes is split at the root: the clause is placed
+       once per box, the unit's members being single keys whose terms are the
+       box's ([fixed]: kept as given, never deduplicated again, and offered to
+       no class), and the placements are joined as alternatives.  Exact: the
+       clause under a union of offers is the disjunction of the clause under
+       each, and a box is a product, which single keys place exactly; each
+       placement is given the environments of the earlier ones, so it renames
+       its results apart from every name they drew and the disjuncts share no
+       result.  Only where no key of the clause has an inner universal: a
+       unit's copies rename those apart per row, and placements split at the
+       root would share them; there the boxes are listed as rows. *)
+    match
+      List.find_map units ~f:(fun (ms, offer) ->
+          match offer with
+          | JointTerms.Boxes (_ :: _ as bxs) when no_inner -> Some (ms, bxs)
+          | _ -> None)
+    with
+    | Some (ms, bxs) ->
+        Atomic.incr box_splits;
+        if LoopPhase.timeline then
+          eprintf "mustrat-joint-box-split: members=%d boxes=%d\n%!"
+            (List.length ms) (List.length bxs);
+        let runs, _ =
+          List.fold bxs ~init:([], uni_senv) ~f:(fun (acc, senv) box ->
+              let fixed =
+                List.fold2_exn ms box ~init:fixed ~f:(fun m k ts ->
+                    Map.Poly.set m ~key:k ~data:ts)
+              in
+              let senv', tree, _ =
+                place_clause ~bind ~fixed ?joint ~dedup strat_fn (senv, phi)
+              in
+              ((senv', tree) :: acc, Map.force_merge senv senv'))
+        in
+        let runs = List.rev runs in
+        ( Map.force_merge_list (List.map runs ~f:fst),
+          Alts
+            (List.concat_map runs ~f:(fun (_, t) ->
+                 match t with Alts cs -> cs | c -> [ c ])),
+          whole )
+    | None ->
+    if
+      LoopPhase.timeline
+      && List.exists units ~f:(fun (_, o) ->
+          match o with JointTerms.Boxes _ -> true | _ -> false)
+    then eprintf "mustrat-joint-box-rows: inner universals, boxes listed as rows\n%!";
+    let units =
+      List.map units ~f:(fun (ms, offer) -> (ms, JointTerms.rows_of_offer offer))
     in
     let unit_of key =
       List.find units ~f:(fun (members, _) ->
@@ -1994,19 +2552,13 @@ module TermAlternatives = struct
         :: List.concat_map kept ~f:(fun (_, (_, _, terms)) ->
             List.map terms ~f:Logic.ExtTerm.fvs_of))
     in
-    let whole =
-      if List.is_empty kept then 1
-      else
-        List.fold kept ~init:1 ~f:(fun acc (_, (_, _, terms)) ->
-            let n = List.length terms in
-            if acc > 1_000_000_000 / Int.max 1 n then 1_000_000_000 else acc * n)
-    in
     (* the census line of [joint_term_alternatives]'s measurements, for a
        clause of at least 50 keys: how many keys, how many have no other key
        in their footprint, the largest footprint (in keys), the units and
        their rows; nothing without the variable *)
     if
       List.length present >= 50
+      && Map.Poly.is_empty fixed
       && Option.is_some (Sys.getenv "COAR_MUSTRAT_JOINT_CENSUS")
     then (
       let present_set = Set.Poly.of_list present in
@@ -2035,9 +2587,6 @@ module TermAlternatives = struct
       (* The one-point rule replaces each result by its term and renames
          nothing, so it is taken only where no key has an inner universal
          to rename apart per copy. *)
-      let no_inner =
-        Map.Poly.for_all (Lazy.force inner) ~f:Set.is_empty
-      in
 
 
       let uni_senv, tree =
@@ -2045,7 +2594,7 @@ module TermAlternatives = struct
           if not no_inner then None
           else
             Common.PhaseTime.with_phase "one-point" @@ fun () ->
-            one_point ~uni_senv ks nnf_tree
+            one_point ~bind ~uni_senv ks nnf_tree
         with
         | Some placed ->
             Atomic.incr one_point_count;
@@ -2058,6 +2607,10 @@ module TermAlternatives = struct
               ~heads ~outside:Set.Poly.empty ks nnf_tree
       in
       (uni_senv, tree, whole)
+
+  let of_clause ?bind ?joint ~dedup strat_fn (uni_senv, phi) =
+    !clause_observer ~dedup strat_fn (uni_senv, phi);
+    place_clause ?bind ~fixed:Map.Poly.empty ?joint ~dedup strat_fn (uni_senv, phi)
 end
 
 module ClauseChoiceScope = struct
@@ -2335,7 +2888,10 @@ module CheckCnf = struct
      clause count ([cnf_size] of its NNF) exceeds [bound] replaced by its
      [name_disjunctions] form and the definitions, the names added to the
      predicates as ordinary unknowns; and the number of formulas so replaced
-     and of names drawn.  With [~by_size:true] a formula within the bound is
+     and of names drawn.  A formula [name_disjunctions] draws no name in is
+     replaced by its rebuilt form when that form's clause count is smaller
+     (the rebuild drops constant operands; see below); this is not counted
+     as a replacement.  With [~by_size:true] a formula within the bound is
      replaced too when its named form's clauses are smaller in total
      ([cnf_weight]'s size, summed over the named formula and its
      definitions) than the formula's own; a rejected naming draws no name
@@ -2397,6 +2953,8 @@ module CheckCnf = struct
       in
       let exi_senv_of () = !merged in
       let replaced = ref 0 in
+      (* formulas replaced by their constant-dropped form with no name *)
+      let simplified = ref 0 in
       let formulas =
         List.concat_map formulas ~f:(fun (uni_senv, phi) ->
             (* the steps below are phases of the account (a phase returns
@@ -2437,7 +2995,32 @@ module CheckCnf = struct
                 in
                 named < snd (cnf_weight exi_senv uni_senv nnf)
               in
-              if List.is_empty defs then [ (uni_senv, phi) ]
+              if List.is_empty defs then
+                (* No name drawn, but [phi'] is [nnf] rebuilt by
+                   [BoolTerm.and_of]/[or_of], which drop a [true] conjunct
+                   and a [false] disjunct and collapse a conjunction with a
+                   [false] operand to [false] (a disjunction with a [true]
+                   one to [true]): equivalent to [phi] at every value of the
+                   universals and the predicates, and over a subset of its
+                   free variables.  [cnf_size] does not read constants, so
+                   an operand whose guard is the constant [false] still
+                   multiplies [phi]'s count; one check held a disjunction of
+                   fourteen operands, twelve of them [false /\ ..] of count
+                   3, whose clausal form was 2 x 3^12 = 1,062,882 clauses
+                   while [phi'] has a handful.  The rebuild also flattens
+                   nested conjunctions, merging predicate-free conjuncts
+                   that [cnf_size] counted once per nesting level, which
+                   lowers the count too.  So [phi'] replaces [phi] when its
+                   count is strictly smaller, and [phi] stays otherwise.  Exact: no symbol is added and the formula's
+                   models are unchanged. *)
+                let size' = cnf_size exi_senv uni_senv phi' in
+                if Option.is_some counted && size' < size then (
+                  incr simplified;
+                  if LoopPhase.timeline then
+                    eprintf "mustrat-constants-dropped: clauses=%d->%d\n%!"
+                      size size';
+                  [ (uni_senv, phi') ])
+                else [ (uni_senv, phi) ]
               else if size > bound then (
                 incr replaced;
                 (uni_senv, phi') :: defs)
@@ -2455,7 +3038,7 @@ module CheckCnf = struct
                 merged := merged_before;
                 [ (uni_senv, phi) ]))
       in
-      if Map.Poly.is_empty !new_senv then (0, 0, pcsp)
+      if Map.Poly.is_empty !new_senv && !simplified = 0 then (0, 0, pcsp)
       else
         let params =
           {
@@ -2469,6 +3052,101 @@ module CheckCnf = struct
         ( !replaced,
           Map.Poly.length !new_senv,
           PCSP.Problem.of_formulas ~params (Set.Poly.of_list formulas) )
+
+  (* [name_tree ~fresh ~exi_senv_of leaf (uni_senv, tree)]: the CHC form of a
+     clause placed by [TermAlternatives.of_clause] ([leaf] is the substitution
+     into CHC form the check applies, made once per check and applied to each
+     leaf), with every [Alts] node
+     that meets [name_alternatives]'s conditions -- at least two alternatives, each with
+     predicate atoms only negatively, the product of their CNF sizes above
+     their sum plus one -- replaced by [not N_1(z_1) \/ .. \/ not N_k(z_k)],
+     returned with the definitions [N_tau(z_tau) \/ R_tau], [z_tau] the
+     universals [R_tau] mentions.  Inner nodes are named first, so an outer
+     alternative may mention an inner name, negatively.  An [Alts] node that
+     does not meet the conditions stays a disjunction.  [exi_senv_of ()] is
+     the problem's predicates together with the names drawn so far, so that
+     an inner name counts as an atom when an outer node is sized.
+
+     A [Bind] node [ys, rows, body] (rows [rho_1 .. rho_k]) is judged by the
+     same conditions on its copies [B[rho_i]], [B] its body with the inner
+     nodes named; when they hold it is named by ONE predicate,
+     [not N(z)[rho_1] \/ .. \/ not N(z)[rho_k]] with the one definition
+     [N(z) \/ B], [z] the universals and results of [ys] that [B] mentions
+     (the results being universals of the definition), else it becomes the
+     disjunction of the copies.  Exact by the same argument: [N := not B]
+     turns the node into [\/_i B[rho_i]], the node itself, and the
+     definition, read at [z[rho_i]], gives [not N(z)[rho_i] => B[rho_i]].
+     A chain of nested [Bind] nodes so costs one definition and [k] atoms per
+     node, where copies would cost the product of the nodes' row counts.
+
+     Exact at any position, not only at the top of the clause: an [Alts] node
+     sits under [and] and [or] only, so the clause is monotone in it.  Taking
+     [N_tau := not R_tau] turns the named clause back into the clause; and the
+     definitions give [not N_tau => R_tau], so by monotonicity the named clause
+     implies the clause.  So an interpretation of the original predicates
+     satisfies the clause iff it extends to the [N_tau] satisfying the named
+     clause and the definitions.  Each [N_tau] is non-recursive and defined
+     only by its definition, so unfolding the [N] nodes of a derivation of the
+     named system gives a derivation of the unnamed one.  A [Bind]'s rows are
+     substituted after [leaf], which is substituting before when they carry no
+     predicate; a node with a row that does is expanded first. *)
+  let name_tree ~fresh ~exi_senv_of leaf (uni_senv, tree) =
+    let defs = ref [] in
+    let worth exi_senv senv rs =
+      let sizes = List.map rs ~f:(cnf_size exi_senv senv) in
+      List.length rs >= 2
+      && List.for_all rs ~f:(negative_only exi_senv senv)
+      && List.fold sizes ~init:1 ~f:cnf_mul
+         > List.fold sizes ~init:0 ~f:cnf_add + 1
+    in
+    (* a fresh [N] over the variables of [senv] that [r] mentions, defined
+       by [N(z) \/ r]; its application *)
+    let define senv r =
+      let zs =
+        Set.to_list (Logic.ExtTerm.fvs_of r)
+        |> List.filter_map ~f:(fun v ->
+            Option.map (Map.Poly.find senv v) ~f:(fun s -> (v, s)))
+      in
+      let n =
+        fresh (Logic.Sort.mk_fun (List.map zs ~f:snd @ [ Logic.BoolTerm.SBool ]))
+      in
+      let napp =
+        Logic.ExtTerm.mk_var_app n (List.map zs ~f:(fst >> Logic.ExtTerm.mk_var))
+      in
+      defs := (Map.Poly.of_alist_exn zs, Logic.BoolTerm.or_of [ napp; r ]) :: !defs;
+      napp
+    in
+    let rec go senv = function
+      | TermAlternatives.Leaf t -> leaf t
+      | TermAlternatives.And ts -> Logic.BoolTerm.and_of (List.map ts ~f:(go senv))
+      | TermAlternatives.Or ts -> Logic.BoolTerm.or_of (List.map ts ~f:(go senv))
+      | TermAlternatives.Alts ts ->
+          let rs = List.map ts ~f:(go senv >> Logic.ExtTerm.nnf_of) in
+          if not (worth (exi_senv_of ()) senv rs) then Logic.BoolTerm.or_of rs
+          else
+            Logic.BoolTerm.or_of
+            @@ List.map rs ~f:(fun r -> Logic.BoolTerm.neg_of (define senv r))
+      | TermAlternatives.Bind { TermAlternatives.rows; _ } as t
+        when List.exists rows
+               ~f:(List.exists ~f:(mentions_pred (exi_senv_of ()) senv)) ->
+          (* a row with a predicate would have to be put into CHC form as
+             well: copied, it is (never so for the one-point rule's terms) *)
+          go senv (TermAlternatives.expand t)
+      | TermAlternatives.Bind { TermAlternatives.ys; rows; body } ->
+          let senv' =
+            List.fold ys ~init:senv ~f:(fun m (y, s) -> Map.Poly.set m ~key:y ~data:s)
+          in
+          let b = Logic.ExtTerm.nnf_of (go senv' body) in
+          let copy row = Logic.ExtTerm.subst (TermAlternatives.row_sub ys row) in
+          let rs = List.map rows ~f:(fun row -> copy row b) in
+          if not (worth (exi_senv_of ()) senv rs) then Logic.BoolTerm.or_of rs
+          else
+            let napp = define senv' b in
+            Logic.BoolTerm.or_of
+            @@ List.map rows ~f:(fun row -> Logic.BoolTerm.neg_of (copy row napp))
+    in
+    let phi = go uni_senv tree in
+    ((uni_senv, phi), List.rev !defs)
 end
 
 (* The clausal form of a strategy check with every step clause guarded.
@@ -2748,19 +3426,15 @@ end
 module Make (Cfg : Config.ConfigType) = struct
   let config = Cfg.config
 
-  (* [extra_plays_inherit_lemmas]: every Spacer solve that returns a
-     counterexample keeps its lemmas for the extra counter-plays asked after
-     it ([SPACER.Solver.Carry]) *)
-  let () =
-    if config.extra_plays_inherit_lemmas && config.counter_plays_per_check > 1
-    then SPACER.Solver.Carry.capturing := true
-
   module Debug =
     Debug.Make ((val Debug.Config.(if config.verbose then enable else disable)))
 
-  (* a verbose run also prints the environments a failed term conversion
-     searched; a quiet run catches those failures silently and retries *)
-  let () = if config.verbose then Atomic.set Ast.Logic.print_unbound_envs true
+  (* A verbose operation also prints the environments a failed term
+     conversion searched; a quiet operation catches those failures silently
+     and retries.  The scope is operation-owned because several configured
+     solver modules may coexist or run in separate domains. *)
+  let with_diagnostics f =
+    Ast.Logic.with_print_unbound_envs config.verbose f
 
   (* [use_dwf = true] is MuStrat's method, not a choice a configuration makes,
      which is why it is fixed here rather than read from [config]: the rank
@@ -2797,6 +3471,7 @@ module Make (Cfg : Config.ConfigType) = struct
             elimination = SkolemPred;
             share_witnesses = No_witness_sharing;
             bool_witness = false;
+            keep_pure_exists = false;
           }
     end :
       MuCLP.Qelim.Config.ConfigType)
@@ -2838,17 +3513,100 @@ module Make (Cfg : Config.ConfigType) = struct
           let config = cfg
         end) : SolverType))
 
-  (* Budgets, in seconds, of the strategy check, each starting from
-     [chc_initial_timeout].  Under [Global_doubling] both sides read the shared
-     pair; under [Pass_turn_on_timeout] each side reads its own.  None is reset
-     between turns: a budget only grows, and only when a check at that budget
-     timed out. *)
-  let chc_timeout = ref config.chc_initial_timeout
-  let chc_timeout_backup = ref config.chc_initial_timeout
-  let chc_timeout_primal = ref config.chc_initial_timeout
-  let chc_timeout_dual = ref config.chc_initial_timeout
-  let chc_timeout_backup_primal = ref config.chc_initial_timeout
-  let chc_timeout_backup_dual = ref config.chc_initial_timeout
+  (* Budgets, in seconds, of the strategy checks of one public solve.  Child
+     domains inherit the record because they belong to that solve; an
+     independent solve installs a fresh record and restores its caller's on
+     every exit.  Within one solve none is reset between turns: a budget only
+     grows, and only when a check at that budget timed out. *)
+  module OperationState = struct
+    let scopes : (((unit -> unit) -> unit) -> unit) list ref = ref []
+    let cleanups : (unit -> unit) list ref = ref []
+
+    let slot fresh =
+      let key = Domain.DLS.new_key ~split_from_parent:Fn.id fresh in
+      let enter register =
+        let outer = Domain.DLS.get key in
+        let inner = fresh () in
+        let active = ref false in
+        register (fun () -> if !active then Domain.DLS.set key outer);
+        active := true;
+        Domain.DLS.set key inner
+      in
+      scopes := enter :: !scopes;
+      fun () -> Domain.DLS.get key
+
+    let register_cleanup f = cleanups := f :: !cleanups
+
+    let take cell =
+      let value = !cell in
+      cell := None;
+      value
+
+    let with_fresh f =
+      let restores = ref [] in
+      let entered = ref false in
+      let register restore = restores := restore :: !restores in
+      let restore_all () =
+        List.iter !restores ~f:(fun restore -> restore ())
+      in
+      let cleanup_all () =
+        if !entered then List.iter !cleanups ~f:(fun cleanup -> cleanup ())
+      in
+      let finally () =
+        Common.Timer.protect ~finally:restore_all cleanup_all
+      in
+      Common.Timer.protect ~finally
+        (fun () ->
+          List.iter !scopes ~f:(fun enter -> enter register);
+          entered := true;
+          f ())
+
+    type t = {
+      main : int ref;
+      backup : int ref;
+      primal : int ref;
+      dual : int ref;
+      backup_primal : int ref;
+      backup_dual : int ref;
+      stalls : int ref;
+      last_split_height : int ref;
+      game_largest_literal : Z.t ref;
+    }
+
+    let create () =
+      let fresh () = ref config.chc_initial_timeout in
+      {
+        main = fresh ();
+        backup = fresh ();
+        primal = fresh ();
+        dual = fresh ();
+        backup_primal = fresh ();
+        backup_dual = fresh ();
+        stalls = ref 0;
+        last_split_height = ref 0;
+        game_largest_literal = ref Z.one;
+      }
+
+    let current = slot create
+
+    let budget ~backup turn =
+      let t = current () in
+      match (config.chc_timeout_policy, backup, turn) with
+      | Config.Global_doubling, false, _ -> t.main
+      | Global_doubling, true, _ -> t.backup
+      | Pass_turn_on_timeout, false, true -> t.primal
+      | Pass_turn_on_timeout, false, false -> t.dual
+      | Pass_turn_on_timeout, true, true -> t.backup_primal
+      | Pass_turn_on_timeout, true, false -> t.backup_dual
+  end
+
+  (* Per ranking key (by name), the pairs of the plays the run's joint
+     answers ended at. *)
+  let steer_audit_moved =
+    OperationState.slot (fun () ->
+        (Hashtbl.create (module String) :
+          (string, (Ast.LogicOld.Term.t list * Ast.LogicOld.Term.t list) list)
+          Hashtbl.t))
 
   (* [carry_lemmas_across_rungs]: the lemmas of the last in-process check
      ask that ended undecided, with that check's printed problem; [None]
@@ -2863,8 +3621,104 @@ module Make (Cfg : Config.ConfigType) = struct
      the search and excludes no derivation.  The capture flag is restored
      whatever [ask] does, and when no ask has ended undecided since the
      last decided one the call does exactly what [ask ()] does. *)
-  let rung_carry : (string * SPACER.Solver.Carry.t) option ref =
-    ref None (* global-ok: per run, as the budgets above; checks are asked one at a time *)
+  let rung_carry_key :
+      (string * SPACER.Solver.Carry.t) option ref Domain.DLS.key =
+    Domain.DLS.new_key ~split_from_parent:(fun _ -> ref None) (fun () -> ref None)
+
+  let rung_carry () = Domain.DLS.get rung_carry_key
+
+  (* [accelerated chc]: [chc] with the accelerations of its convex
+     translation self-loops added and the loops accelerated
+     ([LoopAcceleration.accelerate], with the unfolded and normalised loops
+     under [accelerate_check_loops_extended]) under [accelerate_check_loops];
+     [(chc, [])] without the field.  The last result is returned again for
+     the same problem (physically), so every ask of one check is handed one
+     system: the rung carry recognises a solve by the problem it was handed
+     and by its printed form, and the accelerations use a fixed variable
+     name, so a rebuilt identical check prints identically. *)
+  let accelerated_last = ref None (* global-ok: a memo whose value is a function of its key, compared physically, so a hit in another solve, file or domain returns what a recomputation would *)
+
+  let accelerated chc =
+    if not config.accelerate_check_loops then (chc, [])
+    else
+      match !accelerated_last with
+      | Some (c, r) when phys_equal c chc -> r
+      | _ ->
+          let nonconstant =
+            config.accelerate_check_loops_extended
+            && config.accelerate_check_nonconstant_steps
+          in
+          (* under [nonconstant], the declined loops counted by reason, one
+             stderr line per check, for a census of what still declines *)
+          let declines = Hashtbl.Poly.create () in
+          (* the cubes whose conjuncts were read as equations and the loops
+             read with a fixed argument unchanged, for a census of where the
+             two readings act *)
+          let normalised = ref 0 and pinned = ref 0 in
+          let trace s =
+            Debug.print @@ lazy ("### " ^ s);
+            if String.is_substring s ~substring:" normalised: " then incr normalised;
+            if String.is_substring s ~substring:" fixed argument(s) unchanged" then
+              incr pinned;
+            if nonconstant then
+              let tag = "not accelerated: " in
+              match String.substr_index s ~pattern:tag with
+              | Some i ->
+                  Hashtbl.incr declines
+                    (String.prefix (String.drop_prefix s (i + String.length tag)) 60)
+              | None -> ()
+          in
+          let ((_, loops) as r) =
+            LoopAcceleration.accelerate ~trace
+              ~extended:config.accelerate_check_loops_extended ~nonconstant chc
+          in
+          if !normalised > 0 || !pinned > 0 then
+            eprintf "mustrat-accelerate-equations: normalised=%d pinned=%d\n%!"
+              !normalised !pinned;
+          if Hashtbl.length declines > 0 then
+            eprintf "mustrat-accelerate-declines: %s\n%!"
+              (String.concat ~sep:"; "
+                 (List.map
+                    (List.sort (Hashtbl.to_alist declines) ~compare:Stdlib.compare)
+                    ~f:(fun (why, n) -> sprintf "%s=%d" why n)));
+          if not (List.is_empty loops) then
+            eprintf "mustrat-accelerate: loops=%d\n%!" (List.length loops);
+          (* one stderr line per check with an unfolded or normalised loop
+             accelerated, for a census of where the extension acts *)
+          (let ext =
+             List.count loops ~f:(fun (l : LoopAcceleration.loop) -> l.extended)
+           in
+           if ext > 0 then
+             eprintf
+               "mustrat-accelerate-extended: loops=%d extended=%d unfolded=%d\n%!"
+               (List.length loops) ext
+               (List.count loops ~f:(fun (l : LoopAcceleration.loop) ->
+                    not l.exact)));
+          (* and one per check with a loop that resets or havocs an
+             argument, for the same census of the non-constant steps *)
+          (let free =
+             List.count loops ~f:(fun (l : LoopAcceleration.loop) ->
+                 List.exists l.free ~f:Fn.id)
+           in
+           if free > 0 then
+             eprintf "mustrat-accelerate-nonconstant: loops=%d free=%d\n%!"
+               (List.length loops) free);
+          accelerated_last := Some (chc, r);
+          r
+
+  (* Whether the last answer of the check's accelerated solver was a
+     refutation read in its vertex form with at least one gap
+     ([accelerate_vertex_reading]): set at each ask of that solver, read by
+     the read-back that follows it (rule M's keep test) and by the counters.
+     Per domain, as the asks are.  An ask between the check and its read-back
+     (a probe of the same solver) overwrites it; the reading it gates only
+     decides whether a ranking is kept or refined, never an answer. *)
+  let vertex_read_key : bool ref Domain.DLS.key =
+    Domain.DLS.new_key ~split_from_parent:(fun _ -> ref false) (fun () ->
+        ref false)
+
+  let vertex_read_set b = Domain.DLS.get vertex_read_key := b
+  let vertex_read () = !(Domain.DLS.get vertex_read_key)
 
   let ask_with_rung_carry ~budget chc ask =
     (* Printing a problem draws fresh names, which moves every later name
@@ -2875,54 +3729,38 @@ module Make (Cfg : Config.ConfigType) = struct
     let key = lazy (PCSP.Problem.str_of chc) in
     let module C = SPACER.Solver.Carry in
     let seed =
-      match !rung_carry with
+      match !(rung_carry ()) with
       | Some (k, c) when String.equal k (Lazy.force key) -> Some c
       | _ -> None
     in
-    rung_carry := None;
-    let undecided0 = !C.capture_undecided in
-    C.capture_undecided := true;
-    C.seed_next seed;
+    rung_carry () := None;
     let t0 = Common.PhaseTime.now () in
     let r =
-      Common.Timer.protect
-        ~finally:(fun () ->
-          (* a seed left unconsumed (a solver other than Spacer) must not
-             reach a later solve of another system *)
-          C.seed_next None;
-          C.capture_undecided := undecided0)
-        ask
+      C.with_capture_undecided (fun () -> C.with_seed seed ask)
     in
     let captured = C.take_for chc in
     (match (r, captured) with
     | Ok ((PCSP.Problem.Timeout | PCSP.Problem.Unknown), _), Some c ->
-        rung_carry := Some (Lazy.force key, c)
+        rung_carry () := Some (Lazy.force key, c)
     | _ -> ());
     if LoopPhase.timeline then
       eprintf
         "mustrat-rung-carry: budget=%d seeded=%d secs=%.2f kept=%d capture=%.2f\n%!"
-        budget !C.last_seeded
+        budget (C.last_seeded ())
         (Common.PhaseTime.now () -. t0)
-        (Option.value_map !rung_carry ~default:0 ~f:(fun (_, c) -> C.size c))
-        !C.last_capture_secs;
+        (Option.value_map !(rung_carry ()) ~default:0 ~f:(fun (_, c) -> C.size c))
+        (C.last_capture_secs ());
     r
 
   (* Per side (index 0 primal, 1 dual), the number of tagged re-asks
      ([chain_pair_regions_free_opponent_values]) in a row that returned no
      counter-play; reset to 0 by one that returns one.  Read only by
      [freed_reask_skip_after_failures]. *)
-  let freed_reask_failures = [| 0; 0 |]
+  let freed_reask_failures = OperationState.slot (fun () -> [| 0; 0 |])
 
   (* The budget the check of side [turn] (true = primal) uses, with the main or
      the backup CHC solver. *)
-  let chc_budget ~backup turn =
-    match (config.chc_timeout_policy, backup, turn) with
-    | Config.Global_doubling, false, _ -> chc_timeout
-    | Global_doubling, true, _ -> chc_timeout_backup
-    | Pass_turn_on_timeout, false, true -> chc_timeout_primal
-    | Pass_turn_on_timeout, false, false -> chc_timeout_dual
-    | Pass_turn_on_timeout, true, true -> chc_timeout_backup_primal
-    | Pass_turn_on_timeout, true, false -> chc_timeout_backup_dual
+  let chc_budget = OperationState.budget
 
   let backup_chc_solver () =
     let open Or_error in
@@ -2990,8 +3828,11 @@ module Make (Cfg : Config.ConfigType) = struct
   (* [validate_verdicts]: the rewrites of the input made so far by this run,
      each group a list of pairs (before, after) whose equivalence is checked
      before the strategy checks start.  Reset by [solve]. *)
-  let upstream_rewrites : (string * (LogicOld.Formula.t * LogicOld.Formula.t) list) list ref =
-    ref []
+  let upstream_rewrites =
+    OperationState.slot (fun () ->
+        ref
+          ([] :
+            (string * (LogicOld.Formula.t * LogicOld.Formula.t) list) list))
 
   let formulas_of_muclp muclp =
     muclp.query :: List.map muclp.preds ~f:(fun pred -> pred.MuCLP.Pred.body)
@@ -3009,11 +3850,11 @@ module Make (Cfg : Config.ConfigType) = struct
          @@ str_of muclp);
     let simplified = simplify muclp in
     if config.validate_verdicts then
-      upstream_rewrites :=
+      upstream_rewrites () :=
         ( "simplification",
           List.zip_exn (formulas_of_muclp muclp) (formulas_of_muclp simplified)
         )
-        :: !upstream_rewrites;
+        :: !(upstream_rewrites ());
     let muclp =
       Common.PhaseTime.with_phase "mustrat-optimize" @@ fun () ->
       Optimizer.f ~id ~elim_forall ~elim_exists ~elim_pvar_args simplified
@@ -3170,50 +4011,6 @@ module Make (Cfg : Config.ConfigType) = struct
                   what reason);
           Ok Unknown
 
-  (* [check_reads_open_term chc]: whether a formula of the check [chc] reads a
-     value the background theory leaves open -- a division or remainder whose
-     divisor is not a non-zero literal, a selector of a datatype with several
-     constructors not guarded by its own tester, a sequence read, an
-     exponentiation, a floating-point operation the standard leaves
-     underspecified -- so that the formula can be true in one model of the
-     theory and false in another.
-     Contract: [false] means every formula of [chc] has, at each valuation of
-     its variables and unknowns, one truth value in every model, so a
-     refutation of [chc] -- an unsatisfiable answer, with or without a
-     derivation -- holds in every model.  [true] promises nothing; it
-     over-approximates: every formula counts, not only those a counter-play
-     uses, a selector guarded only by an [ite] on its tester counts, and a
-     formula that cannot be converted counts.  Applications of the check's
-     defined functions are not counted: in a strategy check they are the
-     generated size functions of datatypes, total and fixed by the
-     constructor equations of their definition.
-     Why it is asked: a solver's [unsat] says only that no interpretation of
-     the unknowns satisfies the check in every model at once, which is weaker
-     than "in every model there is none" once a value is open (each model may
-     have its own); see the dual side's (C2) arms below. *)
-  let check_reads_open_term chc =
-    let open LogicOld in
-    let open_at_root = function
-      | Term.FunApp ((T_int.Div _ | T_int.Rem _ | T_real.RDiv), [ _; b ], _) ->
-          not (ClauseOld.nonzero_literal b)
-      (* an embedded formula's own terms are visited by the traversal *)
-      | Term.FunApp ((FVar _ | T_bool.Formula _), _, _) -> false
-      | Term.FunApp (sym, _, _) -> ClauseOld.theory_open_symbol sym
-      | _ -> false
-    in
-    let exi_senv = PCSP.Problem.senv_of chc in
-    Set.exists (PCSP.Problem.formulas_of chc) ~f:(fun (uni_senv, phi) ->
-        try
-          let phi =
-            ClauseOld.settle_guarded_selector_reads
-              (Logic.ExtTerm.to_old_fml exi_senv uni_senv phi)
-          in
-          let found = ref false in
-          Formula.iter_term phi ~f:(fun t ->
-              if (not !found) && open_at_root t then found := true);
-          !found
-        with exn when not (Common.Timer.is_async exn) -> true)
-
   (* For the opponent's ranking key [WF_P_], the pairs of ground states its
      ranking must contain for the checked side's derivation to be a play the
      opponent wins.  The opponent's least-fixpoint predicate [P] is visited at
@@ -3237,12 +4034,13 @@ module Make (Cfg : Config.ConfigType) = struct
      [pred_index] maps the reduction's name for each predicate ([U_Q_]) to its
      position in the equation list; a name it does not hold (the query, the
      Skolem dummies) neither extends nor resets a chain. *)
-  let pred_index : (string, int) Hashtbl.t = Hashtbl.create (module String)
+  let pred_index =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
   let set_pred_index muclp =
-    Hashtbl.clear pred_index;
+    Hashtbl.clear (pred_index ());
     List.iteri muclp.MuCLP.Problem.preds ~f:(fun i pred ->
-        Hashtbl.set pred_index
+        Hashtbl.set (pred_index ())
           ~key:(Ident.name_of_pvar @@ Ident.uninterp_pvar pred.MuCLP.Pred.name)
           ~data:i)
 
@@ -3252,12 +4050,11 @@ module Make (Cfg : Config.ConfigType) = struct
      by [solve] from the reduction itself and read only under
      [copy_blind_choices]; a predicate absent from its side's table carries no
      copy. *)
-  let copy_layout_primal : (string, MuCLP.Reducer.prefix_entry list) Hashtbl.t
-      =
-    Hashtbl.create (module String)
+  let copy_layout_primal =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
-  let copy_layout_dual : (string, MuCLP.Reducer.prefix_entry list) Hashtbl.t =
-    Hashtbl.create (module String)
+  let copy_layout_dual =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
   (* Chain pairs and their regions, with this check's predicate positions,
      trace and configuration; see [ChainRegions]. *)
@@ -3265,22 +4062,24 @@ module Make (Cfg : Config.ConfigType) = struct
   let repair_log = ChainRegions.repair_log
 
   let chain_pairs_of ?nearest_only tree ~wf_key ~arity =
-    ChainRegions.chain_pairs_of ?nearest_only ~print:Debug.print ~pred_index
+    ChainRegions.chain_pairs_of ?nearest_only ~print:Debug.print ~pred_index:(pred_index ())
       ~splice_chain_revisits:config.splice_chain_revisits tree ~wf_key ~arity
 
   let chain_regions_of ?passed ?by_mbp ?problem_sides_only ?multiphase_depth
-      ?window ?window_min_pairs ?bind_decision ?bind_step ?observe ~decisions
-      tree ~wf_key ~arity =
-    ChainRegions.chain_regions_of ~print:Debug.print ~pred_index
+      ?window ?window_min_pairs ?bind_decision ?bind_step ?observe
+      ?on_clause_rows ~decisions tree ~wf_key ~arity =
+    ChainRegions.chain_regions_of ~print:Debug.print ~pred_index:(pred_index ())
       ~drop_implied:config.chain_pair_region_drop_implied
+      ~eq_before_value:config.chain_pair_region_eq_before_value
       ~window_key:config.chain_pair_segments_window_key ?passed ?by_mbp
       ?problem_sides_only ?multiphase_depth ?window ?window_min_pairs
-      ?bind_decision ?bind_step ?observe ~decisions tree ~wf_key ~arity
+      ?bind_decision ?bind_step ?observe ?on_clause_rows ~decisions tree
+      ~wf_key ~arity
 
   (* The plays the last refinement read (the first play, then the extra
      ones), kept for [JointWall], which reads them only when its variable is
      set. *)
-  let last_refinement_plays = ref []
+  let last_refinement_plays = OperationState.slot (fun () -> ref [])
 
   (* The clauses of the check [chc], as [JointWall] reads the ranked side's
      choices between disjuncts off them (old-style clauses, as
@@ -3431,9 +4230,9 @@ module Make (Cfg : Config.ConfigType) = struct
      answer was read -- the time the check that returned the first play
      took, before any re-ask of it.  Only budgets of extra counter-plays read
      them. *)
-  let ask_started = ref 0.
+  let ask_started = OperationState.slot (fun () -> ref 0.)
 
-  let play_check_secs = ref None
+  let play_check_secs = OperationState.slot (fun () -> ref None)
 
   (* Up to [counter_plays_per_check - 1] further counter-plays of the check
      [chc] beyond the one [cex] records, each asked of [solver] at [budget]
@@ -3501,14 +4300,12 @@ module Make (Cfg : Config.ConfigType) = struct
                 in
                 let t0 = Common.PhaseTime.now () in
                 let carried = Option.value_map !carry ~default:0 ~f:SPACER.Solver.Carry.size in
-                SPACER.Solver.Carry.seed_next !carry;
                 (* a seed left unconsumed (a solver other than Spacer) must
                    not reach a later solve of a system it does not
                    over-approximate *)
                 let r =
-                  Exn.protect
-                    ~f:(fun () -> S.solve ~timeout:(Some budget) chc')
-                    ~finally:(fun () -> SPACER.Solver.Carry.seed_next None)
+                  SPACER.Solver.Carry.with_seed !carry (fun () ->
+                      S.solve ~timeout:(Some budget) chc')
                 in
                 (* a play's solve was asked of a strengthening of [chc'] next *)
                 carry :=
@@ -3521,9 +4318,9 @@ module Make (Cfg : Config.ConfigType) = struct
                      seeded=%d capture=%.2f first=%s outcome=%s\n%!"
                     (i + 1) budget
                     (Common.PhaseTime.now () -. t0)
-                    carried !SPACER.Solver.Carry.last_seeded
-                    !SPACER.Solver.Carry.last_capture_secs
-                    (match !play_check_secs with
+                    carried (SPACER.Solver.Carry.last_seeded ())
+                    (SPACER.Solver.Carry.last_capture_secs ())
+                    (match !(play_check_secs ()) with
                     | Some s -> sprintf "%.2f" s
                     | None -> "-")
                     (outcome_of r);
@@ -3536,7 +4333,7 @@ module Make (Cfg : Config.ConfigType) = struct
                   && Option.is_some (Sys.getenv "COAR_MUSTRAT_CARRY_AB")
                 then (
                   let secs = Common.PhaseTime.now () -. t0 in
-                  let seeded = !SPACER.Solver.Carry.last_seeded in
+                  let seeded = SPACER.Solver.Carry.last_seeded () in
                   let t1 = Common.PhaseTime.now () in
                   let r' = S.solve ~timeout:(Some budget) chc' in
                   eprintf
@@ -3643,23 +4440,26 @@ module Make (Cfg : Config.ConfigType) = struct
      ran out of the configured attempt budget [split_ground_alternative_budget]
      after the small budget of [split_ground_budget_after_cut] had been cut
      too.  Reset at each [solve]. *)
-  let split_cut_seen = ref false
+  let split_cut_seen = OperationState.slot (fun () -> ref false)
 
   (* [split_ground_goals_first], read through the gate of
      [split_ground_goals_first_integer_only]: whether the input passed it is
      set at each [solve]. *)
-  let split_first_gate = ref true
+  let split_first_gate = OperationState.slot (fun () -> ref true)
 
-  let split_first_on () = config.split_ground_goals_first && !split_first_gate
+  let split_first_on () =
+    config.split_ground_goals_first && !(split_first_gate ())
 
   (* The height ([GroundGoals.height]) of the derivation the last split
      that derived a counter-play returned; read by
      [freed_reask_after_split_max_height] right after the split asked before
      the solver derived one, so it is that split's.  [0] before any. *)
-  let last_split_height = ref 0
+  let last_split_height () = (OperationState.current ()).last_split_height
 
-  (* the number of splits dumped under [COAR_GROUND_SPLIT_DUMP] *)
-  let split_dump_count = ref 0
+  (* Process-wide filename allocator for splits dumped under
+     [COAR_GROUND_SPLIT_DUMP].  It is diagnostic identity, not solver state. *)
+  let split_dump_count = Atomic.make 0 (* global-ok: unique diagnostic filenames *)
+  let next_split_dump_id () = Atomic.fetch_and_add split_dump_count 1 + 1
 
   (* [split_ground_goals chc], under [split_ground_alternative_goals]: a
      counter-play of the check [chc] composed from separate derivations of the
@@ -3708,7 +4508,7 @@ module Make (Cfg : Config.ConfigType) = struct
         (match r with
         | `Nothing
           when GroundGoals.smallest_cuts_count () > cuts0
-               && (not !split_cut_seen) && large > small ->
+               && (not !(split_cut_seen ())) && large > small ->
             if box && GroundGoals.smallest_escapes_count () > escapes0 then (
               if split_census then
                 eprintf "mustrat-alt-split: large-pass-skipped escaped\n%!";
@@ -3725,7 +4525,7 @@ module Make (Cfg : Config.ConfigType) = struct
                   ~budget:large chc
               in
               if GroundGoals.smallest_cuts_count () > cuts1 then
-                split_cut_seen := true;
+                split_cut_seen () := true;
               r'
         | r -> r)
 
@@ -3764,9 +4564,9 @@ module Make (Cfg : Config.ConfigType) = struct
            replay outside the run *)
         (match Sys.getenv "COAR_GROUND_SPLIT_DUMP" with
         | Some dir ->
-            incr split_dump_count;
+            let dump_id = next_split_dump_id () in
             GroundGoals.dump_smt2
-              (sprintf "%s/split_%03d_b%d%s.smt2" dir !split_dump_count budget
+              (sprintf "%s/split_%03d_b%d%s.smt2" dir dump_id budget
                  (match budget_after_cut with
                  | Some b -> sprintf "_c%d" b
                  | None -> ""))
@@ -3807,17 +4607,17 @@ module Make (Cfg : Config.ConfigType) = struct
                  asked);
             `Won
         | Derived { leaves; derived; root } ->
-            last_split_height := GroundGoals.height root;
+            last_split_height () := GroundGoals.height root;
             census
               (sprintf
                  "derived leaves=%d derived=%d nodes=%d distinct=%d height=%d"
                  leaves derived (GroundGoals.size root)
-                 (GroundGoals.shared_size root) !last_split_height);
+                 (GroundGoals.shared_size root) !(last_split_height ()));
             `Counter_play
               (GroundGoals.to_cex ~own_heads:config.split_ground_clause_heads
                  root))
 
-  let stalls = ref 0
+  let stalls () = (OperationState.current ()).stalls
 
   (* The last ordinary check built by [solve_primal_dual], with what it was
      built from: the checked side ([true] the primal), both sides'
@@ -3825,12 +4625,12 @@ module Make (Cfg : Config.ConfigType) = struct
      checked side's problem, all compared by physical equality.  A check
      asked again for the same strategies (after a timeout) reuses it under
      [reuse_check_on_retry].  Reset at each [solve]. *)
-  let last_check = ref None
+  let last_check = OperationState.slot (fun () -> ref None)
 
   (* The key ([last_check]'s) of the last check whose bounded check was
      asked ([bounded_counterplay]), so that a retry of the same
      strategies does not ask it again.  Reset at each [solve]. *)
-  let last_bounded_ask = ref None
+  let last_bounded_ask = OperationState.slot (fun () -> ref None)
 
   (* The last copy-blind check built by [solve_primal_dual] (under
      [copy_blind_on_timeout], [untransitive_win]'s re-check,
@@ -3848,7 +4648,7 @@ module Make (Cfg : Config.ConfigType) = struct
      argument of [reuse_check_on_retry].  Kept apart from [last_check] so
      that building one kind of check does not discard the other.  Reset at
      each [solve]. *)
-  let last_copy_blind_check = ref None
+  let last_copy_blind_check = OperationState.slot (fun () -> ref None)
 
   (* Under [copy_blind_recheck_once]: the key (as [last_check]'s, compared
      by physical equality) of the last check whose copy-blind re-check after
@@ -3859,7 +4659,7 @@ module Make (Cfg : Config.ConfigType) = struct
      enough: a check of other strategies has another key and is re-checked,
      and the doubling retries only the check that just timed out.  Reset at
      each [solve]. *)
-  let copy_blind_recheck_spent = ref None
+  let copy_blind_recheck_spent = OperationState.slot (fun () -> ref None)
 
   (* Under [copy_blind_recheck_continued]: the check (keyed as
      [continuation], compared by physical equality) whose copy-blind
@@ -3869,16 +4669,15 @@ module Make (Cfg : Config.ConfigType) = struct
      process); an inherited race is a sibling's and is forgotten, never
      finished, as [ask_aside]'s copy forgets the continued check's.  Reset
      at each [solve]. *)
-  let cb_continuation = ref None
+  let cb_continuation = OperationState.slot (fun () -> ref None)
 
   (* Stop the copy of [cb_continuation], if this process started it; forget
      an inherited one.  Never returns when that copy has already claimed the
      run. *)
   let drop_cb_continuation () =
-    match !cb_continuation with
+    match OperationState.take (cb_continuation ()) with
     | None -> ()
     | Some (_, _, _, _, _, _, t) ->
-        cb_continuation := None;
         if Pid.equal t.PCSatCommon.ParallelRace.owner (Core_unix.getpid ())
         then PCSatCommon.ParallelRace.finish t
 
@@ -3889,7 +4688,7 @@ module Make (Cfg : Config.ConfigType) = struct
      ([Common.PhaseTime.now]).  Invariant: [Some] only while that race has
      not been finished by the process; whoever sets it back to [None] has
      finished the race or is about to.  Reset at each [solve]. *)
-  let continuation = ref None
+  let continuation = OperationState.slot (fun () -> ref None)
 
   let continue_census msg =
     (* stamped with the monotonic clock and the process id, so that the lines
@@ -3904,12 +4703,15 @@ module Make (Cfg : Config.ConfigType) = struct
      the copy's status), which is what a process that has lost the run must
      do before it would compute or print anything else. *)
   let drop_continuation () =
-    match !continuation with
+    match OperationState.take (continuation ()) with
     | None -> ()
     | Some (_, _, _, _, _, _, t, _) ->
-        continuation := None;
         continue_census "dropped";
         PCSatCommon.ParallelRace.finish t
+
+  let () =
+    OperationState.register_cleanup (fun () ->
+        Common.Timer.protect ~finally:drop_cb_continuation drop_continuation)
 
   (* Under [strategy_free_race_solver] and [strategy_free_race_direct_solver]:
      per side ([true] the primal) and per form ([true] the check itself,
@@ -3921,30 +4723,31 @@ module Make (Cfg : Config.ConfigType) = struct
      is forgotten, never finished, so that the sibling is left alone and the
      run's present process may start a race of its own.  Reset at each
      [solve]. *)
-  let strategy_free_races :
-      (bool * bool, PCSatCommon.ParallelRace.t) Hashtbl.t =
-    Hashtbl.Poly.create ()
+  let strategy_free_races =
+    OperationState.slot (fun () ->
+        (Hashtbl.Poly.create () :
+          (bool * bool, PCSatCommon.ParallelRace.t) Hashtbl.t))
 
   (* [strategy_free_race_running key]: whether this process has a race of
      [key]'s strategy-free check running ([key] is the side and whether the
      race asks the check itself rather than its complement); forgets an
      inherited one *)
   let strategy_free_race_running key =
-    match Hashtbl.find strategy_free_races key with
+    match Hashtbl.find (strategy_free_races ()) key with
     | None -> false
     | Some t ->
         if Pid.equal t.PCSatCommon.ParallelRace.owner (Core_unix.getpid ())
         then true
         else (
-          Hashtbl.remove strategy_free_races key;
+          Hashtbl.remove (strategy_free_races ()) key;
           false)
 
   (* Stop every strategy-free race of this process: kill and reap its copy.
      As [drop_continuation], this never returns when a copy has already
      claimed the run. *)
   let drop_strategy_free_races () =
-    let races = Hashtbl.to_alist strategy_free_races in
-    Hashtbl.clear strategy_free_races;
+    let races = Hashtbl.to_alist (strategy_free_races ()) in
+    Hashtbl.clear (strategy_free_races ());
     List.iter races ~f:(fun (_, t) ->
         if Pid.equal t.PCSatCommon.ParallelRace.owner (Core_unix.getpid ())
         then PCSatCommon.ParallelRace.finish t)
@@ -3963,17 +4766,16 @@ module Make (Cfg : Config.ConfigType) = struct
      of one fixpoint predicate on the side where that predicate is a least
      fixpoint, so primal and dual keys never share a name.  Reset at each
      [solve]. *)
-  let wf_rank_pairs :
-      (string, (LogicOld.Term.t list * LogicOld.Term.t list) list) Hashtbl.t =
-    Hashtbl.create (module String)
+  let wf_rank_pairs =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
   (* Under [skolem_term_window]: per Skolem key (by name), its terms, most
      recently added first.  Invariant: the key's term set in the strategy is
      the set of this list's elements, whenever the key has been refined
      since the last [solve]; a key not in the table still has the term set
      it was initialised with.  Reset at each [solve]. *)
-  let skolem_term_order : (string, Logic.term list) Hashtbl.t =
-    Hashtbl.create (module String)
+  let skolem_term_order =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
   (* Under [joint_term_alternatives]: per Skolem key (by name), the history
      [JointTerms] reads -- its initial terms (the term set it held when a
@@ -3982,13 +4784,13 @@ module Make (Cfg : Config.ConfigType) = struct
      touched it with the terms it proposed.  Refinements are numbered by
      [joint_refinement_id], one number per read-back.  A key absent from the
      tables has not been refined.  Reset at each [solve]. *)
-  let joint_initial : (string, Logic.term list) Hashtbl.t =
-    Hashtbl.create (module String)
+  let joint_initial =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
-  let joint_refinements : (string, (int * Logic.term list) list) Hashtbl.t =
-    Hashtbl.create (module String)
+  let joint_refinements =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
-  let joint_refinement_id = ref 0
+  let joint_refinement_id = OperationState.slot (fun () -> ref 0)
 
   (* [relative_completeness]: the offer and the probes.
 
@@ -4037,11 +4839,12 @@ module Make (Cfg : Config.ConfigType) = struct
       final_undecided = 0;
     }
 
-  let rc_sides = [| rc_fresh_side (); rc_fresh_side () |]
+  let rc_sides =
+    OperationState.slot (fun () -> [| rc_fresh_side (); rc_fresh_side () |])
 
   let rc_reset () =
-    rc_sides.(0) <- rc_fresh_side ();
-    rc_sides.(1) <- rc_fresh_side ()
+    (rc_sides ()).(0) <- rc_fresh_side ();
+    (rc_sides ()).(1) <- rc_fresh_side ()
 
   let rc_on () =
     match config.relative_completeness with Rc_off -> false | _ -> true
@@ -4088,7 +4891,7 @@ module Make (Cfg : Config.ConfigType) = struct
      joint offer, as a refinement's proposal is.  Post: every key's term set
      only grows. *)
   let rc_offer side (strat_fn : rc_strat_fn) =
-    let st = rc_sides.(side) in
+    let st = (rc_sides ()).(side) in
     let keys, cursor =
       match st.offer_cursor with
       | Some kc -> kc
@@ -4115,8 +4918,8 @@ module Make (Cfg : Config.ConfigType) = struct
         when match rc_cap () with
              | Some l -> cursor.RelComplete.Vectors.layer <= l
              | None -> true ->
-          incr joint_refinement_id;
-          let joint_id = !joint_refinement_id in
+          incr (joint_refinement_id ());
+          let joint_id = !(joint_refinement_id ()) in
           let strat_fn, shown =
             List.foldi keys ~init:(strat_fn, []) ~f:(fun i (strat_fn, shown) k ->
                 let args, terms = Map.Poly.find_exn strat_fn k in
@@ -4127,9 +4930,9 @@ module Make (Cfg : Config.ConfigType) = struct
                 in
                 if config.joint_term_alternatives then (
                   let name = Ident.name_of_tvar k in
-                  if not (Hashtbl.mem joint_initial name) then
-                    Hashtbl.set joint_initial ~key:name ~data:(Set.to_list terms);
-                  Hashtbl.update joint_refinements name ~f:(fun rs ->
+                  if not (Hashtbl.mem (joint_initial ()) name) then
+                    Hashtbl.set (joint_initial ()) ~key:name ~data:(Set.to_list terms);
+                  Hashtbl.update (joint_refinements ()) name ~f:(fun rs ->
                       (joint_id, [ fresh ]) :: Option.value ~default:[] rs));
                 ( Map.Poly.set strat_fn ~key:k ~data:(args, Set.add terms fresh),
                   (Ident.name_of_tvar k ^ " := " ^ LogicOld.Term.str_of v.(i))
@@ -4157,7 +4960,7 @@ module Make (Cfg : Config.ConfigType) = struct
   (* The ranking tuples of a side as maps from its ranking keys to lambdas:
      [rc_rank_keys wf] with a cursor built on first use. *)
   let rc_rank_cursor_for side (strat_wf : (Ident.tvar, Logic.term) Map.Poly.t) =
-    let st = rc_sides.(side) in
+    let st = (rc_sides ()).(side) in
     match st.rank_cursor with
     | Some kc -> kc
     | None ->
@@ -4195,7 +4998,7 @@ module Make (Cfg : Config.ConfigType) = struct
      pass: the dovetailed visit of every tuple produced so far, each
      infinitely often; [None] when the side has none. *)
   let rc_dovetail side strat_wf =
-    let st = rc_sides.(side) in
+    let st = (rc_sides ()).(side) in
     let keys, _, cursor = rc_rank_cursor_for side strat_wf in
     let q = st.probe_count in
     st.probe_count <- q + 1;
@@ -4222,7 +5025,7 @@ module Make (Cfg : Config.ConfigType) = struct
      transitive is; a lost or undecided probe is no fact about anything but
      its own candidate, and nothing is refined from it. *)
   let rc_run_probes ~side ~strat_wf ~strat_fn ~ask =
-    let st = rc_sides.(side) in
+    let st = (rc_sides ()).(side) in
     let wf_of items = Map.Poly.of_alist_exn items in
     let initial = config.chc_initial_timeout in
     let retried =
@@ -4280,7 +5083,7 @@ module Make (Cfg : Config.ConfigType) = struct
      capped ranking tuple has been probed and lost after that. *)
   let rc_exhausted () =
     Option.is_some (rc_cap ())
-    && Array.for_all rc_sides ~f:(fun st ->
+    && Array.for_all (rc_sides ()) ~f:(fun st ->
            st.offers_done && st.final_done && st.final_undecided = 0)
 
   (* The units of [TermAlternatives.of_clause]'s [joint] argument for the
@@ -4289,21 +5092,22 @@ module Make (Cfg : Config.ConfigType) = struct
     let term_set k = snd (Map.Poly.find_exn strat_fn k) in
     List.iter lone ~f:(fun k ->
         let name = Ident.name_of_tvar k in
-        match Hashtbl.find joint_initial name with
+        match Hashtbl.find (joint_initial ()) name with
         | None -> ()
         | Some initial ->
-            Hashtbl.set joint_initial ~key:name
+            Hashtbl.set (joint_initial ()) ~key:name
               ~data:
                 (JointTerms.initial_closed ~term_set:(term_set k) ~initial
                    ~refinements:
                      (Option.value ~default:[]
-                        (Hashtbl.find joint_refinements name))));
-    JointTerms.units ~min_keys:config.joint_term_alternatives_min_keys
+                        (Hashtbl.find (joint_refinements ()) name))));
+    JointTerms.classes ~boxes:true
+      ~min_keys:config.joint_term_alternatives_min_keys
       ~distinct:config.joint_rows_distinct_terms ~term_set
-      ~initial:(fun k -> Hashtbl.find joint_initial (Ident.name_of_tvar k))
+      ~initial:(fun k -> Hashtbl.find (joint_initial ()) (Ident.name_of_tvar k))
       ~refinements:(fun k ->
         Option.value ~default:[]
-          (Hashtbl.find joint_refinements (Ident.name_of_tvar k)))
+          (Hashtbl.find (joint_refinements ()) (Ident.name_of_tvar k)))
       lone
 
   (* Per ranking key (by name), the ranking last produced by re-synthesis as
@@ -4311,8 +5115,8 @@ module Make (Cfg : Config.ConfigType) = struct
      template's parameters.  Compared with the strategy's current term by
      physical equality, so a ranking changed in any other way (a disjoined
      piece) is never taken for one of these.  Reset at each [solve]. *)
-  let wf_by_construction : (string, Logic.term) Hashtbl.t =
-    Hashtbl.create (module String)
+  let wf_by_construction =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
   (* Under [wf_resynthesis_shape_floor]: per ranking key (by name), the shape
      [(nl, np)] -- lexicographic components, pieces -- of the kind certificate
@@ -4322,15 +5126,15 @@ module Make (Cfg : Config.ConfigType) = struct
      was, and so does a refinement later undone.  Only a search-order hint:
      no entry changes which rankings a refinement admits.  Reset at each
      [solve]. *)
-  let wf_shape_of_key : (string, int * int) Hashtbl.t =
-    Hashtbl.create (module String)
+  let wf_shape_of_key =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
-  (* Under [wf_resynthesis_shape_floor = Next_shape_once]: the ranking keys
-     (by name) whose stored shape has already been stepped beyond a fitted
-     one; such a key's later shapes are stored as fitted.  Reset at each
-     [solve]. *)
-  let wf_stepped_keys : string Hash_set.t =
-    Hash_set.create (module String) (* global-ok: reset at each solve *)
+  (* Under [wf_resynthesis_shape_floor = Next_shape_once] or
+     [Next_shape_later_once]: the ranking keys (by name) whose stored shape
+     has already been stepped beyond a fitted one; such a key's later shapes
+     are stored as fitted.  Reset at each [solve]. *)
+  let wf_stepped_keys =
+    OperationState.slot (fun () -> Hash_set.create (module String))
 
   (* Under [generalise_chain_pairs]: per ranking key (by name), the regions
      (see [chain_regions_of]) of the refinements whose generalised problem
@@ -4340,22 +5144,29 @@ module Make (Cfg : Config.ConfigType) = struct
      [wf_rank_pairs] does for the ground pairs.  Each region keeps the
      certificate [chain_regions_of] gave it, by position over the copy's
      state, so it needs no renaming.  Reset at each [solve]. *)
-  let wf_rank_regions :
-      ( string,
-        (LogicOld.sort_env_list
-        * LogicOld.Formula.t
-        * (int * (Z.t list * Z.t) list) option)
-        list )
-      Hashtbl.t =
-    Hashtbl.create (module String)
+  let wf_rank_regions =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
+
+  (* Under [chain_pair_lex_candidate_nested_clauses]: per ranking key (by
+     name), the distinct transition polyhedra of the play segments whose
+     regions were kept without a certificate
+     ([ChainRegions.transition_rows]), each as sorted rows over the copy's
+     state followed by the state, in order of first appearance.  Kept from
+     every play read in this [solve], whether or not the refinement that
+     read it was accepted: the rows only add sets to the nested ranking
+     question, whose answer is checked against the regions asked, so a
+     polyhedron of a play no longer relevant can cost a candidate, never an
+     answer.  Reset at each [solve]. *)
+  let wf_transition_rows =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
   (* Under [chain_pair_regions_by_mbp]: per ranking key (by name), the one
      variable list every region of the key is renamed onto, so that two
      regions are the same constraint exactly when their formulas are
      structurally equal.  Created at the key's first region and reset at each
      [solve]. *)
-  let wf_region_vars : (string, LogicOld.sort_env_list) Hashtbl.t =
-    Hashtbl.create (module String)
+  let wf_region_vars =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
   (* [canonical_regions key regions]: [regions] (each its variables, a
      quantifier-free formula over them and its certificate, as
@@ -4372,7 +5183,7 @@ module Make (Cfg : Config.ConfigType) = struct
     | [] -> []
     | (vars0, _, _) :: _ ->
         let cvars =
-          Hashtbl.find_or_add wf_region_vars key ~default:(fun () ->
+          Hashtbl.find_or_add (wf_region_vars ()) key ~default:(fun () ->
               List.map vars0 ~f:(fun (_, s) ->
                   (Ident.mk_fresh_tvar ~prefix:(Some "GR_") (), s)))
         in
@@ -4401,7 +5212,7 @@ module Make (Cfg : Config.ConfigType) = struct
      (after its binder normalisation), at least 1; set by [solve] and read
      only by the LP candidate's literal rung
      ([chain_pair_lex_candidate_const_ladder]). *)
-  let game_largest_literal = ref Z.one
+  let game_largest_literal () = (OperationState.current ()).game_largest_literal
 
   (* The LP and certificate ranking candidates, with this check's
      configuration, trace and repair log; see [RankCandidate]. *)
@@ -4409,11 +5220,12 @@ module Make (Cfg : Config.ConfigType) = struct
     let config = config
     let print = Debug.print
     let repair_log = repair_log
-    let literal_bound () = !game_largest_literal
+    let literal_bound () = !(game_largest_literal ())
   end)
 
   let multiphase_candidate = RankCandidates.multiphase_candidate
   let lex_candidate = RankCandidates.lex_candidate
+  let cert_suffix_candidate = RankCandidates.cert_suffix_candidate
 
   (* Per-run counts of [ranking_contains]'s outcomes, in this order: pairs
      asked; decided true by simplification; decided false by
@@ -4422,34 +5234,36 @@ module Make (Cfg : Config.ConfigType) = struct
      under [ranking_contains_exact], decided contained, decided not
      contained, and left unknown by the validity check.  Reset at each
      [solve]; they decide nothing. *)
-  let contains_counts = Array.init 8 ~f:(fun _ -> Stdlib.Atomic.make 0)
-  let contains_count i = Stdlib.Atomic.incr contains_counts.(i)
-  let contains_printer_registered = Stdlib.Atomic.make false
+  let contains_counts =
+    OperationState.slot (fun () ->
+        Array.init 8 ~f:(fun _ -> Stdlib.Atomic.make 0))
 
-  (* Registers, once per process, the printer of [contains_counts]: one
-     stderr line at the process's exit, or at the phase-time account's
-     report, which a termination signal or a run handed to a forked copy
-     makes when [at_exit] does not run; printed once, whichever comes first.
+  let contains_count i = Stdlib.Atomic.incr (contains_counts ()).(i)
+
+  (* Registers the printer of this operation's [contains_counts]: one stderr
+     line at the process's exit, or at the phase-time account's report, which
+     a termination signal or a run handed to a forked copy makes when
+     [at_exit] does not run; printed once, whichever comes first.
      A copy that took over the run prints the run's counts (it inherited
      the process's counts at the fork); the process it took over from may
      print its own as of the fork first, so the last such line of a run is
      the run's. *)
   let register_contains_printer () =
-    if not (Stdlib.Atomic.exchange contains_printer_registered true) then (
-      let printed = Stdlib.Atomic.make false in
-      let report () =
-        if not (Stdlib.Atomic.exchange printed true) then
-          let g i = Stdlib.Atomic.get contains_counts.(i) in
-          Stdlib.Printf.eprintf
-            "mustrat-ranking-contains: exact=%b asked=%d true=%d false=%d \
-             undecided=%d refused=%d exact_contained=%d \
-             exact_not_contained=%d exact_unknown=%d pid=%d\n%!"
-            config.ranking_contains_exact (g 0) (g 1) (g 2) (g 3) (g 4) (g 5)
-            (g 6) (g 7)
-            (Pid.to_int (Core_unix.getpid ()))
-      in
-      Stdlib.at_exit report;
-      Common.PhaseTime.at_report report)
+    let counts = contains_counts () in
+    let printed = Stdlib.Atomic.make false in
+    let report () =
+      if not (Stdlib.Atomic.exchange printed true) then
+        let g i = Stdlib.Atomic.get counts.(i) in
+        Stdlib.Printf.eprintf
+          "mustrat-ranking-contains: exact=%b asked=%d true=%d false=%d \
+           undecided=%d refused=%d exact_contained=%d \
+           exact_not_contained=%d exact_unknown=%d pid=%d\n%!"
+          config.ranking_contains_exact (g 0) (g 1) (g 2) (g 3) (g 4) (g 5)
+          (g 6) (g 7)
+          (Pid.to_int (Core_unix.getpid ()))
+    in
+    Stdlib.at_exit report;
+    Common.PhaseTime.at_report report
 
   (* [ranking_contains ranking (a, b)]: whether the ranking [ranking] (a
      lambda over the two states' positions) holds at the ground pair [(a, b)].
@@ -4525,6 +5339,28 @@ module Make (Cfg : Config.ConfigType) = struct
                 contains_count 7;
                 false)
 
+  (* [ranking_is_convex ranking]: whether the ranking [ranking] (a lambda
+     over the two states' positions) is, in negation normal form, a
+     conjunction of linear equations and (strict or non-strict, possibly
+     negated) linear inequalities over its parameters -- a polyhedron, as the
+     single-function linear ranking relation [r(u) >= 0 /\ r(u) - r(v) >= 1]
+     is.  Then a set of ground pairs affine in a segment's indices lies in
+     the ranking iff the pairs at the index set's vertices do (convexity: an
+     affine image of a convex combination is the convex combination of the
+     images).  [false] for a lexicographic, disjunctive or piecewise ranking
+     and for anything that does not convert.  Pure: no solver question. *)
+  let ranking_is_convex ranking =
+    try
+      let args, body = Logic.Term.let_lam ranking in
+      let phi =
+        Logic.ExtTerm.to_old_fml Map.Poly.empty (Map.Poly.of_alist_exn args) body
+      in
+      let xs = Set.Poly.of_list (List.map args ~f:fst) in
+      List.for_all
+        (LogicOld.Formula.conjuncts_list_of (LogicOld.Formula.nnf_of phi))
+        ~f:(LoopAcceleration.convex_literal xs)
+    with exn when not (Common.Timer.is_async exn) -> false
+
   (* Whether the directed graph of the ground pairs [pairs] has a cycle.  A
      relation containing a cycle is not well-founded, and a finite acyclic set
      of pairs is contained in its transitive closure, a finite strict order,
@@ -4593,8 +5429,8 @@ module Make (Cfg : Config.ConfigType) = struct
   (* A snapshot of the joint history, taken before a refinement so that
      [joint_offer_grew] can ask what the check before it offered. *)
   let joint_snapshot () =
-    (!joint_refinement_id, Hashtbl.copy joint_initial,
-     Hashtbl.copy joint_refinements)
+    (!(joint_refinement_id ()), Hashtbl.copy (joint_initial ()),
+     Hashtbl.copy (joint_refinements ()))
 
   (* [joint_offer_grew (since, initial0, refinements0) strat_fn]: whether a
      refinement recorded after the snapshot proposed a tuple the joint offer
@@ -4618,7 +5454,9 @@ module Make (Cfg : Config.ConfigType) = struct
      compared in the simplified form [same_strategy] uses.  A class's block
      larger than its distinct rows holds a vector outside them (rows are
      distinct vectors), so a block is enumerated only when it is no larger
-     than rows already built.  [false] when the joint offer is not in use:
+     than rows already built; a class offered as boxes is asked
+     [block_in_boxes], which builds neither product.  [false] when the joint
+     offer is not in use:
      the product is offered, and a recombination of held terms is offered
      already; and [false] under [unchanged_reads_joint_offer = false], which
      restores the term-set-only test. *)
@@ -4633,7 +5471,7 @@ module Make (Cfg : Config.ConfigType) = struct
     let str (params, _) t = strat_str_body params t t in
     let dedup = List.dedup_and_sort ~compare:String.compare in
     let records =
-      Hashtbl.fold joint_refinements ~init:Int.Map.empty
+      Hashtbl.fold (joint_refinements ()) ~init:Int.Map.empty
         ~f:(fun ~key:name ~data:rs acc ->
           match Map.find by_name name with
           | None -> acc
@@ -4652,7 +5490,8 @@ module Make (Cfg : Config.ConfigType) = struct
             (List.find_exn block ~f:(fun (k', _) -> Ident.tvar_equal k k'))
         in
         let classes =
-          JointTerms.units ~min_keys:config.joint_term_alternatives_min_keys
+          JointTerms.classes ~boxes:true
+            ~min_keys:config.joint_term_alternatives_min_keys
             ~distinct:config.joint_rows_distinct_terms
             ~term_set:(fun k -> snd (entry_of k))
             ~initial:(fun k -> Hashtbl.find initial0 (Ident.name_of_tvar k))
@@ -4671,15 +5510,23 @@ module Make (Cfg : Config.ConfigType) = struct
             let entry = entry_of k in
             let held = Set.Poly.map (snd entry) ~f:(str entry) in
             List.exists (proposed k) ~f:(fun s -> not (Set.mem held s)))
-        || List.exists classes ~f:(fun (members, rows) ->
+        || List.exists classes ~f:(fun (members, offer) ->
                let entries = List.map members ~f:entry_of in
+               let lists = List.map members ~f:proposed in
+               match offer with
+               | JointTerms.Boxes bxs ->
+                   let entries = Array.of_list entries in
+                   not
+                     (JointTerms.block_in_boxes
+                        ~str:(fun i -> str entries.(i))
+                        lists bxs)
+               | JointTerms.Rows rows ->
                let rows =
                  List.dedup_and_sort
                    ~compare:(List.compare String.compare)
                    (List.map rows ~f:(fun row ->
                         List.map2_exn entries row ~f:str))
                in
-               let lists = List.map members ~f:proposed in
                let size =
                  List.fold lists ~init:1 ~f:(fun acc l ->
                      if acc > List.length rows then acc
@@ -4747,7 +5594,8 @@ module Make (Cfg : Config.ConfigType) = struct
           | Some (k, n) -> Option.map (Int.of_string_opt n) ~f:(fun n -> (k, n))
           | None -> None)
 
-  let play_dump_ranks : (string, int) Hashtbl.t = Hashtbl.create (module String) (* global-ok: an env-gated per-process instrument *)
+  let play_dump_ranks =
+    OperationState.slot (fun () -> Hashtbl.create (module String))
 
   let z3_solve =
     let module Z3interface =
@@ -4766,19 +5614,20 @@ module Make (Cfg : Config.ConfigType) = struct
      from such a key's copy to a constant function ([SkolemTerms.
      InitialAtomRows]).  Set by every call of [select_skolem_solution] (empty
      when it found none or declined), read by the refinement's read-back. *)
-  let selected_extra_rows : (Ident.tvar, Logic.term) Map.Poly.t list ref =
-    ref []
+  let selected_extra_rows =
+    OperationState.slot (fun () ->
+        ref ([] : (Ident.tvar, Logic.term) Map.Poly.t list))
 
   (* the most rows one refinement adds under [select_initial_atom_rows] *)
   let initial_atom_rows_max = 8
 
-  (* [cav24_labels p]: a solution of the losing system [p] of
-     [refine_guards = Cav24_sound], by the engine [refine_labels] names, or
+  (* [mkdeterm_labels p]: a solution of the losing system [p] of
+     [refine_guards = Mk_determinize], by the engine [refine_labels] names, or
      [None] (no solution, an error, or an exception other than a timeout).
      Forward propagation computes the least solution and does not read the
-     goal; [Cav24Guards.run] then finds no winning value at the root when
+     goal; [MkDetermGuards.run] then finds no winning value at the root when
      the goal fails, so its answer is never trusted alone. *)
-  let cav24_labels pcsp =
+  let mkdeterm_labels pcsp =
     try
       match config.refine_labels with
       | Labels_forward | Labels_regions -> (
@@ -4798,7 +5647,7 @@ module Make (Cfg : Config.ConfigType) = struct
     with exn when not (Common.Timer.is_async exn) -> None
 
   let select_skolem_solution ?origin_of ?snap ?pinned ?eq_result ?joint pfwcsp =
-    selected_extra_rows := [];
+    selected_extra_rows () := [];
     (* [mentioned_only] of [Terms_select]: a presolved copy, declared and
        mentioned by no formula, does not keep the problem from selection *)
     let pfwcsp, restricted =
@@ -4819,13 +5668,13 @@ module Make (Cfg : Config.ConfigType) = struct
     let note outcome =
       if restricted then repair_log ("selection on the restricted problem: " ^ outcome)
     in
-    Array.fill SkolemTerms.InitialAtomRows.last_counts ~pos:0 ~len:7 0;
+    Array.fill (SkolemTerms.InitialAtomRows.last_counts ()) ~pos:0 ~len:7 0;
     try
       let policy = ref [] in
       let rows_out = ref [] in
       let labels =
         match (config.refine_guards, origin_of) with
-        | Cav24_sound, Some _ -> Some cav24_labels
+        | Mk_determinize, Some _ -> Some mkdeterm_labels
         | _ -> None
       in
       let sol, inverted, guarded =
@@ -4836,7 +5685,10 @@ module Make (Cfg : Config.ConfigType) = struct
             | Labels_forward | Labels_spacer -> false)
           ?snap ?pinned ?eq_result ?joint
           ~prefer_bound:config.select_prefer_bound
+          ~project_max:config.select_project_undetermined
           ~mixed_sorts:config.select_skolem_mixed_sorts
+          ~mixed_terms:config.select_skolem_mixed_terms
+          ~div_inverse:config.select_skolem_div_inverse
           ~atom_rows:
             (if config.select_initial_atom_rows then initial_atom_rows_max
              else 0)
@@ -4844,7 +5696,7 @@ module Make (Cfg : Config.ConfigType) = struct
           ~report:(fun line -> policy := line :: !policy)
           pfwcsp
       in
-      selected_extra_rows := !rows_out;
+      selected_extra_rows () := !rows_out;
       (* one stderr line per note of the guard step (what each key's copies
          became), for a census of where a guard alternative acts; printed at
          once since a run stopped at its budget runs no exit handler *)
@@ -4865,13 +5717,13 @@ module Make (Cfg : Config.ConfigType) = struct
           "mustrat-atom-rows: rows=%d nullary=%d atoms=%d targets=%d asked=%d \
            sat=%d new=%d valid=%d\n%!"
           (List.length !rows_out)
-          SkolemTerms.InitialAtomRows.last_counts.(0)
-          SkolemTerms.InitialAtomRows.last_counts.(1)
-          SkolemTerms.InitialAtomRows.last_counts.(2)
-          SkolemTerms.InitialAtomRows.last_counts.(3)
-          SkolemTerms.InitialAtomRows.last_counts.(4)
-          SkolemTerms.InitialAtomRows.last_counts.(5)
-          SkolemTerms.InitialAtomRows.last_counts.(6);
+          (SkolemTerms.InitialAtomRows.last_counts ()).(0)
+          (SkolemTerms.InitialAtomRows.last_counts ()).(1)
+          (SkolemTerms.InitialAtomRows.last_counts ()).(2)
+          (SkolemTerms.InitialAtomRows.last_counts ()).(3)
+          (SkolemTerms.InitialAtomRows.last_counts ()).(4)
+          (SkolemTerms.InitialAtomRows.last_counts ()).(5)
+          (SkolemTerms.InitialAtomRows.last_counts ()).(6);
       Debug.print
       @@ lazy
            (sprintf "## Skolem terms by model-guided selection%s:\n%s%s%s"
@@ -5102,7 +5954,7 @@ module Make (Cfg : Config.ConfigType) = struct
     let read = CounterPlays.read_counter_play ~orig_keys_wf ~orig_keys_fn cex in
     let play = read.CounterPlays.play in
     if Lazy.force JointWall.enabled then
-      last_refinement_plays := Option.to_list play @ extra_plays;
+      last_refinement_plays () := Option.to_list play @ extra_plays;
     let module Preprocessor = Preprocessor.Make (struct
       (* [refine_preprocessor], loaded with the configuration; the calls below
          pass [Eliminate_keeping], since this clause set is not asked whether
@@ -5141,7 +5993,8 @@ module Make (Cfg : Config.ConfigType) = struct
     let shape_floor_on =
       match config.wf_resynthesis_shape_floor with
       | Configured_shape -> false
-      | Last_shape | Next_shape | Next_shape_once | Next_shape_past_coeff _ ->
+      | Last_shape | Next_shape | Next_shape_once | Next_shape_later_once
+      | Next_shape_past_coeff _ ->
           true
     in
     (* Under [~generalise] (only with [generalise_chain_pairs]): the regions
@@ -5205,6 +6058,11 @@ module Make (Cfg : Config.ConfigType) = struct
               ~wf_key:key ~arity:(List.length args))
         |> ChainPairs.dedup_and_sort
       in
+      (* the effect measure of [accelerate_vertex_reading]: how many pairs a
+         key is asked off a play read in its vertex form *)
+      if vertex_read () then
+        eprintf "mustrat-accelerate-vertex: pairs key=%s n=%d\n%!"
+          (Ident.name_of_tvar key) (List.length pairs);
       (* A measurement instrument, only with COAR_MUSTRAT_PLAY_DUMP set: one
          stderr line per play and ranking key with the play's adjacent chain
          pairs (the visits of the ranked predicate, nearest first), which
@@ -5226,7 +6084,8 @@ module Make (Cfg : Config.ConfigType) = struct
       (match play_dump_stop with
        | Some (k, n)
          when String.equal k (Ident.name_of_tvar key)
-              && Option.value ~default:0 (Hashtbl.find play_dump_ranks k) >= n
+              && Option.value ~default:0 (Hashtbl.find (play_dump_ranks ()) k)
+                   >= n
          ->
            eprintf "playdump stop key=%s after rank %d\n%!" k n;
            Common.ProcessExit.exit 0
@@ -5255,7 +6114,7 @@ module Make (Cfg : Config.ConfigType) = struct
           if wf_mode && not (has_derivation_copy key) then
             let all =
               Option.value ~default:[]
-                (Hashtbl.find wf_rank_pairs
+                (Hashtbl.find (wf_rank_pairs ())
                    (Ident.name_of_tvar key))
               @ pairs
               |> ChainPairs.dedup_and_sort
@@ -5286,7 +6145,7 @@ module Make (Cfg : Config.ConfigType) = struct
               last_wf_copies := Set.add !last_wf_copies copy;
               (if shape_floor_on then
                  match
-                   Hashtbl.find wf_shape_of_key (Ident.name_of_tvar key)
+                   Hashtbl.find (wf_shape_of_key ()) (Ident.name_of_tvar key)
                  with
                  | Some ((nl, np) as shape) ->
                      last_shape_floor :=
@@ -5353,6 +6212,22 @@ module Make (Cfg : Config.ConfigType) = struct
                     ~window:config.chain_pair_region_window
                     ~window_min_pairs:
                       config.chain_pair_region_window_min_pairs
+                    ?on_clause_rows:
+                      (if
+                         config.chain_pair_lex_candidate_nested
+                         && config.chain_pair_lex_candidate_nested_clauses
+                       then
+                         Some
+                           (fun rows ->
+                             Hashtbl.update (wf_transition_rows ())
+                               (Ident.name_of_tvar key) ~f:(function
+                               | None -> [ rows ]
+                               | Some l ->
+                                   if
+                                     List.mem l rows ~equal:Stdlib.( = )
+                                   then l
+                                   else l @ [ rows ]))
+                       else None)
                     ~decisions tree
                     ~wf_key:key
                     ~arity:(List.length args))
@@ -5365,7 +6240,7 @@ module Make (Cfg : Config.ConfigType) = struct
             in
             let stored =
               Option.value ~default:[]
-                (Hashtbl.find wf_rank_regions
+                (Hashtbl.find (wf_rank_regions ())
                    (Ident.name_of_tvar key))
             in
             (* [by_mbp]: the new regions renamed onto the key's
@@ -5436,10 +6311,12 @@ module Make (Cfg : Config.ConfigType) = struct
        regions the problem asks of the copy.
        - With regions ([d.rd_regions = Some r]): under
          [chain_pair_region_multiphase_depth > 1] the multiphase candidate
-         over every region and pair ([multiphase_candidate]); failing that the
+         over every region and pair ([multiphase_candidate]); failing that a
+         lexicographic prefix followed by a certificate, over every region
+         and pair ([cert_suffix_candidate]); failing that the
          lexicographic one over the uncertified regions and the pairs
-         ([lex_candidate]).  [rc_asked] is every region when a multiphase
-         candidate is found, the uncertified ones otherwise.
+         ([lex_candidate]).  [rc_asked] is every region when one of the
+         first two is found, the uncertified ones otherwise.
        - Without regions, under [wf_mode] for a copy declared [WF] and
          [chain_pair_lex_candidate_depth > 0]: the lexicographic candidate
          over the pairs alone; [rc_asked] empty.
@@ -5463,18 +6340,39 @@ module Make (Cfg : Config.ConfigType) = struct
           (* [chain_pair_lex_candidate_depth]: when no
              certificate is accepted, a candidate built over
              the regions the problem would ask and the pairs *)
-          let candidate =
+          (* [chain_pair_lex_candidate_cert_suffix]: a lexicographic
+             prefix over the uncertified regions followed by a
+             certificate, checked against every region *)
+          let cert_suffix =
             match multiphase with
-            | Some _ -> multiphase
+            | Some _ -> None
             | None ->
                 Option.map ~f:snd
+                @@ cert_suffix_candidate ~key:(Ident.name_of_tvar d.rd_key)
+                     ~args:d.rd_args ~uncertified:r.rg_uncertified
+                     ~certified:
+                       (List.filter (r.rg_stored @ r.rg_fresh)
+                          ~f:(fun (_, _, cert) -> Option.is_some cert))
+                     d.rd_pairs
+          in
+          let candidate =
+            match (multiphase, cert_suffix) with
+            | Some _, _ -> multiphase
+            | None, Some _ -> cert_suffix
+            | None, None ->
+                Option.map ~f:snd
                 @@ lex_candidate ~key:(Ident.name_of_tvar d.rd_key)
-                     ~args:d.rd_args r.rg_uncertified d.rd_pairs
+                     ~args:d.rd_args
+                     ~clause_rows:
+                       (Option.value ~default:[]
+                          (Hashtbl.find (wf_transition_rows ())
+                             (Ident.name_of_tvar d.rd_key)))
+                     r.rg_uncertified d.rd_pairs
           in
           let asked =
-            match multiphase with
-            | Some _ -> r.rg_stored @ r.rg_fresh
-            | None -> r.rg_uncertified
+            match (multiphase, cert_suffix) with
+            | Some _, _ | None, Some _ -> r.rg_stored @ r.rg_fresh
+            | None, None -> r.rg_uncertified
           in
           { rc_ranking = candidate; rc_asked = asked }
       | None ->
@@ -5578,10 +6476,20 @@ module Make (Cfg : Config.ConfigType) = struct
       last_regions := [];
       last_region_clauses := 0;
       presolved := [];
+      (* Under [COAR_MUSTRAT_LONGPLAY_CENSUS]: per source clause kept, its
+         universals, its body atoms, its head atoms that are key copies, and
+         the Skolem unknowns of kind [FN] its existentials became (each with
+         its arity), printed once per build with the source problem itself.
+         Reads only. *)
+      let skolem_census = ref [] in
       let pfwcsp =
         let fsenvs, cs =
           PCSP.Problem.clauses_of src
           |> Set.Poly.filter_map ~f:(fun (uni_senv, pos, neg, phi) ->
+              let key_heads =
+                Set.count pos
+                  ~f:(Logic.Term.pvar_of_atom >> Set.mem keys_build)
+              in
               let pos =
                 Set.filter pos
                   ~f:
@@ -5621,6 +6529,16 @@ module Make (Cfg : Config.ConfigType) = struct
                            ~use_fn_pred:true ~only_impure:true)
                   @@ Clause.to_senv_formula (uni_senv, pos, neg, phi)
                 in
+                if Lazy.force ChainPairs.log_enabled then
+                  skolem_census :=
+                    sprintf "uni=%d neg=%d pos=%d keyheads=%d skolem=%d arities=%s"
+                      (Map.Poly.length uni_senv) (Set.length neg)
+                      (Set.length pos) key_heads (Map.Poly.length fsenv)
+                      (String.concat_map_list ~sep:"/" (Map.Poly.data fsenv)
+                         ~f:(fun s ->
+                           string_of_int
+                             (List.length (LogicOld.Sort.args_of s) - 1)))
+                    :: !skolem_census;
                 Some
                   ( fsenv,
                     Logic.ExtTerm.of_old
@@ -5628,6 +6546,19 @@ module Make (Cfg : Config.ConfigType) = struct
                         phi ) ))
           |> Set.unzip
         in
+        if Lazy.force ChainPairs.log_enabled then (
+          ChainPairs.log
+            (sprintf
+               "skolem-census src_clauses=%d kept=%d keys_fn=%d keys_wf=%d \
+                extra_fn=%d clauses=[%s]"
+               (Set.length (PCSP.Problem.clauses_of src))
+               (List.length !skolem_census) (Set.length keys_fn)
+               (Set.length keys_wf) (Map.Poly.length extra_fn)
+               (String.concat ~sep:"; " (List.rev !skolem_census)));
+          ChainPairs.log
+            (sprintf "skolem-census-src %s"
+               (String.tr ~target:'\n' ~replacement:' '
+                  (PCSP.Problem.str_of src))));
         (* With the opponent's decisions named, the derivation is a complete
            play and the pairs its rankings must cover are read off it (see
            [chain_pairs_of]); each key gets a fresh copy constrained by those
@@ -5720,6 +6651,83 @@ module Make (Cfg : Config.ConfigType) = struct
                 (sol, n))
       | _ -> solve
     in
+    (* Under [COAR_MUSTRAT_LONGPLAY_CENSUS], one stderr line when a
+       refinement attempt starts and one when it ends (its label, its
+       unknowns with their kinds, the copies presolved by a candidate, the
+       number of constraints, and which route answered: the selection, the
+       constraint solver, or nothing left to solve), and the same pair of
+       lines around every constraint-solver call, with whether that call is
+       bounded by the attempt's budget.  The start line is printed before
+       the call, so a run killed inside an attempt still names it.  Reads
+       only, and nothing is computed without the variable. *)
+    let refine_census = Lazy.force ChainPairs.log_enabled in
+    let refine_route = ref "none" in
+    let census_clock () = Common.PhaseTime.now () -. Common.PhaseTime.t0 in
+    let census_unknowns pfwcsp =
+      String.concat_map_list ~sep:","
+        (Map.Poly.keys (PCSP.Problem.senv_of pfwcsp)) ~f:(fun x ->
+          Ident.name_of_tvar x ^ ":"
+          ^
+          match PCSP.Problem.kind_of pfwcsp x with
+          | Kind.FN -> "FN"
+          | Kind.WF -> "WF"
+          | Kind.DWF -> "DWF"
+          | Kind.Ord -> "Ord"
+          | _ -> "other")
+    in
+    let census_result = function
+      | Result.Ok (sol, n) ->
+          sprintf "%s,%d" (PCSP.Problem.str_of_solution sol) n
+      | Result.Error _ -> "error"
+    in
+    let census_around tag head f =
+      if not refine_census then f ()
+      else (
+        let started = census_clock () in
+        ChainPairs.log (sprintf "%s start=%.2f %s" tag started (head ()));
+        match f () with
+        | r ->
+            ChainPairs.log
+              (sprintf "%s end start=%.2f secs=%.2f route=%s result=%s" tag
+                 started
+                 (census_clock () -. started)
+                 !refine_route (census_result r));
+            r
+        | exception e ->
+            ChainPairs.log
+              (sprintf "%s end start=%.2f secs=%.2f route=%s raised=%s" tag
+                 started
+                 (census_clock () -. started)
+                 !refine_route (Exn.to_string e));
+            raise e)
+    in
+    (* the unknowns counted by kind and number of arguments, as
+       [KIND/ARITY:COUNT] *)
+    let census_arities pfwcsp =
+      Map.Poly.data (PCSP.Problem.senv_of pfwcsp)
+      |> List.zip_exn (Map.Poly.keys (PCSP.Problem.senv_of pfwcsp))
+      |> List.map ~f:(fun (x, s) ->
+          sprintf "%s/%d"
+            (match PCSP.Problem.kind_of pfwcsp x with
+             | Kind.FN -> "FN"
+             | Kind.WF -> "WF"
+             | Kind.DWF -> "DWF"
+             | Kind.Ord -> "Ord"
+             | _ -> "other")
+            (List.length (Logic.Sort.args_of s)))
+      |> List.sort_and_group ~compare:String.compare
+      |> String.concat_map_list ~sep:"," ~f:(fun g ->
+          sprintf "%s:%d" (List.hd_exn g) (List.length g))
+    in
+    let census_head pfwcsp () =
+      sprintf "presolved=[%s] wf_copies=%d arities=[%s] unknowns=[%s] clauses=%d"
+        (String.concat_map_list ~sep:"," !presolved ~f:(fun (c, lam) ->
+             Ident.name_of_tvar c ^ ":=" ^ Logic.ExtTerm.str_of lam))
+        (Set.length !last_wf_copies)
+        (census_arities pfwcsp)
+        (census_unknowns pfwcsp)
+        (Set.length (PCSP.Problem.formulas_of pfwcsp))
+    in
     (* The re-synthesis attempt is bounded ([solve_wf], the check's budget)
        so that the refinement asked without it is always reached.  Under
        [bound_last_refinement] that last form (every build that declared no
@@ -5728,6 +6736,16 @@ module Make (Cfg : Config.ConfigType) = struct
        as the bounded attempts never do, and an expired budget is the
        solver's [Timeout], raised below as [RefinementBudgetExpired]. *)
     let solve pfwcsp =
+      refine_route := "pcsat";
+      census_around "refine-pcsat"
+        (fun () ->
+          sprintf "bounded=%s %s"
+            (match solve_wf with
+            | Some _ when not (Set.is_empty !last_wf_copies) -> "wf"
+            | Some _ when bound_last_refinement () -> "last"
+            | _ -> "no")
+            (census_head pfwcsp ()))
+      @@ fun () ->
       match solve_wf with
       | Some _ when shape_floor_on
                     && Option.is_some solve_wf_certs
@@ -5891,7 +6909,7 @@ module Make (Cfg : Config.ConfigType) = struct
           let proposal =
             Map.Poly.filter_keys sol ~f:(Map.Poly.mem senv)
           in
-          let rows = !selected_extra_rows in
+          let rows = !(selected_extra_rows ()) in
           let r =
             if Map.Poly.is_empty proposal then None
             else if Map.Poly.for_alli senv ~f:(fun ~key ~data:_ ->
@@ -5908,7 +6926,7 @@ module Make (Cfg : Config.ConfigType) = struct
                  with the proposal pinned; the selection checks the whole *)
               select_skolem_solution ~pinned:(Map.Poly.find proposal) against
           in
-          selected_extra_rows := rows;
+          selected_extra_rows () := rows;
           Debug.print
           @@ lazy
                (if Option.is_some r then
@@ -6195,7 +7213,7 @@ module Make (Cfg : Config.ConfigType) = struct
        below it between them, as [chain_pairs_of] reads them on the play,
        without the revisit cut. *)
     let joint_pair_names ~kids ~roots ~orig_of target =
-      let target_index = Hashtbl.find pred_index target in
+      let target_index = Hashtbl.find (pred_index ()) target in
       let module N = struct
         type t = { name : string; mutable kids : t list }
       end in
@@ -6217,7 +7235,7 @@ module Make (Cfg : Config.ConfigType) = struct
           if String.(orig_of n.N.name = target) then Some n.N.name else None)
         ~resets:(fun n ->
           match
-            (target_index, Hashtbl.find pred_index (orig_of n.N.name))
+            (target_index, Hashtbl.find (pred_index ()) (orig_of n.N.name))
           with
           | Some ti, Some i -> i < ti
           | _ -> false)
@@ -6382,7 +7400,7 @@ module Make (Cfg : Config.ConfigType) = struct
                   with
                   | None -> None
                   | Some per_key ->
-                      SteerAudit.answer ~source
+                      SteerAudit.answer ~moved:(steer_audit_moved ()) ~source
                         ~own:(fun () ->
                           (* the moved states and [sol] as one resolution of
                              the check's own clauses, the observers matched
@@ -6566,7 +7584,7 @@ module Make (Cfg : Config.ConfigType) = struct
         let origin_of =
           if
             match config.refine_guards with
-            | Separation | Cav24_sound -> true
+            | Separation | Mk_determinize -> true
             | Unguarded -> false
           then
             Some
@@ -6643,7 +7661,7 @@ module Make (Cfg : Config.ConfigType) = struct
                               was not solved; asking PCSat for the whole";
                         (* the rows were found for the selection's answer,
                            which is not the one returned *)
-                        selected_extra_rows := [];
+                        selected_extra_rows () := [];
                         solve pfwcsp))))
       | Terms_pcsat -> solve pfwcsp
     in
@@ -6654,11 +7672,15 @@ module Make (Cfg : Config.ConfigType) = struct
        otherwise the dispatcher ([solve_refinement_unpresolved]) solves it
        and the presolved copies, which no constraint mentions, are
        overwritten in its answer.  Without presolved copies, exactly the
-       dispatcher's answer.  Effects: [selected_extra_rows] emptied first, so
-       only rows found while solving this problem are read back. *)
-    let solve_refinement pfwcsp =
+       dispatcher's answer.  [~label] names the attempt in the census lines
+       only.  Effects: [selected_extra_rows] emptied first, so only rows
+       found while solving this problem are read back. *)
+    let solve_refinement ?(label = "-") pfwcsp =
       (* only rows found while solving this problem are read back *)
-      selected_extra_rows := [];
+      selected_extra_rows () := [];
+      refine_route := "select";
+      census_around ("refine-attempt label=" ^ label) (census_head pfwcsp)
+      @@ fun () ->
       match !presolved with
       | [] -> solve_refinement_unpresolved pfwcsp
       | pre ->
@@ -6667,6 +7689,7 @@ module Make (Cfg : Config.ConfigType) = struct
                 Map.Poly.set sol ~key:copy ~data:lam)
           in
           if Set.is_empty (PCSP.Problem.formulas_of pfwcsp) then (
+            refine_route := "empty";
             last_certs := Map.Poly.empty;
             last_shape_certs := Map.Poly.empty;
             Result.Ok (PCSP.Problem.Sat (set Map.Poly.empty), 0))
@@ -6680,8 +7703,9 @@ module Make (Cfg : Config.ConfigType) = struct
     (* [wf_attempts plays]: the re-synthesis attempts over [plays], over the
        regions first and then over the ground chain pairs, each bounded by
        [solve_wf]; [Some] the first that succeeds, [None] when neither does
-       (or neither applies). *)
-    let wf_attempts plays =
+       (or neither applies).  [~scope] only names the attempts in the census
+       lines of [solve_refinement]. *)
+    let wf_attempts ?(scope = "all") plays =
       (* The generalised attempt: the re-synthesis problem with each key's
          regions added.  Skipped when it would add no region clause, since it
          would then be the plain attempt below asked twice. *)
@@ -6695,7 +7719,7 @@ module Make (Cfg : Config.ConfigType) = struct
           in
           if Set.is_empty !last_wf_copies || !last_region_clauses = 0 then None
           else
-            match solve_refinement pfwcsp with
+            match solve_refinement ~label:(scope ^ "-regions") pfwcsp with
             | Result.Ok (PCSP.Problem.Sat _, _) as result ->
                 Debug.print
                 @@ lazy
@@ -6717,7 +7741,7 @@ module Make (Cfg : Config.ConfigType) = struct
           let pfwcsp = build_pfwcsp ~wf_mode:true plays in
           if Set.is_empty !last_wf_copies then None
           else
-            match solve_refinement pfwcsp with
+            match solve_refinement ~label:(scope ^ "-pairs") pfwcsp with
             | Result.Ok (PCSP.Problem.Sat _, _) as result ->
                 Some (pfwcsp, result)
             | _ ->
@@ -6756,7 +7780,7 @@ module Make (Cfg : Config.ConfigType) = struct
                  acts; nothing without the variable *)
               if Option.is_some (Sys.getenv "COAR_MUSTRAT_FIRST_PLAY_CENSUS")
               then eprintf "mustrat-first-play: asked\n%!";
-              let r = wf_attempts first_plays in
+              let r = wf_attempts ~scope:"first" first_plays in
               if
                 Option.is_some r
                 && Option.is_some (Sys.getenv "COAR_MUSTRAT_FIRST_PLAY_CENSUS")
@@ -6770,7 +7794,7 @@ module Make (Cfg : Config.ConfigType) = struct
               Debug.print
               @@ lazy "## asking the refinement with disjoined pieces";
               let pfwcsp = build_pfwcsp (first_plays @ extra_plays) in
-              (pfwcsp, solve_refinement pfwcsp))
+              (pfwcsp, solve_refinement ~label:"disjoined" pfwcsp))
     in
     (* The extra plays only add chain pairs, and pairs from different plays
        can be more than one ranking covers (the checked side's strategy may
@@ -6789,7 +7813,7 @@ module Make (Cfg : Config.ConfigType) = struct
                "## refinement with the extra counter-plays did not succeed; \
                 asking again with the first play alone";
           let pfwcsp = build_pfwcsp first_plays in
-          (pfwcsp, solve_refinement pfwcsp)
+          (pfwcsp, solve_refinement ~label:"first-play-disjoined" pfwcsp)
     in
     (* [refine_rankings = Joint_steered k]: a refinement every form above
        failed to solve is steered: the steered refinement that records its
@@ -7005,7 +8029,7 @@ module Make (Cfg : Config.ConfigType) = struct
                               let name = Ident.name_of_tvar key in
                               let pairs =
                                 Option.value ~default:[]
-                                  (Hashtbl.find wf_rank_pairs name)
+                                  (Hashtbl.find (wf_rank_pairs ()) name)
                                 @ own
                                 |> List.dedup_and_sort ~compare:Stdlib.compare
                               in
@@ -7017,7 +8041,7 @@ module Make (Cfg : Config.ConfigType) = struct
                                 in
                                 let stored =
                                   Option.value ~default:[]
-                                    (Hashtbl.find wf_rank_regions name)
+                                    (Hashtbl.find (wf_rank_regions ()) name)
                                 in
                                 last_wf_copies := Set.add !last_wf_copies copy;
                                 let d =
@@ -7135,11 +8159,11 @@ module Make (Cfg : Config.ConfigType) = struct
            generalised one, since every later build resets it. *)
         List.iter !last_regions ~f:(fun (key, regions) ->
             if not (List.is_empty regions) then
-              Hashtbl.update wf_rank_regions (Ident.name_of_tvar key)
+              Hashtbl.update (wf_rank_regions ()) (Ident.name_of_tvar key)
                 ~f:(fun old -> Option.value ~default:[] old @ regions));
         if config.resynthesise_wf_rankings then
           List.iter !last_asked ~f:(fun (key, pairs) ->
-              Hashtbl.update wf_rank_pairs (Ident.name_of_tvar key)
+              Hashtbl.update (wf_rank_pairs ()) (Ident.name_of_tvar key)
                 ~f:(fun old ->
                   Option.value ~default:[] old @ pairs
                   |> ChainPairs.dedup_and_sort));
@@ -7165,7 +8189,22 @@ module Make (Cfg : Config.ConfigType) = struct
                 in
                 (not (List.is_empty asked))
                 && List.for_all asked
-                     ~f:(ranking_contains (Map.Poly.find_exn dual_strat_wf key)))
+                     ~f:(ranking_contains (Map.Poly.find_exn dual_strat_wf key))
+                &&
+                (* [accelerate_vertex_reading]: after a play read in its
+                   vertex form, the asked pairs are the extreme points of each
+                   gapped segment, which stand for the segment only when the
+                   ranking is a convex relation; any other ranking that holds
+                   them is refined rather than kept (the check of the
+                   refined strategy decides as always) *)
+                (not (vertex_read ())
+                || ranking_is_convex (Map.Poly.find_exn dual_strat_wf key)
+                ||
+                (eprintf
+                   "mustrat-accelerate-vertex: not kept (not a convex \
+                    ranking) key=%s\n%!"
+                   (Ident.name_of_tvar key);
+                 false)))
           else Set.Poly.empty
         in
         (* Census (environment [COAR_MUSTRAT_RULEM_CENSUS]): one stderr line
@@ -7222,8 +8261,8 @@ module Make (Cfg : Config.ConfigType) = struct
                     ~prefix:(Ident.name_of_tvar key ^ "$")))
         in
         (* this read-back's number, for [joint_term_alternatives] *)
-        incr joint_refinement_id;
-        let joint_id = !joint_refinement_id in
+        incr (joint_refinement_id ());
+        let joint_id = !(joint_refinement_id ()) in
         let strat =
         Map.Poly.fold rev_ren ~init:(dual_strat_wf, dual_strat_fn, dual_nu_wfs)
           ~f:(fun ~key ~data (dual_strat_wf, dual_strat_fn, dual_nu_wfs) ->
@@ -7262,13 +8301,14 @@ module Make (Cfg : Config.ConfigType) = struct
                   if play_dump then
                     (eprintf "playdump rank replaces=%b %s\n%!" replaces
                        (str_of_strat data args term');
-                     Hashtbl.update play_dump_ranks (Ident.name_of_tvar data)
+                     Hashtbl.update (play_dump_ranks ())
+                       (Ident.name_of_tvar data)
                        ~f:(fun n -> 1 + Option.value ~default:0 n));
                   let lam = Logic.Term.mk_lambda args term' in
                   if replaces then
-                    Hashtbl.set wf_by_construction
+                    Hashtbl.set (wf_by_construction ())
                       ~key:(Ident.name_of_tvar data) ~data:lam
-                  else Hashtbl.remove wf_by_construction (Ident.name_of_tvar data);
+                  else Hashtbl.remove (wf_by_construction ()) (Ident.name_of_tvar data);
                   (* [wf_resynthesis_shape_floor]: the replacing ranking's
                      shape, read off its certificate (one ranking of one
                      level for a [WF] copy: its pieces, and the components
@@ -7308,6 +8348,30 @@ module Make (Cfg : Config.ConfigType) = struct
                                    else Int.max_value))
                          in
                          let shape = (nl, np) in
+                         (* Contract of the stored-shape step.  Assumes:
+                            [(nl, np)] is the fitted shape of the ranking
+                            just installed for [data] by re-synthesis, and
+                            [last_shape_floor] holds the shape that
+                            re-synthesis started from.  Guarantees: the
+                            stored shape is the fitted one or one
+                            [diagonal_next] step beyond it, so it is never
+                            below the fitted shape; it is decided from the
+                            key's own stored history ([wf_shape_of_key],
+                            [wf_stepped_keys]) read before the store, and
+                            from nothing a solver call returns, so it is
+                            deterministic given the installed ranking.
+                            Preserves: which rankings any refinement admits
+                            -- the stored shape only orders the next
+                            template search, and a larger shape expresses
+                            every ranking a smaller one does.  Under
+                            [Next_shape_later_once] a step is taken only
+                            when the key already had a stored shape (this
+                            is not its first ranking) and has not been
+                            stepped before; [Next_shape] is unchanged. *)
+                         let had_stored_shape =
+                           Hashtbl.mem (wf_shape_of_key ())
+                             (Ident.name_of_tvar data)
+                         in
                          let nl, np =
                            (* the template grew past the shape this
                               re-synthesis started from (one component and
@@ -7323,9 +8387,19 @@ module Make (Cfg : Config.ConfigType) = struct
                            | Next_shape_once
                              when (nl > fl || np > fp)
                                   && not
-                                       (Hash_set.mem wf_stepped_keys
+                                       (Hash_set.mem (wf_stepped_keys ())
                                           (Ident.name_of_tvar data)) ->
-                               Hash_set.add wf_stepped_keys
+                               Hash_set.add (wf_stepped_keys ())
+                                 (Ident.name_of_tvar data);
+                               Template.WFPredicate.ShapeGrowth
+                               .diagonal_next (nl, np)
+                           | Next_shape_later_once
+                             when (nl > fl || np > fp)
+                                  && had_stored_shape
+                                  && not
+                                       (Hash_set.mem (wf_stepped_keys ())
+                                          (Ident.name_of_tvar data)) ->
+                               Hash_set.add (wf_stepped_keys ())
                                  (Ident.name_of_tvar data);
                                Template.WFPredicate.ShapeGrowth
                                .diagonal_next (nl, np)
@@ -7334,7 +8408,7 @@ module Make (Cfg : Config.ConfigType) = struct
                                .diagonal_next (nl, np)
                            | _ -> (nl, np)
                          in
-                         Hashtbl.set wf_shape_of_key
+                         Hashtbl.set (wf_shape_of_key ())
                            ~key:(Ident.name_of_tvar data) ~data:(nl, np);
                          if
                            Option.is_some
@@ -7346,11 +8420,12 @@ module Make (Cfg : Config.ConfigType) = struct
                              (Ident.name_of_tvar data) nl np (fst shape)
                              (snd shape) mass
                      | _ -> ());
-                  SteerAudit.install ~key:(Ident.name_of_tvar data)
+                  SteerAudit.install ~moved:(steer_audit_moved ())
+                    ~key:(Ident.name_of_tvar data)
                     ~contains:(ranking_contains lam)
                     ~demand:
                       (Option.value ~default:[]
-                         (Hashtbl.find wf_rank_pairs (Ident.name_of_tvar data)));
+                         (Hashtbl.find (wf_rank_pairs ()) (Ident.name_of_tvar data)));
                   ( Map.Poly.set dual_strat_wf ~key:data ~data:lam,
                     dual_strat_fn,
                     dual_nu_wfs ))
@@ -7363,10 +8438,10 @@ module Make (Cfg : Config.ConfigType) = struct
                   in
                   if config.joint_term_alternatives then (
                     let name = Ident.name_of_tvar data in
-                    if not (Hashtbl.mem joint_initial name) then
-                      Hashtbl.set joint_initial ~key:name
+                    if not (Hashtbl.mem (joint_initial ()) name) then
+                      Hashtbl.set (joint_initial ()) ~key:name
                         ~data:(Set.to_list terms);
-                    Hashtbl.update joint_refinements name ~f:(function
+                    Hashtbl.update (joint_refinements ()) name ~f:(function
                       | Some ((r, ts) :: rest) when r = joint_id ->
                           (r, ts @ [ fresh ]) :: rest
                       | rs -> (joint_id, [ fresh ]) :: Option.value ~default:[] rs));
@@ -7379,7 +8454,7 @@ module Make (Cfg : Config.ConfigType) = struct
                            order, the oldest), cut at [n] *)
                         let name = Ident.name_of_tvar data in
                         let order =
-                          match Hashtbl.find skolem_term_order name with
+                          match Hashtbl.find (skolem_term_order ()) name with
                           | Some order -> order
                           | None -> List.rev (Set.to_list terms)
                         in
@@ -7391,7 +8466,7 @@ module Make (Cfg : Config.ConfigType) = struct
                                 false)
                             order fresh
                         in
-                        Hashtbl.set skolem_term_order ~key:name ~data:order;
+                        Hashtbl.set (skolem_term_order ()) ~key:name ~data:order;
                         if Set.length (Set.add terms fresh) > max 1 n then (
                           Debug.print
                           @@ lazy
@@ -7425,10 +8500,10 @@ module Make (Cfg : Config.ConfigType) = struct
            terms that a row would push out. *)
         if Option.is_some config.skolem_term_window then strat
         else
-          List.fold !selected_extra_rows ~init:strat
+          List.fold !(selected_extra_rows ()) ~init:strat
             ~f:(fun (dual_strat_wf, dual_strat_fn, dual_nu_wfs) row ->
-              incr joint_refinement_id;
-              let row_id = !joint_refinement_id in
+              incr (joint_refinement_id ());
+              let row_id = !(joint_refinement_id ()) in
               let dual_strat_fn =
                 Map.Poly.fold row ~init:dual_strat_fn
                   ~f:(fun ~key ~data:_ dual_strat_fn ->
@@ -7444,10 +8519,10 @@ module Make (Cfg : Config.ConfigType) = struct
                             in
                             if config.joint_term_alternatives then (
                               let name = Ident.name_of_tvar data in
-                              if not (Hashtbl.mem joint_initial name) then
-                                Hashtbl.set joint_initial ~key:name
+                              if not (Hashtbl.mem (joint_initial ()) name) then
+                                Hashtbl.set (joint_initial ()) ~key:name
                                   ~data:(Set.to_list terms);
-                              Hashtbl.update joint_refinements name ~f:(function
+                              Hashtbl.update (joint_refinements ()) name ~f:(function
                                 | Some ((r, ts) :: rest) when r = row_id ->
                                     (r, ts @ [ fresh ]) :: rest
                                 | rs ->
@@ -7879,69 +8954,7 @@ module Make (Cfg : Config.ConfigType) = struct
         r
   end
 
-  (* [name_tree ~fresh ~exi_senv_of leaf (uni_senv, tree)]: the CHC form of a
-     clause placed by [TermAlternatives.of_clause] ([leaf] is
-     [NameSubst.apply sub], [sub] the substitution [cochc_to_chc] applies,
-     made once per check and applied to each leaf), with every [Alts] node
-     that meets [name_alternatives]'s conditions -- at least two alternatives, each with
-     predicate atoms only negatively, the product of their CNF sizes above
-     their sum plus one -- replaced by [not N_1(z_1) \/ .. \/ not N_k(z_k)],
-     returned with the definitions [N_tau(z_tau) \/ R_tau], [z_tau] the
-     universals [R_tau] mentions.  Inner nodes are named first, so an outer
-     alternative may mention an inner name, negatively.  An [Alts] node that
-     does not meet the conditions stays a disjunction.  [exi_senv_of ()] is
-     the problem's predicates together with the names drawn so far, so that
-     an inner name counts as an atom when an outer node is sized.
-
-     Exact at any position, not only at the top of the clause: an [Alts] node
-     sits under [and] and [or] only, so the clause is monotone in it.  Taking
-     [N_tau := not R_tau] turns the named clause back into the clause; and the
-     definitions give [not N_tau => R_tau], so by monotonicity the named clause
-     implies the clause.  So an interpretation of the original predicates
-     satisfies the clause iff it extends to the [N_tau] satisfying the named
-     clause and the definitions.  Each [N_tau] is non-recursive and defined
-     only by its definition, so unfolding the [N] nodes of a derivation of the
-     named system gives a derivation of the unnamed one. *)
-  let name_tree ~fresh ~exi_senv_of leaf (uni_senv, tree) =
-    let defs = ref [] in
-    let rec go = function
-      | TermAlternatives.Leaf t -> leaf t
-      | TermAlternatives.And ts -> Logic.BoolTerm.and_of (List.map ts ~f:go)
-      | TermAlternatives.Or ts -> Logic.BoolTerm.or_of (List.map ts ~f:go)
-      | TermAlternatives.Alts ts ->
-          let rs = List.map ts ~f:(go >> Logic.ExtTerm.nnf_of) in
-          let exi_senv = exi_senv_of () in
-          let sizes = List.map rs ~f:(cnf_size exi_senv uni_senv) in
-          if
-            List.length rs < 2
-            || (not (List.for_all rs ~f:(negative_only exi_senv uni_senv)))
-            || List.fold sizes ~init:1 ~f:cnf_mul
-               <= List.fold sizes ~init:0 ~f:cnf_add + 1
-          then Logic.BoolTerm.or_of rs
-          else
-            Logic.BoolTerm.or_of
-            @@ List.map rs ~f:(fun r ->
-                let zs =
-                  Set.to_list (Logic.ExtTerm.fvs_of r)
-                  |> List.filter_map ~f:(fun v ->
-                      Option.map (Map.Poly.find uni_senv v) ~f:(fun s -> (v, s)))
-                in
-                let n =
-                  fresh
-                    (Logic.Sort.mk_fun
-                       (List.map zs ~f:snd @ [ Logic.BoolTerm.SBool ]))
-                in
-                let napp =
-                  Logic.ExtTerm.mk_var_app n
-                    (List.map zs ~f:(fst >> Logic.ExtTerm.mk_var))
-                in
-                defs :=
-                  (Map.Poly.of_alist_exn zs, Logic.BoolTerm.or_of [ napp; r ])
-                  :: !defs;
-                Logic.BoolTerm.neg_of napp)
-    in
-    let phi = go tree in
-    ((uni_senv, phi), List.rev !defs)
+  (* [name_tree] is [CheckCnf.name_tree], included above. *)
 
   (* The check's CHC under [name_term_alternatives]: [subst_strat]'s
      formulas, each formula's alternatives converted to CHC form one by one
@@ -7982,8 +8995,8 @@ module Make (Cfg : Config.ConfigType) = struct
       if config.miniscope_term_alternatives then
         ( [],
           List.map clauses ~f:(fun (uni_senv, phi) ->
-              TermAlternatives.of_clause ?joint ~dedup:dedup_terms
-                primal_strat_fn
+              TermAlternatives.of_clause ~bind:config.bind_term_alternatives
+                ?joint ~dedup:dedup_terms primal_strat_fn
                 (uni_senv, Logic.ExtTerm.subst primal_strat_wf phi)) )
       else
         ( List.map clauses ~f:(fun (uni_senv, phi) ->
@@ -8002,7 +9015,11 @@ module Make (Cfg : Config.ConfigType) = struct
       @@ List.concat_map formulas ~f:(fun (uni_senv, alts) ->
           Map.Poly.key_set uni_senv :: List.map alts ~f:Logic.ExtTerm.fvs_of)
       @ List.concat_map trees ~f:(fun (uni_senv, tree, _) ->
-          [ Map.Poly.key_set uni_senv; TermAlternatives.fvs_of tree ])
+          [
+            Map.Poly.key_set uni_senv;
+            TermAlternatives.fvs_of tree;
+            TermAlternatives.bound_of tree;
+          ])
     in
     let new_senv = ref Map.Poly.empty in
     let fresh sort =
@@ -8164,13 +9181,29 @@ module Make (Cfg : Config.ConfigType) = struct
                             then Some app
                             else None))
               in
+              (* a box is translated per position: one of its terms has no
+                 tag iff a row holding that term has one with no tag, since
+                 every term of a box (no position of which is empty) is in
+                 some row *)
               List.filter_map (joint_units primal_strat_fn lone)
-                ~f:(fun (members, rows) ->
-                  Option.map
-                    (Option.all
-                       (List.map rows ~f:(fun row ->
-                            Option.all (List.map2_exn members row ~f:translate))))
-                    ~f:(fun rows -> (members, rows))))
+                ~f:(fun (members, offer) ->
+                  match offer with
+                  | JointTerms.Rows rows ->
+                      Option.map
+                        (Option.all
+                           (List.map rows ~f:(fun row ->
+                                Option.all
+                                  (List.map2_exn members row ~f:translate))))
+                        ~f:(fun rows -> (members, JointTerms.Rows rows))
+                  | JointTerms.Boxes bxs ->
+                      Option.map
+                        (Option.all
+                           (List.map bxs ~f:(fun box ->
+                                Option.all
+                                  (List.map2_exn members box ~f:(fun m ts ->
+                                       Option.all
+                                         (List.map ts ~f:(translate m)))))))
+                        ~f:(fun bxs -> (members, JointTerms.Boxes bxs))))
       in
       let chc =
         named_chc ~joint ~params:params' ~keys primal_strat_wf strat_fn primal
@@ -8347,7 +9380,7 @@ module Make (Cfg : Config.ConfigType) = struct
     let exi_senv = PCSP.Problem.senv_of primal in
     let tracked =
       Map.Poly.key_set exi_senv
-      |> Set.filter ~f:(fun v -> Hashtbl.mem pred_index (Ident.name_of_tvar v))
+      |> Set.filter ~f:(fun v -> Hashtbl.mem (pred_index ()) (Ident.name_of_tvar v))
     in
     (* Decided on the reduction's own record rather than on the heads found,
        so that a copy-carrying body whose head cannot be read is reported as
@@ -8712,6 +9745,11 @@ module Make (Cfg : Config.ConfigType) = struct
                 let kept, alts = operands t in
                 let pi = pi @ List.filter_map kept ~f:neg_premise in
                 List.iter alts ~f:(reach ~pi)
+            | TermAlternatives.Bind _ as t ->
+                (* never built for this encoding (its trees are placed
+                   without [bind]); a copy per row keeps each copy's kept
+                   disjuncts apart, which this encoding relies on *)
+                reach ~pi (TermAlternatives.expand t)
           in
           let rec transform ~pi = function
             | TermAlternatives.Leaf l -> (
@@ -8723,6 +9761,9 @@ module Make (Cfg : Config.ConfigType) = struct
                 Logic.BoolTerm.and_of
                   (List.mapi ts ~f:(fun i t ->
                        transform ~pi:(pi @ siblings ts i) t))
+            | TermAlternatives.Bind _ as t ->
+                (* as in [reach] *)
+                transform ~pi (TermAlternatives.expand t)
             | (TermAlternatives.Or _ | TermAlternatives.Alts _) as t ->
                 let kept, alts = operands t in
                 let pi = pi @ List.filter_map kept ~f:neg_premise in
@@ -8911,7 +9952,7 @@ module Make (Cfg : Config.ConfigType) = struct
     let rc_probe_turn =
       rc_entry
       &&
-      let st = rc_sides.(rc_side_ix) in
+      let st = (rc_sides ()).(rc_side_ix) in
       st.rc_turns <- st.rc_turns + 1;
       (st.rc_turns - 1) mod Int.max 1 config.offer_every = 0
     in
@@ -8936,7 +9977,7 @@ module Make (Cfg : Config.ConfigType) = struct
       && phys_equal pfn primal_strat_fn && phys_equal dwf dual_strat_wf
       && phys_equal dfn dual_strat_fn && phys_equal problem primal
     in
-    (match !continuation with
+    (match !(continuation ()) with
     | Some c when same_continued c -> ()
     | Some _ -> drop_continuation ()
     | None -> ());
@@ -8945,7 +9986,7 @@ module Make (Cfg : Config.ConfigType) = struct
     let same_cb_continued (turn', pwf, pfn, dwf, dfn, problem, _) =
       same_continued (turn', pwf, pfn, dwf, dfn, problem, (), ())
     in
-    (match !cb_continuation with
+    (match !(cb_continuation ()) with
     | Some c when same_cb_continued c -> ()
     | Some _ -> drop_cb_continuation ()
     | None -> ());
@@ -8986,7 +10027,7 @@ module Make (Cfg : Config.ConfigType) = struct
     (* [reuse_check_on_retry]: the copy-blind encoding and check of these very
        strategies, when the last copy-blind check was built for them. *)
     let reused_copy_blind =
-      match !last_copy_blind_check with
+      match !(last_copy_blind_check ()) with
       | Some (key, outcome, built)
         when use_copy_blind && config.reuse_check_on_retry && same_ask key ->
           Some (outcome, built)
@@ -9006,10 +10047,10 @@ module Make (Cfg : Config.ConfigType) = struct
               let outcome =
                 LoopPhase.phase "mustrat-copy-blind-encode" @@ fun () ->
                 copy_blind_chc ~params
-                  ~layout:(if turn then copy_layout_primal else copy_layout_dual)
+                  ~layout:(if turn then copy_layout_primal () else copy_layout_dual ())
                   ~keys primal_strat_wf primal_strat_fn primal
               in
-              last_copy_blind_check := Some (ask_key, outcome, ref None);
+              last_copy_blind_check () := Some (ask_key, outcome, ref None);
               outcome
         with
         | `Built b -> Some b
@@ -9123,6 +10164,11 @@ module Make (Cfg : Config.ConfigType) = struct
       else chc
     in
     let chc = LoopPhase.phase "guard" @@ fun () -> GuardedClauses.apply chc in
+    (* the check's clause count after the clausal form, one stderr line per
+       check built, for reading where a check's size comes from *)
+    if LoopPhase.timeline then
+      eprintf "mustrat-check-clauses: clauses=%d\n%!"
+        (Set.length (PCSP.Problem.formulas_of chc));
     let chc =
       if config.drop_tautological_check_clauses then (
         let dropped, total, chc = TautologicalClauses.drop chc in
@@ -9137,8 +10183,183 @@ module Make (Cfg : Config.ConfigType) = struct
     chc)
     in
     let build_chc strat_fn = Option.value_exn (build_chc_opt strat_fn) in
+    (* [own_ranking_repair ()] ([own_ranking_repair]), asked after the checked
+       side lost its ordinary check and the opponent's refinement from the
+       counter-play changed nothing: [Some s] with [s] the checked side's
+       strategy whose rankings cover the steps at which a counter-play wins
+       only because the current rankings do not rank them, [None] when there
+       is nothing to repair this way.
+       Why: the check substitutes each ranking key by its ranking, so in the
+       negated (Horn) check a reduced least-fixpoint step whose ranking
+       conjunct is not covered becomes a clause the step's guard alone
+       fires; with the empty initial ranking ([false]) it is a fact.  A
+       counter-play ending there holds one visit of the ranked predicate and
+       no visit pair, so no refinement asks anything of the ranking, and the
+       opponent, whose move was only to stop at that step, learns nothing.
+       Here the same check is asked again with every ranking key [W] of the
+       checked side kept as a predicate, defined by its ranking [t] through
+       the formula [W(xs) => t(xs)] -- an exact naming: the check's models
+       are those of the substituted check, extended by [W] -- so a
+       counter-play that wins at an uncovered step ends in the atom of [W]
+       at the step's pair.  [refine_strat], given the checked side's own
+       strategy, reads those atoms as copies of [W] and joins a ranking that
+       covers them, as every refinement of a ranking does (the union with
+       the current one is only disjunctively well-founded, so a later win
+       goes through the same guards as any other).
+       Contract: asks one CHC question and at most one refinement, each
+       within the check's budget, so that the path taken without the repair
+       is always reached (a ranking demand can have no solution the
+       constraint solver can refute); asks the refinement only when the play
+       ends in at least one ranking atom and none of them is a step from a
+       state to itself; returns [Some s] only when [s] differs from the current
+       strategy; answers nothing, so every answer is still produced by a
+       check that returned.  Only for an ordinary check: not a copy-blind
+       one and not a re-check after a timeout. *)
+    let own_ranking_repair () =
+      if
+        (not config.own_ranking_repair)
+        || Map.Poly.is_empty primal_strat_wf
+        || Option.is_some copy_blind || Option.is_some for_refinement
+      then None
+      else
+        let report what =
+          eprintf "mustrat-own-ranking-repair: side=%s %s\n%!"
+            (if turn then "primal" else "dual")
+            what
+        in
+        let defs =
+          Set.Poly.map (Map.to_set primal_strat_wf) ~f:(fun (x, t) ->
+              let args, t' = Logic.Term.let_lam t in
+              let papp =
+                Logic.ExtTerm.mk_var_app x
+                  (List.map args ~f:(fst >> Logic.ExtTerm.mk_var))
+              in
+              (Map.Poly.of_alist_exn args, Logic.BoolTerm.imply_of papp t'))
+        in
+        match
+          build_chc_opt ~wf:Map.Poly.empty
+            ~problem:(PCSP.Problem.add_formulas defs checked)
+            primal_strat_fn
+        with
+        | None ->
+            report "not-built";
+            None
+        | Some named -> (
+            match
+              CHCSolver.solve
+                ~timeout:(Some !(chc_budget ~backup:false turn))
+                named
+            with
+            | Ok (PCSP.Problem.Unsat (Some (PCSP.Problem.Formula cex)), _) -> (
+                (* The ranking atoms the ground play ends in: the steps it
+                   wins by because the rankings do not rank them.  Each atom
+                   of a ranking key of arity 2n is the step from its first n
+                   arguments to its last n. *)
+                let gaps =
+                  let names =
+                    Set.Poly.map (Map.Poly.key_set primal_strat_wf)
+                      ~f:Ident.name_of_tvar
+                  in
+                  let read =
+                    CounterPlays.read_counter_play
+                      ~orig_keys_wf:(Map.Poly.key_set primal_strat_wf)
+                      ~orig_keys_fn:Set.Poly.empty cex
+                  in
+                  let rec go acc (n : CounterPlays.play_node) =
+                    let acc =
+                      if Set.mem names (Ident.name_of_pvar n.pvar) then
+                        n.args :: acc
+                      else acc
+                    in
+                    List.fold n.children ~init:acc ~f:go
+                  in
+                  Option.value_map read.CounterPlays.play ~default:[]
+                    ~f:(go [])
+                in
+                (* A step whose two states are the same value is ranked by no
+                   well-founded relation, so no ranking repairs that play:
+                   the opponent can take that step for ever, and the play is
+                   for the opponent's refinement and the other side's check
+                   to settle.  Asking for such a ranking anyway is a
+                   synthesis problem with no solution that the constraint
+                   solver need not refute (a non-terminating loop that keeps
+                   its state was answered at once without this repair and not
+                   at all with it). *)
+                let reflexive args =
+                  let k = List.length args / 2 in
+                  k > 0
+                  && List.for_all2_exn (List.take args k) (List.drop args k)
+                       ~f:(fun s t ->
+                         Set.is_empty (LogicOld.Term.fvs_of s)
+                         && String.equal (LogicOld.Term.str_of s)
+                              (LogicOld.Term.str_of t))
+                in
+                if List.is_empty gaps then (
+                  report "no-gap";
+                  None)
+                else if List.exists gaps ~f:reflexive then (
+                  report "reflexive-gap";
+                  None)
+                else
+                let current = (primal_strat_wf, primal_strat_fn, primal_nu_wfs) in
+                let records =
+                  Map.Poly.mapi primal_strat_wf ~f:(fun ~key ~data:_ ->
+                      Hashtbl.find (wf_by_construction ()) (Ident.name_of_tvar key))
+                in
+                let restore () =
+                  Map.Poly.iteri records ~f:(fun ~key ~data ->
+                      match data with
+                      | Some t ->
+                          Hashtbl.set (wf_by_construction ())
+                            ~key:(Ident.name_of_tvar key) ~data:t
+                      | None ->
+                          Hashtbl.remove (wf_by_construction ())
+                            (Ident.name_of_tvar key))
+                in
+                try
+                  let strat =
+                    LoopPhase.phase "mustrat-own-ranking-repair" @@ fun () ->
+                    refine_strat ~check:named
+                      ~solve_wf:
+                        (PCSPSolver.solve
+                           ~timeout:(Some !(chc_budget ~backup:false turn))
+                           ~bpvs:Set.Poly.empty)
+                      ~solve_wf_certs:
+                        (PCSPSolver.solve_with_kind_certificates
+                           ~timeout:(Some !(chc_budget ~backup:false turn))
+                           ~bpvs:Set.Poly.empty)
+                      ~solve_certs:
+                        (PCSPSolver.solve_with_kind_certificates
+                           ~timeout:(Some !(chc_budget ~backup:false turn))
+                           ~bpvs:Set.Poly.empty)
+                      (PCSPSolver.solve
+                         ~timeout:(Some !(chc_budget ~backup:false turn))
+                         ~bpvs:Set.Poly.empty)
+                      cex current
+                  in
+                  if same_strategy strat current then (
+                    restore ();
+                    report "unchanged";
+                    None)
+                  else (
+                    report "refined";
+                    Some strat)
+                with
+                | exn_ when not (Common.Timer.is_async exn_) ->
+                    restore ();
+                    report "no-refinement";
+                    None)
+            | Ok (PCSP.Problem.Sat _, _) ->
+                (* the named check is the substituted one; a win here can only
+                   be a backend's disagreement with itself, and is not read *)
+                report "named-check-won";
+                None
+            | Ok _ | Error _ ->
+                report "undecided";
+                None)
+    in
     let chc =
-      match (!last_check, reused_copy_blind) with
+      match (!(last_check ()), reused_copy_blind) with
       | _, Some (_, { contents = Some chc }) ->
           (* [use_copy_blind]: the check built from the reused encoding *)
           if LoopPhase.timeline then eprintf "mustrat-reuse: copy-blind\n%!";
@@ -9161,10 +10382,10 @@ module Make (Cfg : Config.ConfigType) = struct
           in
           (if use_copy_blind then
              (* the encoding was just made or reused for this very key *)
-             match !last_copy_blind_check with
+             match !(last_copy_blind_check ()) with
              | Some (key, _, built) when same_ask key -> built := Some chc
              | _ -> ()
-           else last_check := Some (ask_key, chc));
+           else last_check () := Some (ask_key, chc));
           chc
     in
     (* The check whose counter-play the refinement reads: [chc], or the
@@ -9217,7 +10438,7 @@ module Make (Cfg : Config.ConfigType) = struct
        that is neither is printed. *)
     let rankings_transitive () =
       Map.Poly.for_alli primal_strat_wf ~f:(fun ~key ~data ->
-          match Hashtbl.find wf_by_construction (Ident.name_of_tvar key) with
+          match Hashtbl.find (wf_by_construction ()) (Ident.name_of_tvar key) with
           | Some t when phys_equal t data -> true
           | _ ->
           match
@@ -9274,16 +10495,16 @@ module Make (Cfg : Config.ConfigType) = struct
         let refine_from chc' cex =
           let wf_records =
             Map.Poly.mapi dual_strat_wf ~f:(fun ~key ~data:_ ->
-                Hashtbl.find wf_by_construction (Ident.name_of_tvar key))
+                Hashtbl.find (wf_by_construction ()) (Ident.name_of_tvar key))
           in
           let restore () =
             Map.Poly.iteri wf_records ~f:(fun ~key ~data ->
                 match data with
                 | Some t ->
-                    Hashtbl.set wf_by_construction
+                    Hashtbl.set (wf_by_construction ())
                       ~key:(Ident.name_of_tvar key) ~data:t
                 | None ->
-                    Hashtbl.remove wf_by_construction (Ident.name_of_tvar key))
+                    Hashtbl.remove (wf_by_construction ()) (Ident.name_of_tvar key))
           in
           let current = (dual_strat_wf, dual_strat_fn, dual_nu_wfs) in
           let joint0 = joint_snapshot () in
@@ -9384,7 +10605,7 @@ module Make (Cfg : Config.ConfigType) = struct
                   | None -> go (i + 1) rest
                   | Some dual_strat ->
                       census "refined";
-                      stalls := 0;
+                      stalls () := 0;
                       Debug.print
                       @@ lazy
                            (sprintf
@@ -9540,7 +10761,7 @@ module Make (Cfg : Config.ConfigType) = struct
                "### The copy-blind check gave neither a win nor a \
                 counter-play; handling the ordinary check's timeout";
           if config.copy_blind_recheck_once then
-            copy_blind_recheck_spent := Some ask_key;
+            copy_blind_recheck_spent () := Some ask_key;
           (Option.value_exn for_refinement) ()
       | PCSP.Problem.Sat _, _
         when Option.is_some for_refinement && not copy_blind_established ->
@@ -9549,7 +10770,7 @@ module Make (Cfg : Config.ConfigType) = struct
                "### The copy-blind check is satisfiable but not established; \
                 handling the ordinary check's timeout";
           if config.copy_blind_recheck_once then
-            copy_blind_recheck_spent := Some ask_key;
+            copy_blind_recheck_spent () := Some ask_key;
           (Option.value_exn for_refinement) ()
       | Timeout, _ when (not use_copy_blind) && Option.is_none for_refinement
         ->
@@ -9636,7 +10857,7 @@ module Make (Cfg : Config.ConfigType) = struct
                    && not
                         (config.copy_blind_recheck_once
                         &&
-                        match !copy_blind_recheck_spent with
+                        match !(copy_blind_recheck_spent ()) with
                         | Some key -> same_ask key
                         | None -> false) ->
                 Debug.print
@@ -9698,8 +10919,8 @@ module Make (Cfg : Config.ConfigType) = struct
              the copy: a satisfiable check proves nothing.  Pass the turn as a
              failed refinement does, ending the run with [unknown] after two
              such turns in a row. *)
-          incr stalls;
-          if gives_up_on_stalls !stalls then (
+          incr (stalls ());
+          if gives_up_on_stalls !(stalls ()) then (
             Debug.print
             @@ lazy
                  "### Copy-blind encoding not established and no progress: \
@@ -9725,8 +10946,8 @@ module Make (Cfg : Config.ConfigType) = struct
              that read the remembered copy, so it is not an answer.  An
              ordinary win reaches this arm only when the mode does not
              re-check it, and every such mode makes it inconclusive here. *)
-          incr stalls;
-          if gives_up_on_stalls !stalls then (
+          incr (stalls ());
+          if gives_up_on_stalls !(stalls ()) then (
             Debug.print
             @@ lazy
                  "### A win with a ranking not proved transitive, twice in a \
@@ -9794,9 +11015,9 @@ module Make (Cfg : Config.ConfigType) = struct
         when (not turn)
              && Map.Poly.is_empty primal_strat_wf
              && Map.Poly.is_empty primal_strat_fn
-             && (check_reads_open_term chc
+             && (PCSP.Problem.reads_open_term chc
                 || ((not (phys_equal !played_chc chc))
-                   && check_reads_open_term !played_chc)) ->
+                   && PCSP.Problem.reads_open_term !played_chc)) ->
           (* The two arms below answer outright when the checked side has no
              ranking key and no Skolem key and its check is unsatisfiable;
              the caller flips the dual side's [Invalid] into [valid].  That
@@ -9818,7 +11039,10 @@ module Make (Cfg : Config.ConfigType) = struct
              touch a refinement or a win, so every answer the run can still
              give is one it could give before.  It costs the dual's keyless
              refutation on checks that read an open value, and
-             [check_reads_open_term] over-approximates those, so it may also
+             [PCSP.Problem.reads_open_term] over-approximates those (it does
+             not count applications of the check's defined functions, which
+             here are the generated size functions of datatypes, total and
+             fixed by their constructor equations), so it may also
              cost such a refutation whose derivation never reads the value
              (a derivation of the ground-goal split, whose every step
              evaluates to [true], is one). *)
@@ -9828,8 +11052,8 @@ module Make (Cfg : Config.ConfigType) = struct
                "### The dual check is unsatisfiable, but it reads a value the \
                 theory leaves open, so the refutation need not hold in every \
                 model; not an answer";
-          incr stalls;
-          if gives_up_on_stalls !stalls then Ok Unknown
+          incr (stalls ());
+          if gives_up_on_stalls !(stalls ()) then Ok Unknown
           else
             solve_primal_dual (not turn)
               ((dual_strat_wf, dual_strat_fn, dual_nu_wfs), dual)
@@ -9897,7 +11121,7 @@ module Make (Cfg : Config.ConfigType) = struct
                        include CHCSolver
 
                        let solve ?timeout:_ ?bpvs:_ ?print_sol:_ ?preds:_
-                           ?copreds:_ chc =
+                           ?copreds:_ ?objective:_ chc =
                          Ok
                            ( (match
                                 split_ground_goals
@@ -9915,7 +11139,9 @@ module Make (Cfg : Config.ConfigType) = struct
                    else (module CHCSolver : CheckSolverType))
                   ~budget:
                     (let budget = !(chc_budget ~backup:retry turn) in
-                     match (config.extra_plays_budget_factor, !play_check_secs) with
+                     match
+                       (config.extra_plays_budget_factor, !(play_check_secs ()))
+                     with
                      | Some c, Some secs ->
                          (* [extra_plays_budget_factor]: the time this check
                             took, scaled, instead of the shared budget that
@@ -9944,16 +11170,16 @@ module Make (Cfg : Config.ConfigType) = struct
                  re-check, which is sound for the same reason the record is. *)
               let wf_records =
                 Map.Poly.mapi dual_strat_wf ~f:(fun ~key ~data:_ ->
-                    Hashtbl.find wf_by_construction (Ident.name_of_tvar key))
+                    Hashtbl.find (wf_by_construction ()) (Ident.name_of_tvar key))
               in
               let restore_wf_records () =
                 Map.Poly.iteri wf_records ~f:(fun ~key ~data ->
                     match data with
                     | Some t ->
-                        Hashtbl.set wf_by_construction
+                        Hashtbl.set (wf_by_construction ())
                           ~key:(Ident.name_of_tvar key) ~data:t
                     | None ->
-                        Hashtbl.remove wf_by_construction
+                        Hashtbl.remove (wf_by_construction ())
                           (Ident.name_of_tvar key))
               in
               let joint0 = joint_snapshot () in
@@ -9981,8 +11207,8 @@ module Make (Cfg : Config.ConfigType) = struct
               then (
                 restore_wf_records ();
                 raise NoRefinement);
-              stalls := 0;
-              JointWall.report ~plays:!last_refinement_plays
+              stalls () := 0;
+              JointWall.report ~plays:!(last_refinement_plays ())
                 ~clauses:
                   (let chc = !played_chc in
                    lazy (joint_wall_clauses chc))
@@ -10015,7 +11241,7 @@ module Make (Cfg : Config.ConfigType) = struct
                  failed refinement -- an expired budget is never read as
                  [invalid].  No answer comes from here. *)
               let failure = StallRule.Last_form_expired in
-              stalls := StallRule.after ~stalls:!stalls failure;
+              stalls () := StallRule.after ~stalls:!(stalls ()) failure;
               if StallRule.doubles_budget failure then (
                 let budget = chc_budget ~backup:false turn in
                 budget := !budget * 2);
@@ -10041,8 +11267,20 @@ module Make (Cfg : Config.ConfigType) = struct
                  [copy_blind_choices], whose check also restricts the checked
                  side's choices.  [valid] and [invalid] come only from an
                  exact check. *)
-              stalls := StallRule.after ~stalls:!stalls StallRule.Refinement_failed;
-              if gives_up_on_stalls !stalls then (
+              match own_ranking_repair () with
+              | Some strat' ->
+                  stalls () := 0;
+                  Debug.print
+                  @@ lazy
+                       (sprintf
+                          "\n### Refined the %s side's own ranking; checking it again\n"
+                          (if turn then "primal" else "dual"));
+                  solve_primal_dual turn (strat', primal)
+                    ((dual_strat_wf, dual_strat_fn, dual_nu_wfs), dual)
+              | None ->
+              stalls () :=
+                StallRule.after ~stalls:!(stalls ()) StallRule.Refinement_failed;
+              if gives_up_on_stalls !(stalls ()) then (
                 Debug.print
                 @@ lazy "### Neither side's refinement made progress: unknown\n";
                 Ok Unknown)
@@ -10158,7 +11396,7 @@ module Make (Cfg : Config.ConfigType) = struct
                reason.  A side with no strategy unknown is retried as under
                [Global_doubling]: its check is the whole question and its
                timeout says nothing the other side's check can answer. *)
-            stalls := 0;
+            stalls () := 0;
             if LoopPhase.timeline then
               eprintf "mustrat-pass-turn: to=%s budget=%d at=%.2f\n%!"
                 (if turn then "dual" else "primal")
@@ -10186,7 +11424,7 @@ module Make (Cfg : Config.ConfigType) = struct
                refinement, this timeout, and a second failed refinement of the
                same side would end the run without the other side ever having
                been checked to an answer. *)
-            stalls := 0;
+            stalls () := 0;
             Debug.print
             @@ lazy
                  (sprintf "timeout and pass the turn to %s\n"
@@ -10210,6 +11448,162 @@ module Make (Cfg : Config.ConfigType) = struct
        empty_strategy_chc_solver ())
      else Ok (module CHCSolver : CheckSolverType))
     >>= fun (module MainSolver) ->
+    (* [accelerate_check_loops]: every ask of the main solver asks the check
+       with its loops accelerated ([accelerated]), which has exactly the
+       check's models, so a win and a refutation answer the check's own
+       question.  A refutation's derivation is read as a play of the check
+       only when it holds no acceleration step of [k >= 2]; otherwise it is
+       not one (writing the step out as loop steps is what the acceleration
+       avoids), the check itself is asked for a play at the same budget, and
+       when it gives none the refutation is read without a derivation, as a
+       backend that returns none is read.  Without that re-ask a short play
+       through the loop, which the check's refinement needs, was lost and
+       both sides passed the turn until the stall rule answered unknown. *)
+    let (module MainSolver : CheckSolverType) =
+      if not config.accelerate_check_loops then (module MainSolver)
+      else
+        (module struct
+          include MainSolver
+
+          let solve ?timeout ?bpvs ?print_sol ?preds ?copreds ?objective chc =
+            vertex_read_set false;
+            let chc', loops = accelerated chc in
+            let ask c =
+              MainSolver.solve ?timeout ?bpvs ?print_sol ?preds ?copreds
+                ?objective c
+            in
+            if List.is_empty loops then ask chc
+            else
+              Or_error.bind (ask chc') ~f:(function
+                | PCSP.Problem.Unsat (Some (PCSP.Problem.Formula cex)), n
+                  when (try
+                          let hres, _, _ = let_mp cex in
+                          LoopAcceleration.jumps loops (play_tree_of hres)
+                        with exn when not (Common.Timer.is_async exn) -> true)
+                  -> (
+                    (* The check is lost (the accelerated system has the
+                       check's models).  Under
+                       [accelerate_check_expand_bound] the refutation is
+                       first written out ([LoopAcceleration.expand]): each
+                       acceleration step of an exact loop becomes the loop
+                       steps it stands for, which is a derivation of the
+                       check's own clauses, so the run refines from it as
+                       from any play; it is used only when no jump is left
+                       in it.  Otherwise a play of the check's own clauses
+                       is asked of the check itself, at the same budget:
+                       when the refutation is short enough to be found
+                       there, the run refines from it as without the field;
+                       otherwise the loss is read without a derivation. *)
+                    let expanded =
+                      if config.accelerate_check_expand_bound <= 0 then None
+                      else
+                        match
+                          LoopAcceleration.expand
+                            ~bound:config.accelerate_check_expand_bound loops
+                            cex
+                        with
+                        | Error why ->
+                            eprintf
+                              "mustrat-accelerate-expand: declined: %s\n%!" why;
+                            None
+                        | Ok (cex', nodes, written) -> (
+                            match
+                              let hres, _, _ = let_mp cex' in
+                              LoopAcceleration.jumps loops (play_tree_of hres)
+                            with
+                            | false ->
+                                eprintf
+                                  "mustrat-accelerate-expand: written acceleration_steps=%d \
+                                   loop_steps=%d\n%!"
+                                  nodes written;
+                                Some cex'
+                            | true ->
+                                eprintf
+                                  "mustrat-accelerate-expand: declined: a jump is left \
+                                   after writing out %d steps\n%!"
+                                  nodes;
+                                None
+                            | exception exn
+                              when not (Common.Timer.is_async exn) ->
+                                eprintf
+                                  "mustrat-accelerate-expand: declined: the \
+                                   written-out play not read (%s)\n%!"
+                                  (Exn.to_string exn);
+                                None)
+                    in
+                    (* [accelerate_vertex_reading]: the refutation in its
+                       vertex form ([LoopAcceleration.vertex_form]), read as
+                       a play.  Every state it visits is a state of the
+                       written-out play, in the same order, and each gapped
+                       segment keeps its two ends and their neighbours, so a
+                       refinement reads ground pairs and decisions of a play
+                       of the check (never one outside it), and for a single
+                       linear ranking or an affine term those extreme points
+                       stand for the whole segment.  It is not a derivation of
+                       the check's own clauses (a gap step is a consequence
+                       of them), which is why it is taken only under the
+                       field.  No step count bounds it: it writes at most
+                       three steps per step of the refutation. *)
+                    let vertex =
+                      if Option.is_some expanded
+                         || not config.accelerate_vertex_reading
+                      then None
+                      else
+                        match
+                          LoopAcceleration.vertex_form ~bound:Int.max_value
+                            loops cex
+                        with
+                        | Error why ->
+                            eprintf
+                              "mustrat-accelerate-vertex: declined: %s\n%!" why;
+                            None
+                        | Ok (cex', nodes, written, gaps) -> (
+                            match
+                              let hres, _, _ = let_mp cex' in
+                              LoopAcceleration.jumps
+                                ~skip:(LoopAcceleration.is_gap gaps) loops
+                                (play_tree_of hres)
+                            with
+                            | false ->
+                                eprintf
+                                  "mustrat-accelerate-vertex: read \
+                                   acceleration_steps=%d written=%d gaps=%d\n%!"
+                                  nodes written (List.length gaps);
+                                if not (List.is_empty gaps) then
+                                  vertex_read_set true;
+                                Some cex'
+                            | true ->
+                                eprintf
+                                  "mustrat-accelerate-vertex: declined: a jump \
+                                   is left outside the gaps\n%!";
+                                None
+                            | exception exn
+                              when not (Common.Timer.is_async exn) ->
+                                eprintf
+                                  "mustrat-accelerate-vertex: declined: the \
+                                   vertex form not read (%s)\n%!"
+                                  (Exn.to_string exn);
+                                None)
+                    in
+                    match Option.first_some expanded vertex with
+                    | Some cex' ->
+                        Ok (PCSP.Problem.Unsat (Some (PCSP.Problem.Formula cex')), n)
+                    | None ->
+                    match ask chc with
+                    | Ok ((PCSP.Problem.Unsat (Some (PCSP.Problem.Formula _)), _)
+                         as r) ->
+                        eprintf
+                          "mustrat-accelerate: refutation through an \
+                           accelerated step; the check itself gave a play\n%!";
+                        Ok r
+                    | Ok _ | Error _ ->
+                        eprintf
+                          "mustrat-accelerate: refutation through an \
+                           accelerated step; read without its derivation\n%!";
+                        Ok (PCSP.Problem.Unsat None, n))
+                | r -> Ok r)
+        end : CheckSolverType)
+    in
     let rc_probe_won =
       rc_probe_turn && (not use_copy_blind)
       && rc_run_probes ~side:rc_side_ix ~strat_wf:primal_strat_wf
@@ -10332,7 +11726,9 @@ module Make (Cfg : Config.ConfigType) = struct
           (Map.Poly.is_empty primal_strat_wf && Map.Poly.is_empty primal_strat_fn)
       in
       let asked_before =
-        match !last_bounded_ask with Some key -> same_ask key | None -> false
+        match !(last_bounded_ask ()) with
+        | Some key -> same_ask key
+        | None -> false
       in
       if
         use_copy_blind || Option.is_some for_refinement || (not has_strategy)
@@ -10340,7 +11736,7 @@ module Make (Cfg : Config.ConfigType) = struct
         || Map.Poly.is_empty dual_strat_fn
       then None
       else (
-        last_bounded_ask := Some ask_key;
+        last_bounded_ask () := Some ask_key;
         let fs = PCSP.Problem.formulas_of checked in
         let bound = bound_of fs bound in
         let fs', count =
@@ -10446,7 +11842,8 @@ module Make (Cfg : Config.ConfigType) = struct
     in
     let side = if turn then 0 else 1 in
     let freed_reask ?(after_split = false) res =
-      play_check_secs := Some (Common.PhaseTime.now () -. !ask_started);
+      play_check_secs () :=
+        Some (Common.PhaseTime.now () -. !(ask_started ()));
       let res0 = res in
       let res = bounded_reask res in
       (* the split's own counter-play, not one a bounded re-ask replaced it by *)
@@ -10458,15 +11855,16 @@ module Make (Cfg : Config.ConfigType) = struct
              && Option.is_none for_refinement && not use_copy_blind
              &&
              (match config.freed_reask_skip_after_failures with
-             | Some n when freed_reask_failures.(side) >= n ->
+             | Some n when (freed_reask_failures ()).(side) >= n ->
                  FreedValues.log "reask skipped";
                  false
              | _ -> true)
              &&
              (match config.freed_reask_after_split_max_height with
-             | Some h when after_split && !last_split_height > h ->
+             | Some h when after_split && !(last_split_height ()) > h ->
                  FreedValues.log
-                   (sprintf "reask skipped split-height=%d" !last_split_height);
+                   (sprintf "reask skipped split-height=%d"
+                      !(last_split_height ()));
                  false
              | _ -> true) -> (
           match
@@ -10507,13 +11905,13 @@ module Make (Cfg : Config.ConfigType) = struct
               with
               | Ok ((PCSP.Problem.Unsat (Some (Formula _)), _) as res') ->
                   FreedValues.log ("reask counter-play" ^ elapsed ());
-                  freed_reask_failures.(side) <- 0;
+                  (freed_reask_failures ()).(side) <- 0;
                   played_chc := tagged;
                   res'
               | _ ->
                   FreedValues.log ("reask no-counter-play" ^ elapsed ());
-                  freed_reask_failures.(side) <-
-                    freed_reask_failures.(side) + 1;
+                  (freed_reask_failures ()).(side) <-
+                    (freed_reask_failures ()).(side) + 1;
                   Debug.print
                   @@ lazy
                        "### The named re-ask gave no counter-play; the                         ordinary one is read";
@@ -10753,8 +12151,8 @@ module Make (Cfg : Config.ConfigType) = struct
             | `Won res' ->
                 (* in the copy, which now is the run: the races it inherited
                    are its siblings', forgotten here, never stopped *)
-                continuation := None;
-                Hashtbl.clear strategy_free_races;
+                continuation () := None;
+                Hashtbl.clear (strategy_free_races ());
                 if LoopPhase.timeline then
                   eprintf "mustrat-strategy-free-race: %s%s %s after %.1fs\n%!"
                     label
@@ -10778,7 +12176,7 @@ module Make (Cfg : Config.ConfigType) = struct
                 if LoopPhase.timeline then
                   eprintf "mustrat-strategy-free-race: %s%s started\n%!" label
                     (if turn then "primal" else "dual");
-                Hashtbl.set strategy_free_races ~key ~data:t;
+                Hashtbl.set (strategy_free_races ()) ~key ~data:t;
                 None)
       else None
     in
@@ -10797,7 +12195,7 @@ module Make (Cfg : Config.ConfigType) = struct
        previous undecided in-process ask of the same check *)
     let solve_here () =
       if config.carry_lemmas_across_rungs then
-        ask_with_rung_carry ~budget chc (fun () ->
+        ask_with_rung_carry ~budget (fst (accelerated chc)) (fun () ->
             MainSolver.solve ~timeout:(Some budget) chc)
       else MainSolver.solve ~timeout:(Some budget) chc
     in
@@ -10858,8 +12256,8 @@ module Make (Cfg : Config.ConfigType) = struct
         with
         | `Won (res', elapsed) ->
             (* in the copy, which now is the run *)
-            continuation := None;
-            ask_started := started;
+            continuation () := None;
+            ask_started () := started;
             let b = chc_budget ~backup:false turn in
             b := CheckContinuation.rung_budget ~initial:budget ~elapsed;
             continue_census
@@ -10894,7 +12292,7 @@ module Make (Cfg : Config.ConfigType) = struct
             | PCSatCommon.ParallelRace.Racing ->
                 continue_census
                   (sprintf "wait timeout budget=%d; the copy goes on" budget);
-                continuation :=
+                continuation () :=
                   Some
                     ( turn,
                       primal_strat_wf,
@@ -10927,7 +12325,7 @@ module Make (Cfg : Config.ConfigType) = struct
             | Ok (PCSP.Problem.Timeout, _) ->
                 continue_census
                   (sprintf "process timeout budget=%d; the copy goes on" budget);
-                continuation :=
+                continuation () :=
                   Some
                     ( turn,
                       primal_strat_wf,
@@ -10991,7 +12389,7 @@ module Make (Cfg : Config.ConfigType) = struct
             (* in the re-check's copy, which now is the run: the continued
                check's copy is a sibling, which the process has refused the
                run; it is forgotten here, never stopped from here *)
-            continuation := None;
+            continuation () := None;
             continue_census
               (sprintf "aside %s budget=%d"
                  (match res' with
@@ -11020,32 +12418,32 @@ module Make (Cfg : Config.ConfigType) = struct
     let ask_cb_continued () =
       (* a race inherited at a fork is a sibling's, whose answer can no
          longer reach this process: forgotten, and the re-check asked anew *)
-      (match !cb_continuation with
+      (match !(cb_continuation ()) with
       | Some (_, _, _, _, _, _, t)
         when not
                (Pid.equal t.PCSatCommon.ParallelRace.owner
                   (Core_unix.getpid ())) ->
-          cb_continuation := None
+          cb_continuation () := None
       | _ -> ());
       (* a copy whose computation raised has not asked the re-check to its
          end, so asking it again could decide more: forgotten, and the
          re-check asked here at the rung's budget, as without the field *)
       let raised =
-        match !cb_continuation with
+        match !(cb_continuation ()) with
         | Some ((_, _, _, _, _, _, t) as c)
           when same_cb_continued c
                && (match PCSatCommon.ParallelRace.copy_failure t with
                   | Some (PCSatCommon.ParallelRace.Raised _) -> true
                   | Some (PCSatCommon.ParallelRace.Timed_out _) | None -> false)
           ->
-            cb_continuation := None;
+            cb_continuation () := None;
             PCSatCommon.ParallelRace.finish t;
             continue_census
               (sprintf "cb-continued raised; asking here budget=%d" budget);
             true
         | _ -> false
       in
-      match !cb_continuation with
+      match !(cb_continuation ()) with
       | _ when raised -> ask_here ()
       | Some c when same_cb_continued c ->
           let (_, _, _, _, _, _, t) = c in
@@ -11074,8 +12472,8 @@ module Make (Cfg : Config.ConfigType) = struct
           | `Won res' ->
               (* in the re-check's copy, which now is the run: the other
                  copies are siblings, forgotten here, never stopped *)
-              continuation := None;
-              cb_continuation := None;
+              continuation () := None;
+              cb_continuation () := None;
               let elapsed = Common.PhaseTime.now () -. started in
               let b = chc_budget ~backup:false turn in
               b := CheckContinuation.rung_budget ~initial:budget ~elapsed;
@@ -11093,7 +12491,7 @@ module Make (Cfg : Config.ConfigType) = struct
           | `Racing t ->
               continue_census
                 (sprintf "cb-continued started budget=%d" budget);
-              cb_continuation :=
+              cb_continuation () :=
                 Some
                   ( turn,
                     primal_strat_wf,
@@ -11112,13 +12510,13 @@ module Make (Cfg : Config.ConfigType) = struct
       else if
         continue_field && Option.is_some for_refinement
         &&
-        match !continuation with
+        match !(continuation ()) with
         | Some c -> same_continued c
         | None -> false
       then ask_aside ()
       else if not continue_on then ask_here ()
       else
-        match !continuation with
+        match !(continuation ()) with
         | Some ((_, _, _, _, _, _, t, _) as c)
           when same_continued c && config.continued_check_flat_and_or -> (
             (* [continued_check_flat_and_or]: the copy asks the check in the
@@ -11174,8 +12572,8 @@ module Make (Cfg : Config.ConfigType) = struct
     match strategy_free_won with
     | Some won -> won
     | None ->
-    ask_started := Common.PhaseTime.now ();
-    play_check_secs := None;
+    ask_started () := Common.PhaseTime.now ();
+    play_check_secs () := None;
     match race with
     | `Won res' ->
         (* in the copy, which now is the run *)
@@ -11196,9 +12594,9 @@ module Make (Cfg : Config.ConfigType) = struct
         ask_continued ()
     | `Racing t ->
         let res =
-          Exn.protect
+          Common.Timer.protect
             ~finally:(fun () -> PCSatCommon.ParallelRace.finish t)
-            ~f:(fun () ->
+            (fun () ->
               LoopPhase.phase "mustrat-check" @@ fun () ->
               let res = solve_here () in
               (match res with
@@ -11294,35 +12692,36 @@ module Make (Cfg : Config.ConfigType) = struct
           Logic.ExtTerm.mk_lambda params @@ Logic.BoolTerm.mk_bool false),
       fn_strat )
 
-  let solve ?(print_sol = false) muclp =
+  let solve_raw ?(print_sol = false) muclp =
     let open Or_error.Monad_infix in
-    stalls := 0;
-    split_cut_seen := false;
-    split_first_gate :=
+    stalls () := 0;
+    split_cut_seen () := false;
+    split_first_gate () :=
       (not config.split_ground_goals_first_integer_only)
       || SplitFirstGate.applies muclp;
-    last_check := None;
-    last_bounded_ask := None;
-    last_copy_blind_check := None;
-    copy_blind_recheck_spent := None;
+    last_check () := None;
+    last_bounded_ask () := None;
+    last_copy_blind_check () := None;
+    copy_blind_recheck_spent () := None;
     drop_continuation ();
     drop_cb_continuation ();
     drop_strategy_free_races ();
-    Hashtbl.clear wf_rank_pairs;
-    SteerAudit.reset ();
-    Hashtbl.clear skolem_term_order;
-    Hashtbl.clear joint_initial;
-    Hashtbl.clear joint_refinements;
-    joint_refinement_id := 0;
+    Hashtbl.clear (wf_rank_pairs ());
+    SteerAudit.reset (steer_audit_moved ());
+    Hashtbl.clear (skolem_term_order ());
+    Hashtbl.clear (joint_initial ());
+    Hashtbl.clear (joint_refinements ());
+    joint_refinement_id () := 0;
     rc_reset ();
-    Array.iter contains_counts ~f:(fun c -> Stdlib.Atomic.set c 0);
+    Array.iter (contains_counts ()) ~f:(fun c -> Stdlib.Atomic.set c 0);
     register_contains_printer ();
-    Hashtbl.clear wf_by_construction;
-    Hashtbl.clear wf_shape_of_key;
-    Hash_set.clear wf_stepped_keys;
-    Hashtbl.clear wf_rank_regions;
-    Hashtbl.clear wf_region_vars;
-    upstream_rewrites := [];
+    Hashtbl.clear (wf_by_construction ());
+    Hashtbl.clear (wf_shape_of_key ());
+    Hash_set.clear (wf_stepped_keys ());
+    Hashtbl.clear (wf_rank_regions ());
+    Hashtbl.clear (wf_transition_rows ());
+    Hashtbl.clear (wf_region_vars ());
+    upstream_rewrites () := [];
     Debug.print @@ lazy "======== MuStrat ========";
     Debug.print @@ lazy "-=-=-=-= proving/disproving -=-=-=-=";
     (if rc_on () && Option.is_some config.skolem_term_window then
@@ -11331,6 +12730,23 @@ module Make (Cfg : Config.ConfigType) = struct
           window drops offered terms"
      else Ok ())
     >>= fun () ->
+    (* Renamed by position before anything reads a name, so that the whole
+       run -- the optimizer's choices, then every set, map and table of
+       unknowns the strategy loop keeps by name -- is the same for two
+       inputs that differ only by a renaming of predicates and bound
+       variables (see [MuCLP.Problem.rename_canonically]).  Exact: an
+       alpha-renaming, and the answer is a verdict, which names nothing. *)
+    let muclp =
+      let renamed = MuCLP.Problem.rename_canonically muclp in
+      Debug.print
+      @@ lazy
+           (sprintf "predicates renamed by position: %s"
+              (String.concat ~sep:", "
+                 (List.map2_exn muclp.preds renamed.preds ~f:(fun p q ->
+                      sprintf "%s = %s" (Ident.name_of_pvar q.MuCLP.Pred.name)
+                        (Ident.name_of_pvar p.MuCLP.Pred.name)))));
+      renamed
+    in
     let input = muclp in
     preprocess ~elim_forall:true ~elim_exists:true ~elim_pvar_args:true muclp
     >>= fun muclp ->
@@ -11389,23 +12805,26 @@ module Make (Cfg : Config.ConfigType) = struct
     let muclp =
       let simplified = MuCLP.Problem.simplify muclp in
       if config.validate_verdicts then
-        upstream_rewrites :=
+        upstream_rewrites () :=
           ( "binder normalisation",
             List.zip_exn (formulas_of_muclp muclp)
               (formulas_of_muclp simplified) )
-          :: !upstream_rewrites;
+          :: !(upstream_rewrites ());
       simplified
     in
-    let muclp = MuCLP.Problem.rename_binders_apart muclp in
+    (* again by position, since the optimizer and the simplification above
+       draw names of their own and may reorder or add equations *)
+    let muclp = MuCLP.Problem.rename_canonically muclp in
     set_pred_index muclp;
-    game_largest_literal := RankingCheck.largest_literal (formulas_of_muclp muclp);
+    game_largest_literal () :=
+      RankingCheck.largest_literal (formulas_of_muclp muclp);
     Debug.print @@ lazy "### Generating Primal Problem\n";
     (* [validate_verdicts]: the reduction's rewrites are recorded for the
        check below; off, nothing is recorded *)
     let recording what f =
       if config.validate_verdicts then (
         let res, pairs = MuCLP.Reducer.with_recorded_rewrites f in
-        upstream_rewrites := (what, pairs) :: !upstream_rewrites;
+        upstream_rewrites () := (what, pairs) :: !(upstream_rewrites ());
         res)
       else f ()
     in
@@ -11429,17 +12848,17 @@ module Make (Cfg : Config.ConfigType) = struct
         Tuple2.map_fst ~f:(fun before ->
             let after = PCSP.Problem.to_cnf (PCSP.Problem.to_nnf before) in
             if config.validate_verdicts then
-              upstream_rewrites :=
+              upstream_rewrites () :=
                 ( what ^ " clausal form",
                   [ (closed_conjunction before, closed_conjunction after) ] )
-                :: !upstream_rewrites;
+                :: !(upstream_rewrites ());
             after)
       else Fn.id
     in
     let primal, primal_nu_wfs =
       clausal "primal"
       @@ recording "primal reduction" (fun () ->
-             to_pfwcsp ~layout:copy_layout_primal muclp)
+             to_pfwcsp ~layout:(copy_layout_primal ()) muclp)
     in
     Debug.print
     @@ lazy (sprintf "\n### Primal Problem:\n%s\n" @@ PCSP.Problem.str_of primal);
@@ -11449,9 +12868,9 @@ module Make (Cfg : Config.ConfigType) = struct
       @@
       let dual_muclp, negations = MuCLP.Util.get_dual_with_pairs muclp in
       if config.validate_verdicts then
-        upstream_rewrites := ("dual negation", negations) :: !upstream_rewrites;
+        upstream_rewrites () := ("dual negation", negations) :: !(upstream_rewrites ());
       recording "dual reduction" (fun () ->
-          to_pfwcsp ~layout:copy_layout_dual dual_muclp)
+          to_pfwcsp ~layout:(copy_layout_dual ()) dual_muclp)
     in
     Debug.print
     @@ lazy (sprintf "\n### Dual Problem:\n%s\n" @@ PCSP.Problem.str_of dual);
@@ -11487,7 +12906,7 @@ module Make (Cfg : Config.ConfigType) = struct
     let upstream_refusal =
       if not config.validate_verdicts then None
       else
-        List.find_map (List.rev !upstream_rewrites) ~f:(fun (what, pairs) ->
+        List.find_map (List.rev !(upstream_rewrites ())) ~f:(fun (what, pairs) ->
             match
               VerdictValidation.equivalent_pairs
                 ~timeout_ms:config.validate_verdicts_timeout_ms pairs
@@ -11512,12 +12931,12 @@ module Make (Cfg : Config.ConfigType) = struct
                 what reason);
         Ok Unknown
     | None ->
-        Exn.protect
+        Common.Timer.protect
           ~finally:(fun () ->
             drop_continuation ();
             drop_cb_continuation ();
             drop_strategy_free_races ())
-          ~f:(fun () ->
+          (fun () ->
             solve_primal_dual true
               ((primal_strat_wf, primal_strat_fn, primal_nu_wfs), primal)
               ((dual_strat_wf, dual_strat_fn, dual_nu_wfs), dual)))
@@ -11531,7 +12950,7 @@ module Make (Cfg : Config.ConfigType) = struct
                 else str_of_solution sol);
         Or_error.return (sol, -1, "" (*ToDo*))
 
-  let solve_pcsp ?(print_sol = false) pcsp =
+  let solve_pcsp_raw ?(print_sol = false) pcsp =
     (* This backend reduces a predicate constraint problem to fixpoint logic,
        and a fixpoint problem has no place to carry a predicate's KIND: the
        reduction makes every predicate an ordinary least fixpoint.  Every kind
@@ -11556,7 +12975,7 @@ module Make (Cfg : Config.ConfigType) = struct
     match MuCLP.OfUchc.of_kept_pcsp pcsp with
     | Some muclp ->
         let open Or_error.Monad_infix in
-        solve ~print_sol:false muclp >>= fun (sol, _, _) ->
+        solve_raw ~print_sol:false muclp >>= fun (sol, _, _) ->
         let sol =
           match sol with
           | Valid -> PCSP.Problem.Sat Map.Poly.empty
@@ -11583,7 +13002,7 @@ module Make (Cfg : Config.ConfigType) = struct
       (fun ?oracle pcsp ->
         ignore oracle;
         let open Or_error.Monad_infix in
-        solve ~print_sol:false (MuCLP.Util.of_chc ~print:Debug.print pcsp)
+        solve_raw ~print_sol:false (MuCLP.Util.of_chc ~print:Debug.print pcsp)
         >>= fun (sol, _, _) ->
         let sol =
           match sol with
@@ -11850,7 +13269,7 @@ module Make (Cfg : Config.ConfigType) = struct
              (enc g))
       with Unsupported -> None
 
-  let solve_smt ?(print_sol = false) g =
+  let solve_smt_raw ?(print_sol = false) g =
     Debug.print
     @@ lazy (sprintf "original input: %s\n" @@ LogicOld.Formula.str_of g);
     let g =
@@ -11937,11 +13356,36 @@ module Make (Cfg : Config.ConfigType) = struct
      [pcsp_solver], and on that route the collector's timing is part of which
      model Z3 returns to a question of a fresh context, so moving it would
      exchange one trajectory per input for another rather than save work. *)
+  let with_carry_scope ~capturing f =
+    Common.Timer.protect
+      ~finally:(fun () -> rung_carry () := None)
+      (fun () ->
+        rung_carry () := None;
+        SPACER.Solver.Carry.with_scope ~capturing f)
+
   let solve ?print_sol muclp =
-    with_z3_context_policy (fun () -> solve ?print_sol muclp)
+    OperationState.with_fresh (fun () ->
+        with_carry_scope
+          ~capturing:
+            (config.extra_plays_inherit_lemmas
+            && config.counter_plays_per_check > 1)
+          (fun () ->
+        with_diagnostics (fun () ->
+            with_z3_context_policy (fun () -> solve_raw ?print_sol muclp))))
 
   let solve_pcsp ?print_sol pcsp =
-    with_z3_context_policy (fun () -> solve_pcsp ?print_sol pcsp)
+    OperationState.with_fresh (fun () ->
+        with_carry_scope
+          ~capturing:
+            (config.extra_plays_inherit_lemmas
+            && config.counter_plays_per_check > 1)
+          (fun () ->
+        with_diagnostics (fun () ->
+            with_z3_context_policy (fun () -> solve_pcsp_raw ?print_sol pcsp))))
+
+  let solve_smt ?print_sol g =
+    with_carry_scope ~capturing:false (fun () ->
+        with_diagnostics (fun () -> solve_smt_raw ?print_sol g))
 end
 
 (*

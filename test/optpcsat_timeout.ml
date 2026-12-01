@@ -38,8 +38,8 @@ let initial_timeout = ref false
 let round_answer = ref PCSP.Problem.Timeout
 
 module Solver : PCSPSolver.Solver.SolverType = struct
-  let solve ?timeout ?bpvs ?print_sol ?preds ?copreds _ =
-    ignore (timeout, bpvs, print_sol, preds, copreds);
+  let solve ?timeout ?bpvs ?print_sol ?preds ?copreds ?objective _ =
+    ignore (timeout, bpvs, print_sol, preds, copreds, objective);
     incr calls;
     Ok
       ( (if !initial_timeout then PCSP.Problem.Timeout
@@ -51,6 +51,10 @@ module Solver : PCSPSolver.Solver.SolverType = struct
   let solve_with_kind_certificates ?timeout ?bpvs pcsp =
     Result.map (solve ?timeout ?bpvs pcsp) ~f:(fun (sol, iter) ->
         (sol, iter, Map.Poly.empty))
+
+  let solve_with_pqe_evidence ?timeout ?objective pcsp =
+    Result.map (solve ?timeout ?objective pcsp) ~f:(fun (sol, iter) ->
+        (sol, iter, None))
 
   let preprocess ?bpvs pcsp =
     ignore bpvs;

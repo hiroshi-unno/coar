@@ -28,7 +28,11 @@
    array of integers in formula position or a write with two arguments is
    refused.  A function declared by [declare-forall-fun] gives the problem
    with it passed to every predicate and closed by [forall] in the query,
-   and a declared name used twice is refused.
+   and a declared name used twice is refused.  A law written after the
+   declared functions ([:law phi]) is a premise of the query and of every
+   body, the laws of several declarations conjoined in file order; a law
+   that applies a predicate or has a free variable other than a declared
+   function, and a keyword other than [:law], are refused.
 
    Bit-vectors.  Every [T_bv] symbol the term printer writes, with its width
    and signedness, reads back as itself, means what it says (by Z3), and a
@@ -419,6 +423,57 @@ let arrays () =
         (sprintf "%S against %S" (printed p) (printed q))
   | Error e, _ | _, Error e ->
       check "arrays: a declared function reads" false (Error.to_string_hum e));
+  (* a law of a declared function is a premise of the query and of every
+     body: the problem written out that way by hand *)
+  (match
+     ( read
+         "declare-forall-fun (p: int ->> bool) :law forall (y: int). p[y];\n\
+          forall (x: int). H x where H (x: int): bool =mu p[x] \\/ H (x - 1);",
+       read
+         "forall (p: int ->> bool). (forall (y: int). p[y]) => (forall (x: \
+          int). H p x) where H (p: int ->> bool) (x: int): bool =mu (forall \
+          (y: int). p[y]) => (p[x] \\/ H p (x - 1));" )
+   with
+  | Ok p, Ok q ->
+      check "laws: a law is a premise of the query and of every body"
+        (String.equal (printed p) (printed q))
+        (sprintf "%S against %S" (printed p) (printed q))
+  | Error e, _ | _, Error e ->
+      check "laws: a declared function with a law reads" false
+        (Error.to_string_hum e));
+  (* the laws of two declarations are one premise, their conjunction, in
+     file order *)
+  (match
+     ( read
+         "declare-forall-fun (f: int ->> int) :law f[0] = 0;\n\
+          declare-forall-fun (g: int ->> int) :law g[0] = 1;\n\
+          P 0 where P (x: int): bool =nu f[x] < g[x];",
+       read
+         "forall (f: int ->> int) (g: int ->> int). f[0] = 0 /\\ g[0] = 1 => \
+          P f g 0 where P (f: int ->> int) (g: int ->> int) (x: int): bool \
+          =nu f[0] = 0 /\\ g[0] = 1 => f[x] < g[x];" )
+   with
+  | Ok p, Ok q ->
+      check "laws: the laws of two declarations are conjoined in file order"
+        (String.equal (printed p) (printed q))
+        (sprintf "%S against %S" (printed p) (printed q))
+  | Error e, _ | _, Error e ->
+      check "laws: two declarations with laws read" false
+        (Error.to_string_hum e));
+  List.iter
+    [
+      ( "laws: a law that applies a predicate is refused",
+        "declare-forall-fun (f: int ->> int) :law P 0;\nP 0 where P (x: int): \
+         bool =mu f[x] = x;" );
+      ( "laws: a law with a free variable other than a declared function is \
+         refused",
+        "declare-forall-fun (f: int ->> int) :law f[y] = 0;\nP 0 where P (x: \
+         int): bool =mu f[x] = x;" );
+      ( "laws: a keyword other than :law is refused",
+        "declare-forall-fun (f: int ->> int) :lemma f[0] = 0;\nP 0 where P \
+         (x: int): bool =mu f[x] = x;" );
+    ]
+    ~f:(fun (name, src) -> check name (Result.is_error (read src)) "accepted");
   List.iter
     [
       ( "arrays: a function declared twice is refused",

@@ -48,6 +48,15 @@ open Ast.Ident
 open Ast.LogicOld
 open Preprocessing
 
+(* Attach the current source position only to an ordinary parser failure.
+   Process-control and resource exceptions are not evidence about the input and
+   must reach the caller without a syntax diagnostic. *)
+let parse_with_diagnostic lexbuf parse =
+  try parse () with
+  | e when not (Common.Timer.is_async e) ->
+      LexingHelper.print_error_information lexbuf;
+      raise e
+
 module Make (Config : Config.ConfigType) = struct
   let config = Config.config
 
@@ -133,7 +142,8 @@ module Make (Config : Config.ConfigType) = struct
 
   (* The typed tree of the program last read (after the rewrites of the
      effect and guard syntax and of the top-level wrapping, before any
-     translation), and for each assertion problem of it outside a functor
+     translation; without the wrappers of escaping assertions, which rebind
+     the asserted name: [of_parsed_structure]), and for each assertion problem of it outside a functor
      body, by the problem's name, the asserted variable and type: what the
      search for a failing run ([ConcreteEval]) reads.  Reset by [top_level]
      for every program it reads. *)
@@ -2174,8 +2184,25 @@ module Make (Config : Config.ConfigType) = struct
      the dependency map reaches [PCSP.Problem.make] (whose skolemisation of a
      head existential reads it), and the structure is recorded in the
      parameters for the printer. *)
+  (* the comparison and size functions [Rtype] registered in the global
+     function environment for OCaml's polymorphic comparison at a datatype
+     ([Rtype.of_structural_comparison]); [envs.fenv] was taken before they
+     were, and a constraint applying one must find its definition *)
+  let structural_comparison_functions () =
+    Map.Poly.filter_keys (get_fenv ()) ~f:(fun (Ident.Tvar name) ->
+        String.is_prefix name ~prefix:"Cmp_"
+        || String.is_prefix name ~prefix:"SizeOf_")
+
   let pcsp_of ?(skolem_pred = false) ?(sol_space = Map.Poly.empty) ?(dq = None)
       ?(witness_deps = true) envs constrs =
+    (* a type abbreviation ([type 'a q = 'a list ref]) is an entry of the
+       datatype environment with no datatype of its own, needed only while the
+       program and its annotations are read: every use of it has been
+       expanded to the sort it abbreviates (OCaml's own expansion for the
+       program's types, [Typeinf.sort_of_name] for annotations).  The
+       constraint solvers read only datatypes, so it is left out of the
+       problem's environment *)
+    let dtenv = Map.Poly.filter envs.dtenv ~f:(Fn.non Datatype.is_alias) in
     let uni_sort, uni_senv, dep_map =
       match dq with
       | None -> (Set.Poly.empty, Map.Poly.empty, Map.Poly.empty)
@@ -2279,8 +2306,11 @@ module Make (Config : Config.ConfigType) = struct
              exi_senv;
              dep_map = (if witness_deps then dep_map else Map.Poly.empty);
              kind_map;
-             fenv = Map.Poly.filter envs.fenv ~f:Quintuple.fth (*ToDo*);
-             dtenv = envs.dtenv;
+             fenv =
+               Map.Poly.filter ~f:Quintuple.fth (*ToDo*)
+               @@ Map.force_merge envs.fenv
+               @@ structural_comparison_functions ();
+             dtenv;
            }
     in
     let pcsp = PCSP.Problem.set_params_sol_space pcsp sol_space in
@@ -6832,29 +6862,173 @@ module Make (Config : Config.ConfigType) = struct
   let universal_name x v = "!" ^ x ^ "." ^ v
 
   (* the curried argument sorts and the result sort of a member's sort *)
-  let rec args_ret_of_member_sort = function
-    | Sort.SArrow (s, c) ->
-        let args, ret = args_ret_of_member_sort c.val_type in
-        (s :: args, ret)
-    | s -> ([], s)
+  let args_ret_of_member_sort = Rtype.args_ret_of_arrow_sort
 
   (* [(x1:s1) -> ... -> {r:s | r = u[x1]...[xn]}] for the universal [u] of
      array sort [usort] *)
-  let member_rtype ~config sort u usort =
-    let rec go xs = function
-      | Sort.SArrow (s, c) ->
-          let x = Rtype.mk_fresh_tvar_with "x" in
-          Rtype.mk_rarrow x
-            (Rtype.simple_val_of_sort ~config s)
-            (Rtype.simple_comp_of_val ~config
-               (go (xs @ [ Term.mk_var x s ]) c.val_type))
-            (Rtype.mk_fresh_trivial_pred ())
-      | s ->
-          let r = Rtype.mk_fresh_tvar_with "v" in
-          let app = T_array.mk_select_app (Term.mk_var u usort) xs in
-          Rtype.mk_rbase s (r, Formula.eq (Term.mk_var r s) app)
+  let member_rtype = Rtype.pure_function_rtype
+
+  (* The externals read as pure functions ([pure_external_renv]), by name.
+     Reset with [assertion_specs]. *)
+  let pure_externals : string Hash_set.t =
+    Hash_set.create (module String) (* global-ok: reset by [top_level] for each program, as [assertion_specs] *)
+
+  (* The externals of unknown meaning that [external_calls] cannot read, by
+     name, each with the reason: every one under [External_refused], and
+     under [External_no_effect] one whose type holds a mutable location
+     other than as a reference argument of base content.  An [[@@@rtype]]
+     annotation of the external, which replaces its type and so states its
+     meaning, takes it out; one left when the program has been read refuses
+     the program ([refuse_unread_externals]).  The decision waits for the
+     end because an annotation may follow the declaration.  Reset with
+     [pure_externals]. *)
+  let unread_externals : (string, string) Hashtbl.t =
+    Hashtbl.create (module String) (* global-ok: reset by [top_level] for each program, as [pure_externals] *)
+
+  (* refuses the program when an external of [unread_externals] is left,
+     naming the first by name *)
+  let refuse_unread_externals () =
+    match
+      List.min_elt (Hashtbl.to_alist unread_externals)
+        ~compare:(fun (a, _) (b, _) -> String.compare a b)
+    with
+    | None -> ()
+    | Some (name, why) ->
+        Common.Refusal.refuse "RCaml refuses the external %s: %s" name why
+
+  (* The [assumption:] lines of the program being read, newest first, each
+     once: a program read again (an impure top level wrapped in a handler, a
+     second reading that binds a [pure] binder's universal earlier) states
+     each assumption once.  Reset by [of_parsed_structure], once per
+     program, not by [top_level], which may read one program several
+     times. *)
+  let assumption_lines : string list ref =
+    ref [] (* global-ok: reset by [of_parsed_structure] for each program, which RCaml translates one at a time in one domain *)
+
+  (* Whether [print_assumption] only records its line, for the caller to
+     print it with [print_assumptions] at a point it chooses: a generation
+     raced against another generation of the same program in a forked copy
+     states its assumptions only if its answers are the ones reported, so
+     that the two copies' shared standard error carries each line once. *)
+  let defer_assumptions =
+    ref false (* global-ok: set and cleared around one generation by the RCaml solver, in one domain *)
+
+  (* An assumption the reading of the program makes about something it does
+     not see (an external's behaviour, a function parameter's), on stderr,
+     as Athena states its reading of a declared-only C function: the answer
+     holds under it. *)
+  let print_assumption line =
+    if not (List.mem !assumption_lines line ~equal:String.equal) then (
+      assumption_lines := line :: !assumption_lines;
+      if not !defer_assumptions then prerr_endline line)
+
+  (* the [assumption:] lines of the program last read, in the order made *)
+  let assumptions () = List.rev !assumption_lines
+
+  (* prints [lines] (the [assumptions] of a generation whose printing was
+     deferred) on stderr *)
+  let print_assumptions lines =
+    List.iter lines ~f:prerr_endline;
+    Out_channel.flush stderr
+
+  (* Whether the external [vd] is read as a pure function: it carries the
+     attribute [[@@pure]], or [external_determinism] is [Pure] and it is an
+     external of unknown meaning (not a keyword primitive such as [raise] or
+     [perform], whose meaning the generator gives, nor the ghost
+     instantiation, which no run reads). *)
+  let external_is_pure ~config (vd : Typedtree.value_description) =
+    List.exists vd.val_attributes ~f:(fun a ->
+        String.equal a.Parsetree.attr_name.txt "pure")
+    || Stdlib.( = ) config.Rtype.external_determinism
+         Rtype.External_determinism.Pure
+       && ConcreteEval.is_unknown_external vd
+
+  (* [renv] with the universal function variable [u] of array sort [usort]
+     bound, so that every refinement unknown made in its scope takes it as
+     a leading argument (see [universal_name]) *)
+  let bind_universal ~config renv u usort =
+    fst
+    @@ Rtype.Env.update_with ~config renv
+    @@ Rtype.Env.singleton_ty u (Rtype.simple_val_of_sort ~config usort)
+
+  (* The refinement environment [envs.renv] extended with the external
+     [name] of sort [sort] read as a pure total function: a universal
+     [!name], an array-sorted (curried) variable of the environment bound
+     before every later definition, so that every refinement unknown made
+     afterwards takes it as a leading argument (as a functor parameter's
+     members, see [universal_name]), and the program variable [name] typed
+     [(x1:s1) -> ... -> {r:s | r = !name[x1]...[xn]}].  The problem is then
+     [forall !name. exists P...]: each unknown may depend on the function,
+     and a constraint, whose free variables are universal, holds for every
+     function; a pure external is one function for the whole execution,
+     whose calls with equal arguments agree.  The call has no effect (the
+     member's computation type); whether it may run forever, in the
+     temporal effects, is [external_return]'s reading.
+     Requires: the external is monomorphic, has at least one argument, and
+     its arguments and result are of base sort (integer, boolean, real,
+     unit); it is declared at the top level, not in a functor body, whose
+     universals are read off the unknowns' leading arguments by position.
+     Anything else is refused: a function-typed argument would need a
+     universal of higher order, and a sort variable a universal per sort.
+     Ensures: [name] is in [pure_externals]. *)
+  let pure_external_renv ~config (envs : envs) name sort =
+    let refuse why =
+      Common.Refusal.refuse "the external %s cannot be read as pure: %s" name
+        why
     in
-    go [] sort
+    if !in_functor_body then refuse "it is declared inside a functor body";
+    if
+      List.Assoc.mem !Rtype.pure_binder_universals ~equal:Ident.tvar_equal
+        (Ident.Tvar ("!" ^ name))
+    then refuse "a pure parameter of an annotation has its name";
+    if not (Set.is_empty (Term.svs_of_sort sort)) then
+      refuse "its type has a type variable";
+    let args, ret = args_ret_of_member_sort sort in
+    if List.is_empty args then refuse "it takes no argument";
+    let is_base s =
+      Term.is_int_sort s || Term.is_bool_sort s || Term.is_real_sort s
+      || Datatype.is_unit_sort s
+    in
+    List.iter (args @ [ ret ]) ~f:(fun s ->
+        if not (is_base s) then
+          refuse
+            (sprintf "an argument or the result is of sort %s, not of base sort"
+               (Term.str_of_sort s)));
+    let usort = T_array.of_arrow @@ Sort.mk_fun (args @ [ ret ]) in
+    let u = Ident.Tvar ("!" ^ name) in
+    Hash_set.add pure_externals name;
+    fst
+    @@ Rtype.Env.update_with ~config (bind_universal ~config envs.renv u usort)
+    @@ Rtype.Env.singleton_ty (Ident.Tvar name)
+         (Rtype.external_rtype_by_return ~config
+            (member_rtype ~config sort u usort))
+
+  (* [envs] with the universals of the [pure] binders met so far that are
+     not in scope yet bound, at this point of the program, each stated on an
+     [assumption:] line.  A binder first met in this reading of the program
+     is bound here, after the definitions before its annotation, which
+     cannot depend on it; [top_level] then reads the program again with it
+     bound before the first item.
+     Requires: no pure external has a binder's name (a universal [!f] would
+     stand for both). *)
+  let bind_pure_binders ~config (envs : envs) =
+    List.fold !Rtype.pure_binder_universals ~init:envs
+      ~f:(fun envs (u, usort) ->
+        let name = String.drop_prefix (Ident.name_of_tvar u) 1 in
+        if Hash_set.mem pure_externals name then
+          Common.Refusal.refuse
+            "the pure parameter %s has the name of an external read as pure"
+            name;
+        print_assumption
+        @@ sprintf
+             "assumption: the function parameter %s is a pure total \
+              function: calls with equal arguments return equal results \
+              (pure in an annotation, or external_determinism Pure for an \
+              entry point)"
+             name;
+        match Rtype.Env.look_up envs.renv u with
+        | Some _ -> envs
+        | None -> { envs with renv = bind_universal ~config envs.renv u usort })
 
   (* The context of a functor body with parameter [x : mt]: the universals,
      the contract over them, and the refinement type environment extended
@@ -7999,22 +8173,151 @@ module Make (Config : Config.ConfigType) = struct
             else Common.Refusal.refuse "%s" msg)
     | Tstr_primitive vd ->
         print_load_info "external";
-        let renv', _ =
-          Rtype.Env.update_with ~config envs.renv
-          @@ Rtype.Env.singleton_ty (Tvar vd.val_name.txt)
-          @@ (if true then fun sort -> Rtype.simple_val_of_sort ~config sort
-              else
-                Rtype.val_of_sort ~config ~refine:true
-                  ~name:(Some (vd.val_name.txt, "", 0))
-                  [])
-          @@
-          let sort =
-            MBcgen.sort_of_type_expr envs.dtenv vd.val_desc.ctyp_type
-          in
-          refuse_values_from_outside ~config envs.dtenv
-            ~what:(sprintf "the external %s" vd.val_name.txt)
-            ~pos:true sort;
-          Sort.mk_poly (Term.svs_of_sort sort) sort
+        let name = vd.val_name.txt in
+        let sort =
+          MBcgen.sort_of_type_expr envs.dtenv vd.val_desc.ctyp_type
+        in
+        refuse_values_from_outside ~config envs.dtenv
+          ~what:(sprintf "the external %s" name)
+          ~pos:true sort;
+        let pure = external_is_pure ~config vd in
+        (* what a call may store in the program's references: matters only
+           to an external of unknown meaning whose type mentions a mutable
+           type (a pure one takes base-sort arguments only, see
+           [pure_external_renv]); its type is changed only under
+           [External_no_effect], and only when references carry content
+           invariants ([enable_pred_poly_for_ref_types]), since without them
+           every reference's content is trivially refined and the readings
+           coincide.  Requires the reading [External_havoc_arguments] to be
+           the type [simple_val_of_sort] gives, which the reading names. *)
+        let no_effect_refs =
+          if not (ConcreteEval.is_unknown_external vd) then false
+          else
+            match config.external_calls with
+            | Rtype.External_calls.External_refused ->
+                Hashtbl.set unread_externals ~key:name
+                  ~data:
+                    "external_calls = External_refused declines a program \
+                     with an external function of unknown meaning (state its \
+                     type by an [@@@rtype] annotation, or choose another \
+                     external_calls)";
+                false
+            | ( Rtype.External_calls.External_havoc
+              | Rtype.External_calls.External_havoc_arguments
+              | Rtype.External_calls.External_no_effect ) as reading -> (
+                let env = vd.val_desc.ctyp_env in
+                let ty = vd.val_desc.ctyp_type in
+                let mutable_type = MutableState.mentions_mutable env ty in
+                if mutable_type && not pure then
+                  print_assumption
+                  @@ sprintf "assumption: the external function %s %s" name
+                       (match reading with
+                       | Rtype.External_calls.External_no_effect ->
+                           "stores nothing in the references passed to it \
+                            (external_calls External_no_effect)"
+                       | _ ->
+                           "may store any value of their content type in \
+                            the references passed to it (external_calls \
+                            External_havoc_arguments)");
+                match reading with
+                | Rtype.External_calls.External_no_effect when mutable_type && not pure -> (
+                    let refuse why =
+                      Hashtbl.set unread_externals ~key:name
+                        ~data:
+                          (sprintf
+                             "under external_calls = External_no_effect, %s"
+                             why);
+                      false
+                    in
+                    match MutableState.external_reference_arguments env ty with
+                    | Error why -> refuse why
+                    | Ok direct -> (
+                        let sorts, _ =
+                          Rtype.args_ret_of_arrow_sort
+                            (match sort with Sort.SPoly (_, s) -> s | s -> s)
+                        in
+                        let is_base s =
+                          Term.is_int_sort s || Term.is_bool_sort s
+                          || Term.is_real_sort s || Datatype.is_unit_sort s
+                        in
+                        match
+                          List.findi direct ~f:(fun i d ->
+                              d
+                              &&
+                              match List.nth sorts i with
+                              | Some (T_ref.SRef b) -> not (is_base b)
+                              | _ -> true)
+                        with
+                        | Some (i, _) ->
+                            refuse
+                              (sprintf
+                                 "the content of its reference argument %d is \
+                                  not of base sort (integer, boolean, real, \
+                                  unit)"
+                                 (i + 1))
+                        | None -> config.enable_pred_poly_for_ref_types))
+                | _ -> false)
+        in
+        if ConcreteEval.is_unknown_external vd then
+          print_assumption
+          @@ sprintf "assumption: the external function %s %s" name
+               (if pure then
+                  "is a pure total function: calls with equal arguments \
+                   return equal results (external_determinism Pure or \
+                   [@@pure])"
+                else
+                  "returns, at each call, any value of its type, \
+                   independently of other calls (external_determinism \
+                   Oracle)");
+        (* which exceptions a call raises: read from [[@@raises]] by the
+           exception rewrite, which has already made each call's raise
+           explicit when the reading is [Declared_exceptions] *)
+        if
+          ConcreteEval.is_unknown_external vd
+          && List.exists vd.val_attributes ~f:(fun a ->
+                 String.equal a.Parsetree.attr_name.txt "raises")
+        then
+          print_assumption
+          @@ sprintf "assumption: the external function %s %s" name
+               (match config.external_exceptions with
+               | Rtype.External_exceptions.Declared_exceptions ->
+                   "may raise, after each call, any exception its [@@raises] \
+                    lists, with any payload (external_exceptions \
+                    Declared_exceptions)"
+               | Rtype.External_exceptions.No_exceptions ->
+                   "raises no exception; its [@@raises] is not read \
+                    (external_exceptions No_exceptions)");
+        (* the termination reading matters to the temporal effects only *)
+        if config.enable_temp_eff && ConcreteEval.is_unknown_external vd then
+          print_assumption
+          @@ sprintf "assumption: the external function %s %s" name
+               (match config.external_return with
+               | Rtype.External_return.Returns ->
+                   "returns at every call (external_return Returns)"
+               | Rtype.External_return.May_not_return ->
+                   "may return or run forever at each call (external_return \
+                    May_not_return)");
+        let renv' =
+          if pure then pure_external_renv ~config envs name sort
+          else
+            fst
+            @@ Rtype.Env.update_with ~config envs.renv
+            @@ Rtype.Env.singleton_ty (Tvar name)
+            @@ (if ConcreteEval.is_unknown_external vd then
+                  Rtype.external_rtype_by_return ~config
+                else if ExnSyntax.is_choice_external name then
+                  (* the exception rewrite's choices: oracles that return *)
+                  Rtype.returning_calls
+                else Fn.id)
+            @@ (if no_effect_refs then
+                  Rtype.no_effect_reference_arguments ~config
+                else Fn.id)
+            @@ (if true then fun sort -> Rtype.simple_val_of_sort ~config sort
+                else
+                  Rtype.val_of_sort ~config ~refine:true
+                    ~name:(Some (name, "", 0))
+                    [])
+            @@ Sort.mk_poly (Term.svs_of_sort sort) sort
         in
         Debug.print
         @@ lazy (sprintf "updated renv:\n%s" @@ Rtype.Env.str_of ~config renv');
@@ -8075,6 +8378,9 @@ module Make (Config : Config.ConfigType) = struct
               match ty.typ_manifest with
               | Some core_type ->
                   Datatype.mk_alias ty.typ_name.txt
+                    ~params:
+                      (List.map ty.typ_params
+                         ~f:(fst >> MBcgen.sort_of_core_type dtenv))
                   @@ MBcgen.sort_of_core_type dtenv core_type
               | None -> Datatype.mk_uninterpreted_datatype ty.typ_name.txt)
         in
@@ -8091,7 +8397,9 @@ module Make (Config : Config.ConfigType) = struct
                 | Ttype_variant tds ->
                     {
                       dt with
-                      conses = List.map tds ~f:(MBcgen.cons_of dtenv datatypes);
+                      conses =
+                        List.map tds
+                          ~f:(MBcgen.cons_of ~owner:dt dtenv datatypes);
                     }
                 | Ttype_abstract ->
                     failwith "unsupported type_declaration kind: Ttype_abstract"
@@ -8213,10 +8521,18 @@ module Make (Config : Config.ConfigType) = struct
                 renv_cons
             in
             Map.Poly.iteri renv_vars ~f:(fun ~key:(Ident.Tvar name) ~data ->
+                (* the annotation would replace the pure reading's type,
+                   dropping the agreement between calls without a word *)
+                if Hash_set.mem pure_externals name then
+                  Common.Refusal.refuse
+                    "an [@@@rtype] annotation of the external %s, which is \
+                     read as pure, is not supported"
+                    name;
+                Hashtbl.remove unread_externals name;
                 Hashtbl.set rtype_annotations ~key:name ~data);
             let renv' = Rtype.Env.set_with envs.renv (renv_vars, snd renv0) in
             update_dtrenv_with_renv renv_cons;
-            ({ envs with renv = renv' }, Skip)
+            (bind_pure_binders ~config { envs with renv = renv' }, Skip)
         | "check" | "assert" ->
             (* e.g., [@@@assert "type_of(main) <: int -> unit "] *)
             Debug.print @@ lazy ("[check] " ^ content);
@@ -8233,7 +8549,7 @@ module Make (Config : Config.ConfigType) = struct
                       (sprintf "the assertion on %s" (Ident.name_of_tvar name))
                     ~pos:false (Rtype.sort_of_val t)
               | _ -> ());
-            (envs, Check assertions)
+            (bind_pure_binders ~config envs, Check assertions)
         | "lemma" ->
             (* collected by [top_level] before the items are read *)
             (envs, Skip)
@@ -8259,7 +8575,7 @@ module Make (Config : Config.ConfigType) = struct
                            (Ident.name_of_tvar tvar))
                       ~pos:false (Rtype.sort_of_val rty)
                 | None -> ());
-            (envs, Infer problems)
+            (bind_pure_binders ~config envs, Infer problems)
         | name ->
             (* An attribute RCaml does not read is ignored, but said once per
                name on stderr: a file whose property lives in such an
@@ -8826,6 +9142,19 @@ module Make (Config : Config.ConfigType) = struct
               Formula.mk_atom
                 (mk (notation_term ctx hoisted a) (notation_term ctx hoisted b)))
         in
+        (* an ordering at a datatype or tuple is OCaml's structural order, as
+           in a program ([Rtype.of_structural_comparison]) *)
+        let ord name mk a b =
+          notation_atom ctx pol (fun hoisted ->
+              let ta = notation_term ctx hoisted a in
+              let tb = notation_term ctx hoisted b in
+              let sort = Term.sort_of ta in
+              if Rtype.is_structured_sort sort then
+                if Datatype.is_structurally_comparable_sort sort then
+                  Rtype.structural_order_formula name sort ta tb
+                else Rtype.refuse_comparison name sort
+              else Formula.mk_atom (mk ta tb))
+        in
         match (operator_of fe, args) with
         | Some ("&&" | "&"), [ a; b ] ->
             Formula.mk_and (notation_formula ctx pol a) (notation_formula ctx pol b)
@@ -8858,10 +9187,10 @@ module Make (Config : Config.ConfigType) = struct
                          (Location.mknoloc (Longident.Lident "=")))
                       [ (Asttypes.Nolabel, a); (Asttypes.Nolabel, b) ]))
             else cmp T_bool.mk_neq a b
-        | Some "<", [ a; b ] -> cmp T_num.mk_nlt a b
-        | Some "<=", [ a; b ] -> cmp T_num.mk_nleq a b
-        | Some ">", [ a; b ] -> cmp T_num.mk_ngt a b
-        | Some ">=", [ a; b ] -> cmp T_num.mk_ngeq a b
+        | Some "<", [ a; b ] -> ord "Stdlib.<" T_num.mk_nlt a b
+        | Some "<=", [ a; b ] -> ord "Stdlib.<=" T_num.mk_nleq a b
+        | Some ">", [ a; b ] -> ord "Stdlib.>" T_num.mk_ngt a b
+        | Some ">=", [ a; b ] -> ord "Stdlib.>=" T_num.mk_ngeq a b
         | _ ->
             notation_atom ctx pol (fun hoisted ->
                 Formula.eq (notation_term ctx hoisted e) (T_bool.mk_true ())))
@@ -9461,6 +9790,43 @@ module Make (Config : Config.ConfigType) = struct
                 Map.force_merge gmap gmap' )
           | Error _ -> (constrs, kind_map, gmap))
 
+  (* The type [check_main_asserts] asserts of [main], of sort [sort]: its
+     simple type (every refinement [true]), in which each function-typed
+     parameter, a function the environment supplies as it supplies an
+     external, is read by [external_determinism] as an external is: under
+     [Oracle] each call returns any value of its type, independently of
+     other calls (the simple type says so); under [Pure] it is one total
+     function for the whole execution, the universal [!main.argI] for the
+     [I]-th parameter ([Rtype.pure_binder_type], which refuses a parameter
+     whose own arguments or result are not of base sort).  Each such
+     parameter is stated on an [assumption:] line. *)
+  let entry_point_type ~config sort =
+    let pure =
+      Stdlib.( = ) config.Rtype.external_determinism
+        Rtype.External_determinism.Pure
+    in
+    let rec go i = function
+      | Rtype.RArrow (x, targ, c, p) ->
+          let targ =
+            match targ with
+            | Rtype.RArrow _ ->
+                let name = sprintf "main.arg%d" i in
+                if pure then Rtype.pure_binder_type ~config ~name targ
+                else (
+                  print_assumption
+                  @@ sprintf
+                       "assumption: the function parameter %s returns, at \
+                        each call, any value of its type, independently of \
+                        other calls (external_determinism Oracle)"
+                       name;
+                  targ)
+            | _ -> targ
+          in
+          Rtype.RArrow (x, targ, { c with val_type = go (i + 1) c.val_type }, p)
+      | t -> t
+    in
+    go 1 (Rtype.simple_val_of_sort ~config sort)
+
   let rec top_level_aux ?(functor_ctx = None) ~config envs = function
     | [] ->
         Debug.print
@@ -9481,19 +9847,19 @@ module Make (Config : Config.ConfigType) = struct
           match Rtype.Env.look_up envs.renv (Ident.Tvar "main") with
           | Some rty_main ->
               has_assertion := true;
-              problems_of_check ~functor_ctx ~config envs
-                [
-                  ( Ident.Tvar "main",
-                    Rtype.Assertion.Type
-                      (Rtype.simple_val_of_sort ~config
-                         (* a polymorphic [main] is asserted at its body
-                            type, its type variables left free: a type
-                            scheme [forall a. T] on the right of [<:] is
-                            not supported *)
-                         (match Rtype.sort_of_val rty_main with
-                         | Sort.SPoly (_, s) -> s
-                         | s -> s)) );
-                ]
+              let asserted =
+                entry_point_type ~config
+                  (* a polymorphic [main] is asserted at its body
+                     type, its type variables left free: a type
+                     scheme [forall a. T] on the right of [<:] is
+                     not supported *)
+                  (match Rtype.sort_of_val rty_main with
+                  | Sort.SPoly (_, s) -> s
+                  | s -> s)
+              in
+              problems_of_check ~functor_ctx ~config
+                (bind_pure_binders ~config envs)
+                [ (Ident.Tvar "main", Rtype.Assertion.Type asserted) ]
           | None -> []
         else []
     | { str_desc = Tstr_modtype mtd; _ } :: tl ->
@@ -10375,7 +10741,11 @@ module Make (Config : Config.ConfigType) = struct
   let first_order_fragment : (unit, string) Result.t ref =
     ref (Error "no program has been read")
 
-  let top_level ~config ps =
+  (* One reading of the program ([top_level]), with the universals
+     [prebound] (of [pure] binders, found by an earlier reading) bound before
+     the first item. *)
+  let top_level_pass ~config ~prebound ps =
+    Rtype.pure_binder_universals := prebound;
     first_order_fragment := Error "the program was not read";
     typed_program := None;
     program_may_have_mutable_state := true;
@@ -10383,6 +10753,8 @@ module Make (Config : Config.ConfigType) = struct
     Hashtbl.clear assertion_specs;
     Hashtbl.clear assertion_offsets;
     Hashtbl.clear rtype_annotations;
+    Hash_set.clear pure_externals;
+    Hashtbl.clear unread_externals;
     try
       let ts, _, _, _, _ =
         Typemod.type_structure (Compmisc.initial_env ()) ps
@@ -10451,7 +10823,10 @@ module Make (Config : Config.ConfigType) = struct
          file, before its first item *)
       MBcgen.set_atp_operations ts;
       Rtype.set_cgen_config config;
-      Rtype.set_renv (Rtype.Env.mk_empty ());
+      Rtype.set_renv
+        (List.fold prebound ~init:(Rtype.Env.mk_empty ())
+           ~f:(fun renv (u, usort) ->
+             bind_universal ~config renv u usort));
       let envs =
         {
           mode = OCaml;
@@ -10465,7 +10840,9 @@ module Make (Config : Config.ConfigType) = struct
           eff_schemes = Map.Poly.empty;
         }
       in
-      Result.return @@ top_level_aux ~config envs ts.str_items
+      let res = top_level_aux ~config envs ts.str_items in
+      refuse_unread_externals ();
+      Result.return res
     with exn_ when Option.is_some (ocaml_error_report exn_) ->
       (* the program is not one OCaml's type checker accepts (an unbound
          module of a multi-file program, an uninterpreted [[%syn]] hole, a
@@ -10473,6 +10850,33 @@ module Make (Config : Config.ConfigType) = struct
          internal failure *)
       Common.Refusal.refuse "the input is not accepted by OCaml: %s"
         (Option.value_exn (ocaml_error_report exn_))
+
+  (* Translates the typed program [ps].  A [pure] binder's universal
+     ([Rtype.pure_binder_type]) is met where its annotation stands, often
+     after the definitions the parameter is passed to, whose unknowns could
+     then not depend on it.  So when a reading meets a universal it did not
+     bind before the first item, the program is read again with every
+     universal met bound there, and that reading is the result: a universal
+     is in scope of every unknown, as the problem [forall u. exists P...]
+     says.  Each reading binds strictly more universals than the one before
+     and they come from the program's annotations, so this ends; a program
+     with no [pure] binder is read once. *)
+  let top_level ~config ps =
+    let rec pass prebound =
+      let res = top_level_pass ~config ~prebound ps in
+      let met = !Rtype.pure_binder_universals in
+      if List.length met > List.length prebound then (
+        Debug.print
+        @@ lazy
+             (sprintf
+                "[rcaml:pure] read again with %s bound before the first item"
+                (String.concat_map_list ~sep:", " met ~f:(fun (u, _) ->
+                     Ident.name_of_tvar u)));
+        Z3Smt.Z3interface.clear_instance_pool ();
+        pass met)
+      else res
+    in
+    pass []
 
   (* how many ghost parameters [with_ghost_params] inserted into the program
      last read (0 when the option is off or the program was refused) *)
@@ -10518,8 +10922,15 @@ module Make (Config : Config.ConfigType) = struct
      exactly as with [Refuse]; each pass wraps one more item, so there are at
      most as many passes as items; an item that cannot be wrapped, or is still
      impure once wrapped, is refused with the message [Refuse] gives, followed
-     by the reason. *)
+     by the reason.  An assertion whose function lets an exception escape is
+     read under the wrapper [ToplevelHandler.wrap_assertions] puts before it,
+     which rebinds the function's name; [typed_program] is then left at the
+     typed tree of the last pass that put no such wrapper (with the same
+     top-level wrapping as the final pass), since the search for a failing
+     run reads a name bound twice as no program it can run, and it counts an
+     exception escaping the asserted call as a failure by itself. *)
   let of_parsed_structure config res =
+    assumption_lines := [];
     let ps =
       (* exceptions after the native effects (whose handlers it may
          complete with exception clauses) and before the guards (which the
@@ -10527,6 +10938,9 @@ module Make (Config : Config.ConfigType) = struct
       GuardSyntax.desugar
       @@ ExnSyntax.desugar ~print:Debug.print
            ~native_effects:(EffectSyntax.uses_native res)
+           ~declared_exceptions:
+             (Stdlib.( = ) config.Rtype.external_exceptions
+                Rtype.External_exceptions.Declared_exceptions)
       @@ EffectSyntax.desugar ~print:Debug.print res
     in
     let ps = with_ghost_params ps in
@@ -10537,6 +10951,10 @@ module Make (Config : Config.ConfigType) = struct
     match Config.config.toplevel_effects with
     | ToplevelHandler.Refuse -> top_level ~config ps
     | ToplevelHandler.Fail_on_escape ->
+        (* the typed tree of the pass that first met an escaping assertion,
+           with the top-level wrapping [wrapped] it was read with: the same
+           program as the final pass's but for the assertion wrappers *)
+        let unwrapped_assertions = ref None in
         let rec pass wrapped awraps =
           (* A pooled Z3 context keeps the datatypes an earlier pass declared,
              and the rewritten program redeclares [eff] and [exn] with the
@@ -10562,8 +10980,17 @@ module Make (Config : Config.ConfigType) = struct
                 wrap_impure_toplevel := true;
                 top_level ~config ps')
           with
-          | res -> res
+          | res ->
+              (match !unwrapped_assertions with
+              | Some (wrapped', program)
+                when (not (List.is_empty awraps))
+                     && List.equal Int.equal wrapped wrapped' ->
+                  typed_program := program
+              | _ -> ());
+              res
           | exception Escaping_assertion (loc, name, arity, ops, msg) ->
+              if List.is_empty awraps then
+                unwrapped_assertions := Some (wrapped, !typed_program);
               (* an exception that escapes the asserted function is a
                  failure, as OCaml's uncaught exception: the assertion is
                  read of the function under a handler whose every clause
@@ -10635,13 +11062,14 @@ module Make (Config : Config.ConfigType) = struct
     In_channel.with_file filename ~f:(fun ic ->
         let lexbuf = Lexing.from_channel ic in
         Lexing.set_filename lexbuf filename;
-        try Parse.implementation lexbuf
-        with e -> (
-          LexingHelper.print_error_information lexbuf;
+        try Parse.implementation lexbuf with
+        | e when not (Common.Timer.is_async e) -> (
           (* a file OCaml's parser rejects is refused with OCaml's report;
              [from_ml_string] below keeps the exception, since the text it
              reads is generated by this tool *)
-          match ocaml_error_report e with
+          let report = ocaml_error_report e in
+          LexingHelper.print_error_information lexbuf;
+          match report with
           | Some report ->
               Common.Refusal.refuse "the input is not accepted by OCaml: %s"
                 report
@@ -10654,9 +11082,6 @@ module Make (Config : Config.ConfigType) = struct
   let from_ml_string config ~filename text =
     let lexbuf = Lexing.from_string text in
     Lexing.set_filename lexbuf filename;
-    (try Parse.implementation lexbuf
-     with e ->
-       LexingHelper.print_error_information lexbuf;
-       raise e)
+    parse_with_diagnostic lexbuf (fun () -> Parse.implementation lexbuf)
     |> of_parsed_structure config
 end

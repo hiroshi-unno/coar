@@ -1,0 +1,14 @@
+# A query with one bound per post-condition, written in-house from Kazuki Watanabe's hand-written QFL problem
+# RegressionVerification/serverAndDatabase1 by its structure: one loop, a tick for each constant reward, a
+# nondeterministic choice for max (min against a lower bound), a diverging branch for missing probability mass, and
+# the post-expectation and the bound as vectors (one query per index, as the QFL problem's lists are read).
+real x;
+real t;
+
+x := 1;
+t := 0;
+while (x > 0) {
+	{ t := t + 1 } [] { { x := 0 } [3/10] { t := t + 1 } }
+}
+
+?Ex[([not ((t = 1) || (t >= 3))] * 1, [t = 1] * (4/5 * 0 + 1/5 * 1) + [not (t = 1)] * ([not (t >= 3)] * 1), [t >= 1] * (4/5 * 0 + 1/5 * 1))] <= (51/100, 61/100, 61/100)

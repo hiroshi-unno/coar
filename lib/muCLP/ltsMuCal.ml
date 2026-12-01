@@ -776,19 +776,23 @@ type context = {
   init : Formula.t;
 }
 
-(* [context_of_spec ?division ?program ~print spec]: [spec]'s program
+(* [context_of_spec ?division ?blocks ?program ~print spec]: [spec]'s program
    ([program] when given: a translation the caller made, of a C program for
    instance), else read with
    [division] (how [/] is read in a file with a [BUCHI] line; [Exact] by
-   default, as the reader's), and its formula reader.  The program is read
-   as written, never simplified.  Refuses an unreadable program and, when
+   default, as the reader's) and [blocks] (sequential by default), and its
+   formula reader.  The program is read as written, never simplified.  Refuses an unreadable program and, when
    [atom] is applied, a formula naming anything but a program variable. *)
-let context_of_spec ?division ?program ~print spec =
+let context_of_spec ?division ?(blocks = LTS.Problem.Sequential) ?program
+    ~print spec =
   let lts =
     match program with
     | Some lts -> lts
     | None -> (
-        match LTS.Parser.from_file ?division ~integers:Ast.IntegerReading.Mathematical spec.lts_file with
+        match
+          LTS.Parser.from_file ?division ~blocks ~fold_wraps:false
+            ~integers:Ast.IntegerReading.Mathematical spec.lts_file
+        with
         | Ok lts -> lts
         | Error e ->
             refuse "cannot read the program %s: %s" spec.lts_file
@@ -871,7 +875,7 @@ let problem_of_spec ?(semantics = LTS.TemporalSemantics.default) ~print spec
 (* [problem_of_file ~print filename]: the muCLP problem of the [.mucal]
    specification in [filename] with a modal mu-calculus or CTL property.
    Refuses an unreadable or ill-formed specification or program. *)
-let problem_of_file ?(semantics = LTS.TemporalSemantics.default) ~print
-    filename =
+let problem_of_file ?(semantics = LTS.TemporalSemantics.default)
+    ?(blocks = LTS.Problem.Sequential) ~print filename =
   let spec = spec_of_file filename in
-  problem_of_spec ~semantics ~print spec (context_of_spec ~print spec)
+  problem_of_spec ~semantics ~print spec (context_of_spec ~blocks ~print spec)

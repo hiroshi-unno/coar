@@ -1,0 +1,18 @@
+{
+    "verbose": true,
+    "cex_strategy": [
+        "AllExamples"
+    ],
+    "check_part_sol_with_lbs": false,
+    "houdini": {
+        "schedule": [
+            "Off"
+        ]
+    },
+    "questions": {
+        "quantified_timeout_ms": null
+    },
+    "examples": {
+        "fn_results_open": true
+    }
+}

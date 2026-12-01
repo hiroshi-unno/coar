@@ -87,7 +87,7 @@ done < "$work/list"
 
 n=$(wc -l < "$body")
 { echo "# muCLP generated from TimeSolver $COMMIT by script/gen_muclp_timesolver.sh"
-  echo "# date: $(date -u +%Y-%m-%dT%H:%M:%SZ); coar commit: $(git rev-parse HEAD 2>/dev/null || echo unknown)"
+  echo "# regenerate: script/fetch_benchmarks.sh ${FETCH_ENTRY:-<the entry that runs script/gen_muclp_timesolver.sh>}"
   echo "# name	directory_answer	recorded_answer	notes	sha256_in	sha256_hes"
   cat "$body"
   [ -s "$refused" ] && sed 's/^/# not translated: /' "$refused"; } > "$OUT/MANIFEST.tsv"

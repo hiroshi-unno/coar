@@ -1,0 +1,7 @@
+// Each round a chooser that minimises picks z in [0, 1]: with probability z the run ends paying 1, otherwise it
+// repeats, and z = 0 ends paying 1.  The chooser who picks z_k = e 2^-k in round k pays at most e, so the least
+// value is 0 and the lower bound 1 is false.  Every fixed choice z0 pays 1, so a certificate per fixed choice would
+// prove it; no ranking function independent of z exists, so the bound must not be proved.
+X 0.0 >= 1.0
+s.t.
+X (x : real) : real =mu inf z in [0.0, 1.0]. if z > 0.0 then z + (1.0 - z) * X x else 1.0;

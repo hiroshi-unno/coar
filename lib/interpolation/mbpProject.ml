@@ -487,7 +487,7 @@ let forced_crosscheck = Option.is_some (Sys.getenv "COAR_MBP_FORCED_CROSSCHECK")
 let get_mbp_with ~conditionals ?(lets = Inline_lets)
     ?(bv_reuse_unchanged_prepass = false) ?(bv_normalize_once = false)
     ?(bv_joint_alias_in_projection = false) ?(forced_completion = false)
-    ~check_validity ~print model0 eliminated0 phi0 =
+    ?(eq_before_value = false) ~check_validity ~print model0 eliminated0 phi0 =
   let resolve_ite_in_projection =
     match conditionals with Model_path_for_targets -> true | _ -> false
   in
@@ -1273,6 +1273,83 @@ let get_mbp_with ~conditionals ?(lets = Inline_lets)
                    Lazy.force resolved1
                  else atoms1)
                 ~f:(Atom.subst sub >> Mbp.normalize_mbp model)
+            in
+            (* With [eq_before_value], a variable whose rule failed is first
+               eliminated through an equation of [atoms1] that is affine and solves
+               for it -- with coefficient 1 or -1 over the integers, any nonzero one
+               over the reals -- by substituting the solution, and only without such
+               an equation by its model value.  The substitution is exact
+               ((exists x. x = t /\ phi) iff phi[t/x], [t] free of [x]) and the model
+               satisfies [x = t], so the step keeps the contract above and gives up
+               nothing the model value keeps.  Why: an arithmetic rule reads every
+               literal on the variable as affine and gives up at the first one that is
+               not (a product of two variables), before it reaches an affine equation
+               that would have removed the variable exactly.  So a clause-local copy
+               [x0] of a state variable [x] occurring in a nonlinear update was pinned
+               to the model's value, and the pin, carried by the copy equations onto
+               the kept state variables, made the result a single point in those
+               directions; through the equation [x0 = x] the nonlinear literal stays,
+               over [x] instead. *)
+            let by_equation () =
+              if not eq_before_value then None
+              else
+                let solve = function
+                  | Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _) -> (
+                      try
+                        match (s, Term.sort_of t1) with
+                        | T_int.SInt, T_int.SInt -> (
+                            match
+                              AffineTerm.find_var_monomial (Term.mk_var x s)
+                              @@ Normalizer.linear_int_monomials_of
+                                   (Value.Int Z.one) (T_int.mk_sub t1 t2)
+                            with
+                            | Some (c, rest)
+                              when (Z.equal (Value.int_of c) Z.one
+                                   || Z.equal (Value.int_of c) Z.minus_one)
+                                   && not (Mbp.occur x rest) ->
+                                (* [c x + rest = 0] with [c] = 1 or -1: [x = -c rest] *)
+                                Some
+                                  (AffineTerm.mk_int_term
+                                  @@ Map.Poly.map rest ~f:(fun v ->
+                                         Value.mul v (Value.neg c)))
+                            | _ -> None)
+                        | T_real.SReal, T_real.SReal -> (
+                            match
+                              AffineTerm.find_var_monomial (Term.mk_var x s)
+                              @@ Normalizer.linear_real_monomials_of
+                                   (Value.Real Q.one) (T_real.mk_rsub t1 t2)
+                            with
+                            | Some (c, rest)
+                              when (not (Q.equal (Value.real_of c) Q.zero))
+                                   && not (Mbp.occur x rest) ->
+                                Some
+                                  (AffineTerm.mk_real_term
+                                  @@ Map.Poly.map rest ~f:(fun v ->
+                                         Value.rdiv v (Value.neg c)))
+                            | _ -> None)
+                        | _ -> None
+                      with exn_ when not (Common.Timer.is_async exn_) -> None)
+                  | _ -> None
+                in
+                match Set.find_map atoms1 ~f:solve with
+                | None -> None
+                | Some t when Set.mem (Term.fvs_of t) x -> None
+                | Some t ->
+                    Common.PhaseTime.event "mbp-eq-before-value";
+                    print
+                    @@ lazy
+                         (sprintf "eliminating %s through %s = %s instead of its model value"
+                            (Ident.name_of_tvar x) (Ident.name_of_tvar x)
+                            (Term.str_of t));
+                    let sub = Map.Poly.singleton x t in
+                    Some
+                      (Set.concat_map atoms1
+                         ~f:(Atom.subst sub >> Mbp.normalize_mbp model))
+            in
+            let by_value () =
+              match by_equation () with
+              | Some res -> res
+              | None -> by_value ()
             in
             (* Every step ends in a tail call of [loop], outside the handlers below: the
                handlers only decide what to continue with.  When the recursive call sat

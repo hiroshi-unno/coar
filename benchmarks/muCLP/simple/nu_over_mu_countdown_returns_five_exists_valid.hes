@@ -1,0 +1,8 @@
+/* Translated from the raw S-expression format of this repository's first MuVal inputs (2018-2019) by a
+   syntax-directed converter: the free variables of the query are universally quantified, each inline
+   fixpoint is a closed equation, and an enclosing fixpoint comes before the ones nested in its body.
+   Verdict: VALID */
+forall (n: int). (F n)
+s.t.
+F (x: int): bool =nu (exists (y: int). ((G x y) /\ (F y)));
+G (x: int) (r: int): bool =mu (((x < 0) /\ (r = 5)) \/ (G (x - 1) r));

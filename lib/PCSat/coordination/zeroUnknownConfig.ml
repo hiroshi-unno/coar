@@ -1009,6 +1009,29 @@ type seq_instantiation = {
           reaches a clause as such an existential, whose witnesses are the
           states the clause already reads.  Sound for the same reason as the
           other instances: each implies the existential. *)
+  window_element_instances : bool; [@default false]
+      (** in the sequence instantiation of the zero-unknown verdict, replace
+          an existential over integers and elements of a sort variable or an
+          uninterpreted sort (with at least one such element), which
+          [element_binders] off replaces by [false], by instances that give
+          all its binders values at once, read off sets the formula fixes
+          before any instance is added.  A block [exists k a] whose body
+          reads [r[a][k + c]] gets one instance per unit of each window over
+          [r]: an integer existential [exists k] whose body reads
+          [r[pi(nth W k)][k]], [W = w1 ++ .. ++ wm] and [wj = unit(ej)],
+          gives [k] the position [len w1 + .. + len w(j-1) - c] and [a] the
+          item [pi(ej)].  A block of element binders only whose body read
+          [r[..][a][..]] covers every binder gets one instance per read of
+          [r] outside every binder of the formula that agrees at the other
+          indices.  Any other such block, and one with no instance, becomes
+          [false] (at most 32 instances a block).  What it is for: an item
+          law [forall k a. 0 <= k < len s /\ m[a][k] => P(a, k)] needs its
+          instance at the window's (position, item) pairs, which separate
+          candidate lists for [k] and [a] lose
+          ([SeqInstantiation.window_element_instances]).  Sound as the other
+          instances are: each implies the existential.  With
+          [element_binders] as well, these instances come first.  Off,
+          nothing changes *)
   index_map_binders : bool; [@default true]
       (** in the sequence instantiation of the zero-unknown verdict,
           instantiate an existential over an index map, an array
@@ -2020,6 +2043,21 @@ type conj_seq_binder =
     form. *)
 type external_ = {
   fork_seqinst : fork_seqinst; [@default In_process]
+  lost_question_memo : bool; [@default true]
+      (** within one zero-unknown verdict, a check that ran to the kill of a
+          copy Z3 is asked in ([z3.runaway_fork_margin_ms] and the shapes it
+          selects, or [external.fork_seqinst] with [read_as_in_process]: each
+          path keeps its own records) is not asked again: a later copy about to give Z3 the same
+          assertions under the same settings, with no more time left, stops
+          and is read as undecided at once
+          ([Z3interface.with_lost_question_memo]).  A decision is lost only
+          where Z3 would decide an identical input the second time and not
+          the first.  Why: the verdict's stages (conjunction, opened binders,
+          pieces, rewritten forms, the early and the late sequence
+          instantiation) reach Z3 as the same assertions when the clause has
+          one piece and nothing rewrites it, and on two Rust-derived inputs
+          with a recursive definition under a binder 22 and 26 copies, 11 s
+          each, asked 5 and 8 distinct checks *)
   conj_seq_binder : conj_seq_binder;
       [@default Killed_copy { margin_ms = 2000; fresh = false }]
       (** how the ladder's [conj] and [conj-opened] questions are asked when

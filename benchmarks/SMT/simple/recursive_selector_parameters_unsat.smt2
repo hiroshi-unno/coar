@@ -1,5 +1,5 @@
-; Legal non-uniform recursion: three Bool selector results cannot be distinct. CoAR refuses this unsupported instance
-; (it once read next : Tree(T) -> Tree(Bool) as Tree(T) -> Tree(T) and answered sat).
+; Legal non-uniform recursion: three Bool selector results cannot be distinct. next : Tree(T) -> Tree(Bool)
+; leads to a separate instance Tree(Bool) (reading it as Tree(T) -> Tree(T) once answered sat).
 (declare-datatypes ((Tree 1)) ((par (T) ((leaf (value T)) (node (next (Tree Bool)))))))
 (declare-const x0 (Tree Int))
 (declare-const x1 (Tree Int))

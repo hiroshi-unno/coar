@@ -131,6 +131,54 @@ and visit_path env seen p =
       (* a declaration the environment cannot give: say mutable *)
       raise Found
 
+(* [true] when the type [ty], read in [env], mentions a mutable type in the
+   sense above (or when a declaration it names cannot be read) *)
+let mentions_mutable env ty =
+  match visit env (Hash_set.create (module Int)) ty with
+  | () -> false
+  | exception Found -> true
+
+(* The shape of an external's type [ty] (read in [env]) under the reading
+   that the external stores nothing: [Ok direct], [direct] saying for each
+   argument of the curried spine, in order, whether it is a reference
+   [b ref] passed directly, whose content type [b] mentions no mutable type;
+   [Error what] when a mutable type occurs anywhere else -- in the result,
+   in another argument (a tuple, a datatype or a function holding a
+   location), or inside the content of a reference -- naming that position.
+   An external that receives a location only as such a direct argument can
+   be typed as preserving the location's content invariant, by a type
+   polymorphic in that invariant; a location it returns or reaches some
+   other way could be one passed to it under a second name, whose invariant
+   the call would then have to preserve through that name too, which a
+   polymorphic argument type does not say. *)
+let external_reference_arguments env ty =
+  let is_ref_path p = String.equal (Path.name p) "Stdlib.ref" in
+  let rec spine i acc ty =
+    match Types.get_desc (Ctype.expand_head env ty) with
+    | Types.Tpoly (t, _) -> spine i acc t
+    | Types.Tarrow (_, t1, t2, _) -> (
+        match Types.get_desc (Ctype.expand_head env t1) with
+        | Types.Tconstr (p, [ b ], _) when is_ref_path p ->
+            if mentions_mutable env b then
+              Error
+                (sprintf "the content of its reference argument %d is mutable"
+                   (i + 1))
+            else spine (i + 1) (true :: acc) t2
+        | _ ->
+            if mentions_mutable env t1 then
+              Error
+                (sprintf
+                   "its argument %d holds a mutable location other than as a \
+                    reference passed directly"
+                   (i + 1))
+            else spine (i + 1) (false :: acc) t2)
+    | _ ->
+        if mentions_mutable env ty then
+          Error "its result holds a mutable location"
+        else Ok (List.rev acc)
+  in
+  spine 0 [] ty
+
 let may_have_mutable_state (ts : structure) =
   let seen = Hash_set.create (module Int) in
   let expr self (e : expression) =

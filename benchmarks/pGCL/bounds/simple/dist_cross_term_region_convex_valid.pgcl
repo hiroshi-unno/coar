@@ -1,0 +1,11 @@
+# As dist_two_cells_linear_valid.pgcl with a quadratic region whose form has a cross term, (p1 + p0)^2 <= 9/8:
+# its matrix [[1, 1], [1, 1]] is positive semidefinite, so the region is convex and read. Every scheduler gives
+# P(x = 1) <= 1/2 and P(x = 0) <= 1/2, so the square is at most 1.
+real x;
+
+x := 4;
+while (x >= 3) {
+	{ { skip } [1/2] { { x := 0 } [1/4] { { x := 1 } [2/3] { x := 2 } } } } [] { { skip } [1/2] { { x := 0 } [1/2] { { x := 1 } [1/2] { x := 2 } } } }
+}
+
+?Dist[p1: x = 1, p0: x = 0] (p1 + p0) * (p1 + p0) <= 9/8

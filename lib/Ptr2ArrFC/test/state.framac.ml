@@ -97,6 +97,31 @@ let () =
         | exception Unix.Unix_error (Unix.ECHILD, _, _) -> true
         | _ -> false));
   check "timeout remains classified" (timeout_result = Ptr2arr_cli.Timed_out);
+  check "enum literal keeps suffix and radix"
+    (EnumConstants.literal "0xffUL" = Some (Z.of_int 255));
+  check "malformed enum literal is declined"
+    (EnumConstants.literal_with
+       (fun _ _ -> raise (Invalid_argument "bad digit"))
+       "1"
+    = None);
+  List.iter
+    (fun exn ->
+      check "enum literal preserves process control"
+        (match
+           EnumConstants.literal_with (fun _ _ -> raise exn) "1"
+         with
+        | exception caught -> caught == exn
+        | _ -> false))
+    [ Sys.Break; Common.Timer.Timeout ];
+  check "ordinary Eva interval failure is declined"
+    (IntScan.ival_result_with (fun () -> raise (Failure "Eva")) = None);
+  List.iter
+    (fun exn ->
+      check "Eva interval preserves process control"
+        (match IntScan.ival_result_with (fun () -> raise exn) with
+        | exception caught -> caught == exn
+        | _ -> false))
+    [ Sys.Break; Out_of_memory; Stack_overflow ];
   let failures = !bad in
-  Printf.printf "ptr2arrfc state: %d ok, %d failed\n" (25 - failures) failures;
+  Printf.printf "ptr2arrfc state: %d ok, %d failed\n" (33 - failures) failures;
   if failures > 0 then failwith "Ptr2ArrFC state checks failed"

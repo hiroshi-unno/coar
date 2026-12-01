@@ -1,0 +1,4 @@
+F 0.0 >= 0.5
+where
+F (x : real) : real =mu
+  (if x >= 1.0 then 1.0 else (0.5 * (F (x + 1.0))));

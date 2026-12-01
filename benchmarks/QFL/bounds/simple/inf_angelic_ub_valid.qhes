@@ -1,0 +1,5 @@
+// From x < 1 a chooser that minimises picks a shift w in [0, 1/4] and the run repeats; x >= 1 is failure.  The
+// shift 0 keeps the run below 1 forever, so the least failure probability is 0 and the bound 1/2 holds.
+P 0.0 <= 0.5
+s.t.
+P (x : real) : real =mu if x >= 1.0 then 1.0 else (inf w in [0.0, 0.25]. P (x + w));

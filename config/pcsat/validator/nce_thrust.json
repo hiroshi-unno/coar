@@ -4,6 +4,7 @@
  ],
  "check_part_sol_with_lbs": false,
  "houdini": {
+  "beside_other_kinds": true,
   "candidates": {
    "concat_equations": 24,
    "goal_witnesses": 96,

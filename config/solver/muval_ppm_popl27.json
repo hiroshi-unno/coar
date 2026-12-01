@@ -1,15 +1,20 @@
 [
     "MuVal",
     {
+        "pcsp_solver_primal": [
+            "Filename",
+            "./config/solver/pcsat_muval_popl27.json"
+        ],
+        "pcsp_solver_dual": [
+            "Filename",
+            "./config/solver/pcsat_muval_popl27.json"
+        ],
         "fixpoint_reduction": [
             "Parity_progress_measure",
             {
                 "use_scc": true,
                 "alternation_depth": true,
-                "loop_levels": true,
-                "loop_levels_from": [
-                    "Reduction"
-                ]
+                "loop_levels": true
             }
         ],
         "guarded_disjunctions": [
@@ -36,6 +41,9 @@
                 ],
                 "stop_after_fruitless": 5
             }
+        ],
+        "lasso_race": [
+            "No_lasso_race"
         ]
     }
 ]

@@ -1,0 +1,6 @@
+// From x < 1 a chooser that minimises picks a shift w in [1/4, 1/2] and the run repeats; x >= 1 pays 1.  Every
+// shift moves at least 1/4, so every run pays 1 within four rounds whatever the choices: the least value is 1 and
+// the lower bound 1 holds.  The ranking function 4 (1 - x) does not depend on the choice.
+P 0.0 >= 1.0
+s.t.
+P (x : real) : real =mu if x >= 1.0 then 1.0 else (inf w in [0.25, 0.5]. P (x + w));

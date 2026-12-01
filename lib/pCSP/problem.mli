@@ -170,6 +170,16 @@ val formulas_of : ?full_clauses:bool -> t -> (sort_env_map * term) Set.Poly.t
 val formula_of : ?full_clauses:bool -> t -> sort_env_map * term
 val old_formulas_of : ?full_clauses:bool -> t -> LogicOld.Formula.t Set.Poly.t
 val old_formula_of : ?full_clauses:bool -> t -> LogicOld.Formula.t
+
+(** Whether a formula of the problem (stable clauses included) reads a value
+    the background theory leaves open (a division by a non-literal, a
+    selector not settled by its own tester, ...), so that it may be true in
+    one model and false in another.  [false] means a refutation of the
+    problem holds in every model; [true] over-approximates.  With
+    [~definitions:true] (default [false]) the bodies of the applied defined
+    functions of [params.fenv] are read too. *)
+val reads_open_term : ?definitions:bool -> t -> bool
+
 val senv_of : t -> sort_env_map
 val kind_map_of : t -> Kind.map
 val kind_of : t -> Ident.tvar -> Kind.t
@@ -433,6 +443,48 @@ val decompose_uniq : t -> t
     an [FN] predicate at position [j]; equisatisfiable, the definition recorded
     for the final answer. *)
 
+val cnf_body_names_heads_of :
+  t -> (Ident.tvar_set * [ `Zero | `One of Ident.tvar | `Many ]) list option
+(** [Some l] for a problem not in clausal form whose formulas hold no [let]
+    level: [l] is, each member once, the image of the clauses of [to_cnf] of
+    it (an NNF problem) under the map from a clause to the names of the
+    unknowns its negative atoms apply, paired with its positive atoms
+    abstracted to none, the unknown of its one atom, or two or more distinct
+    atoms; computed without the clauses.  [None] otherwise. *)
+
+val complement_to_horn :
+  ?bpvs:Ident.tvar_set ->
+  ?cnf_image:bool ->
+  t ->
+  (t * Ident.tvar list, string) result
+(** [Ok (p', s)]: the ordinary unknowns [s] renamed to their complements so
+    that every clause of [p'] is Horn, [p'] (in clausal form) equisatisfiable
+    with the input and each member of [s] defined, among the definitions read
+    only for the final answer ([sol_for_resolved], the pair recorded in
+    [complements]), as the complement of its copy; unknowns of other kinds or
+    sorts are kept and never renamed.
+    [Error why] when the input already is Horn or no renaming of its ordinary
+    Boolean-valued unknowns makes it Horn, [why] saying which (see the
+    implementation).  [~cnf_image] (default [false]): one refusal is read
+    without building the clausal form, with the same result *)
+
+val flip_atoms : (Ident.tvar, Ident.tvar) Map.Poly.t -> Clause.t -> Clause.t
+(** Each atom of an unknown [p] in the map's domain moved to the other side as
+    an atom of its image; the renaming to complements on one clause. *)
+
+val uncomplement_clause :
+  (Ident.tvar, Ident.tvar * Logic.term) Map.Poly.t -> Clause.t -> Clause.t
+(** The clause before the renaming recorded in [Params.complements] that a
+    renamed clause came from; the identity on an empty record. *)
+
+val uncomplement_sol :
+  (Ident.tvar, Ident.tvar * Logic.term) Map.Poly.t ->
+  Logic.term_subst_map ->
+  Logic.term_subst_map
+(** A candidate of the renamed problem as a candidate of the problem before
+    the renaming: each renamed [p] whose copy has a value gets its complement,
+    the copy is dropped; the identity on an empty record. *)
+
 val decode_finite_fn_choices : ?max_cells:int -> t -> t
 (** Each functional unknown whose result the clauses read only through
     comparisons with integer literals replaced by one ordinary choice unknown
@@ -535,6 +587,21 @@ val elim_unsat_parity_predicates :
   ?in_place:bool -> print:(string lazy_t -> unit) -> t -> t
 val elim_triv_nwf_predicate : t -> t
 val elim_triv_parity_predicate : t -> t
+
+(** [underivable_pvars ?bpvs pcsp]: the ordinary and well-founded unknowns of
+    [pcsp]'s clauses that no clause can derive, starting from every unknown of
+    another kind, of [bpvs], of a stable clause or of a pure part as derived;
+    empty when [pcsp] carries dependency-quantified universals. *)
+val underivable_pvars : ?bpvs:Ident.tvar_set -> t -> Ident.tvar_set
+
+(** [elim_underivable_pvars ?bpvs pcsp] = [(pcsp', pvs)]: the unknowns [pvs]
+    of [underivable_pvars] set to [false] (recorded in [sol_for_eliminated]
+    with the reason [Underivable], removed from [senv]) and the clauses with
+    one of them as a premise dropped, which are all the clauses mentioning
+    them.  Equisatisfiable with [pcsp] in both directions; [(pcsp, [])] when
+    there is none. *)
+val elim_underivable_pvars :
+  ?bpvs:Ident.tvar_set -> t -> t * Ident.tvar list
 val elim_triv_fn_predicate : t -> t
 
 val elim_fn_feeding_fn_predicate : t -> t
@@ -560,6 +627,16 @@ val is_qualified_partial_solution :
   bool
 
 val check_valid : (sort_env_map -> term -> bool) -> t -> term_subst_map -> bool
+
+val find_invalid :
+  (sort_env_map -> term -> 'e option) ->
+  t ->
+  term_subst_map ->
+  (sort_env_map * term * 'e) option
+(** [check_valid] that returns the first failing constraint (its universals'
+    sorts, the constraint with the solution substituted, and what [check]
+    returned for it) instead of [false]; it makes exactly [check_valid]'s
+    calls, in the same order. *)
 
 val make :
   ?skolem_pred:bool ->

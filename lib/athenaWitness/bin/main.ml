@@ -52,8 +52,8 @@ let data_model ~task ~option =
         | Some p -> p ^ " states no options.data_model, and no --data-model was given"
         | None -> "no data model: give --task or --data-model")
 
-let run input record_path prp result task dm violated invariants producer_version producer_name
-    format_version output =
+let run input record_path prp result task dm violated invariants target_line producer_version
+    producer_name format_version output =
   let ( let* ) r f = match r with Ok x -> f x | Error code -> code in
   let or_error = function Ok x -> Ok x | Error e -> Error (error "%s" e) in
   let* () =
@@ -105,6 +105,7 @@ let run input record_path prp result task dm violated invariants producer_versio
       uuid = uuid4 ();
       creation_time = now_utc ();
       invariant_lines;
+      target_line;
     }
   in
   let outcome, notes = Compose.compose request in
@@ -172,6 +173,15 @@ let invariants =
            creates threads, the thread lines, (thread ...), (thread-create ...), (thread-step ...) and \
            (thread-error ...).")
 
+let target_line =
+  Arg.(
+    value & opt (some int) None
+    & info [ "target-line" ] ~docv:"LINE"
+        ~doc:
+          "With --result false: when several operations or calls could be the violation's target, take \
+           those on this input line.  The caller gives it after a run that checked that line alone \
+           found the violation.")
+
 let producer_version =
   Arg.(required & opt (some string) None & info [ "producer-version" ] ~docv:"V" ~doc:"The producer's version.")
 
@@ -196,7 +206,7 @@ let cmd =
   Cmd.v
     (Cmd.info "athena-witness" ~exits ~doc:"write the SV-COMP witness of a result of athena")
     Term.(
-      const run $ input $ record $ prp $ result $ task $ dm $ violated $ invariants $ producer_version
+      const run $ input $ record $ prp $ result $ task $ dm $ violated $ invariants $ target_line $ producer_version
       $ producer_name $ format_version $ output)
 
 let () =

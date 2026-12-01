@@ -49,13 +49,32 @@ let to_formula (e : t) =
 
 let guard atm = (atm, Set.Poly.empty)
 
+(* Structural values in a sequent can contain a polymorphic sort.  [SPoly]
+   carries a [Set.Poly] comparator closure, so polymorphic equality raises even
+   when it is reached only as a field of an atom or formula.  Physical
+   identity is exact; on a distinct value with a functional field, declining
+   the syntactic match is conservative for every caller below. *)
+let safe_structural_equal a b =
+  phys_equal a b || try Stdlib.( = ) a b with Invalid_argument _ -> false
+
+let equal_sort s1 s2 =
+  phys_equal s1 s2
+  ||
+  try
+    Sexp.equal
+      (Datatype.structural_sort_key s1)
+      (Datatype.structural_sort_key s2)
+  with exn_ when not (Common.Timer.is_async exn_) ->
+    safe_structural_equal s1 s2
+
 (** [equal_gatom (a1, g1) (a2, g2)]: the same atom under the same guard, the
     atoms compared structurally and the guards as sets.  A guard is an
     [int Set.Poly.t], whose first field is its comparator closure, so
     polymorphic equality on a guarded atom (or on a list or tuple holding one)
     raises [Invalid_argument "compare: functional value"] as soon as it gets
     past the atom; every comparison of guarded atoms goes through this. *)
-let equal_gatom (a1, g1) (a2, g2) = Stdlib.( = ) a1 a2 && Set.equal g1 g2
+let equal_gatom (a1, g1) (a2, g2) =
+  safe_structural_equal a1 a2 && Set.equal g1 g2
 
 (** [mem_gatom l x]: [x] occurs in [l] by [equal_gatom]. *)
 let mem_gatom l x = List.mem l x ~equal:equal_gatom
@@ -280,15 +299,15 @@ let pr_tex ppf _sequent = Format.fprintf ppf "not implemented"
 let equal_light e1 e2 =
   let e1 = simplify e1 in
   let e2 = simplify e2 in
-  Map.Poly.equal Stdlib.( = ) e1.eqvars e2.eqvars
+  Map.Poly.equal equal_sort e1.eqvars e2.eqvars
   && List.equal equal_gatom e1.left_atms e2.left_atms
-  && Stdlib.( = ) e1.left_phi e2.left_phi
+  && safe_structural_equal e1.left_phi e2.left_phi
   && List.equal equal_gatom e1.right_atms e2.right_atms
-  && Stdlib.( = ) e1.right_phi e2.right_phi
+  && safe_structural_equal e1.right_phi e2.right_phi
 
 (** more precise than [equal_light] *)
 let equal e1 e2 =
-  Map.Poly.equal Stdlib.( = ) e1.eqvars e2.eqvars
+  Map.Poly.equal equal_sort e1.eqvars e2.eqvars
   && List.equal equal_gatom e1.left_atms e2.left_atms
   && List.equal equal_gatom e1.right_atms e2.right_atms
   && Z3Smt.Z3interface.is_valid ~id:None (FunEnv.mk_empty ())

@@ -3,7 +3,7 @@
     {
         "solver": [
             "Filename",
-            "./config/solver/dbg_spacer.json"
+            "./config/solver/dbg_spacer_flat.json"
         ],
         "chc_optimizer": [
             "Filename",

@@ -190,12 +190,16 @@ let remove_added before =
 
 (* -- Intervals ------------------------------------------------------- *)
 
-let ival_at stmt e =
-  match Eva.Results.(before stmt |> eval_exp e |> as_ival) with
+let ival_result_with query =
+  match query () with
   | Ok iv when not (Ival.is_bottom iv) -> (
       match Ival.min_and_max iv with Some lo, Some hi -> Some (lo, hi) | _ -> None)
   | _ -> None
+  | exception (Sys.Break | Out_of_memory | Stack_overflow as e) -> raise e
   | exception _ -> None
+
+let ival_at stmt e =
+  ival_result_with (fun () -> Eva.Results.(before stmt |> eval_exp e |> as_ival))
 
 (* The one value Eva gives [e] before [stmt], if there is one. *)
 let singleton stmt e =

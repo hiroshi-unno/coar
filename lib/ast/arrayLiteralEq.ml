@@ -17,47 +17,67 @@ open LogicOld
 
 (* The elements of a finite index sort, as ground terms: [Bool], and a datatype
    every constructor of which has only fields that are themselves such sorts.
-   The walk is depth-bounded, which is what makes a recursive datatype answer
-   [None] rather than diverge, and the element count is bounded, since past it
-   the rewrite hands the solver more reads than the literal it replaces. *)
-let elements_of_finite_index =
+   Datatype values are tracked by structural identity, so reader-created copies
+   of a recursive group are classified without unfolding them.  [Too_large] is distinct from
+   [Not_finite]: an old Z3 query over the former must be refused rather than
+   handed to the solver without the soundness rewrite. *)
+type finite_elements = Elements of Term.t list | Too_large | Not_finite
+
+let same_datatype dt1 dt2 =
+  phys_equal dt1 dt2 || Stdlib.compare dt1 dt2 = 0
+
+let finite_elements_of_index =
   let max_elements = 64 in
-  let max_depth = 4 in
-  let rec elements depth srt =
-    if depth > max_depth then None
-    else
-      match srt with
-      | T_bool.SBool -> Some [ T_bool.mk_true (); T_bool.mk_false () ]
+  let rec elements visiting srt =
+    match srt with
+      | T_bool.SBool -> Elements [ T_bool.mk_true (); T_bool.mk_false () ]
       | T_dt.SDT dt when not (List.is_empty (Datatype.conses_of dt)) ->
-          let per_cons c =
-            Option.bind
-              (Option.all
-              @@ List.map (Datatype.sorts_of_cons dt c)
-                   ~f:(elements (depth + 1)))
-              ~f:(fun choices ->
-                (* the size is checked before the product is built *)
-                let size =
-                  List.fold choices ~init:1 ~f:(fun acc es ->
-                      if acc > max_elements then acc else acc * List.length es)
-                in
-                if size > max_elements then None
-                else
-                  Some
-                    (List.map
-                       (List.fold_right choices ~init:[ [] ] ~f:(fun es acc ->
-                            List.concat_map es ~f:(fun e ->
-                                List.map acc ~f:(fun tl -> e :: tl))))
-                       ~f:(fun args ->
-                         T_dt.mk_cons dt (Datatype.name_of_cons c) args)))
-          in
-          Option.bind
-            (Option.all @@ List.map (Datatype.conses_of dt) ~f:per_cons)
-            ~f:(fun ls ->
-              let es = List.concat ls in
-              if List.length es <= max_elements then Some es else None)
-      | _ -> None
+          if List.exists visiting ~f:(same_datatype dt) then Not_finite
+          else
+            let visiting = dt :: visiting in
+            let per_cons c =
+              let rec fields acc = function
+                | [] ->
+                    Elements
+                      (List.map acc ~f:(fun args ->
+                           T_dt.mk_cons dt (Datatype.name_of_cons c)
+                             (List.rev args)))
+                | srt :: rest -> (
+                    match elements visiting srt with
+                    | Not_finite -> Not_finite
+                    | Too_large -> Too_large
+                    | Elements es ->
+                        if
+                          List.is_empty es
+                          || List.length acc > max_elements / List.length es
+                        then Too_large
+                        else
+                          fields
+                            (List.concat_map acc ~f:(fun args ->
+                                 List.map es ~f:(fun e -> e :: args)))
+                            rest)
+              in
+              fields [ [] ] (Datatype.sorts_of_cons dt c)
+            in
+            let rec constructors count acc = function
+              | [] -> Elements (List.concat (List.rev acc))
+              | c :: rest -> (
+                  match per_cons c with
+                  | Not_finite -> Not_finite
+                  | Too_large -> Too_large
+                  | Elements es ->
+                      let n = List.length es in
+                      if n > max_elements - count
+                      then Too_large
+                      else constructors (count + n) (es :: acc) rest)
+            in
+            constructors 0 [] (Datatype.conses_of dt)
+      | _ -> Not_finite
   in
-  elements 0
+  elements []
+
+let elements_of_finite_index srt =
+  match finite_elements_of_index srt with Elements es -> Some es | _ -> None
 
 (* [Some b] when two terms built only from constructors and boolean constants
    are ([b = true]) or are not ([b = false]) the same value; [None] when either
@@ -94,6 +114,16 @@ let is_finite_array_literal_eq t1 t2 =
   with
   | Some (si, _) -> (
       match elements_of_finite_index si with Some (_ :: _) -> true | _ -> false)
+  | None -> false
+
+let is_oversized_finite_array_literal_eq t1 t2 =
+  match
+    match array_sorts_of_literal t1 with
+    | Some p -> Some p
+    | None -> array_sorts_of_literal t2
+  with
+  | Some (si, _) -> (
+      match finite_elements_of_index si with Too_large -> true | _ -> false)
   | None -> false
 
 (* A read of a literal at a constructor of a finite index sort, computed rather
@@ -168,13 +198,23 @@ let expand_finite_array_eqs phi =
          method fbind binder senv p1 = Formula.mk_bind binder senv p1
       end)
 
-let rec term_contains_lambda (t : Term.t) =
-  match t with
-  | Term.Var _ -> false
-  | Term.FunApp (T_array.ALambda _, _, _) -> true
-  | Term.FunApp (_, args, _) -> List.exists args ~f:term_contains_lambda
-  | Term.LetTerm (_, _, def, body, _) ->
-      term_contains_lambda def || term_contains_lambda body
+(* whether [t] contains an array [lambda] (not looking into an embedded
+   formula); a subterm met again is answered once ([TermShare]), so a term
+   built by substitution is walked in the size of its graph of values;
+   [cache], when given, carries those answers across calls (they are a
+   function of the subterm alone) *)
+let term_contains_lambda ?cache (t : Term.t) =
+  let c = match cache with Some c -> c | None -> TermShare.create () in
+  let rec go (t : Term.t) =
+    match t with
+    | Term.Var _ -> false
+    | Term.FunApp (T_array.ALambda _, _, _) -> true
+    | Term.FunApp (_, [], _) -> false
+    | Term.FunApp (_, args, _) ->
+        TermShare.cached c t (fun () -> List.exists args ~f:go)
+    | Term.LetTerm (_, _, def, body, _) -> go def || go body
+  in
+  go t
 
 (* [t[x]], computed through [store], safe [lambda] beta reduction and
    constant arrays; a [select] anywhere else. Unsupported substitution scope

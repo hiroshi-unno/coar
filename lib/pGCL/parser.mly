@@ -23,7 +23,18 @@
         "only < \\infty is a query on infinity (finiteness); >= and > \\infty ask \
          that an expectation be infinite"
 
+  (* [x := demonic(a, b)] and [x := angelic(a, b)]: [x] chosen from the real
+     interval [a, b], against the query's claim (as [{ S1 }[]{ S2 }] is) or
+     in its favour; the two names are read here rather than lexed as
+     keywords, so that neither stops being a variable name *)
   let mk_named_sample varname d params =
+    match d, params with
+    | ("demonic" | "angelic"), [ lo; hi ] ->
+      Statement.mk_choose (Ident.Tvar varname) lo hi
+        ~angelic:(String.equal d "angelic")
+    | ("demonic" | "angelic"), _ ->
+      Common.Refusal.refuse "%s(...) takes the two ends of an interval" d
+    | _ ->
     if not (List.mem QFL.Moments.names d ~equal:String.equal) then
       Common.Refusal.refuse "%s(...) is not a distribution (known: %s)" d
         (String.concat ~sep:", " QFL.Moments.names);
@@ -37,7 +48,7 @@
 %token IF ELSE
 %token TICK OBSERVE LOOP EVENT OMEGA
 %token <string> STRING
-%token EXPECTATION ERT MOMENT PRQUERY PRINT PLOT OPTIMIZE
+%token EXPECTATION ERT MOMENT DIST PRQUERY PRINT PLOT OPTIMIZE
 %token DUNIFORM CUNIFORM GEOMETRIC POISSON NORMAL
 %token LOGDIST BINOMIAL BERNOULLI IID
 %token TRUE FALSE INFINITY
@@ -212,6 +223,13 @@ Query:
            moment of the runtime is 1)" k;
       mk_bound_query post op bound (if k = 1 then Query.Ert else Query.Moment k)
     }
+  /* [?Dist[p1: c1, ..., pn: cn] phi]: for every resolution of the
+     nondeterminism, the probabilities p1, ..., pn that the run terminates in
+     a state of the cells c1, ..., cn satisfy phi; the cell of a final state
+     is the first ci it satisfies (Watanabe and Unno, IJCAI 2026) */
+  | DIST LBRACKET cells=separated_nonempty_list(COMMA, Cell) RBRACKET spec=T_bool {
+      Query.mk_dist cells (Formula.of_bool_term spec)
+    }
   /* [?Ex[post] < \infty] and [?Ert[post] < \infty]: whether the
      expectation (the expected runtime plus [post]) is finite at the initial
      states, e.g. positive almost-sure termination as [?Ert[0] < \infty].
@@ -241,6 +259,9 @@ Query:
 	  in
 	  Program.PlotVarBound (Ident.Tvar v1, Ident.Tvar v2, bound)
 	}*/
+
+Cell:
+	name=ID COLON cond=T_bool { (Ident.Tvar name, Formula.of_bool_term cond) }
 
 Block:
 	LBRACE insts=Instructions RBRACE { insts }
@@ -350,6 +371,10 @@ T_NumPow:
 /* TODO: Implement infinity */
 T_NumAtom:
 	LPAREN e=T_Num RPAREN { e }
+  /* [(e1, ..., en)], n >= 2: a vector; a file with vectors denotes one
+     program and query per index (see [Util.expand_vectors]) */
+  | LPAREN e=Expr COMMA es=separated_nonempty_list(COMMA, Expr) RPAREN
+  	{ T_tuple.mk_tuple_cons (List.map (e :: es) ~f:Term.sort_of) (e :: es) }
   | LBRACKET e=T_bool RBRACKET
   	{ T_bool.mk_if_then_else e (T_real.rone ()) (T_real.rzero ())  }
   | varname=ID { Term.mk_var (Ident.Tvar varname) @@ Sort.mk_fresh_svar () }

@@ -93,6 +93,34 @@ end
    the quantifier elimination does not bound that conversion, which comes
    before it.  Both numbers are choices; past either the definitions are kept
    as they are, which is what the elimination's own failure already gives. *)
+
+(* The closed-form guess's bounds that [RecFunReconstruct.reconstruct]
+   takes, [None] when the configuration has no closed form. *)
+let closed_form_bounds (lemmas : Config.lemmas) :
+    RecFunClosedForm.bounds option =
+  match lemmas.closed_form with
+  | Config.No_closed_form -> None
+  | Config.Closed_form
+      {
+        max_degree;
+        max_arity;
+        thresholds;
+        max_regions;
+        max_candidates;
+        fuel;
+        keep_covered_repeated_addition = _;
+      } ->
+      Some
+        { max_degree; max_arity; thresholds; max_regions; max_candidates; fuel }
+
+(* Whether the pass after elimination keeps a repeated-addition recursion
+   its closed forms cover; [false] without the closed form. *)
+let keep_covered_repeated_addition (lemmas : Config.lemmas) =
+  match lemmas.closed_form with
+  | Config.No_closed_form -> false
+  | Config.Closed_form { keep_covered_repeated_addition; _ } ->
+      keep_covered_repeated_addition
+
 (* The complete reading policy of one solver invocation.  It is derived only
    from [config]: an earlier or concurrent invocation must not change how this
    input is translated. *)
@@ -118,6 +146,36 @@ let reader_policy (config : Config.t) : Common.ReaderPolicy.t =
 
 let with_reader_policy config f =
   Common.ReaderPolicy.with_policy (reader_policy config) f
+
+(* [unsat_withheld]: when [Some reason], an [unsat] this solver would print is
+   printed and returned as [unknown], with [reason] on stderr.
+
+   Why.  A defined function ([define-fun-rec]) is chosen in each model
+   together with the unknowns, before the universally quantified functions:
+   the file is satisfiable when SOME solution of the defining equations, with
+   some interpretation of the unknowns, makes every clause hold.  This
+   solver's validity questions declare the defining equation as an axiom, so
+   they ask whether a clause holds under EVERY solution, and a refutation
+   found that way refutes only "every solution works".  The two agree when
+   the equations have exactly one solution in each model; when they may have
+   several they do not: with [h(x) = h(x)], which every function satisfies,
+   the clause [h(0) = 5] is invalid (some solution gives [h(0) = 6]) and still
+   satisfiable (choose [h := lambda x. 5]), and it was answered [unsat].  So a
+   caller that cannot show its defining context to have one solution per
+   model (the totality certificate) sets this for the run.  A [sat] is
+   unaffected: a clause that holds under every solution holds under the
+   chosen one.
+
+   Contract: set only at a file entry, before any solver domain or raced copy
+   exists (a forked copy inherits it, and every copy that prints goes through
+   the one print site of [solve_cell]); read only there.  It changes no
+   search, only the verdict printed and returned. *)
+let unsat_withheld : string option Atomic.t = Atomic.make None (* global-ok: one value per run, set at the file entry before any domain *)
+
+let with_unsat_withheld reason f =
+  let saved = Atomic.get unsat_withheld in
+  Atomic.set unsat_withheld reason;
+  Common.Timer.protect f ~finally:(fun () -> Atomic.set unsat_withheld saved)
 
 (* Compatibility for direct reader tests.  Production paths use
    [with_reader_policy], which also isolates concurrent domains. *)
@@ -200,6 +258,10 @@ let with_left_to_right_creation (config : Config.t) f =
   Z3Smt.Z3interface.with_left_to_right_creation
     config.z3.left_to_right_creation f
 
+let with_drop_universe_fun_values (config : Config.t) f =
+  Z3Smt.Z3interface.with_drop_universe_fun_values
+    config.z3.drop_universe_fun_values f
+
 let fp_policy (config : Config.t) : Z3Smt.Z3interface.fp_policy =
   {
     fresh_context = config.z3.fp_fresh_context;
@@ -253,6 +315,21 @@ let with_seq_axiom_fork_runner config f =
 let tidy_budget_s = 60.
 let tidy_max_nodes = 2_000_000
 
+(* [tidy_solution]: each definition of a [sat] solution with a quantifier is
+   given to Z3's quantifier elimination with a second's budget, and kept as it
+   is when the elimination declines.  Only the form changes: the result is
+   equivalent, and a definition left as it is means what it meant.  A
+   definition is not asked, and kept as it is, when it has a sequence-sorted
+   binder ([Z3interface.may_not_return]) or applies a recursive function under
+   a binder with [kill_unreturning_under_binder] on
+   ([Z3interface.unreturning_under_binder]): Z3 5.1.0 does not keep the
+   elimination's budget on either -- on one of the second, a universal over a
+   list datatype applying a recursive guard to the tail, the elimination held
+   the run 293 s past its one second, with the verdict printed and the
+   solution check waiting behind it -- and the tactic runs in native code,
+   where no alarm stops it.  Declining unasked is what the budget's
+   cancellation gives. *)
+
 let tidy_solution ?(budget_s = tidy_budget_s) ?(max_nodes = tidy_max_nodes) =
   function
   | PCSP.Problem.Sat sol ->
@@ -278,7 +355,11 @@ let tidy_solution ?(budget_s = tidy_budget_s) ?(max_nodes = tidy_max_nodes) =
                      body
                  in
                  if Ast.LogicOld.Formula.is_quantifier_free phi then term
-                 else if Z3Smt.Z3interface.may_not_return phi then term
+                 else if
+                   Z3Smt.Z3interface.may_not_return phi
+                   || Z3Smt.Z3interface.unreturning_under_binder
+                        (Ast.LogicOld.get_fenv ()) phi
+                 then term
                  else
                    Ast.Logic.ExtTerm.mk_lambda params
                    @@ Ast.Logic.ExtTerm.of_old_formula
@@ -416,6 +497,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       binders_outer_first = config.simplifier.binders_outer_first;
       evaluate_sequences = config.simplifier.evaluate_sequences;
       skip_settled_bv_eval = false;
+      bool_ite_connectives = config.simplifier.bool_ite_connectives;
     }
 
   let context = Context.create ()
@@ -493,6 +575,11 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     if not (List.is_empty config.z3.runaway_fork_scopes) then
       Z3Smt.Z3interface.set_runaway_scopes config.z3.runaway_fork_scopes
 
+  (* process-wide and only ever switched on ([z3.self_feeding_refusal]) *)
+  let () =
+    if config.z3.self_feeding_refusal then
+      Atomic.set Z3Smt.Z3interface.self_feeding_refusal true
+
   let reconstruction_policy =
     PCSatCommon.RecFunReconstruct.
       {
@@ -536,6 +623,12 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       {
         declare_reached_only = definitions.declare_reached_only;
         reached_first_validity = definitions.reached_first_validity;
+        kill_unreturning_under_binder =
+          definitions.kill_unreturning_under_binder;
+        drop_unreached_with_property =
+          definitions.drop_unreached_with_property;
+        lambda_unsat_ignores_unreached_definitions =
+          definitions.lambda_unsat_ignores_unreached_definitions;
       }
 
   (* the phase-time account, process-wide once on like the two above; also
@@ -600,9 +693,26 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     let open Or_error in
     ExtFile.unwrap config.coordinator >>= fun cfg ->
     let definitions = config.recursive_functions.definitions in
+    Atomic.set PCSatCommon.TruthTable.fresh_quantified_cells
+      config.simplifier.truth_table_fresh_quantified;
+    Atomic.set PCSatCommon.TruthTable.ematching_off_race_cells
+      config.simplifier.truth_table_ematching_off_race;
+    Atomic.set PCSatCommon.TruthTable.fresh_quantified_pool_cells
+      config.simplifier.truth_table_fresh_quantified_pool;
+    Atomic.set PCSatCommon.TruthTable.ground_store_ranges_cells
+      config.simplifier.truth_table_ground_store_ranges;
+    Atomic.set PCSatCommon.TruthTable.free_array_index_sets_cells
+      config.simplifier.truth_table_free_array_index_sets;
     let truth_table_policy =
       PCSatCommon.TruthTable.make_policy
         ~row_shared_simplify:config.simplifier.truth_table_row_shared_simplify
+        ~fresh_quantified:config.simplifier.truth_table_fresh_quantified
+        ~ematching_off_race:config.simplifier.truth_table_ematching_off_race
+        ~fresh_quantified_pool:
+          config.simplifier.truth_table_fresh_quantified_pool
+        ~ground_store_ranges:config.simplifier.truth_table_ground_store_ranges
+        ~free_array_index_sets:
+          config.simplifier.truth_table_free_array_index_sets
         ~eval_ground_qualifiers:definitions.eval_ground_qualifiers
         ~skip_induction:definitions.skip_induction_cells
         ~seq_length_form:config.simplifier.truth_table_seq_length_form
@@ -1105,6 +1215,60 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                           " " ^ Ast.Ident.name_of_tvar v))));
           p')
     | Some (After_preprocessing _ | Dynamic_only | As_read _) | None -> None
+
+  (* [recursive_functions.reconstruction]'s [after_elimination]: the
+     reconstruction run again on the problem predicate elimination leaves,
+     with the atoms of other unknowns dropped from each defining clause
+     ([RecFunReconstruct.reconstruct ~drop_other_unknowns:true]).  Contract:
+     the problem returned has the clauses and the signature of [p]; only its
+     function environment grows (and the process's, and the reconstructed
+     function vocabulary), by total functions only, none put in an
+     unknown's place, so every verdict of the problem returned is one of
+     [p].  [COAR_RECON_TRACE] set: one stderr line [[recon-post-elim]] per
+     run of the pass, with the count of functions it added, so a census
+     tells the runs where it acted (a positive count), those where it ran
+     and found nothing (zero) and those that never reached it (no line).
+     [None] when reconstruction is off or the switch is. *)
+  let post_elim_reconstruction =
+    let rf = config.recursive_functions in
+    match rf.reconstruction with
+    | PCSatConfig.Reconstruct r when r.after_elimination ->
+        Some
+          (fun p ->
+            let started = Core_unix.gettimeofday () in
+            let out =
+              Common.PhaseTime.with_phase "reconstruct-functions-post-elim"
+              @@ fun () ->
+              PCSatCommon.RecFunReconstruct.reconstruct ~print:Debug.print
+                ~names_apart:rf.names_apart ~user_lemmas:rf.lemmas.user
+                ~reuse_equal:r.reuse_equal_functions
+                ~result_guards:r.result_guards ~compositions:r.compositions
+                ~drop_other_unknowns:true
+                ?closed_form:(closed_form_bounds rf.lemmas)
+                ~keep_covered:(keep_covered_repeated_addition rf.lemmas)
+                ~functions:true ~replace:false ~lemmas:rf.lemmas.built_in p
+            in
+            if PCSatCommon.RecFunReconstruct.trace then
+              eprintf
+                "[recon-post-elim] reconstructed %d refused %d lemmas %d time \
+                 %.3f\n%!"
+                (List.length out.reconstructed)
+                (List.length out.refused)
+                (List.length out.lemmas)
+                (Core_unix.gettimeofday () -. started);
+            List.iter out.reconstructed ~f:(fun _ ->
+                Common.PhaseTime.event "reconstructed-function/post-elim");
+            out.problem)
+    | Reconstruct _ | No_reconstruction -> None
+
+  (* the preprocessor's post-elimination hook: the reconstruction above,
+     then the graph encoding of [post_elim_encoding] (which introduces
+     unknowns the reconstruction need not look at) *)
+  let post_elim_hook ~decide =
+    match (post_elim_reconstruction, post_elim_encoding ~decide) with
+    | None, None -> None
+    | Some f, None | None, Some f -> Some f
+    | Some f, Some g -> Some (fun p -> g (f p))
 
   (* [As_read]'s [every_reading]: a problem obtained by reading the input
      again (the forced-true reading, and the readings of the least-definition,
@@ -2326,20 +2490,46 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     if not (probe_on probes.repeated_premises.mode) then None
     else if !(probing ()) then None
     else
+      (* [config.cnf_image_refusals]: the probe's one non-answer, no premise
+         dropped, is read on the clauses' shapes
+         ([PCSP.Problem.cnf_body_names_heads_of]) before the clausal form is
+         built, exactly as [strengthen] would decide it
+         ([PCSatCommon.RepeatedPremises.drops_none]); not under the census,
+         which reports the clausal form's counts *)
+      let decided_none = ref false in
       let stripped =
         Common.PhaseTime.with_phase "repeated-premises-strip" @@ fun () ->
         try
-          let cnf =
-            PCSP.Problem.to_cnf @@ PCSP.Problem.to_nnf
-            @@ PCSP.Problem.normalize pcsp
+          let nnf =
+            Common.PhaseTime.with_phase "nnf" @@ fun () ->
+            PCSP.Problem.to_nnf @@ PCSP.Problem.normalize pcsp
           in
-          match PCSP.Problem.clauses_of_opt cnf with
-          | None -> None
-          | Some clauses ->
-              let clauses, stats =
-                PCSatCommon.RepeatedPremises.strengthen (Set.to_list clauses)
-              in
-              Some (cnf, clauses, stats)
+          if
+            config.cnf_image_refusals
+            && Option.is_none (Sys.getenv "COAR_REPEATED_PREMISES_CENSUS")
+            && Common.PhaseTime.with_phase "image" (fun () ->
+                   match PCSP.Problem.cnf_body_names_heads_of nnf with
+                   | None -> false
+                   | Some images ->
+                       PCSatCommon.RepeatedPremises.drops_none images)
+          then (
+            (* counted: "no premise dropped" decided on the images *)
+            Common.PhaseTime.event "cnf-image/repeated-premises-none";
+            decided_none := true;
+            None)
+          else
+            let cnf =
+              Common.PhaseTime.with_phase "cnf" @@ fun () ->
+              PCSP.Problem.to_cnf nnf
+            in
+            match PCSP.Problem.clauses_of_opt cnf with
+            | None -> None
+            | Some clauses ->
+                let clauses, stats =
+                  Common.PhaseTime.with_phase "strengthen" @@ fun () ->
+                  PCSatCommon.RepeatedPremises.strengthen (Set.to_list clauses)
+                in
+                Some (cnf, clauses, stats)
         with exn_ when not (Common.Timer.is_async exn_) -> None
       in
       (* [COAR_REPEATED_PREMISES_CENSUS] set (instrument only): one stderr
@@ -2362,6 +2552,9 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                (List.length all) clauses dropped unknowns;
              Common.ProcessExit.exit 0);
       match stripped with
+      | None when !decided_none ->
+          Common.PhaseTime.event "repeated-premises/none";
+          None
       | None -> None
       | Some (_, _, { PCSatCommon.RepeatedPremises.dropped = 0; _ }) ->
           Common.PhaseTime.event "repeated-premises/none";
@@ -3500,8 +3693,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         Common.PhaseTime.with_phase (name ^ "-fork") (fun () ->
             PCSatCommon.ParallelRace.start ~nice:probes.copy_nice ~reads
               ~site:name
-              ~report:(fun () ->
-                Common.PhaseTime.report ~reason:(name ^ "-copy-answered"))
+              ~reason:(name ^ "-copy-answered")
               ~log:(fun msg ->
                 (* a line of the phase account, so only when it is on *)
                 if !Common.PhaseTime.on || !Common.PhaseTime.in_child then (
@@ -3515,9 +3707,9 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       with
       | `Won answer -> [ answer ]
       | `Racing race ->
-          Exn.protect
+          Common.Timer.protect
             ~finally:(fun () -> PCSatCommon.ParallelRace.finish race)
-            ~f:next
+            next
       | `Not_started -> unforked_run ()
 
   let rec solve ?(bpvs = Set.Poly.empty) ?(filename = None) ?(print_sol = false)
@@ -3544,6 +3736,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       (fun () ->
     with_seq_axiom_fork_runner config (fun () ->
     with_left_to_right_creation config (fun () ->
+    with_drop_universe_fun_values config (fun () ->
     with_fp_policy config (fun () ->
     with_int_to_bv_policy config (fun () ->
     with_words_policy config (fun () ->
@@ -3568,7 +3761,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                     PCSatCommon.RecFunReconstruct.with_policy
                       reconstruction_policy (fun () ->
                         solve_cell ~bpvs ~filename ~print_sol ~solution_read
-                          ~sygus_signature cell)))))))))))))))))))))
+                          ~sygus_signature cell))))))))))))))))))))))
 
   and solve_cell ~bpvs ~filename ~print_sol ~solution_read ~sygus_signature
       cell =
@@ -3689,7 +3882,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     in
     let solve_one_with ~oracle =
       Preprocessor.solve ~witness:config.witness ~bpvs ~oracle ~extend
-        ?post_elim:(post_elim_encoding ~decide) ~nested_solver:decide
+        ?post_elim:(post_elim_hook ~decide) ~nested_solver:decide
         (fun ?oracle p ->
           seeded_after_preprocessing
             (post_preprocessing_solve ~decide (fun p ->
@@ -3780,6 +3973,39 @@ module Make (Config : Config.ConfigType) : SolverType = struct
            explicitly to probes instead of relying on DLS inheritance from a
            domain created after the value was installed. *)
         let least_base = PCSP.Parser.get_least_definition_base () in
+        (* [complement_to_horn]: the problem renamed to a Horn one when it
+           has a disjunctive head and a renaming of ordinary unknowns to their
+           complements removes every one (see
+           [PCSP.Problem.complement_to_horn]; an exact transformation, whose
+           renamed unknowns get their solutions back, as the complements of
+           their copies', when the final answer is composed).  Placed before reconstruction so that it and every
+           probe below see the Horn form.  [COAR_COMPLEMENT_TRACE] set: one
+           stderr line each time it is decided, saying whether it fired and
+           otherwise which condition refused, for
+           a census of where it acts (a run without the line never reached
+           it) *)
+        let pcsp =
+          if not config.complement_to_horn then pcsp
+          else
+            match
+              Common.PhaseTime.with_phase "complement-to-horn" @@ fun () ->
+              PCSP.Problem.complement_to_horn ~bpvs
+                ~cnf_image:config.cnf_image_refusals pcsp
+            with
+            | Error why ->
+                if Option.is_some (Sys.getenv "COAR_COMPLEMENT_TRACE") then
+                  eprintf "[complement-to-horn] checked: not fired: %s\n%!" why;
+                pcsp
+            | Ok (renamed, s) ->
+                Common.PhaseTime.event "complement-to-horn/fired";
+                if Option.is_some (Sys.getenv "COAR_COMPLEMENT_TRACE") then
+                  eprintf "[complement-to-horn] fired: renamed %d of %d [%s]\n%!"
+                    (List.length s)
+                    (Map.Poly.length (PCSP.Problem.senv_of pcsp))
+                    (String.concat ~sep:","
+                       (List.map s ~f:Ast.Ident.name_of_tvar));
+                renamed
+        in
         (* reconstruction and the lemmas: applied to the problem that is
            solved, whichever reading produced it.  Under [No_reconstruction]
            the reconstruction-only arguments are passed [false]: with
@@ -3799,6 +4025,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         let pcsp =
           if
             functions || rf.lemmas.built_in
+            || Option.is_some (closed_form_bounds rf.lemmas)
             || rf.lemmas.user
                && not (List.is_empty (Ast.LogicOld.get_user_lemmas ()))
           then (
@@ -3808,8 +4035,8 @@ module Make (Config : Config.ConfigType) : SolverType = struct
               PCSatCommon.RecFunReconstruct.reconstruct
                 ~print:Debug.print ~names_apart:rf.names_apart
                 ~user_lemmas:rf.lemmas.user ~reuse_equal ~result_guards
-                ~compositions ~functions ~replace ~lemmas:rf.lemmas.built_in
-                pcsp
+                ~compositions ?closed_form:(closed_form_bounds rf.lemmas)
+                ~functions ~replace ~lemmas:rf.lemmas.built_in pcsp
             in
             Debug.print
             @@ lazy
@@ -4228,6 +4455,16 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             PCSP.Problem.Unknown)
       | _ -> solution
     in
+    (* an [unsat] of a run whose defining context may have several solutions
+       refutes only "every solution works" ([unsat_withheld] says why) *)
+    let solution =
+      match (solution, Atomic.get unsat_withheld) with
+      | PCSP.Problem.Unsat _, Some reason when print_sol ->
+          Common.PhaseTime.event "unsat-withheld/defining-context-not-total";
+          prerr_endline ("unsat withheld: " ^ reason);
+          PCSP.Problem.Unknown
+      | _ -> solution
+    in
     (* The tidied solution is computed only when something reads it: the
        printer when it shows solutions, or the checker.  Otherwise the answer
        printed is the verdict alone, and the tidying -- a quantifier
@@ -4363,6 +4600,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     with_external_policy (fun () ->
     with_seq_axiom_fork_runner config (fun () ->
     with_left_to_right_creation config (fun () ->
+    with_drop_universe_fun_values config (fun () ->
     with_fp_policy config (fun () ->
     with_int_to_bv_policy config (fun () ->
     with_words_policy config (fun () ->
@@ -4398,7 +4636,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                         @@ Preprocessor.preprocess
                              ~purpose:
                                (Preprocessing.Preprocessor.Purpose.Decide bpvs)
-                             pcsp)))))))))))))))))))))
+                             pcsp))))))))))))))))))))))
 
   let reset () = Context.reset context
   let push () = Context.push context

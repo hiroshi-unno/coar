@@ -14,9 +14,13 @@
    the infimum), under REPLAY_COVERING=decomposition|relevant|cells|signs (default
    relevant, with the size threshold of the solver) and, with
    REPLAY_PARTIAL=1, the partial decomposition, REPLAY_PAIRS=1 the two-form
-   coordinates, REPLAY_INCR=1 the incremental session of the sample coverings; it prints the pieces, the
+   coordinates, REPLAY_COORDS=1 the plane coordinates of a two-variable reading,
+   REPLAY_INCR=1 the incremental session of the sample coverings; it prints the pieces, the
    cells built and the time.  With DECOMP_TRACE set, the decomposition prints its basis sizes level by
-   level as it goes.  Lines that are empty or start with '#' are skipped. *)
+   level as it goes.  Lines that are empty or start with '#' are skipped.
+     cad_replay.exe sat FILE...
+   decides dumped satisfiability queries by [NraSat.sat] in this process
+   (see [sat_mode]). *)
 
 open Cad
 
@@ -177,6 +181,7 @@ let read_mode () =
   H.reading_coords_pairs () := Sys.getenv_opt "REPLAY_PAIRS" = Some "1";
   H.cover_incremental () := Sys.getenv_opt "REPLAY_INCR" = Some "1";
   H.partial_cells () := Sys.getenv_opt "REPLAY_PARTIAL" = Some "1";
+  H.reading_coords () := Sys.getenv_opt "REPLAY_COORDS" = Some "1";
   Printf.printf "formula of %d chars, %d polynomials, %d domain variables, partial %b\n%!"
     (String.length text) (List.length (Formula.polys phi)) nd !(H.partial_cells ());
   let t0 = Unix.gettimeofday () in
@@ -198,7 +203,10 @@ let read_mode () =
 
 (* cad_replay.exe cover NVARS NKEEP FILE: times the strongest interpolant's
    covering of a formula written by [Formula.to_string] (the cover dump's
-   "formula:" line), with REPLAY_PAIRS=1 in the two-form coordinates; with
+   "formula:" line), with REPLAY_PAIRS=1 in the two-form coordinates,
+   REPLAY_FORMS=1 with linear forms made coordinates per covering
+   ([Decomp.form_coords]) and REPLAY_DISJUNCTS=1 one top-level disjunct at a
+   time; with
    REPLAY_CHECK=1 checks the covering against the formula at the sample points
    of a decomposition adapted to both (when NKEEP = NVARS). *)
 let cover_mode () =
@@ -218,7 +226,9 @@ let cover_mode () =
   H.cover_coords_pairs () := Sys.getenv_opt "REPLAY_PAIRS" = Some "1";
   H.cover_coords_pairs_skip_base () := Sys.getenv_opt "REPLAY_SKIP_BASE" = Some "1";
   H.cover_by_models () := Sys.getenv_opt "REPLAY_MODELS" = Some "1";
+  H.cover_by_disjuncts () := Sys.getenv_opt "REPLAY_DISJUNCTS" = Some "1";
   H.cover_incremental () := Sys.getenv_opt "REPLAY_INCR" = Some "1";
+  H.cover_coords_forms () := Sys.getenv_opt "REPLAY_FORMS" = Some "1";
   Printf.printf "formula of %d chars, %d polynomials, %d vars, %d kept, pairs %b\n%!"
     (String.length text) (List.length (Formula.polys phi)) nvars nkeep
     !(H.cover_coords_pairs ());
@@ -233,6 +243,28 @@ let cover_mode () =
      Printf.printf "choice of coordinates: %s, %.2f s\n%!"
        (match k with None -> "none" | Some k -> Poly.to_string k.Decomp.up.(0) ^ ", " ^ Poly.to_string k.Decomp.up.(1))
        (Unix.gettimeofday () -. t));
+  (* REPLAY_DISJUNCTS=1 also times each top-level disjunct's covering on its
+     own first, one line per disjunct as it ends, so a run cut by its budget
+     still names the disjunct that holds it (the line before the cut) *)
+  (if !(H.cover_by_disjuncts ()) then
+     List.iteri
+       (fun i d ->
+         Printf.printf "disjunct %d: %d chars, %d polynomials (max degree %d) ...%!" i
+           (String.length (Formula.to_string d)) (List.length (Formula.polys d))
+           (List.fold_left (fun m p -> max m (LazardCell.tdeg p)) 0 (Formula.polys d));
+         (if !(H.cover_coords_forms ()) then
+            match Decomp.form_coords nkeep (Formula.polys d) with
+            | None -> Printf.printf " forms none ...%!"
+            | Some k ->
+                Printf.printf " forms (%s) ...%!"
+                  (String.concat ", " (Array.to_list (Array.map Poly.to_string k.Decomp.up))));
+         let t = Unix.gettimeofday () in
+         H.cover_by_disjuncts () := false;
+         let c = H.cover ~nvars ~nkeep d in
+         H.cover_by_disjuncts () := true;
+         Printf.printf " %d cells, %.2f s\n%!" (List.length (H.top_disjuncts c))
+           (Unix.gettimeofday () -. t))
+       (H.top_disjuncts phi));
   let t0 = Unix.gettimeofday () in
   let chi = H.cover ~nvars ~nkeep phi in
   let st = Stats.get () in
@@ -278,7 +310,99 @@ let cover_mode () =
       (List.length cells));
   print_endline "DONE"
 
+(* [sat] mode: each FILE is a satisfiability query as the stochastic Horn
+   search dumps it (STOCHASTIC_HORN_SAT_DUMP: "(declare-fun xI () Real)" lines
+   and one "(assert ...)"), read back with [CadSmtLib.read] into the formula
+   the search asked and decided by [NraSat.sat] itself, in this process, with
+   the module's per-domain context and solvers -- the call the search makes,
+   not a re-encoding.  Files are asked in order, each REPLAY_REPEAT times
+   (default 1), so a later call meets the solvers the earlier ones left
+   behind, as in a run.  Settings, as the configuration fields set them:
+   REPLAY_SMT_WORK (default 0: no SMT-core attempt), REPLAY_ATTEMPT_WORK
+   (default 0), REPLAY_FIXED_TACTIC=1.  REPLAY_FRESH=1 empties the solver
+   tables before every call (a new solver per query), REPLAY_FRESH=2 also
+   gives the domain a new Z3 context.  REPLAY_EMIT=DIR writes, per file, the
+   term [NraSat.expr_of_formula] builds (the one Z3 is asked in process,
+   polynomials expanded) as an SMT-LIB file of the same name, for a replay
+   on the command line.  Prints one line per call: file, call number,
+   answer, wall seconds; then DONE. *)
+let sat_mode files =
+  let geti name d =
+    match Sys.getenv_opt name with Some v -> int_of_string v | None -> d
+  in
+  let smt_work = geti "REPLAY_SMT_WORK" 0
+  and attempt_work = geti "REPLAY_ATTEMPT_WORK" 0
+  and repeat = geti "REPLAY_REPEAT" 1
+  and fresh = geti "REPLAY_FRESH" 0 in
+  NraSat.set_smt_work (if smt_work > 0 then Some smt_work else None);
+  NraSat.set_attempt_work (if attempt_work > 0 then Some attempt_work else None);
+  NraSat.set_fixed_tactic (Sys.getenv_opt "REPLAY_FIXED_TACTIC" = Some "1");
+  Printf.printf "settings: smt_work %d, attempt_work %d, fixed_tactic %b, fresh %d, repeat %d\n%!"
+    smt_work attempt_work (NraSat.fixed_tactic ()) fresh repeat;
+  let read file =
+    let ic = open_in file in
+    let text = really_input_string ic (in_channel_length ic) in
+    close_in ic;
+    let lines = String.split_on_char '\n' text in
+    let starts p l = String.length l >= String.length p && String.sub l 0 (String.length p) = p in
+    let nvars = List.length (List.filter (starts "(declare-fun ") lines) in
+    let body =
+      match List.filter (starts "(assert ") lines with
+      | [ l ] ->
+          let l = String.trim l in
+          String.sub l 8 (String.length l - 9)
+      | _ -> failwith (file ^ ": not one (assert ...) line")
+    in
+    match MuCyc.CadSmtLib.read (Core.Sexp.of_string body) with
+    | Ok f -> (nvars, f)
+    | Error why -> failwith (file ^ ": " ^ why)
+  in
+  let calls = ref 0 in
+  List.iter
+    (fun file ->
+      let nvars, f = read file in
+      Printf.printf "%s: %d variables, %d polynomials\n%!" file nvars
+        (List.length (Formula.polys f));
+      (match Sys.getenv_opt "REPLAY_EMIT" with
+      | None -> ()
+      | Some dir ->
+          let ctx = Domain.DLS.get NraSat.ctx_key in
+          let oc = open_out (Filename.concat dir (Filename.basename file)) in
+          output_string oc "(set-logic QF_NRA)\n";
+          for i = 0 to nvars - 1 do
+            Printf.fprintf oc "(declare-fun v%d () Real)\n" i
+          done;
+          Printf.fprintf oc "(assert %s)\n(check-sat)\n"
+            (Z3.Expr.to_string (NraSat.expr_of_formula ctx f));
+          close_out oc);
+      for k = 1 to repeat do
+        if fresh >= 2 then
+          Domain.DLS.set NraSat.ctx_key (Z3.mk_context [ ("model", "true") ]);
+        if fresh >= 1 then begin
+          Hashtbl.reset (Domain.DLS.get NraSat.solvers_key);
+          Hashtbl.reset (Domain.DLS.get NraSat.limited_key);
+          Hashtbl.reset (Domain.DLS.get NraSat.smt_solvers_key)
+        end;
+        let smt0 = Atomic.get NraSat.smt_answered in
+        let t0 = Unix.gettimeofday () in
+        let answer =
+          match NraSat.sat ~nvars f with
+          | NraSat.Unsat -> "unsat"
+          | NraSat.Sat _ -> "sat"
+          | exception NraSat.Unknown why -> "unknown (" ^ why ^ ")"
+        in
+        incr calls;
+        Printf.printf "call %s #%d: %s%s %.3f s\n%!" (Filename.basename file) k answer
+          (if Atomic.get NraSat.smt_answered > smt0 then " (by the SMT attempt)" else "")
+          (Unix.gettimeofday () -. t0)
+      done)
+    files;
+  Printf.printf "DONE %d calls\n%!" !calls
+
 let () =
+  if Array.length Sys.argv > 1 && Sys.argv.(1) = "sat" then (
+    sat_mode (List.tl (List.tl (Array.to_list Sys.argv)));
+    exit 0);
   if Array.length Sys.argv > 1 && Sys.argv.(1) = "read" then (read_mode (); exit 0);
   if Array.length Sys.argv > 1 && Sys.argv.(1) = "cover" then (cover_mode (); exit 0);
   let nvars = int_of_string Sys.argv.(1) in

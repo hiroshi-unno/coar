@@ -7,7 +7,7 @@
         ],
         "coordinator": [
             "Filename",
-            "./config/pcsat/coordinator/dbg_tbq_ar_fixpoint_pin_substitution.json"
+            "./config/pcsat/coordinator/dbg_tbq_ar_fixpoint_pin_substitution_fnop.json"
         ],
         "sol_printer": [
             "Filename",

@@ -360,9 +360,16 @@ let open_seq_elements ?discharge ?(max_tries = 64) exi_senv phi map =
    is discharged by the one-point rule and the example becomes [phi(t(a))],
    the clause's own demand at these arguments.
 
+   With [~open_heads] (default false), occurrences in positive (head)
+   applications are not counted: a result that is also an argument of the
+   clause's heads is left open too.  The open example is still an instance of
+   the clause with the model's point among its instances, so the same reason
+   holds; reading it needs a synthesizer that reads the head at the witness's
+   value.
+
    Contract: returns a subset of the clause's free term variables; the empty
    set when the clausal form has more than one clause or no such variable. *)
-let fn_result_vars ~is_fn exi_senv phi =
+let fn_result_vars ?(open_heads = false) ~is_fn exi_senv phi =
   match
     Set.to_list
       (Formula.cnf_of (Logic.to_old_sort_env_map exi_senv) phi)
@@ -376,8 +383,9 @@ let fn_result_vars ~is_fn exi_senv phi =
       in
       let all = apps true ps @ apps false ns in
       let occurrences x =
-        List.count all ~f:(fun (_, _, args) ->
-            List.exists args ~f:(fun t -> Set.mem (Term.tvs_of t) x))
+        List.count all ~f:(fun (polarity, _, args) ->
+            (not (open_heads && polarity))
+            && List.exists args ~f:(fun t -> Set.mem (Term.tvs_of t) x))
       in
       Set.Poly.of_list
       @@ List.filter_map all ~f:(fun (polarity, pvar, args) ->
@@ -392,6 +400,195 @@ let fn_result_vars ~is_fn exi_senv phi =
           | _ -> None)
   | _ -> Set.Poly.empty
 
+(* The array-sorted variables a functional premise application of the clause
+   takes bare as an argument other than its last (its result): [u] such that
+   the clause is one clause of its clausal form and some negative application
+   of a predicate [is_fn] says is functional has the bare variable [u], of an
+   array sort, among its arguments.  This is how a universally quantified
+   predicate that a witness may depend on reaches the clause (a
+   [declare-forall-fun] is an array-sorted term variable).
+
+   Why these may be left open in a counterexample beside the results of
+   [fn_result_vars].  Every free variable of a clause is universally
+   quantified, so the clause instantiated at the model's values of the other
+   variables, with these left open, is an instance of the clause, hence a
+   consequence of the problem, and the model's point is one of its instances.
+   The model typically makes such a predicate false exactly at the
+   candidate's witness values, so the example with its value says only that
+   the witnesses must avoid one point; left open it says what the clause
+   demands for every predicate.
+
+   Contract: returns a subset of the clause's free term variables, each of an
+   array sort; the empty set when the clausal form has more than one clause
+   or no such variable. *)
+let fn_universal_vars ~is_fn exi_senv phi =
+  match
+    Set.to_list
+      (Formula.cnf_of (Logic.to_old_sort_env_map exi_senv) phi)
+  with
+  | [ (_ps, ns, _pure) ] ->
+      Set.Poly.union_list
+      @@ List.filter_map (Set.to_list ns) ~f:(function
+        | Atom.App (Predicate.Var (pvar, _), args, _) when is_fn pvar -> (
+            match List.rev args with
+            | _result :: rest ->
+                Some
+                  (Set.Poly.of_list
+                  @@ List.filter_map rest ~f:(function
+                    | Term.Var (u, s, _) when Term.is_array_sort s -> Some u
+                    | _ -> None))
+            | [] -> None)
+        | _ -> None)
+  | _ -> Set.Poly.empty
+
+(* Generalise a FACT clause's counterexample over the constant of a constant
+   Boolean array.
+
+   The situation.  A fact clause [premise(x̄) => P(t̄(x̄))] whose premise
+   relates several Boolean arrays -- [forall z. m[z] => r[z.1] /\ s[z.2]] --
+   is satisfied by more than one constant assignment: all of [m], [r], [s]
+   [const true], or [m] [const false] with [r], [s] anything.  The solver's
+   model picks one, and the example the loop learns is that one point, so
+   which of several equally valid models comes back decides which positive
+   the rest of the run starts from; on one input the run's outcome followed
+   that choice.  This replaces the constant [b] of such arrays by a fresh
+   Boolean PARAMETER [p] -- [const b] becomes [const p] -- so the example
+   holds for both constants and the choice no longer matters.
+
+   The step.  Only when every example the point yields is an unguarded
+   positive (a fact clause's counterexample).  The variables whose value is
+   [const b], [b] a Boolean literal, are grouped by [b] (true first); each
+   group is tried whole with ONE parameter shared across index sorts, and if
+   refused, each of its variables alone with its own parameter, in the map's
+   key order.  A replacement is kept only while the examples stay non-empty,
+   unguarded and positive.
+
+   Deciding "unguarded" with a Boolean parameter.  The evaluator cannot see
+   that [not p \/ (p /\ p)] is valid, and the clausal form would split it
+   into two examples guarded by [p] and [not p], neither of which says
+   anything alone.  So the examples are built with [settle_pure] and a
+   discharge that decides a pure formula over these parameters only by
+   enumerating their values: valid when the evaluator reduces every one of
+   the [2^k] instances ([k <= max_bool_params]) to true.  A formula with any
+   other free variable goes to the caller's [discharge] if [settle_pure] was
+   asked for and is otherwise left as it was ([`Unknown]); a ground one always
+   goes to the caller's [discharge], so ground guards are decided as before.
+
+   Contract.  Returns [(map', discharge')]: [map'] is [map] with some values
+   [const b] replaced by [const p] for fresh Boolean variables [p], and the
+   examples are [of_subst ?discharge:discharge' ~settle_pure:true phi map'].
+   Sound: [map'] is an instance of the clause's universal closure for every
+   value of the parameters, and a pure disjunct is dropped only when it is
+   false at every value of them, so every example is a consequence of the
+   clause (provided the evaluator's simplification preserves meaning, which
+   is assumed here as everywhere it decides a guard).  The model's point is
+   the instance [p := b], so the examples still exclude the candidate the
+   model refuted.  Returns [(map, discharge)] unchanged when nothing was
+   replaced.  Cost: per group and per variable tried, one clausal form of the
+   clause and at most [2^k] evaluator passes over its pure part; no solver
+   call unless the caller asked for [settle_pure]. *)
+let max_bool_params = 4
+
+let bool_case_discharge ~params ~settle_pure ?discharge () phi =
+  let fvs = Formula.tvs_of phi in
+  let fallback () = match discharge with Some d -> d phi | None -> `Unknown in
+  if Set.is_empty fvs then fallback ()
+  else if
+    Set.for_all fvs ~f:(Set.mem params) && Set.length fvs <= max_bool_params
+  then
+    let rec points = function
+      | [] -> [ [] ]
+      | v :: rest ->
+          List.concat_map (points rest) ~f:(fun pt ->
+              [ (v, T_bool.mk_true ()) :: pt; (v, T_bool.mk_false ()) :: pt ])
+    in
+    let values =
+      List.map (points (Set.to_list fvs)) ~f:(fun pt ->
+          Formula.subst (Map.Poly.of_alist_exn pt) phi
+          |> Evaluator.simplify |> Normalizer.normalize |> Evaluator.simplify)
+    in
+    if List.for_all values ~f:Formula.is_true then `Sat
+    else if List.for_all values ~f:Formula.is_false then `Unsat
+    else `Unknown
+  else if settle_pure then fallback ()
+  else `Unknown
+
+let bool_const_params ?discharge ~settle_pure exi_senv phi map =
+  let positive_only exs =
+    all_unguarded exs
+    && Set.for_all exs ~f:(fun (ex : ExClause.t) ->
+        Set.is_empty ex.negative && Fn.non Set.is_empty ex.positive)
+  in
+  let const_of = function
+    | Term.FunApp (T_array.AConst (si, se), [ e ], _)
+      when T_bool.is_true e || T_bool.is_false e ->
+        Some (si, se, T_bool.is_true e)
+    | _ -> None
+  in
+  if not (positive_only (of_subst ?discharge ~settle_pure exi_senv phi map))
+  then (map, discharge)
+  else
+    let params = ref Set.Poly.empty in
+    let disch () =
+      bool_case_discharge ~params:!params ~settle_pure ?discharge ()
+    in
+    let try_with map vars =
+      let p = Ident.mk_fresh_dontcare "bconst" in
+      params := Set.add !params p;
+      let map' =
+        List.fold vars ~init:map ~f:(fun acc x ->
+            match Option.bind (Map.Poly.find acc x) ~f:const_of with
+            | Some (si, se, _) ->
+                Map.Poly.set acc ~key:x
+                  ~data:
+                    (T_array.mk_const_array si se (Term.mk_var p T_bool.SBool))
+            | None -> acc)
+      in
+      if
+        positive_only
+          (of_subst ~discharge:(disch ()) ~settle_pure:true exi_senv phi map')
+      then Some map'
+      else (
+        params := Set.remove !params p;
+        None)
+    in
+    let group map b =
+      List.filter (Map.Poly.keys map) ~f:(fun x ->
+          match Option.bind (Map.Poly.find map x) ~f:const_of with
+          | Some (_, _, b') -> Bool.equal b b'
+          | None -> false)
+    in
+    let map' =
+      List.fold [ true; false ] ~init:map ~f:(fun map b ->
+          match group map b with
+          | [] -> map
+          | vars -> (
+              match try_with map vars with
+              | Some map' ->
+                  Common.PhaseTime.event "examples/bool-const-params-group";
+                  map'
+              | None ->
+                  List.fold vars ~init:map ~f:(fun map x ->
+                      match try_with map [ x ] with
+                      | Some map' ->
+                          Common.PhaseTime.event
+                            "examples/bool-const-params-single";
+                          map'
+                      | None -> map)))
+    in
+    if Set.is_empty !params then (map, discharge)
+    else (
+      Common.PhaseTime.event "examples/bool-const-params";
+      if Lazy.force group_trace then
+        group_log
+        ("bool-const: "
+        ^ String.concat ~sep:" ; "
+            (List.map ~f:ExClause.str_of
+               (Set.to_list
+                  (of_subst ~discharge:(disch ()) ~settle_pure:true exi_senv phi
+                     map'))));
+      (map', Some (disch ())))
+
 (* also returns the substitution applied to the clause (the countermodel,
    with dummies/don't-cares for the variables it leaves open); the parameters
    of the resulting examples are renamed by [normalize_params], so the
@@ -399,7 +596,8 @@ let fn_result_vars ~is_fn exi_senv phi =
 let of_model_with_subst ?discharge ?(stated_literals = None)
     ?(partial_model = false) ?(partial_seq_elements = false)
     ?(partial_seq_elements_goal_only = false) ?(group_equal = false)
-    ?(settle_pure = false) ?(open_vars = Set.Poly.empty) exi_senv pex
+    ?(bool_consts = false) ?(settle_pure = false) ?(open_vars = Set.Poly.empty)
+    ?(also_open = Set.Poly.empty) exi_senv pex
     (senv, phi) (* clause*) model :
     LogicOld.TermSubst.t * t =
   (* the values a model invented, opened as parameters -- the rule and its
@@ -489,6 +687,20 @@ let of_model_with_subst ?discharge ?(stated_literals = None)
     then open_seq_elements ?discharge exi_senv phi map
     else map
   in
+  (* [bool_consts] ([bool_const_params]): last, on a fact clause's point after
+     every opening above; only where examples may be parametric, as above.
+     When it replaces a constant, the examples (here and beside, below) are
+     built with its discharge and [settle_pure], which decide the pure part
+     over the new Boolean parameters by enumerating their values. *)
+  let map, discharge, settle_pure =
+    if bool_consts && pex then
+      let map', discharge' =
+        bool_const_params ?discharge ~settle_pure exi_senv phi map
+      in
+      if phys_equal map' map then (map, discharge, settle_pure)
+      else (map', discharge', true)
+    else (map, discharge, settle_pure)
+  in
   let exs = of_subst ?discharge ~settle_pure exi_senv phi map in
   (* [open_vars] ([fn_result_vars]): the examples with those variables left
      open are added BESIDE the point's, last, after every step above has
@@ -497,16 +709,29 @@ let of_model_with_subst ?discharge ?(stated_literals = None)
      results by the one-point rule grounds them at a default value, which
      says less than the point, so replacing the point could only lose.  The
      returned substitution is the point's. *)
+  let open_with vars =
+    Map.Poly.mapi map ~f:(fun ~key ~data ->
+        if Set.mem vars key then
+          Term.mk_var
+            (Ident.mk_fresh_dontcare (Ident.name_of_tvar key))
+            (Term.sort_of data)
+        else data)
+  in
   if pex && not (Set.is_empty open_vars) then
-    let opened =
-      Map.Poly.mapi map ~f:(fun ~key ~data ->
-          if Set.mem open_vars key then
-            Term.mk_var
-              (Ident.mk_fresh_dontcare (Ident.name_of_tvar key))
-              (Term.sort_of data)
-          else data)
+    let exs =
+      Set.union exs
+        (of_subst ?discharge ~settle_pure exi_senv phi (open_with open_vars))
     in
-    (map, Set.union exs (of_subst ?discharge ~settle_pure exi_senv phi opened))
+    (* [also_open] ([fn_universal_vars]): one more example, beside the two,
+       with these variables open as well as [open_vars]; only when the
+       results are opened, since the reader that eliminates the universal
+       over such a variable is the one-point reading of the results *)
+    if Set.is_empty also_open then (map, exs)
+    else
+      ( map,
+        Set.union exs
+          (of_subst ?discharge ~settle_pure exi_senv phi
+             (open_with (Set.union open_vars also_open))) )
   else (map, exs)
 
 (* The maximally partial form of a counterexample, to be kept BESIDE the
@@ -696,16 +921,19 @@ let unit_propagation_reference unknowns
    [ExClause.simplify_indexed] against any set of units of which no unit
    outside [atoms_pos]/[atoms_neg] shares a lookup key with one of its
    literals (no literal is removed, the clause is not subsumed, and its
-   parameters are already normalised).  [normalized]: [ExClause.normalize] of
-   the clauses entered before, a pure function.  Empty after an [`Unsat]
-   answer.  The answer of a call with a memo is the answer without one.  A
-   caller holds it in a [ref] that a call replaces in one assignment at its
-   end, so a call interrupted (a timeout) leaves the last complete memo. *)
+   parameters are already normalised).  The three are empty after an
+   [`Unsat] answer.  [normalized]: [ExClause.normalize] of the clauses entered
+   before, a pure function, so the table is extended in place and kept across
+   calls whatever their answer.  The answer of a call with a memo is the
+   answer without one.  A caller holds it in a [ref] that a call replaces in
+   one assignment at its end, so a call interrupted (a timeout) leaves the
+   last complete units and stable clauses, beside a table that may hold more
+   entries, each of them right. *)
 type unitprop_memo = {
   atoms_pos : ExAtom.t Set.Poly.t;
   atoms_neg : ExAtom.t Set.Poly.t;
   stable : ExClause.t Set.Poly.t;
-  normalized : (ExClause.t, ExClause.t) Map.Poly.t;
+  normalized : (ExClause.t, ExClause.t) Hashtbl.t;
 }
 
 let unitprop_memo () =
@@ -714,26 +942,41 @@ let unitprop_memo () =
       atoms_pos = Set.Poly.empty;
       atoms_neg = Set.Poly.empty;
       stable = Set.Poly.empty;
-      normalized = Map.Poly.empty;
+      normalized = Hashtbl.PolyDeep.create ();
     }
 
 let unit_propagation_incremental ?memo unknowns
     (pos_clauses : (ExClause.t * ExClause.t list) Set.Poly.t)
     (neg_clauses : (ExClause.t * ExClause.t list) Set.Poly.t)
     (undecided : (ExClause.t * ExClause.t list) Set.Poly.t) =
-  (* [normalize] through the memo's table, extended by this call *)
+  (* [normalize] through the memo's table, extended by this call.  A table
+     hashed on the clause's structure rather than a map: the map, holding
+     every clause entered since the run began, cost a logarithmic number of
+     polymorphic comparisons of whole clauses per lookup.  Same equality
+     (polymorphic comparison), and [ExClause.normalize] is pure, so the
+     entries a call interrupted by a timeout leaves behind are right. *)
   let normalized =
-    ref (match memo with None -> Map.Poly.empty | Some m -> !m.normalized)
+    match memo with
+    | None -> Hashtbl.PolyDeep.create ()
+    | Some m -> !m.normalized
   in
   let normalize ex =
     match memo with
     | None -> ExClause.normalize ex
     | Some _ -> (
-        match Map.Poly.find !normalized ex with
-        | Some n -> n
+        match Hashtbl.find normalized ex with
+        | Some n ->
+            (* COAR_EXACT_CROSSCHECK set: the entry found is compared with
+               the clause normalised afresh *)
+            if PropLogic.Formula.crosscheck then (
+              PropLogic.Formula.crosscheck_tick ();
+              if Stdlib.compare n (ExClause.normalize ex) <> 0 then
+                Stdlib.prerr_endline
+                  "exact-crosscheck: unit_propagation normalize DIFFERS");
+            n
         | None ->
             let n = ExClause.normalize ex in
-            normalized := Map.Poly.set !normalized ~key:ex ~data:n;
+            Hashtbl.set normalized ~key:ex ~data:n;
             n)
   in
   let enter =
@@ -899,7 +1142,7 @@ let unit_propagation_incremental ?memo unknowns
           atoms_pos = Set.Poly.empty;
           atoms_neg = Set.Poly.empty;
           stable = Set.Poly.empty;
-          normalized = !normalized;
+          normalized;
         }
   | Some m, `Result (pos, neg, _, stable) ->
       let next =
@@ -907,7 +1150,7 @@ let unit_propagation_incremental ?memo unknowns
           atoms_pos = Set.Poly.map pos ~f:(fst >> ExClause.exatom_of_uclause);
           atoms_neg = Set.Poly.map neg ~f:(fst >> ExClause.exatom_of_uclause);
           stable = Set.Poly.of_list stable;
-          normalized = !normalized;
+          normalized;
         }
       in
       m := next);

@@ -108,7 +108,8 @@ type outcome = Formula of Formula.t | Skip of string * string
 
 (* [invariants ~erased received evidence]: per predicate of [received], its
    invariant over its own parameters, or why there is none.  [erased] lists
-   the argument positions the optimizer removed as constant.  The order of
+   the argument positions the optimizer removed as constant or as determined
+   by the other parameters, each with its term.  The order of
    [received.preds] is kept. *)
 let invariants ?read ?max_nodes ~erased (received : MuCLP.Problem.t)
     (ev : evidence) =

@@ -176,7 +176,7 @@ module Reference = struct
                       substitute ~uni_senv ~taken k tree))
         in
         (uni_senv, rebuild parts)
-    | _, (Leaf _ | Alts _) -> subst_all uni_senv tree
+    | _, (Leaf _ | Alts _ | Bind _) -> subst_all uni_senv tree
 
   let one_point ~uni_senv ks tree =
     let exception Fallback in
@@ -215,7 +215,7 @@ module Reference = struct
             | [ d ] -> d
             | ds -> Or ds)
         | And ts -> And (List.mapi ts ~f:(fun i d -> strip (path @ [ i ]) d))
-        | Leaf _ | Alts _ -> t
+        | Leaf _ | Alts _ | Bind _ -> t
       in
       let body =
         match tree with
@@ -237,6 +237,7 @@ module Reference = struct
           else
             match t with
             | Leaf l -> Set.mem (Logic.ExtTerm.fvs_of l) y
+            | Bind _ -> Set.mem (fvs_of t) y
             | And ts | Or ts | Alts ts ->
                 List.existsi ts ~f:(fun i d -> go (p @ [ i ]) d)
         in
@@ -291,6 +292,7 @@ module Reference = struct
         | Leaf t ->
             Set.is_empty (Set.inter (Logic.ExtTerm.fvs_of t) ys) || pure_leaf t
         | And ts | Or ts | Alts ts -> List.for_all ts ~f:(only_pure ys)
+        | Bind _ as t -> only_pure ys (expand t)
       in
       (* [k], with its applications [kapps] (arguments and result), substituted
          at the smallest subformula of [tree] holding the results [ys]. *)
@@ -327,7 +329,7 @@ module Reference = struct
                     rebuild (List.map ts ~f:(fun u -> if meets u then go u else u))
                 | _, [] -> subst_here t
                 | ms, others -> rebuild (others @ [ subst_here (rebuild ms) ]))
-            | Leaf _ | Alts _ -> subst_here t
+            | Leaf _ | Alts _ | Bind _ -> subst_here t
         in
         go tree
       in
@@ -487,7 +489,7 @@ module Mutant = struct
             | [ d ] -> d
             | ds -> Or ds)
         | And ts -> And (List.mapi ts ~f:(fun i d -> strip (path @ [ i ]) d))
-        | Leaf _ | Alts _ -> t
+        | Leaf _ | Alts _ | Bind _ -> t
       in
       let body =
         match tree with
@@ -509,6 +511,7 @@ module Mutant = struct
           else
             match t with
             | Leaf l -> Set.mem (Logic.ExtTerm.fvs_of l) y
+            | Bind _ -> Set.mem (fvs_of t) y
             | And ts | Or ts | Alts ts ->
                 List.existsi ts ~f:(fun i d -> go (p @ [ i ]) d)
         in
@@ -563,6 +566,7 @@ module Mutant = struct
         | Leaf t ->
             Set.is_empty (Set.inter (Logic.ExtTerm.fvs_of t) ys) || pure_leaf t
         | And ts | Or ts | Alts ts -> List.for_all ts ~f:(only_pure ys)
+        | Bind _ as t -> only_pure ys (expand t)
       in
       (* [k], with its applications [kapps] (arguments and result), substituted
          at the smallest subformula of [tree] holding the results [ys]. *)
@@ -599,7 +603,7 @@ module Mutant = struct
                     rebuild (List.map ts ~f:(fun u -> if meets u then go u else u))
                 | _, [] -> subst_here t
                 | ms, others -> rebuild (others @ [ subst_here (rebuild ms) ]))
-            | Leaf _ | Alts _ -> subst_here t
+            | Leaf _ | Alts _ | Bind _ -> subst_here t
         in
         go tree
       in

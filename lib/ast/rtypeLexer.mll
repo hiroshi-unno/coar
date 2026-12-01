@@ -145,6 +145,8 @@ rule token = parse
      this commented block, so every benchmarks/OCaml/temporal file failed with
      MenhirBasics.Error) *)
   | "in" { IN }
+  (* marks a dependent arrow's parameter as a pure function: [(f : pure int -> int) -> ...] *)
+  | "pure" { PURE }
   (*| "let" { LET }
   | "<-" { LARROW }
   | ":=" { COLEQ }

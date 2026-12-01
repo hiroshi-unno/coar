@@ -1,5 +1,5 @@
 /* Derived from benchmarks/QHFL/icfp24/toplas18_ex4.4.ml (Kura and Unno, ICFP 2024; Olmedo et al., TOPLAS 2018, Ex. 4.4), the first component of f with m relaxed to a real: with probability 3/4 recurse at m + 1, with 1/8 score the event m + 1 = 1. F(m) = 0 for m >= 1, so F(0) = 1/8. The bound 1/10 fails; the sibling event_mass_eighth_valid.qhes asks 1/8. */
-/* The weighted twin of benchmarks/QFL/stochastic_horn/event_mass_below_eighth_invalid.qhes: its discrete draw
+/* The weighted twin of benchmarks/QFL/bounds/exact_values/event_mass_below_eighth_invalid.qhes: its discrete draw
    `rnd u in [0.0, 1.0]. if u <= a1 then C1 else ...` written as the weighted sum a1 * C1 + (a2 - a1) * C2 + ...,
    which is the draw's expectation since no branch mentions u (the same equations, so the same least fixpoint). */
 F 0.0 <= 0.1

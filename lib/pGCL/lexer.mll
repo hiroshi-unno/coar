@@ -38,6 +38,9 @@ rule main = parse
 | '"' ([^ '"' '\n']* as s) '"' { Parser.STRING s }
 | "?Ert" { Parser.ERT }
 | "?Moment" { Parser.MOMENT }
+(* [?Dist[p1: c1, ..., pn: cn] phi]: the posterior distribution over the
+   cells [c1], ..., [cn] at termination, constrained by [phi] *)
+| "?Dist" { Parser.DIST }
 | "?Pr" { Parser.PRQUERY }
 | "!Print" { Parser.PRINT }
 | "!Plot" { Parser.PLOT }

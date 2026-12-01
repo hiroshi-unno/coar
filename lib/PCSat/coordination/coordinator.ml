@@ -374,6 +374,11 @@ module LadderSwitches = struct
         surjective_pairing_nested =
           ZeroUnknownConfig.Switch.surjective_pairing_nested z;
         lift_spine_blocks = z.rewrites.lift_spine_blocks;
+        isolate_through_ite = false;
+        keep_single_cons_binders = false;
+        split_single_cons_equations = false;
+        constructor_point_testers = false;
+        merge_guarded_definitions = false;
       };
     (contextual_in_place, contextual_extra)
 
@@ -418,6 +423,7 @@ module LadderSwitches = struct
           | No_contextual_ite | In_place -> false);
         cfg_instantiate_element_binders = z.seq_instantiation.element_binders;
         cfg_instantiate_index_map_binders = z.seq_instantiation.index_map_binders;
+        cfg_window_element_instances = z.seq_instantiation.window_element_instances;
         cfg_seq_array_view_candidates = z.candidates.seq_array_view;
         cfg_pointwise_array_witnesses = z.candidates.pointwise_array;
         cfg_pointwise_seq_literals = z.candidates.pointwise_seq_literal;
@@ -651,6 +657,10 @@ end
    every read, [SolveDeadline.with_every_read]) and a strict solve deadline has
    passed; caught where the verdict starts, which answers [unknown] *)
 exception Zero_unknown_deadline_passed
+
+let report_generality round =
+  PCSatCommon.GeneralityMonitor.report ~round (fun line ->
+      Out_channel.eprintf "%s\n%!" (Lazy.force line))
 
 module Make
     (Cfg : Config.ConfigType)
@@ -1047,8 +1057,7 @@ module Make
                (Common.Clock.now_s () -. t0)
            with exn_ when not (Common.Timer.is_async exn_) ->
              eprintf "[heap-census] failed: %s\n%!" (Exn.to_string exn_));
-        PCSatCommon.GeneralityMonitor.report ~round:num_iters (fun l ->
-            Debug.print_stdout l);
+        report_generality num_iters;
         PCSatCommon.GeneralityMonitor.reset ();
         (* a round without an answer: a nested solve's shorter budget for
            the rounds after its first takes effect here *)
@@ -1575,8 +1584,9 @@ module Make
                          phi
                   in
                   (* the elimination is an equivalence, so where Z3's answer
-                     cannot be read back -- it writes [seq.nth_u] for a read
-                     out of range, which has no term here -- the formula is
+                     cannot be read back -- it holds an operator that has no
+                     term here (Z3's halves of [seq.nth] are read back as
+                     [seq.nth] inside [qelim] and are not such) -- the formula is
                      kept as it is, which is what [qelim] returns when it
                      declines; any other failure still propagates *)
                   try Z3Smt.Z3interface.qelim ~id:None ~fenv:(get_fenv ()) phi
@@ -2796,8 +2806,15 @@ module Make
               native_check ~timeout phi)
             else
             let factor_ms = Option.value timeout ~default:10000 in
+            (* inside [external.lost_question_memo]'s scope, a copy that
+               would ask a check an earlier copy of this path ran to its kill,
+               with no more time left, stops at once: [`Lost_again], read as
+               the kill is read *)
             let outcome =
-              ForkedQuery.run_forked ~ms (fun () ->
+              Z3Smt.Z3interface.lost_question_fork ~ms
+                ~settings:(Z3Smt.Z3interface.lost_question_settings ~tag:"seqinst-fork")
+                ~run:(fun g -> ForkedQuery.run_forked ~ms g)
+                (fun () ->
                   match native_check ~factor_ms ~timeout:None phi with
                   | `Valid -> `V
                   | `Invalid _ -> `I
@@ -2819,11 +2836,12 @@ module Make
                            if Char.is_alphanum c then c else '_'))
                       40
               | `Lost -> "seqinst-fork/killed"
+              | `Lost_again -> "seqinst-fork/lost-again"
               | `Not_forked -> "seqinst-fork/in-process");
             match outcome with
             | `Value `V -> `Valid
             | `Value `I -> `Invalid []
-            | `Value `T | `Lost -> `Timeout
+            | `Value `T | `Lost | `Lost_again -> `Timeout
             | `Value (`K r) -> `Unknown r
             | `Not_forked -> native_check ~timeout phi
           in
@@ -3282,8 +3300,13 @@ module Make
                             ~f:Ast.LogicOld.T_fp.is_fp_psym)
                   then (
                     let outcome =
-                      PCSatCommon.FpRelaxProof.valid ~ms ~id:!id
-                        (Ast.LogicOld.get_fenv ()) c
+                      (* a real question is decided by its resource limit
+                         ([FpRelaxProof.decide]); the wall clock only kills a
+                         process that does not reach it, so it is set where
+                         load does not reach it: under two runnable processes
+                         per core, a question took 3.8 times its idle time *)
+                      PCSatCommon.FpRelaxProof.valid ~kill_ms:(6 * ms) ~ms
+                        ~id:!id (Ast.LogicOld.get_fenv ()) c
                     in
                     Common.PhaseTime.event
                       (match outcome with
@@ -3527,6 +3550,7 @@ module Make
                         | Some rewritten -> rewritten
                         | None -> per_clause)))
             in
+            let grouping = SeqInstantiation.grouping_diagnostics () in
             GroupDebug.print
               @@ lazy
                    (sprintf
@@ -3535,12 +3559,11 @@ module Make
                        pieces proved before grouping; %d by lead forms \
                        outside a grouped question; %d groups led past the \
                        lead bound"
-                      !SeqInstantiation.group_questions_asked
-                      !SeqInstantiation.group_questions_proved
-                      !SeqInstantiation.group_pieces_proved
-                      !SeqInstantiation.lead_forms_pieces_proved
-                      !SeqInstantiation.lead_forms_unasked_proved
-                      !SeqInstantiation.lead_forms_open_gated_groups);
+                      grouping.questions_asked grouping.questions_proved
+                      grouping.pieces_proved
+                      grouping.pieces_proved_before_grouping
+                      grouping.pieces_proved_outside_group
+                      grouping.open_gated_groups);
             match result with
             | `Valid -> `Valid
             | `Undecided -> undecided
@@ -4058,6 +4081,7 @@ module Make
              returned with each instantiated relation's lambda added, which
              makes it a countermodel of the clause itself. *)
           let law_pin_sweep () =
+            let reads_refutation = NoUnknownLadder.pins_read_here () in
             (* [COAR_LAW_PIN_TRACE] set (instrument only): one stderr line per
                call saying whether the sweep is on, how many pairs the reader
                recorded and what each clause's free relation-sorted variables
@@ -4067,9 +4091,7 @@ module Make
               eprintf "[law-pin-trace] on=%b pairs=%d proof_only=%b clauses=%d\n%!"
                 config.zero_unknown.pins.law_relations
                 (List.length !SMT.Smtlib2.law_pin_candidates)
-                (match !NoUnknownLadder.read with
-                | NoUnknownLadder.Proof_only -> true
-                | _ -> false)
+                (not reads_refutation)
                 (List.length per_clause);
               List.iteri (List.take !SMT.Smtlib2.law_pin_candidates 3)
                 ~f:(fun k (r, f) -> eprintf "[law-pin-trace] pair %d: %s -> %s\n%!" k r f);
@@ -4088,9 +4110,7 @@ module Make
             if
               (not config.zero_unknown.pins.law_relations)
               || List.is_empty !SMT.Smtlib2.law_pin_candidates
-              || (match !NoUnknownLadder.read with
-                 | NoUnknownLadder.Proof_only -> true
-                 | _ -> false)
+              || not reads_refutation
             then None
             else
               let instances = List.filter_map per_clause ~f:LawPinInstance.instance
@@ -5425,11 +5445,16 @@ module Make
               undecided)
           in
           let verdict =
-            Exn.protect
+            (* [external.lost_question_memo]: a question whose killed copy
+               ran to its kill is not asked again in this verdict's stages *)
+            Z3Smt.Z3interface.with_lost_question_memo
+              ~on:config.zero_unknown.external_.lost_question_memo
+            @@ fun () ->
+            Common.Timer.protect
               ~finally:(fun () ->
                 Option.iter !pins_race ~f:PCSatCommon.ParallelRace.finish;
                 pins_race := None)
-              ~f:(fun () ->
+              (fun () ->
             match
               (* every clause already proved (by the congruence match, the
                  floating-point relaxation or the shape proof, each of which
@@ -5508,9 +5533,7 @@ module Make
                           Common.PhaseTime.with_phase "early-pins-fork"
                             (fun () ->
                               PCSatCommon.ParallelRace.start ~site:"early-pins"
-                                ~report:(fun () ->
-                                  Common.PhaseTime.report
-                                    ~reason:"early-pins-copy-answered")
+                                ~reason:"early-pins-copy-answered"
                                 ~log:(fun msg ->
                                   if !Common.PhaseTime.on
                                      || !Common.PhaseTime.in_child
@@ -5952,7 +5975,7 @@ module Make
                 phase_list)
             >>= fun phase_list ->
             if rl_config.enable then (
-              RLConfig.lock ();
+              RLConfig.with_lock (fun () ->
               if rl_config.show_constraints then
                 Debug.print_stdout
                 @@ lazy
@@ -5970,7 +5993,7 @@ module Make
                      (sprintf "dependency graph:\n%s\n"
                      @@ PCSP.Problem.str_of_graph
                      @@ PCSP.Problem.dep_graph_of_chc pcsp);
-              RLConfig.unlock ());
+              ()));
             (* A validation phase may ask for a round of its own before the
                first synthesis (the Houdini-style pre-pass over declared
                candidate atoms).  Its result stands in for that validation
@@ -6083,9 +6106,7 @@ module Make
                               ~final:(function
                                 | State.Continue _ -> false
                                 | _ -> true)
-                              ~report:(fun () ->
-                                Common.PhaseTime.report
-                                  ~reason:"houdini-parallel-copy-answered")
+                              ~reason:"houdini-parallel-copy-answered"
                               ~log:(fun msg ->
                                 (* a line of the phase account, so only when
                                    it is on (in the copy, where the account is
@@ -6128,10 +6149,7 @@ module Make
                                           ~final:(function
                                             | State.Continue _ -> false
                                             | _ -> true)
-                                          ~report:(fun () ->
-                                            Common.PhaseTime.report
-                                              ~reason:
-                                                "houdini-restricted-copy-answered")
+                                          ~reason:"houdini-restricted-copy-answered"
                                           ~log:(fun msg ->
                                             if
                                               !Common.PhaseTime.on
@@ -6172,7 +6190,7 @@ module Make
                     (Common.PhaseTime.with_phase "houdini" (fun () -> prepass e))
                     ~f:(fun e' -> (i, e'))
             in
-            Exn.protect
+            Common.Timer.protect
               ~finally:(fun () ->
                 (* the loop has its answer (or raised): the raced copy is
                    killed before the answer leaves, and if the copy has
@@ -6183,7 +6201,7 @@ module Make
                 race2 := None;
                 Option.iter !race3 ~f:PCSatCommon.ParallelRace.finish;
                 race3 := None)
-              ~f:(fun () ->
+              (fun () ->
             main_loop ~pcsp sol_eliminated messenger
               (fun iter e ->
                 match pre_round iter e with

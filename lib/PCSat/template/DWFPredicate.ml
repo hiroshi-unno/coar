@@ -87,6 +87,8 @@ module Make
   let last_certs : Templ.kind_cert_templ list option ref = ref None
   let reads_generated_qualifiers () = true
 
+  let reads_learned_qualifiers () = true
+
   let kind_cert_template () = !last_certs
 
   (* Contract: the result is the members' templates joined -- the predicate

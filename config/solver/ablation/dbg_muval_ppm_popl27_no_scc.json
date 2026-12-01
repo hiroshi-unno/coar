@@ -9,10 +9,8 @@
             "Parity_progress_measure",
             {
                 "use_scc": false,
-                "loop_levels": true,
-                "loop_levels_from": [
-                    "Reduction"
-                ]
+                "alternation_depth": true,
+                "loop_levels": true
             }
         ],
         "guarded_disjunctions": [
@@ -20,11 +18,11 @@
         ],
         "pcsp_solver_primal": [
             "Filename",
-            "./config/solver/dbg_pcsat_muval.json"
+            "./config/solver/dbg_pcsat_muval_popl27.json"
         ],
         "pcsp_solver_dual": [
             "Filename",
-            "./config/solver/dbg_pcsat_muval.json"
+            "./config/solver/dbg_pcsat_muval_popl27.json"
         ],
         "qelim": {
             "verbose": true,
@@ -49,6 +47,9 @@
                 ],
                 "stop_after_fruitless": 5
             }
+        ],
+        "lasso_race": [
+            "No_lasso_race"
         ]
     }
 ]

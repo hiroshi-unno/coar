@@ -22,8 +22,10 @@
        set is replayed through [RankingCheck.lex_ranking] as MuStrat's
        candidate asks it, with all three off and all three on, interleaved:
        the same number of components (or none) each way, and each way's time.
+   (g) The shared-subterm memo (see [shared_identity] below).
    Mutants that must be caught: a conversion memo keying a constant by its
-   name alone, and a conjunct memo reusing terms by position. *)
+   name alone, a conjunct memo reusing terms by position, and a shared-subterm
+   memo consulted under binders. *)
 
 open Core
 open Ast
@@ -99,6 +101,69 @@ let conversion_identity ~mutant k =
   done;
   Atomic.set ZI.conv_memo_mutant_ignore_sort false;
   ZI.set_conversion_memo true;
+  !disagree
+
+(* (g) The shared-subterm memo ([Z3interface.of_term]): a formula whose
+   terms are built by sharing -- each level's integer term and array mentions
+   the previous level's twice, as a substitution of arguments into a body
+   builds them, so the tree is exponentially larger than the graph -- with
+   copies of a shared term both free and under a quantifier binding one of
+   its variables, converted with the memo off and on (consulted from the
+   first compound term): the same term with the same identifier.  The mutant
+   that consults the memo under binders too must disagree somewhere. *)
+let shared_formula () =
+  let x i = int_v i in
+  let arr = Term.mk_var (Ident.Tvar "a") (T_array.SArray (T_int.SInt, T_int.SInt)) in
+  let depth = 6 + rnd 6 in
+  let rec go k t a acc =
+    if k = 0 then (t, a, acc)
+    else
+      let c = T_int.mk_int (Z.of_int (rnd 5 - 2)) in
+      let t' =
+        match rnd 3 with
+        | 0 -> T_int.mk_add t (T_int.mk_mul c t)
+        | 1 -> T_bool.mk_if_then_else (T_bool.of_formula (Formula.leq t (x (rnd 4)))) t (T_int.mk_add t c)
+        | _ -> T_int.mk_add (T_array.mk_select T_int.SInt T_int.SInt a t) t
+      in
+      let a' = T_array.mk_store T_int.SInt T_int.SInt a t (T_array.mk_select T_int.SInt T_int.SInt a t) in
+      let atom = if rnd 2 = 0 then Formula.leq t' (x (rnd 4)) else Formula.eq (T_array.mk_select T_int.SInt T_int.SInt a' t') c in
+      go (k - 1) t' a' (atom :: acc)
+  in
+  let t, a, atoms = go depth (x (rnd 4)) arr [] in
+  let free = Formula.and_of (Formula.geq t (T_int.mk_int Z.zero) :: atoms) in
+  let bound =
+    Formula.mk_forall [ (Ident.Tvar (sprintf "x%d" (rnd 4)), T_int.SInt) ]
+      (Formula.eq (T_array.mk_select T_int.SInt T_int.SInt a t) t)
+  in
+  if rnd 2 = 0 then Formula.mk_and free bound else Formula.mk_and bound free
+
+let shared_identity ~mutant k =
+  let ctx = Z3.mk_context [] in
+  let disagree = ref 0 in
+  let after = Atomic.get ZI.conversion_share_after in
+  Atomic.set ZI.conversion_share_after 0;
+  Atomic.set ZI.conv_share_mutant_under_binders mutant;
+  for _ = 1 to k do
+    let phi = shared_formula () in
+    let conv on =
+      ZI.set_conversion_share_memo on;
+      try Some (ZI.of_formula_with_z3fenv ~id:None ctx [] [] Map.Poly.empty Set.Poly.empty phi)
+      with exn when not (Common.Timer.is_async exn) -> None
+    in
+    let off = conv false in
+    let on = conv true in
+    let same =
+      match (off, on) with
+      | Some a, Some b -> Z3.Expr.equal a b && Z3.AST.get_id (Z3.Expr.ast_of_expr a) = Z3.AST.get_id (Z3.Expr.ast_of_expr b)
+      | None, None -> true
+      | _ -> false
+    in
+    if not same then incr disagree;
+    if not mutant then check (sprintf "(g) the same term: %s" (Formula.str_of phi)) same
+  done;
+  Atomic.set ZI.conv_share_mutant_under_binders false;
+  Atomic.set ZI.conversion_share_after after;
+  ZI.set_conversion_share_memo true;
   !disagree
 
 (* a random linear row over [n] positions of sort [s] *)
@@ -309,6 +374,12 @@ let () =
       check (sprintf "(b) the conjunct memo reused some conjunct (%d)" hits) (hits > 0);
       let caught_b = conjunct_runs ~mutant:true 200 in
       check (sprintf "(b) the by-position mutant is caught (%d)" caught_b) (caught_b > 0);
+      let h0 = Atomic.get ZI.conv_share_hits in
+      ignore (shared_identity ~mutant:false 300);
+      let share_hits = Atomic.get ZI.conv_share_hits - h0 in
+      check (sprintf "(g) the shared-subterm memo found some term (%d)" share_hits) (share_hits > 0);
+      let caught_g = shared_identity ~mutant:true 300 in
+      check (sprintf "(g) the under-binders mutant is caught (%d)" caught_g) (caught_g > 0);
       finite_skip 300;
       model_unread 300;
       params_memo 300;

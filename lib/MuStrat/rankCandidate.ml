@@ -61,6 +61,16 @@ struct
     | Config.Literal_rung_everywhere -> const_rungs ()
     | Fixed_rung | Literal_rung -> None
 
+  (* The budget of [RankingCheck.lex_nested_ranking]'s one query.  It is
+     one question over every family where [lex_ranking] asks many small
+     ones (1000 ms each), and it is asked only after those found nothing.
+     Every such call on the multiphase term-comp loops it was built for
+     (six calls, up to 232 region rows in two families of 17 vertices and
+     5 rays each) returned within 203 ms, hull included, so a budget ten
+     times that bounds only an undecided query, whose answer would be "no
+     candidate" anyway. *)
+  let lex_nested_timeout_ms = 2_000
+
   module Debug = struct
     let print = A.print
   end
@@ -178,7 +188,7 @@ struct
      arithmetic ([chain_pair_lex_candidate_arith]), printed to stderr at exit
      when COAR_LEX_ARITH_COUNT is set: constructions asked over the rationals,
      then over the integers.  They are what proves a run read the field. *)
-  let lex_arith_counts = [| 0; 0 |]
+  let lex_arith_counts = [| Atomic.make 0; Atomic.make 0 |]
 
   let () =
     match Sys.getenv "COAR_LEX_ARITH_COUNT" with
@@ -187,13 +197,15 @@ struct
         Stdlib.at_exit (fun () ->
             Stdlib.prerr_endline
             @@ sprintf "lex-arith: unbounded constructions rational %d, integer %d"
-                 lex_arith_counts.(0) lex_arith_counts.(1))
+                 (Atomic.get lex_arith_counts.(0))
+                 (Atomic.get lex_arith_counts.(1)))
 
   (* Counts of [chain_pair_lex_candidate_sign_cells]' constructions, printed
      to stderr at exit when COAR_SIGN_CELLS_COUNT is set: tried, built (a
      split's query answered), accepted (proved to contain every region and
      pair).  They are what proves a run read the field. *)
-  let sign_cell_counts = [| 0; 0; 0 |]
+  let sign_cell_counts =
+    [| Atomic.make 0; Atomic.make 0; Atomic.make 0 |]
 
   let () =
     match Sys.getenv "COAR_SIGN_CELLS_COUNT" with
@@ -202,7 +214,9 @@ struct
         Stdlib.at_exit (fun () ->
             Stdlib.prerr_endline
             @@ sprintf "sign-cells: tried %d, built %d, accepted %d"
-                 sign_cell_counts.(0) sign_cell_counts.(1) sign_cell_counts.(2))
+                 (Atomic.get sign_cell_counts.(0))
+                 (Atomic.get sign_cell_counts.(1))
+                 (Atomic.get sign_cell_counts.(2)))
 
   (* [lex_candidate ~key ~args regions pairs]: under
      [chain_pair_lex_candidate_depth] at [d >= 1], a ranking for the key [key]
@@ -232,12 +246,19 @@ struct
      containment checks decide only whether the candidate is offered.
      [descr] is the candidate for a trace.
 
+     [clause_rows]: transition polyhedra of the key's play segments, each as
+     rows over the copy's state and the state, read only under
+     [chain_pair_lex_candidate_nested_clauses]; they are never checked for
+     containment and never offered as demands, only added to the nested
+     question asked first.
+
      Under [chain_pair_lex_candidate_arith = Rational_unbounded] the
      questions without a coefficient bound are linear programs over the
      rationals with scaled components; they decide the same questions as the
      integer ones, so the steps of the construction are the same and only the
      components found may differ. *)
-  let lex_candidate_build ~key ~args regions pairs =
+  let lex_candidate_build_body ~outcomes ~key ~args ~clause_rows regions pairs
+      =
     (if config.chain_pair_lex_candidate_conjunct_memo then
        Z3Smt.Z3interface.with_conjunct_memo
      else fun f -> f ())
@@ -257,7 +278,7 @@ struct
     in
     let count_unbounded () =
       let i = if rational then 0 else 1 in
-      lex_arith_counts.(i) <- lex_arith_counts.(i) + 1
+      ignore (Atomic.fetch_and_add lex_arith_counts.(i) 1 : int)
     in
     let n = List.length args / 2 in
     let old_args =
@@ -337,6 +358,7 @@ struct
                  (sprintf
                     "## %s: LP candidate %s covers %d region(s) and %d pair(s)"
                     key descr (List.length regions) (List.length pairs));
+            outcomes := ("accepted " ^ descr) :: !outcomes;
             Some
               ( descr,
                 Logic.Term.mk_lambda args
@@ -344,6 +366,7 @@ struct
           else (
             Debug.print
             @@ lazy (sprintf "## %s: LP candidate %s rejected" key descr);
+            outcomes := ("rejected " ^ descr) :: !outcomes;
             None)
         in
         (* whether a single linear ranking found without a coefficient bound
@@ -369,8 +392,100 @@ struct
                   key
                   (RankingCheck.str_of_components [ fs ])
                   (List.length all_rows));
+          outcomes :=
+            ("withheld-single " ^ RankingCheck.str_of_components [ fs ])
+            :: !outcomes;
           None
         in
+        (* [chain_pair_lex_candidate_nested]: one role word per update
+           family over the generators of the family's hull, asked before
+           the lexicographic linear programs below and not after them.  On
+           a multiphase loop those programs have no answer, and the next
+           round's program could run for minutes without returning while
+           the nested question, which has one, was only reached after it.
+           This changes which candidate is offered first, not what may be
+           offered: the nested answer is accepted only when [order_covers]
+           proves its order contains every region and pair, the order is
+           [template_order] on its components and so well-founded, and an
+           answer of the solver still needs the strategy check it wins;
+           when the question gives nothing, or its order is rejected, the
+           linear programs are asked as without the field.  An answer with
+           at most one non-constant component is declined the same way: it
+           is a single linear ranking padded with constants, the first shape
+           of the linear programs below, whose offer is governed by
+           [offer_single] (off, it is left to the constraint solver).
+           Accepting it here would offer what those programs withhold, and a
+           single function read off a play's slices is refuted by the next
+           play one region at a time, each round slower than the last. *)
+        (* [nested_over tag rows]: the nested question over [rows], its
+           answer accepted only through [accept], with one log line tagged
+           [tag] *)
+        let nested_over tag rows =
+            let t0 = Common.PhaseTime.now () in
+            let sizes = ref "-" in
+            let fs =
+              RankingCheck.lex_nested_ranking
+                ~timeout_ms:lex_nested_timeout_ms
+                ~p_after_n:config.chain_pair_lex_candidate_nested_p_after_n
+                ~log:(fun s ->
+                  sizes := if String.equal !sizes "-" then s else !sizes ^ " " ^ s)
+                ~depth ~n rows
+            in
+            (* at most one component with a non-zero coefficient: the
+               single-linear class, declined as above *)
+            let single_class fs =
+              List.count fs ~f:(fun (cs, _) ->
+                  List.exists cs ~f:(fun c -> not (Z.equal c Z.zero)))
+              <= 1
+            in
+            let r =
+              Option.bind fs ~f:(fun fs ->
+                  if single_class fs then None
+                  else
+                  accept
+                    ("lexicographic-nested "
+                    ^ RankingCheck.str_of_components fs)
+                    (fun xs ys -> RankingCheck.template_order xs ys fs))
+            in
+            ChainPairs.log
+              (sprintf "%s key=%s rows=%d %s result=%s ms=%.0f" tag key
+                 (List.length rows) !sizes
+                 (match (fs, r) with
+                 | None, _ -> "none"
+                 | Some fs, None when single_class fs ->
+                     "declined-single " ^ RankingCheck.str_of_components fs
+                 | Some fs, None ->
+                     "rejected " ^ RankingCheck.str_of_components fs
+                 | Some fs, Some _ ->
+                     "accepted " ^ RankingCheck.str_of_components fs)
+                 (1000. *. (Common.PhaseTime.now () -. t0)));
+            r
+        in
+        (* [chain_pair_lex_candidate_nested_clauses]: the question with the
+           transition polyhedra added first.  Every solution still gives
+           each region a role word (a region's family hull only grows, and
+           each role is a condition on all of the hull), so it is a ranking
+           of the regions of the class; the added sets only remove
+           solutions, so when this question has none the question over the
+           regions alone is asked as without the field.  What it buys: a
+           ranking of the whole step a region was read from rather than of
+           the play's slices of it, so a later play of the same step does
+           not refute it. *)
+        let nested =
+          if not config.chain_pair_lex_candidate_nested then None
+          else
+            let clause_first =
+              if
+                config.chain_pair_lex_candidate_nested_clauses
+                && not (List.is_empty clause_rows)
+              then nested_over "lexnested-clauses" (all_rows @ clause_rows)
+              else None
+            in
+            if Option.is_some clause_first then clause_first
+            else nested_over "lexnested" all_rows
+        in
+        if Option.is_some nested then nested
+        else
         (* [chain_pair_lex_candidate_single_first]: the unbounded question
            for one component, asked before anything else; [`Not_asked]
            without the field *)
@@ -491,7 +606,7 @@ struct
                    signs of one or two discriminators the rows state *)
                 let sign_cells =
                   if config.chain_pair_lex_candidate_sign_cells then (
-                    sign_cell_counts.(0) <- sign_cell_counts.(0) + 1;
+                    ignore (Atomic.fetch_and_add sign_cell_counts.(0) 1 : int);
                     RankingCheck.sign_cell_ranking ~direct_points ~rational
                       ~prune_empty:
                         config.chain_pair_lex_candidate_sign_cells_prune
@@ -500,7 +615,7 @@ struct
                 in
                 match sign_cells with
                 | Some pieces ->
-                    sign_cell_counts.(1) <- sign_cell_counts.(1) + 1;
+                    ignore (Atomic.fetch_and_add sign_cell_counts.(1) 1 : int);
                     let r =
                       accept
                         ("sign-cell " ^ RankingCheck.str_of_sign_cells pieces)
@@ -508,7 +623,7 @@ struct
                           RankingCheck.template_order_pieces xs ys pieces)
                     in
                     if Option.is_some r then
-                      sign_cell_counts.(2) <- sign_cell_counts.(2) + 1;
+                      ignore (Atomic.fetch_and_add sign_cell_counts.(2) 1 : int);
                     r
                 | None ->
                 Debug.print
@@ -519,25 +634,187 @@ struct
                         key (List.length all_rows));
                 None)))
 
+  (* [cert_suffix_candidate ~key ~args ~uncertified ~certified pairs]: under
+     [chain_pair_lex_candidate_cert_suffix], when [multiphase_candidate]
+     accepted nothing, a ranking for the key [key] (parameters [args]: the
+     copy's state, then the state) whose lexicographic components are a
+     prefix built by linear programming followed by the components of one
+     region's multiphase certificate.  The prefix is
+     [RankingCheck.lex_ranking] of depth at most
+     [chain_pair_lex_candidate_depth] (unit coefficients first, then without
+     a bound) over the rows of the regions of [uncertified] and of the ground
+     pairs of [pairs] that no region of [uncertified] or [certified] holds
+     at; the certificates of [certified] are tried in the order of their
+     segments' lengths, shortest first, and the first [prefix @ fs] whose
+     [RankingCheck.template_order] contains every region of both lists and
+     every pair ([order_covers]) is returned.
+
+     Why: a loop whose one branch needs a multiphase ranking and whose
+     other branch decreases a linear function the first leaves unchanged has
+     a certificate for the first branch's regions alone, rejected over the
+     second's, and the lexicographic construction over the uncertified
+     regions and every pair then fits the second level's constant to the
+     sampled points of the certified regions -- a candidate the next play
+     goes past, one refinement after another.  Left out of the rows, those
+     points are ranked by the certificate placed below the prefix: the
+     prefix does not increase on them, and the certificate ranks them.
+
+     Post: a [Some (descr, lam)] answer is [lam], the lambda over [args] of
+     [template_order] on [prefix @ fs], an instance of the ranking template
+     with one piece and a trivially true discriminator, so well-founded
+     whatever the components are; the containment checks decide only whether
+     it is offered, and an answer still comes only from a won strategy
+     check.  [None] when the field is off, no region holds a certificate,
+     [uncertified] is empty (then [multiphase_candidate] has asked every
+     certificate already), no prefix is found, or no candidate passes. *)
+  let cert_suffix_candidate ~key ~args ~uncertified ~certified pairs =
+    let open LogicOld in
+    let n = List.length args / 2 in
+    let depth = config.chain_pair_lex_candidate_depth in
+    let certs =
+      List.filter_map certified ~f:(fun (_, _, cert) -> cert)
+      |> List.stable_sort ~compare:(fun (l1, _) (l2, _) -> Int.compare l1 l2)
+      |> List.map ~f:snd
+      |> List.fold ~init:[] ~f:(fun acc fs ->
+          if List.mem acc fs ~equal:Stdlib.( = ) then acc else acc @ [ fs ])
+    in
+    if
+      (not config.chain_pair_lex_candidate_cert_suffix)
+      || List.is_empty certs || List.is_empty uncertified || depth < 1
+      || n = 0
+      || List.length args <> 2 * n
+    then None
+    else
+      let old_args =
+        List.map args ~f:(fun (x, s) -> (x, Logic.ExtTerm.to_old_sort s))
+      in
+      let rows_of vars phi =
+        let xs, ys = List.split_n vars n in
+        RankingCheck.region_rows xs ys phi
+      in
+      let region_rows =
+        List.filter_map uncertified ~f:(fun (vars, region, _) ->
+            if List.length vars <> 2 * n then None else rows_of vars region)
+      in
+      let all_regions = uncertified @ certified in
+      let pair_rows =
+        List.filter_map pairs ~f:(fun ((a, b) as pair) ->
+            let point = a @ b in
+            if
+              List.length point <> 2 * n
+              || List.exists all_regions ~f:(fun (vars, r, _) ->
+                     region_holds_at (vars, r) pair)
+            then None
+            else
+              rows_of old_args
+                (Formula.and_of
+                   (List.map2_exn old_args point ~f:(fun (v, s) t ->
+                        Formula.eq (Term.mk_var v s) t))))
+      in
+      let rows = region_rows @ pair_rows in
+      let prefix =
+        if List.is_empty rows then None
+        else
+          match
+            RankingCheck.lex_ranking ~coef_bound:Z.one ~depth ~n rows
+          with
+          | Some fs -> Some fs
+          | None ->
+              let rational =
+                match config.chain_pair_lex_candidate_arith with
+                | Config.Integer -> false
+                | Config.Rational_unbounded -> true
+              in
+              RankingCheck.lex_ranking ~rational ~depth ~n rows
+      in
+      match prefix with
+      | None ->
+          ChainPairs.log
+            (sprintf "certsuffix key=%s rows=%d certs=%d prefix=none" key
+               (List.length rows) (List.length certs));
+          None
+      | Some prefix ->
+          let found =
+            List.find_map certs ~f:(fun fs ->
+                let comps = prefix @ fs in
+                let order vars =
+                  order_of_vars ~n
+                    (fun xs ys -> RankingCheck.template_order xs ys comps)
+                    vars
+                in
+                if order_covers ~args order all_regions pairs then
+                  Some
+                    ( "lexicographic prefix with a certificate "
+                      ^ RankingCheck.str_of_components comps,
+                      Logic.Term.mk_lambda args
+                        (Logic.ExtTerm.of_old_formula (order old_args)) )
+                else None)
+          in
+          ChainPairs.log
+            (sprintf "certsuffix key=%s rows=%d certs=%d prefix=%s %s" key
+               (List.length rows) (List.length certs)
+               (RankingCheck.str_of_components prefix)
+               (match found with
+               | Some (descr, _) -> "accepted " ^ descr
+               | None -> "rejected"));
+          found
+
+  (* [lex_candidate_build ~key ~args ~clause_rows regions pairs]: the body
+     above, and, under the census switch of [ChainPairs.log] only, one stderr
+     line per call saying what the linear programs answered: [candidate D]
+     when the ranking [D] was offered, [none] when nothing was offered, with
+     the shapes tried on the way in order -- each a ranking the programs
+     built that the containment check rejected ([rejected D]) or a single
+     linear ranking left to the constraint solver ([withheld-single D]) --
+     beside the numbers of regions and ground pairs asked.  [none] with no
+     shape tried means no program gave a ranking: every question was
+     infeasible or undecided in its budget, or no row could be read.  The
+     line reads only the call's result and what [accept] and the
+     single-ranking branch recorded; it changes no question and no answer. *)
+  let lex_candidate_build ~key ~args ~clause_rows regions pairs =
+    let outcomes = ref [] in
+    let r =
+      lex_candidate_build_body ~outcomes ~key ~args ~clause_rows regions pairs
+    in
+    if Lazy.force ChainPairs.log_enabled then
+      ChainPairs.log
+        (sprintf "lexresult key=%s regions=%d pairs=%d result=%s tried=[%s]"
+           key (List.length regions) (List.length pairs)
+           (match r with
+           | Some (descr, _) -> "candidate " ^ descr
+           | None -> "none")
+           (String.concat ~sep:"; " (List.rev !outcomes)));
+    r
+
   (* [chain_pair_lex_candidate_memo]: the outcomes of [lex_candidate_build]
      over ground pairs alone (no region), keyed by the key's name, its
      parameters, the pairs and the constant rungs (which read the game's
      literals), compared structurally as the pairs are everywhere else
      here.  The build reads nothing but these and the configuration, so a
-     kept outcome is one a rebuild could give. *)
+     kept outcome is one a rebuild could give.  A miss is built outside the
+     lock: building may run Z3 and must not serialize unrelated keys.  The
+     final lookup returns a peer's result when it won the same-key race. *)
   let lex_candidate_memo = Hashtbl.Poly.create ()
+  let lex_candidate_memo_lock = Stdlib.Mutex.create ()
 
-  let lex_candidate ~key ~args regions pairs =
+  let lex_candidate ?(clause_rows = []) ~key ~args regions pairs =
     if config.chain_pair_lex_candidate_memo && List.is_empty regions then (
-      let k = (key, args, pairs, const_rungs ()) in
-      match Hashtbl.find lex_candidate_memo k with
+      let k = (key, args, pairs, const_rungs (), clause_rows) in
+      match
+        Stdlib.Mutex.protect lex_candidate_memo_lock (fun () ->
+            Hashtbl.find lex_candidate_memo k)
+      with
       | Some r ->
           Debug.print
           @@ lazy (sprintf "## %s: LP candidate over the pairs kept" key);
           r
       | None ->
-          let r = lex_candidate_build ~key ~args regions pairs in
-          Hashtbl.set lex_candidate_memo ~key:k ~data:r;
-          r)
-    else lex_candidate_build ~key ~args regions pairs
+          let r = lex_candidate_build ~key ~args ~clause_rows regions pairs in
+          Stdlib.Mutex.protect lex_candidate_memo_lock (fun () ->
+              match Hashtbl.find lex_candidate_memo k with
+              | Some installed -> installed
+              | None ->
+                  Hashtbl.set lex_candidate_memo ~key:k ~data:r;
+                  r))
+    else lex_candidate_build ~key ~args ~clause_rows regions pairs
 end

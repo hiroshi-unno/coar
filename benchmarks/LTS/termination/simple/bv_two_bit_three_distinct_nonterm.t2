@@ -1,0 +1,8 @@
+// Read over bit-vectors (t2_integers Bit_vector): three 2-bit variables, never assigned, compared pairwise
+// unequal.  A 2-bit variable has four values, so three distinct ones exist and the loop runs for ever from them.
+// expected: -p ltsterm NO under t2_integers Bit_vector
+START: 0;
+TYPE x: bv(2);
+TYPE y: bv(2);
+TYPE z: bv(2);
+FROM: 0; assume(x != y); assume(y != z); assume(x != z); TO: 0;

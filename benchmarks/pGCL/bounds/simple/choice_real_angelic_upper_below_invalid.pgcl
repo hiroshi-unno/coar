@@ -1,0 +1,6 @@
+# The angelic choice of x in [1, 2] gives x >= 1 whatever it picks, so the bound 1/2 fails.
+real x;
+
+x := angelic(1, 2);
+
+?Ex[x] <= 1/2

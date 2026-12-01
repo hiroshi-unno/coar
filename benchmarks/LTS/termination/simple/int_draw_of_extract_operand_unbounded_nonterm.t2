@@ -1,0 +1,19 @@
+// Read over the integers (t2_integers Mathematical, the default of config/solver/muval.json): x is only
+// the operand of extract(7, 0, _), which says that x has at least 8 bits and not how many, so the file
+// does not determine x's width and its nondet() stays an unbounded integer.  The loop runs while
+// x > 2^31 - 1, which a draw of 2^31 satisfies forever.  Bounding x to 32 (or to 8) bits would make every
+// run end.  Expected: NO under -p ltsterm.
+START: 0;
+
+FROM: 0;
+x := nondet();
+y := extract(7, 0, x);
+TO: 1;
+
+FROM: 1;
+assume(x > 2147483647);
+TO: 1;
+
+FROM: 1;
+assume(x <= 2147483647);
+TO: 2;

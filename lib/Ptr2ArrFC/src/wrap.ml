@@ -376,6 +376,9 @@ let tr_call st ret f args loc mk_call =
   match (ret, kind_of_type (Cil.getReturnType f.vtype)) with
   | Some lv, Some k
     when is_external f
+         (* a choice of --wrap-integers=arbitrary, defined later, returns a
+            value of its type *)
+         && not (String.starts_with ~prefix:"__p2a_choose_" f.vname)
          && kind_of_type (Cil.typeOfLval lv) <> None
          && not (st.elide && st.scan <> None && String.starts_with ~prefix:"__VERIFIER_nondet_" f.vname) ->
       let fd = match st.cur with Some fd -> fd | None -> assert false in

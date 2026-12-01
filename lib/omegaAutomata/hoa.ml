@@ -407,11 +407,8 @@ let complete (d : Dpa.t) : Dpa.t =
   }
 
 (* [autfilt args file]: Spot's [autfilt] run on [file] with [args], read
-   back.  The file name is passed inside a shell command line, so it may
-   not contain a quote, a dollar sign, a backquote or a backslash. *)
+   back.  The command boundary transports every argument literally. *)
 let autfilt args file =
-  if String.exists file ~f:(fun c -> String.mem "\"'$`\\ " c) then
-    refuse "the automaton file name %S contains a quote, $, backquote, backslash or space" file;
   let out =
     try
       Common.Util.Command.sync_command

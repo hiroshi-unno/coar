@@ -19,6 +19,13 @@ open Ast.LogicOld
 open PCSatCommon
 open Template.Function
 
+(* [fresh_key counter] is a linearizable draw from one classifier instance's
+   tracking-name sequence.  A key is used both as an unsat-core identity and
+   as a variable in the generated constraint, so two calls must never receive
+   the same spelling. *)
+let fresh_key counter =
+  sprintf "#S_%d" (Atomic.fetch_and_add counter 1 + 1)
+
 module Config = struct
   type kind =
     | Ord_DNF of Template.PredicateDNF.Config.t ext_file
@@ -74,10 +81,8 @@ struct
   let qdeps = Map.Poly.empty (* TODO:generate qdeps*)
 
   let get_key =
-    let key_cnt = ref 0 in
-    fun () ->
-      incr key_cnt;
-      sprintf "#S_%d" !key_cnt
+    let key_cnt = Atomic.make 0 in
+    fun () -> fresh_key key_cnt
 
   let print_log = false
 

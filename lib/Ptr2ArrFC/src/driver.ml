@@ -169,8 +169,9 @@ let check_options ~run =
    | "guess" | "fixpoint" | "none" -> ()
    | s -> Options.abort "invalid -ptr2arr-memtrack-check %s (expected guess, fixpoint or none)" s);
   (match Options.Wrap_integers_kind.get () with
-   | "unsigned" | "all" -> ()
-   | s -> Options.abort "invalid -ptr2arr-wrap-integers-kind %s (expected unsigned or all)" s);
+   | "unsigned" | "all" | "arbitrary" -> ()
+   | s ->
+       Options.abort "invalid -ptr2arr-wrap-integers-kind %s (expected unsigned, all or arbitrary)" s);
   (match Options.Uninit.get () with
    | "keep" | "check" | "nondet" -> ()
    | s -> Options.abort "invalid -ptr2arr-uninit %s (expected keep, check or nondet)" s);
@@ -249,9 +250,9 @@ let check_options ~run =
     if mode <> "normal" then
       Options.abort "%s is used only with %s normal" Options.Check_overflow.option_name
         Options.Mode.option_name;
-    if Options.Wrap_integers.get () && Options.Wrap_integers_kind.get () = "all" then
-      Options.abort "%s and %s all exclude each other" Options.Check_overflow.option_name
-        Options.Wrap_integers_kind.option_name
+    if Options.Wrap_integers.get () && Options.Wrap_integers_kind.get () <> "unsigned" then
+      Options.abort "%s and %s %s exclude each other" Options.Check_overflow.option_name
+        Options.Wrap_integers_kind.option_name (Options.Wrap_integers_kind.get ())
   end;
   (* the race check runs on the normal mode's output, one property per run *)
   if Options.Check_data_race.get () then begin
@@ -418,10 +419,30 @@ let () =
       if asked () && List.length files > 1 then
         Options.abort "exactly one input file is expected")
 
+(* The reductions of --wrap-integers; with its kind arbitrary they are the
+   unsigned kind's, and [arbitrary_overflow] adds the choices of a value for
+   an overflowing signed operation. *)
 let wrap_integers () =
   if not (Options.Wrap_integers.get ()) then None
   else if Options.Wrap_integers_kind.get () = "all" then Some Wrap.All
   else Some Wrap.Unsigned
+
+(* -ptr2arr-check-overflow-lines: the lines, or None when every operation is
+   checked *)
+let overflow_lines () =
+  match Options.Check_overflow_lines.get () with
+  | "" -> None
+  | s ->
+      Some
+        (List.map
+           (fun l ->
+             match int_of_string_opt (String.trim l) with
+             | Some n when n > 0 -> n
+             | _ -> Options.abort "-ptr2arr-check-overflow-lines: %S is not a line number" l)
+           (String.split_on_char ',' s))
+
+let arbitrary_overflow () =
+  Options.Wrap_integers.get () && Options.Wrap_integers_kind.get () = "arbitrary"
 
 (* What the source map needs to know of the transformation: the names'
    roles, where the checks call a marker, and whether the input's
@@ -533,8 +554,9 @@ let main () =
     let defunc_issues, defunc =
       if Options.Identity.get () || Options.Z_reading.get () then ([], Defunc.none)
       else
-        match Defunc.check () with
-        | [] -> ([], Defunc.run ())
+        let drop_excess = Options.Drop_excess_arguments.get () in
+        match Defunc.check ~drop_excess () with
+        | [] -> ([], Defunc.run ~drop_excess ())
         | issues -> (issues, Defunc.none)
     in
     List.iter
@@ -722,6 +744,8 @@ let main () =
               ~nonterminating:(Options.Memtrack_nonterminating.get ())
               ~narrow:(Options.Memtrack_narrow.get ())
               ~wrap:(wrap_integers ()) ~check_overflow:(Options.Check_overflow.get ())
+              ?overflow_lines:(overflow_lines ())
+              ~arbitrary_overflow:(arbitrary_overflow ())
               ~check_data_race:(Options.Check_data_race.get ())
               ?integers_auto:
                 (if Options.Integers.get () = "auto" then Some (Options.Integers_eva.get () = "on")
@@ -772,7 +796,10 @@ let main () =
             | Some { reading = Bv; _ } -> None
             | None ->
                 Option.map
-                  (function Wrap.Unsigned -> "unsigned" | Wrap.All -> "all")
+                  (function
+                    | Wrap.Unsigned when arbitrary_overflow () -> "arbitrary"
+                    | Wrap.Unsigned -> "unsigned"
+                    | Wrap.All -> "all")
                   (wrap_integers ()))
          ?integers:!IntScan.last
          ~check_overflow:(Options.Check_overflow.get ())

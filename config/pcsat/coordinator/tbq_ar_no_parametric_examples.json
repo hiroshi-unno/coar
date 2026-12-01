@@ -40,5 +40,10 @@
     "rl_config": [
         "Filename",
         "./config/pcsat/rl/disable.json"
-    ]
+    ],
+    "zero_unknown": {
+        "pins": {
+            "law_relations": true
+        }
+    }
 }

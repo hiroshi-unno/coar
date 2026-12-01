@@ -148,6 +148,15 @@ let started_pid file =
       | _ -> None)
 
 let () =
+  List.iter [ Sys_unix.Break; Common.Timer.Timeout ] ~f:(fun exn ->
+      check "verdict claim preserves a process-control exception"
+        (match
+           PCSatCommon.ParallelRace.with_claim_lock (fun () -> raise exn)
+         with
+        | exception caught -> phys_equal caught exn
+        | _ -> false);
+      check "verdict claim reacquires after a process-control exception"
+        (PCSatCommon.ParallelRace.with_claim_lock (fun () -> true)));
   PCSatCommon.ParallelRace.two_claims := true;
   (* ---- on, the process answers ---- *)
   let marks = fresh () in

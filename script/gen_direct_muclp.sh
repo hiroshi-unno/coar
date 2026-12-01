@@ -34,7 +34,13 @@
 #                of script/gen_fse2022_t2.sh: C (Mathematical; a signed overflow ends the execution), C_Mod (Modulo,
 #                signed_overflow Wraps) and C_BV (Bit_vector, signed_overflow Wraps; problems over bit-vector sorts,
 #                which the muCLP reader of -p muclp reads).
-#   cav2018term  every program of benchmarks/C/termination/cav2018term (as cav2018term-t2), termCOMP's C reading.
+#   cav2018term  every program of benchmarks/C/termination/cav2018term (as cav2018term-t2), under that set's reading:
+#                integers without a range, and every value the program receives from outside (a __VERIFIER_nondet_T,
+#                an uninitialised cell, a declared-only function's result) any integer whatever its C type,
+#                "nondet_range": ["Unconstrained"], where termCOMP's rules give it its C type's range.  This set
+#                serves the comparison with the ICSE 2022 termination paper (Xu, Chen, He) and MuVal of CAV 2021,
+#                which read the llvm2kittel T2 files of these programs, where every such value is an unbounded
+#                nondet(), so that its muCLP form reads the programs as its T2 form and the compared tools do.
 #   fse2026      every program of benchmarks/C/termination/fse2026 (as fse2026-t2), termCOMP's C reading.
 # LIST=FILE (source paths relative to the corpus's directory) translates only those programs; their outputs are then
 # compared with the pin's lines for them only.  FIELDS_EXTRA (JSON members, e.g. '"floats": ["Floats_havoc"]') adds
@@ -57,6 +63,7 @@ PRINTER='"route": ["Direct"], "solver": ["Filename", "./config/solver/printer.js
 UNBOUNDED='"integers": ["Unbounded"], "regions": ["Unbounded_regions"]'
 IMAGE=${IMAGE:-}
 LIST=${LIST:-}
+# GEN_CHECK_ONLY=1 (gen_termcomp_t2.sh's check mode, mode by mode and set by set) needs neither the submodules, the materialised programs nor an image.
 EXTRA=${FIELDS_EXTRA:+, $FIELDS_EXTRA}
 L=$(mktemp -d "${TMPDIR:-/tmp}/direct_muclp.XXXXXX") || exit 1
 trap 'rm -rf "$L"' EXIT
@@ -68,7 +75,7 @@ case $what in
   termcomp)
     OUT=${2:-benchmarks/muCLP/termination/term-comp_direct}
     SUB=benchmarks/upstream/term-comp
-    [ -d "$SUB/C" ] || { echo "gen_direct_muclp: no $SUB/C (git submodule update --init $SUB)" >&2; exit 1; }
+    [ -n "${GEN_CHECK_ONLY:-}" ] || [ -d "$SUB/C" ] || { echo "gen_direct_muclp: no $SUB/C (git submodule update --init $SUB)" >&2; exit 1; }
     pin=${PIN_PREFIX:-script/fetch/termcomp-direct-muclp}.pinned
     OUTPUT=muclp SUB=$SUB DIRS=C LIST=$LIST CFG_FIELDS="$PRINTER, $UNBOUNDED$EXTRA" PINNED=$pin IMAGE=$IMAGE \
       TITLE="termCOMP's C programs as muCLP problems by the direct route" \
@@ -78,7 +85,7 @@ case $what in
   fse2022)
     OUT=${2:-benchmarks/muCLP/termination/fse2022_direct}
     SUB=benchmarks/upstream/fse2022-termination/benchmark
-    [ -d "$SUB/loop" ] || { echo "gen_direct_muclp: no $SUB/loop (git submodule update --init benchmarks/upstream/fse2022-termination)" >&2; exit 1; }
+    [ -n "${GEN_CHECK_ONLY:-}" ] || [ -d "$SUB/loop" ] || { echo "gen_direct_muclp: no $SUB/loop (git submodule update --init benchmarks/upstream/fse2022-termination)" >&2; exit 1; }
     for set in ${SETS:-C C_Mod C_BV}; do
       case $set in
         C) fields='"integers": ["Mathematical"]' ;;
@@ -95,21 +102,23 @@ case $what in
         script/gen_termcomp_t2.sh "$OUT/$set"
       rc=$?; note $rc "set $set"
       [ $rc -eq 1 ] && exit 1
-      [ -n "$IMAGE" ] || IMAGE="coar_athena_t2:$(git rev-parse --short=10 HEAD)"
+      [ -n "$IMAGE" ] || [ -n "${GEN_CHECK_ONLY:-}" ] || IMAGE="coar_athena_t2:$(git rev-parse --short=10 HEAD)"
     done ;;
   cav2018term)
     OUT=${2:-benchmarks/muCLP/termination/cav2018term_direct}
     SRC=benchmarks/C/termination/cav2018term
-    if [ ! -d "$SRC" ]; then
-      script/fetch_benchmarks.sh cav2018term || { echo "gen_direct_muclp: cannot materialise $SRC" >&2; exit 1; }
+    if [ -z "${GEN_CHECK_ONLY:-}" ]; then
+      if [ ! -d "$SRC" ]; then
+        script/fetch_benchmarks.sh cav2018term || { echo "gen_direct_muclp: cannot materialise $SRC" >&2; exit 1; }
+      fi
+      script/fetch_benchmarks.sh --verify cav2018term ||
+        { echo "gen_direct_muclp: $SRC differs from script/fetch/cav2018term.manifest" >&2; exit 1; }
     fi
-    script/fetch_benchmarks.sh --verify cav2018term ||
-      { echo "gen_direct_muclp: $SRC differs from script/fetch/cav2018term.manifest" >&2; exit 1; }
-    aeval=$(git ls-tree HEAD benchmarks/upstream/aeval | awk '{print $3}')
-    if [ -z "$LIST" ]; then (cd "$SRC" && ls -- *.c) | sort > "$L/list"; LIST=$L/list; fi
+    aeval=$(git ls-tree HEAD benchmarks/upstream/aeval 2>/dev/null | awk '{print $3}')
+    if [ -z "$LIST" ] && [ -z "${GEN_CHECK_ONLY:-}" ]; then (cd "$SRC" && ls -- *.c) | sort > "$L/list"; LIST=$L/list; fi
     pin=${PIN_PREFIX:-script/fetch/cav2018term-direct-muclp}.pinned
-    OUTPUT=muclp SUB=$SRC DIRS=. LIST=$LIST CFG_FIELDS="$PRINTER, $UNBOUNDED$EXTRA" PINNED=$pin IMAGE=$IMAGE \
-      IMAGE_PREFIX=coar_athena_t2 \
+    OUTPUT=muclp SUB=$SRC DIRS=. LIST=$LIST CFG_FIELDS="$PRINTER, $UNBOUNDED, \"nondet_range\": [\"Unconstrained\"]$EXTRA" \
+      PINNED=$pin IMAGE=$IMAGE IMAGE_PREFIX=coar_athena_t2 \
       SOURCE_DESC="$SRC, materialised from the aeval submodule at ${aeval:-unknown} with script/fetch/cav2018term.patch" \
       TITLE="CAV 2018 (FreqTerm) termination C programs as muCLP problems by the direct route" \
       UPSTREAM=https://github.com/grigoryfedyukovich/aeval \
@@ -119,8 +128,8 @@ case $what in
   fse2026)
     OUT=${2:-benchmarks/muCLP/termination/fse2026_direct}
     SRC=benchmarks/C/termination/fse2026
-    [ -d "$SRC" ] || { echo "gen_direct_muclp: no $SRC (run from the repository root)" >&2; exit 1; }
-    if [ -z "$LIST" ]; then (cd "$SRC" && ls -- *.c) | sort > "$L/list"; LIST=$L/list; fi
+    [ -n "${GEN_CHECK_ONLY:-}" ] || [ -d "$SRC" ] || { echo "gen_direct_muclp: no $SRC (run from the repository root)" >&2; exit 1; }
+    if [ -z "$LIST" ] && [ -z "${GEN_CHECK_ONLY:-}" ]; then (cd "$SRC" && ls -- *.c) | sort > "$L/list"; LIST=$L/list; fi
     pin=${PIN_PREFIX:-script/fetch/fse2026-direct-muclp}.pinned
     OUTPUT=muclp SUB=$SRC DIRS=. LIST=$LIST CFG_FIELDS="$PRINTER, $UNBOUNDED$EXTRA" PINNED=$pin IMAGE=$IMAGE \
       IMAGE_PREFIX=coar_athena_t2 \

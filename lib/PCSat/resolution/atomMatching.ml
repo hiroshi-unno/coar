@@ -7,6 +7,16 @@ open Ast.LogicOld
 
 exception Mismatch
 
+(** [equal_predicate a b] is a total syntactic equality on the predicate
+    heads that resolution can match.  Unknown predicates compare by name and
+    structural argument sorts; built-in tuple and datatype testers compare
+    their sort-bearing payloads structurally.  A fixpoint predicate or an
+    unrecognised extensible symbol with a functional payload compares equal
+    only by physical identity, so unsupported structure can only make a match
+    decline.  Asynchronous exceptions always propagate. *)
+let equal_predicate a b =
+  Predicate.equal a b
+
 (** [matching_condition_of (a1, a2)] is [Some c] when the two atoms have
     compatible shapes -- both [true], both [false], or applications of one
     predicate at one arity -- with [c] the conjunction of the argument equations
@@ -22,7 +32,7 @@ exception Mismatch
 let matching_condition_of = function
   | Atom.True _, Atom.True _ | False _, False _ -> Some (Formula.mk_true ())
   | App (pred, terms, _), App (pred', terms', _)
-    when Stdlib.( = ) pred pred' && List.length terms = List.length terms' -> (
+    when equal_predicate pred pred' && List.length terms = List.length terms' -> (
       try
         Some
           (Formula.and_of

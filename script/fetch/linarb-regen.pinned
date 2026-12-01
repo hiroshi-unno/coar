@@ -1,8 +1,6 @@
 # SeaHorn outputs of script/gen_linear_arbitrary_chc.sh, pinned: upstream_path<TAB>sha256 of the output
-# from the run of 2026-11-03T03:47:31Z on an EC2 host (repeated byte for byte at 04:07), seahorn/seahorn-llvm14@sha256:aace262a5ee8c8bc6288e6fdf772792e1362e8d5fde3172906647e75f92bf5fb, SEA_FLAGS=--ignore-define-verifier-fns=true
-# 2026-11-11T04:06:17Z, same host and image: + the four outputs of the upstream header beside "seahorn.h" includers and -m64 for p1-ok2.c (the other 358 byte-identical)
-# 2026-11-11T09:45:07Z, another EC2 host, same image, commit b9d4f340cc (repeated byte for byte at 10:05): the 41 play/neha-examples programs of the COMPASS table read through linarb-regen-compass.pl -- 13 outputs changed (03-10, 12, 29, 33, 36, 42; 39.c's trivial system unchanged), 27 new; the other 349 byte-identical
-# 2026-11-11T13:05:39Z, same host and image, commit b093ad32df (repeated byte for byte at 13:26:46Z): the UFO form as an error at main's return locations (03-10 changed), -O0 for test/demo/g2.c and test/demo/38.c; the other 379 byte-identical
+# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it
+# image seahorn/seahorn-llvm14@sha256:aace262a5ee8c8bc6288e6fdf772792e1362e8d5fde3172906647e75f92bf5fb, SEA_FLAGS=--ignore-define-verifier-fns=true
 play/jiaqi/ex1.c	71a819b195ec22ecd0a9939306d3e802f6da3924ae60458c1a51e57a0f65f65c
 play/neha-examples/01.c	881a20aec168de20acfe315440267ef4cfc1e37d8145db2c8152b000e837842b
 play/neha-examples/03.c	278a03125bc2f11f5ab7511d627d46bdd40f54cfba5157a0b69d2b23e3f2b4f4

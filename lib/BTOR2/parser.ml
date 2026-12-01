@@ -12,6 +12,10 @@ exception Parse_error of int * string
 let err lineno fmt = ksprintf (fun s -> raise (Parse_error (lineno, s))) fmt
 let is_space c = Char.equal c ' ' || Char.equal c '\t'
 
+let integer_literal ~convert lineno kind c =
+  try convert c
+  with Invalid_argument _ -> err lineno "invalid %s constant %S" kind c
+
 let skip_spaces line pos =
   let n = String.length line in
   let rec go i = if i < n && is_space line.[i] then go (i + 1) else i in
@@ -158,17 +162,15 @@ let check_node st (n : node) =
   | Constd ->
       let c = literal () in
       let w = selfw () in
-      let z =
-        try Z.of_string c with _ -> err lineno "invalid decimal constant %S" c
-      in
+      let z = integer_literal ~convert:Z.of_string lineno "decimal" c in
       if Z.geq z (Z.shift_left Z.one w) || Z.lt z (Z.neg (Z.shift_left Z.one (w - 1)))
       then err lineno "constant %s does not match bit-vector sort size %d" c w
   | Consth ->
       let c = literal () in
       let w = selfw () in
       let z =
-        try Z.of_string ("0x" ^ c)
-        with _ -> err lineno "invalid hexadecimal constant %S" c
+        integer_literal ~convert:(fun text -> Z.of_string ("0x" ^ text)) lineno
+          "hexadecimal" c
       in
       if Z.lt z Z.zero || Z.geq z (Z.shift_left Z.one w) then
         err lineno "constant %s does not fit into bit-vector of size %d" c w

@@ -1,5 +1,5 @@
 # Source: a benchmark by Toru Takisaka; no published source. Written from the .qhes. A rendering of
-# QFL/omega_regular/Takisaka_given_inv.qhes (a benchmark by Toru Takisaka; no published source): regions r0 (0 <= x <
+# QFL/omega_regular/takisaka/Takisaka_given_inv.qhes (a benchmark by Toru Takisaka; no published source): regions r0 (0 <= x <
 # 1, 0 <= y < 1: the state stays, the source's X0, priority 2), r1 (x >= 0, y >= 1: y := y - 1, X1, priority 3), r2 (x
 # >= 1, 0 <= y < 1: (x, y) := (x - 1, x), X2, priority 4); the parity condition "r0 infinitely often, or r1 only
 # finitely often", asked from every state (x, y not assigned).  A state in no region is accepted (the source's Y),

@@ -1,0 +1,1 @@
+[exp-certificate] {"mode": "finite_table", "system": "", "query": {"pred": "F", "args": ["0"], "bound": "1/2", "strict": false, "kind": "ub", "params": []}, "states": [["F", ["0"], "0"]], "start": "0", "zero_count": "1", "value": "0", "verdict": "valid", "witness": null}

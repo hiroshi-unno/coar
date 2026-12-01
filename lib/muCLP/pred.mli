@@ -7,9 +7,19 @@ type t = {
   args : sort_env_list;
   arg_original_names : Ident.tvar list;
   body : Formula.t;
+  candidates : Formula.t list;
+      (** atoms over the names of [args] declared as candidates for the
+          predicate's solution: hints, never constraints (see pred.ml) *)
 }
 
-val make : Predicate.fixpoint -> Ident.pvar -> sort_env_list -> ?arg_original_names: Ident.tvar list -> Formula.t -> t
+val make :
+  Predicate.fixpoint ->
+  Ident.pvar ->
+  sort_env_list ->
+  ?arg_original_names:Ident.tvar list ->
+  ?candidates:Formula.t list ->
+  Formula.t ->
+  t
 val map : (Formula.t -> Formula.t) -> t -> t
 val map_list : (Formula.t -> Formula.t) -> t list -> t list
 val pvars_of_list : t list -> Ident.pvar list

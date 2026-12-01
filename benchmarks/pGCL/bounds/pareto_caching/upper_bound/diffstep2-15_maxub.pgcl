@@ -1,0 +1,12 @@
+# A query with one bound per post-condition, written in-house from Kazuki Watanabe's hand-written QFL problem
+# upper_bound/diffstep2-15_maxub by its structure: one loop, a tick for each constant reward, a nondeterministic
+# choice for max (min against a lower bound), a diverging branch for missing probability mass, and the
+# post-expectation and the bound as vectors (one query per index, as the QFL problem's lists are read).
+real x;
+
+x := 4;
+while (x >= 2) {
+	{ tick(2); { x := x - 1 } [2/3] { x := x - 2 } } [] { tick(3); { x := x - 2 } [3/4] { x := x - 1 } }
+}
+
+?Ert[(0, [x < 1] * 100, [not (x < 1)] * ([x < 2] * 100), [x < 1] * 90 + [not (x < 1)] * ([x < 2] * 10), [x < 1] * 10 + [not (x < 1)] * ([x < 2] * 90), [x < 1] * 85 + [not (x < 1)] * ([x < 2] * 15), [x < 1] * 15 + [not (x < 1)] * ([x < 2] * 85), [x < 1] * 80 + [not (x < 1)] * ([x < 2] * 20), [x < 1] * 20 + [not (x < 1)] * ([x < 2] * 80), [x < 1] * 75 + [not (x < 1)] * ([x < 2] * 25), [x < 1] * 25 + [not (x < 1)] * ([x < 2] * 75), [x < 1] * 70 + [not (x < 1)] * ([x < 2] * 30), [x < 1] * 30 + [not (x < 1)] * ([x < 2] * 70), [x < 1] * 65 + [not (x < 1)] * ([x < 2] * 35), [x < 1] * 35 + [not (x < 1)] * ([x < 2] * 65))] <= (32/5, 75, 95, 72, 89, 73, 87, 74, 85, 75, 83, 76, 81, 78, 79)

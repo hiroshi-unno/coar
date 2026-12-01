@@ -8,7 +8,9 @@
    (S2) [forall X. F \/ R \/ (C1 /\ .. /\ Ck)] distributed into
         [F \/ /\i (forall X. R \/ Ci)], [X] not free in [F], when every [Ci]
         fixes one of [X];
-   (S3) dually [exists X. F /\ R /\ (D1 \/ .. \/ Dk)].
+   (S3) dually [exists X. F /\ R /\ (D1 \/ .. \/ Dk)];
+   (S3') either guard read through nested operands: a [Ci] ([Di]) whose
+        part is itself a conjunction (disjunction) of accepted operands.
    Checked here:
    - on generated instances of the shape a game generator writes (an
      opponent's choice among k moves, each coordinate's disequation spelled
@@ -28,6 +30,11 @@
    - capture: a substituted term's variable rebound inside;
    - the integer reading of (S1) through the linear solver;
    - a control: a wrong rewrite is told apart;
+   - (S3'): the GenSys move-beside-stay shape (nested and single binder
+     blocks) and its universal dual lose every bound variable through one
+     nested distribution, and the non-cases (a nested operand that fixes
+     nothing, an operand with no nested part) are kept, no nested
+     distribution counted;
    - with FILE arguments (muCLP problems), [problem_split]: every body of
      each file against its rewrite with the added continuation predicates
      (S4) substituted back, each continuation free of itself, and the bound
@@ -41,7 +48,13 @@
      coefficient other than +-1 does not, the reading is off without the
      flag, and 200 generated instances with the moves written in that form
      are equivalent and lose every bound variable; the field's default is
-     [false].
+     [false];
+   - [~linear_real ~linear_real_atomic] (the optimizer's default): without the
+     split a real equation is read only when its solution is one variable or
+     a constant; on the split path also when it is a translation [y + c]
+     (a GenSys move [z = x + 1], under either quantifier), and on neither a
+     solution with two variables, a coefficient -1 (a sum constraint) or a
+     scaled variable, each case equivalent to its rewrite.
 
    Usage: one_point_split.exe [FILE ...]; one line per check (generated
    instances: per failure only), a tally of ok, failed and unchecked, exit 1
@@ -307,43 +320,88 @@ let linear_cases =
   ]
 
 (* (name, number of free reals, body, bound variables left with
-   [~linear_real ~linear_real_atomic]): only a solution that is one variable
-   or a constant is substituted *)
+   [~linear_real ~linear_real_atomic] on the split path ([formula_split]),
+   bound variables left on the rewrite without the split): without the
+   split only a solution that is one variable or a constant is substituted;
+   the split path also substitutes a translation [y + c], and neither
+   substitutes a solution with two variables, a coefficient -1 (a sum
+   constraint) or a scaled variable; without the split a block whose
+   equations sit under a disjunction keeps its binders (nothing is
+   distributed) *)
 let atomic_cases =
   [
     ( "atomic: 0 = z - x, solution a variable",
       1,
       "exists (z1: real). (0.0 = z1 - x1) /\\ P z1",
+      0,
       0 );
-    ( "atomic: x - z = 1, solution compound, kept",
+    ( "translation: x - z = 1, solution x - 1, read on the split path only",
       1,
       "exists (z1: real). (x1 - z1 = 1.0) /\\ P z1",
+      0,
+      1 );
+    ( "translation: z = x + 1 (a move), read on the split path only",
+      1,
+      "exists (z1: real). (z1 = x1 + 1.0) /\\ P z1",
+      0,
       1 );
     ( "atomic: z + 1 = 3, solution a constant",
       1,
       "exists (z1: real). (z1 + 1.0 = 3.0) /\\ P z1",
+      0,
       0 );
     ( "atomic: a sum constraint kept",
       2,
       "exists (z1: real) (z2: real). (z1 + z2 = 1.0) /\\ P z1 z2",
+      2,
       2 );
+    ( "translation non-case: z + x = 1, solution 1 - x (coefficient -1), kept",
+      1,
+      "exists (z1: real). (z1 + x1 = 1.0) /\\ P z1",
+      1,
+      1 );
+    ( "translation non-case: z = x1 + x2 + 1, two variables, kept",
+      2,
+      "exists (z1: real). (z1 = x1 + x2 + 1.0) /\\ P z1 x2",
+      1,
+      1 );
+    ( "translation non-case: z - 2x = 1, scaled solution, kept",
+      1,
+      "exists (z1: real). (z1 - 2.0 * x1 = 1.0) /\\ P z1",
+      1,
+      1 );
     ( "atomic: under a universal, a negated equation",
       1,
       "forall (y1: real). not (0.0 = y1 - x1) \\/ P y1",
+      0,
       0 );
-    ( "atomic: under a universal, a compound disequation kept",
+    ( "translation: under a universal, y = x + 2 read on the split path only",
       1,
       "forall (y1: real). (0.0 != x1 - y1 + 2.0) \\/ P y1",
+      0,
+      1 );
+    ( "translation non-case: under a universal, a sum disequation kept",
+      1,
+      "forall (y1: real). (0.0 != x1 + y1 + 2.0) \\/ P y1",
+      1,
       1 );
     ( "atomic: a move group of the U-CHC games",
       2,
       "exists (z1: real) (z2: real). ((0.0 = z1 - x1) /\\ (z2 = 0.0) \\/ (0.0 \
        = z2 - x2) /\\ (z1 = 0.0)) /\\ P z1 z2",
-      0 );
+      0,
+      2 );
+    ( "translation: a GenSys move beside a stay, every coordinate removed",
+      2,
+      "exists (z1: real) (z2: real). (((z1 = x1 + 1.0) /\\ (z2 = x2) \\/ \
+       (z1 = x1) /\\ (z2 = x2 - 1.0)) /\\ P z1 z2) \\/ ((z1 = x1) /\\ (z2 \
+       = x2) /\\ P z2 z1)",
+      0,
+      2 );
   ]
 
 let atomic_checks () =
-  List.iter atomic_cases ~f:(fun (name, n, body, expected) ->
+  List.iter atomic_cases ~f:(fun (name, n, body, expected, unsplit) ->
       let phi = body_of_text n body in
       let after =
         MuCLP.OnePoint.formula_split ~linear_real:true ~linear_real_atomic:true
@@ -353,7 +411,16 @@ let atomic_checks () =
       check
         (sprintf "%s: %d bound variable(s) left (got %d)" name expected
            (bound_count after))
-        (bound_count after = expected))
+        (bound_count after = expected);
+      let plain =
+        MuCLP.OnePoint.formula_gen ~linear_real:true ~linear_real_atomic:true
+          ~real:true phi
+      in
+      check (name ^ ", without the split: equivalent") (equivalent phi plain);
+      check
+        (sprintf "%s, without the split: %d left (got %d)" name unsplit
+           (bound_count plain))
+        (bound_count plain = unsplit))
 
 let linear_checks () =
   List.iter linear_cases ~f:(fun (name, n, body, with_, without) ->
@@ -511,6 +578,60 @@ let factor_checks () =
       cnt
   done;
   printf "factor generated: %d of 200 pass\n%!" !gen_ok
+
+(* (S3'), the guard read through nested operands: (name, number of free
+   reals, body, bound variables left, distributions only the nested reading
+   accepted).  The first is the shape of the GenSys games as issy encodes
+   them: a move beside a "stay" alternative, one existential per
+   coordinate, the moves one disjunction below the existential's body *)
+let nested_cases =
+  [
+    ( "S3': moves one disjunction deeper, beside a stay alternative",
+      2,
+      "exists (z1: real). exists (z2: real). (((z1 = 0.0) /\\ (z2 = x2) \\/ \
+       (z1 = x1) /\\ (z2 = 0.0)) /\\ P z1 z2) \\/ ((x1 = z1) /\\ (x2 = z2) \
+       /\\ P z2 z1)",
+      0,
+      1 );
+    ( "S3': the same under one block of two variables",
+      2,
+      "exists (z1: real) (z2: real). (((z1 = 0.0) /\\ (z2 = x2) \\/ (z1 = \
+       x1) /\\ (z2 = 0.0)) /\\ P z1 z2) \\/ ((x1 = z1) /\\ (x2 = z2) /\\ P \
+       z2 z1)",
+      0,
+      1 );
+    ( "S3' under a universal: opponent moves one conjunction deeper",
+      1,
+      "forall (y1: real). ((((y1 < x1) \\/ (x1 < y1)) /\\ ((y1 < 0.0) \\/ \
+       (0.0 < y1))) \\/ P y1) /\\ ((y1 < x1 + 1.0) \\/ (x1 + 1.0 < y1) \\/ P \
+       (y1 + 1.0))",
+      0,
+      1 );
+    ( "S3' non-case: a nested move that fixes nothing, kept",
+      1,
+      "exists (z1: real). (((z1 = 0.0) \\/ ((0.0 <= z1) /\\ (z1 <= x1))) /\\ \
+       P z1) \\/ ((z1 = x1) /\\ P z1)",
+      1,
+      0 );
+    ( "S3' non-case: an operand with no nested disjunction fixes nothing, kept",
+      1,
+      "exists (z1: real). ((x1 <= z1) /\\ P z1) \\/ ((z1 = x1) /\\ P z1)",
+      1,
+      0 );
+  ]
+
+let nested_checks () =
+  List.iter nested_cases ~f:(fun (name, n, body, expected, nested) ->
+      let phi = body_of_text n body in
+      let n0 = Atomic.get MuCLP.OnePoint.nested_count in
+      let after = MuCLP.OnePoint.formula_split ~factor:true phi in
+      let n1 = Atomic.get MuCLP.OnePoint.nested_count in
+      check (name ^ ": equivalent") (equivalent phi after);
+      check
+        (sprintf "%s: %d bound variable(s) left (got %d), %d nested \
+                  distribution(s) (got %d)"
+           name expected (bound_count after) nested (n1 - n0))
+        (bound_count after = expected && n1 - n0 = nested))
 
 (* (name, number of free reals, body, bound variables left, or [None]) *)
 let cases =
@@ -725,6 +846,7 @@ let () =
   linear_checks ();
   atomic_checks ();
   factor_checks ();
+  nested_checks ();
   List.iter files ~f:file_checks;
   printf "%d ok, %d failed, %d unchecked\n" !ok !failed !unchecked;
   if !failed > 0 then exit 1

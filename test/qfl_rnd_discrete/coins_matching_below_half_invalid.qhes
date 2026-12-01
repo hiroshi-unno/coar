@@ -1,5 +1,5 @@
 /* Derived from benchmarks/QHFL/icfp24/lics16_coins.ml (Kura and Unno, ICFP 2024): two coins, the first fair, the second 1/3 heads, with the continuation k x y = [x = y]; probability 1/2 (1/2 * 1/3 + 1/2 * 2/3). The bound 2/5 fails; the sibling coins_matching_half_valid.qhes asks 1/2. */
-/* The weighted twin of benchmarks/QFL/stochastic_horn/coins_matching_below_half_invalid.qhes: its discrete draw
+/* The weighted twin of benchmarks/QFL/bounds/exact_values/coins_matching_below_half_invalid.qhes: its discrete draw
    `rnd u in [0.0, 1.0]. if u <= a1 then C1 else ...` written as the weighted sum a1 * C1 + (a2 - a1) * C2 + ...,
    which is the draw's expectation since no branch mentions u (the same equations, so the same least fixpoint). */
 C <= 0.4

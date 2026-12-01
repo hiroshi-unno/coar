@@ -398,7 +398,7 @@ let diagnostic_comparison_controls () =
       let out = ref [ "stale" ] in
       let events = ref [] in
       let got =
-        Z.check_sat_diagnostic_comparison ~fun_values_out:out
+        Z.check_sat_diagnostic_comparison ~fun_values_out:out ~empty:[]
           ~primary:(fun dst ->
             events := !events @ [ "primary" ];
             Option.iter dst ~f:(fun dst -> dst := [ "primary-values" ]);
@@ -419,7 +419,7 @@ let diagnostic_comparison_controls () =
       check ("ALT callbacks occur once in order " ^ name)
         (Poly.equal !events [ "primary"; "comparison"; "record" ]) "");
   let got =
-    Z.check_sat_diagnostic_comparison
+    Z.check_sat_diagnostic_comparison ~empty:[]
       ~primary:(fun _ -> `Unknown "primary")
       ~comparison:(fun ~is_retry:_ out -> out := []; Some (`Sat "fresh"))
       ~record:(fun _ _ -> ()) ()

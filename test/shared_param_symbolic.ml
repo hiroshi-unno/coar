@@ -356,6 +356,37 @@ let celled_clause =
 
 let () = run_clause "celled" celled_clause
 
+(* A cell-route dummy without a source parameter of its own gets a helper
+   variable.  That helper shares the clause namespace with ordinary source
+   parameters. *)
+let () =
+  let dummy = T_dt.mk_dummy_for (Ident.Tvar "$shared-control") si in
+  let (d, _), _ = Term.let_var dummy in
+  let preferred = Ident.Tvar ("#shared_" ^ Ident.name_of_tvar d) in
+  let analyse_with x =
+    let args = [ dummy; Term.mk_var x si ] in
+    let atom = ExAtom.mk_papp pv [ si; si ] args in
+    SP.analyse
+      (ExClause.canon
+         {
+           ExClause.negative = Set.Poly.singleton atom;
+           positive = Set.Poly.singleton atom;
+         })
+  in
+  (match analyse_with preferred with
+  | None -> check "fresh dummy: collision clause is analysed" false
+  | Some an ->
+      let generated = Map.Poly.find_exn an.SP.renaming d in
+      check "fresh dummy: generated name avoids the source"
+        (not (Ident.tvar_equal generated preferred));
+      check "fresh dummy: the shared dummy remains tracked"
+        (Set.length an.SP.shared = 1 && Map.Poly.length an.SP.vars = 1));
+  match analyse_with (Ident.Tvar "ordinary_shared_parameter") with
+  | None -> check "fresh dummy: control clause is analysed" false
+  | Some an ->
+      check "fresh dummy: preferred spelling is retained"
+        (Ident.tvar_equal (Map.Poly.find_exn an.SP.renaming d) preferred)
+
 (* --- 3. clauses with nothing to share --- *)
 let () =
   let senv1 = Map.Poly.singleton (Ident.Tvar "$1") si in
@@ -749,6 +780,63 @@ let () =
                     (not acc_today);
                   check (sprintf "copies/%s: shared accepts" name) acc_shared
               | _ -> ()))
+
+let () =
+  (* The observation variables share the formula's namespace.  A legal source
+     variable may already have any preferred helper spelling; the abstraction
+     must keep it distinct. *)
+  let abstract tag seqs original source_vars preferred =
+    match SP.abstract_observations seqs original with
+    | None -> check (tag ^ ": abstraction is built") false
+    | Some (phi, generated, premises) ->
+        let result =
+          Formula.forall (source_vars @ generated)
+            (Formula.mk_imply (Formula.and_of premises) phi)
+        in
+        check (tag ^ ": original is not valid") (not (valid original));
+        check (tag ^ ": abstraction remains not valid") (not (valid result));
+        check (tag ^ ": generated names avoid the source")
+          (List.for_all generated ~f:(fun (x, _) ->
+               not
+                 (List.exists source_vars ~f:(fun (y, _) ->
+                      Ident.tvar_equal x y))));
+        check (tag ^ ": preferred spelling is displaced")
+          (not
+             (List.exists generated ~f:(fun (x, _) ->
+                  String.equal (Ident.name_of_tvar x) preferred)))
+  in
+  let s = Ident.Tvar "s" in
+  let st = Term.mk_var s si in
+  let seqs = Map.Poly.singleton s si in
+  let lx = Ident.Tvar "#len_s" in
+  abstract "fresh length" seqs
+    (Formula.eq (len st) (Term.mk_var lx T_int.SInt))
+    [ (lx, T_int.SInt) ] "#len_s";
+  let nx = Ident.Tvar "#nth_s_0" in
+  abstract "fresh element" seqs
+    (Formula.eq (nth st (int 0)) (Term.mk_var nx T_int.SInt))
+    [ (nx, T_int.SInt) ] "#nth_s_0";
+  let t = Ident.Tvar "t" in
+  let et = Term.mk_var t si in
+  let bx = Ident.Tvar "#eq_s_t" in
+  abstract "fresh sequence equality"
+    (Map.Poly.of_alist_exn [ (s, si); (t, si) ])
+    (Formula.mk_iff (Formula.eq st et) (Formula.of_bool_var bx))
+    [ (bx, T_bool.SBool) ] "#eq_s_t";
+  let preferred tag seqs phi name =
+    match SP.abstract_observations seqs phi with
+    | None -> check (tag ^ ": abstraction is built") false
+    | Some (_, generated, _) ->
+        check (tag ^ ": preferred spelling is retained")
+          (List.exists generated ~f:(fun (x, _) ->
+               String.equal (Ident.name_of_tvar x) name))
+  in
+  preferred "length control" seqs (Formula.geq (len st) (int 0)) "#len_s";
+  preferred "element control" seqs
+    (Formula.eq (nth st (int 0)) (int 1)) "#nth_s_0";
+  preferred "sequence equality control"
+    (Map.Poly.of_alist_exn [ (s, si); (t, si) ])
+    (Formula.eq st et) "#eq_s_t"
 
 let () =
   let before_profile, before_assembled, before_whole = SP.diagnostic_times () in

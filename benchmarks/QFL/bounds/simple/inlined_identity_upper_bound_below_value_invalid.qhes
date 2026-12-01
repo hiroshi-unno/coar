@@ -1,0 +1,4 @@
+// Post 1 = 1, so the upper bound Post 1 <= 0.5 is false.
+Post 1.0 <= 0.5
+s.t.
+Post (x : real) : real =mu x;

@@ -1,6 +1,10 @@
 [
     "RCaml",
     {
+        "solver": [
+            "Filename",
+            "./config/solver/pcsat_rcaml.json"
+        ],
         "verbose": false
     }
 ]

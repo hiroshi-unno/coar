@@ -1,0 +1,6 @@
+/* the law allows f[0] = 5 and the invariant asks f[0] >= 6: invalid.  Its twin
+   law_function_ground_nu_valid.hes asks f[0] >= 1. */
+declare-forall-fun (f: int ->> int) :law f[0] >= 5;
+forall (n: int). Inv n
+s.t.
+Inv (n: int): bool =nu f[0] >= 6 /\ Inv (n + 1);

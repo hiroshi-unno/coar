@@ -1,1 +1,0 @@
-["Athena", { "route": ["Direct"], "llvmfront": "./config/llvmfront/termcomp.json", "assume": ["Assume_exits"], "solver": ["Filename", "./config/solver/muval_yesno_direct.json"] }]

@@ -805,3 +805,130 @@ let pair_coords ?(skip_base = false) ?(skip_cost = false) nvars ps =
           [ change c d; change d c ]
         |> Option.map fst
     | _ -> None
+
+(* [form_coords nkeep ps]: for polynomials in variables 0 .. n-1, an
+   invertible linear change of the variables 0 .. nkeep-1 (every variable
+   from nkeep on kept as it is) under which fewer (polynomial, variable)
+   incidences remain, or [None] when no step below lowers that count.
+   Each step makes one linear form a coordinate: for i < j < nkeep and
+   c <> 0 it puts z = x_i + c x_j either in place of x_i (x_i = z - c x_j,
+   so x_j leaves every polynomial that depends on x_i and x_j only through
+   the form) or in place of x_j (x_j = (z - x_i) / c, so x_i leaves them);
+   it takes the step that removes the most incidences net of those it adds
+   (a polynomial that mentions the replaced variable but not the other gains
+   the other), and repeats while that net is positive.  The candidate forms
+   are read off the polynomials' linear parts at the origin (the
+   coefficients of x_i and x_j when every other variable is 0), so a form
+   that is the argument of a callee's bound -- (16 x0^2 - 16 x0 + 3)(x1 + x2),
+   or a cubic in x1 + x2 beside the line x1 + x2 > 0 -- is found from its
+   linear neighbours.  Each step lowers the total number of incidences (the
+   replaced variable stays in every polynomial that mentioned it, but for
+   cancellation, and the other leaves or enters exactly as counted), so the
+   loop ends.
+   Exact whatever the choice: [down] and [up] are each other's inverse
+   (checked on the result) and fix every variable from nkeep on, so a caller
+   that keeps a prefix containing 0 .. nkeep-1 may decompose the transformed
+   polynomials and map its result back by [up].
+   Why: a covering's decomposition projects every polynomial onto the
+   variables below it, and a cubic of x0, x1, x2 that is a cubic of x0 and
+   x1 + x2 projects, with its neighbours, to resultants of high degree in the
+   given coordinates; with x1 + x2 a coordinate it is a plane curve. *)
+let form_coords nkeep ps =
+  let nv = 1 + List.fold_left (fun m p -> max m (Poly.level p)) (nkeep - 1) ps in
+  if nkeep < 2 then None
+  else
+    let q c = Poly.const c in
+    let ( +: ) = Poly.add and ( *: ) = Poly.mul in
+    let id () = Array.init nv Poly.var in
+    let mentions v p = Poly.degree v p > 0 in
+    (* the coefficient of x_v in p's restriction to the x_v axis *)
+    let lin p v =
+      let a =
+        Poly.coeffs_in v (compose (fun w -> if w = v then Poly.var v else Poly.zero) p)
+      in
+      if Array.length a < 2 then None
+      else match a.(1) with Poly.C c when not (Q.equal c Q.zero) -> Some c | _ -> None
+    in
+    (* z = x_i + c x_j placed at [i], or at [j] when [at_j] *)
+    let step i j c at_j =
+      let k = { down = id (); up = id () } in
+      let xi = Poly.var i and xj = Poly.var j in
+      (if not at_j then (
+         k.down.(i) <- xi +: (q (Q.neg c) *: xj);
+         k.up.(i) <- xi +: (q c *: xj))
+       else
+         let ci = Q.inv c in
+         k.down.(j) <- (q ci *: xj) +: (q (Q.neg ci) *: xi);
+         k.up.(j) <- xi +: (q c *: xj));
+      k
+    in
+    (* the incidences a step removes net of those it adds: [gone] is the
+       variable a polynomial may lose, [repl] the replaced one *)
+    let net ps i j at_j k =
+      let gone, repl = if at_j then (i, j) else (j, i) in
+      List.fold_left
+        (fun acc p ->
+          let p' = compose (fun v -> k.down.(v)) p in
+          let before = mentions gone p and after = mentions gone p' in
+          if before && not after then acc + 1
+          else if (not before) && after && mentions repl p then acc - 1
+          else acc)
+        0 ps
+    in
+    let best_step ps =
+      let cands = (* global-ok: local to one call *) ref [] in
+      List.iter
+        (fun p ->
+          for i = 0 to nkeep - 2 do
+            for j = i + 1 to nkeep - 1 do
+              if mentions i p && mentions j p then
+                match (lin p i, lin p j) with
+                | Some a, Some b ->
+                    let c = Q.div b a in
+                    if not (List.exists (fun (i', j', c') -> i = i' && j = j' && Q.equal c c') !cands)
+                    then cands := (i, j, c) :: !cands
+                | _ -> ()
+            done
+          done)
+        ps;
+      List.fold_left
+        (fun best (i, j, c) ->
+          List.fold_left
+            (fun best at_j ->
+              let k = step i j c at_j in
+              let n = net ps i j at_j k in
+              match best with
+              | Some (_, m) when m >= n -> best
+              | _ -> if n > 0 then Some (k, n) else best)
+            best [ false; true ])
+        None (List.rev !cands)
+      |> Option.map fst
+    in
+    let rec loop ps acc rounds =
+      if rounds > nkeep * nkeep then acc
+      else
+        match best_step ps with
+        | None -> acc
+        | Some k ->
+            let ps' = List.map (compose (fun v -> k.down.(v))) ps in
+            let acc' =
+              match acc with
+              | None -> k
+              | Some a ->
+                  (* x = a.down (k.down z) and z = k.up (a.up x) *)
+                  {
+                    down = Array.map (compose (fun v -> k.down.(v))) a.down;
+                    up = Array.map (compose (fun v -> a.up.(v))) k.up;
+                  }
+            in
+            loop ps' (Some acc') (rounds + 1)
+    in
+    match loop ps None 0 with
+    | None -> None
+    | Some k ->
+        Array.iteri
+          (fun v d ->
+            if not (Poly.equal (compose (fun w -> k.up.(w)) d) (Poly.var v)) then
+              failwith "Decomp.form_coords: the change is not inverted by its inverse")
+          k.down;
+        Some k

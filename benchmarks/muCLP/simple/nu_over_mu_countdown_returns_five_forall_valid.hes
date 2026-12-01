@@ -1,0 +1,16 @@
+/* Translated from the raw S-expression format of this repository's first MuVal inputs (2018-2019) by a
+   syntax-directed converter: the free variables of the query are universally quantified, each inline
+   fixpoint is a closed equation, and an enclosing fixpoint comes before the ones nested in its body.
+   The original's comments, written beside the S-expression and possibly abbreviating it:
+     let G x = if x < 0 then 5 else G (x - 1)
+     let F n = F (G n)
+     forall n. F n
+     F x =nu G' x /\ forall y. G x y => F y
+     G x y =mu (x < 0 /\ y = 5) \/ G x (y - 1)
+     G' x y =mu x < 0 \/ G' x (y - 1)
+   Verdict: VALID */
+forall (n: int). (F n)
+s.t.
+F (x: int): bool =nu ((G' x) /\ (forall (y: int). ((G x y) => (F y))));
+G' (x: int): bool =mu ((x < 0) \/ (G' (x - 1)));
+G (x: int) (r: int): bool =mu (((x < 0) /\ (r = 5)) \/ (G (x - 1) r));

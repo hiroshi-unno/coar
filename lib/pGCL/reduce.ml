@@ -15,7 +15,7 @@
    non-negative at the states where the flag is negative, which the program
    never reaches.
 
-   Four rewrites remove them.  Each preserves the value the query asks
+   Five rewrites remove them.  Each preserves the value the query asks
    about, so each preserves the query's verdict:
 
    - [specialise]: an argument position that every application fills with a
@@ -40,6 +40,24 @@
      argument of the same kind of position of an application is not read at
      all; the least (and the greatest) solution does not depend on it, so it
      is removed from the definitions, the applications and the query.
+   - [merge_affine]: positions of one sort that a function reads only through
+     one linear form (a continuation named over every declared variable, as
+     [F x r] read only as [r + x]) are merged into one position that carries
+     the form's value, and each application passes the form of its
+     arguments: the function equals the merged one composed with the form.
+
+   A problem may hold vectors (tuples) in equation bodies and the query's
+   bound, standing for its components ([QFL.Problem.components]: the [i]-th
+   takes the [i]-th element of every vector), as the pGCL frontend builds for
+   a query with a vector of post-expectations.  Each rewrite then acts on
+   every component at once and is, on each, an instance of the rewrite
+   described: a vector is closed only when every element is, a guard is
+   decided by the same evaluation in each component, a candidate set closed
+   under the applications of all components is closed under each one's (the
+   argument for [specialise] holds for any such closed set, not only the
+   greatest), a position is unread only when no component reads it, and a
+   query guard is lifted against a vector bound only when every element is
+   satisfied.  So every component keeps its value.
 
    None of them applies unless every equation is a least fixpoint with no
    annotation and no certificate, the shape [Program.wpt] produces for a
@@ -390,14 +408,27 @@ let rec lift_query_guard (qfl : QFL.Problem.t) : QFL.Problem.t =
               p.body;
             !found)
       in
+      (* a vector bound (the components of a query with a vector of
+         post-expectations, [QFL.Problem.components]) is satisfied by [b]
+         when every element is: the lifted guard then holds in every
+         component *)
+      let rec leaves t =
+        if T_tuple.is_tuple_cons t then
+          let _, elems, _ = T_tuple.let_tuple_cons t in
+          List.concat_map elems ~f:leaves
+        else [ t ]
+      in
       let satisfies b =
-        match (constant b, constant q.bound) with
-        | Some v, Some bound -> (
-            match (q.kind, q.strict) with
-            | LB, false -> Q.geq v bound
-            | LB, true -> Q.gt v bound
-            | UB, false -> Q.leq v bound
-            | UB, true -> Q.lt v bound)
+        match
+          (constant b, Option.all (List.map (leaves q.bound) ~f:constant))
+        with
+        | Some v, Some bounds ->
+            List.for_all bounds ~f:(fun bound ->
+                match (q.kind, q.strict) with
+                | LB, false -> Q.geq v bound
+                | LB, true -> Q.gt v bound
+                | UB, false -> Q.leq v bound
+                | UB, true -> Q.lt v bound)
         | _ -> false
       in
       match
@@ -533,17 +564,419 @@ let drop_unread (qfl : QFL.Problem.t) : QFL.Problem.t =
         in
         { preds; query }
 
-(* [reduce qfl]: the four rewrites, in the order that lets each feed the
+(* The affine view of an arithmetic term, for [merge_affine]: a sum of items
+   in their order of occurrence, each a constant, a coefficient times one of
+   the merged parameters, or a coefficient times any other term (kept as it
+   is). *)
+type item = IConst of Q.t | IParam of Ident.tvar * Q.t | IOther of Q.t * Term.t
+
+(* [arith_node ~is_s t]: [t] is a node [flatten] looks through: a parameter
+   being merged, a sum, a difference, a negation, or a product with a closed
+   factor *)
+let arith_node ~is_s t =
+  match t with
+  | Term.Var (x, _, _) -> is_s x
+  | Term.FunApp
+      ( ( T_int.Add | T_int.Sub | T_int.Neg | T_int.Nop | T_real.RAdd
+        | T_real.RSub | T_real.RNeg ),
+        _,
+        _ ) ->
+      true
+  | Term.FunApp ((T_int.Mul | T_real.RMul), [ a; b ], _) ->
+      Option.is_some (constant a) || Option.is_some (constant b)
+  | _ -> false
+
+(* [flatten ~is_s t]: the items of [t] read as [sum], in order; their sum
+   equals [t] in integer and in real arithmetic alike (only additions,
+   subtractions, negations and products by a closed factor are looked
+   through) *)
+let flatten ~is_s t =
+  let rec go coeff t acc =
+    match t with
+    | Term.Var (x, _, _) when is_s x -> IParam (x, coeff) :: acc
+    | Term.FunApp (T_int.Int n, [], _) -> IConst (Q.mul coeff (Q.of_bigint n)) :: acc
+    | Term.FunApp (T_real.Real q, [], _) -> IConst (Q.mul coeff q) :: acc
+    | Term.FunApp ((T_int.Neg | T_real.RNeg), [ a ], _) -> go (Q.neg coeff) a acc
+    | Term.FunApp (T_int.Nop, [ a ], _) -> go coeff a acc
+    | Term.FunApp ((T_int.Add | T_real.RAdd), [ a; b ], _) ->
+        go coeff b (go coeff a acc)
+    | Term.FunApp ((T_int.Sub | T_real.RSub), [ a; b ], _) ->
+        go (Q.neg coeff) b (go coeff a acc)
+    | Term.FunApp ((T_int.Mul | T_real.RMul), [ a; b ], _) -> (
+        match (constant a, constant b) with
+        | Some c, _ -> go (Q.mul coeff c) b acc
+        | None, Some c -> go (Q.mul coeff c) a acc
+        | None, None -> IOther (coeff, t) :: acc)
+    | _ -> IOther (coeff, t) :: acc
+  in
+  List.rev (go Q.one t [])
+
+let scale sort q t =
+  if Q.equal q Q.one then t
+  else if Q.equal q Q.minus_one then
+    if Term.is_int_sort sort then T_int.mk_neg t else T_real.mk_rneg t
+  else if Term.is_int_sort sort then T_int.mk_mul (literal sort q) t
+  else T_real.mk_rmul (literal sort q) t
+
+let sum sort = function
+  | [] -> literal sort Q.zero
+  | t :: ts ->
+      List.fold ts ~init:t ~f:(fun acc t ->
+          if Term.is_int_sort sort then T_int.mk_add acc t
+          else T_real.mk_radd acc t)
+
+let comparison = function
+  | T_int.Leq | T_int.Geq | T_int.Lt | T_int.Gt | T_real.RLeq | T_real.RGeq
+  | T_real.RLt | T_real.RGt | T_bool.Eq | T_bool.Neq ->
+      true
+  | _ -> false
+
+let numeric sort = Term.is_int_sort sort || Term.is_real_sort sort
+
+exception No_merge
+
+(* [abstract ~sort ~form ~pivot t]: [t] with every read of the parameters in
+   [form] (a map from parameter to coefficient [a_x], all non-zero, of sort
+   [sort]) replaced through [y], the parameter [pivot] standing for [l =
+   sum a_x x]; raises [No_merge] unless every such read lies in an
+   arithmetic node whose merged part is [c * l] for a constant [c] (an
+   integer for an integer sort), or in an atom comparing two sides whose
+   difference is such a node.  Guarantees: the result mentions no parameter
+   of [form] other than [pivot], and substituting [l] for [pivot] in it gives
+   a term equal to [t] in value (each rebuilt node is [c * l + rest] with
+   [rest] the node's other items, in their order).  Assumes no binder inside
+   [t] binds a parameter of [form] ([No_merge] otherwise). *)
+let abstract ~sort ~form ~pivot =
+  let params = Set.Poly.of_list (Map.Poly.keys form) in
+  let is_s x = Map.Poly.mem form x in
+  let a_pivot = Map.Poly.find_exn form pivot in
+  let disjoint vs = Set.is_empty (Set.inter vs params) in
+  let rec term t =
+    if disjoint (Term.tvs_of t) then t
+    else if arith_node ~is_s t then node (flatten ~is_s t)
+    else
+      match t with
+      | Term.Var _ -> raise No_merge
+      | Term.FunApp (T_array.ALambda ((x, _), _), _, _) when Set.mem params x ->
+          raise No_merge
+      | Term.FunApp (T_bool.Formula phi, args, info) ->
+          Term.mk_fsym_app ~info
+            (T_bool.Formula (formula phi))
+            (List.map args ~f:term)
+      | Term.FunApp (sym, args, info) ->
+          Term.mk_fsym_app ~info sym (List.map args ~f:term)
+      | Term.LetTerm (x, _, _, _, _) when Set.mem params x -> raise No_merge
+      | Term.LetTerm (x, s, d, b, info) ->
+          Term.mk_let_term ~info x s (term d) (term b)
+  and node items =
+    let coeff x =
+      List.fold items ~init:Q.zero ~f:(fun acc -> function
+        | IParam (y, c) when Ident.tvar_equal x y -> Q.add acc c
+        | _ -> acc)
+    in
+    let c = Q.div (coeff pivot) a_pivot in
+    if
+      not
+        (Map.Poly.for_alli form ~f:(fun ~key:x ~data:a ->
+             Q.equal (coeff x) (Q.mul c a)))
+    then raise No_merge;
+    if Term.is_int_sort sort && not (Z.equal (Q.den c) Z.one) then
+      raise No_merge;
+    let const =
+      List.fold items ~init:Q.zero ~f:(fun acc -> function
+        | IConst q -> Q.add acc q
+        | _ -> acc)
+    in
+    let y = Term.mk_var pivot sort in
+    let placed_y = ref false and placed_const = ref false in
+    let parts =
+      List.filter_map items ~f:(function
+        | IParam _ ->
+            if !placed_y || Q.equal c Q.zero then None
+            else (
+              placed_y := true;
+              Some (scale sort c y))
+        | IConst _ ->
+            if !placed_const || Q.equal const Q.zero then None
+            else (
+              placed_const := true;
+              Some (literal sort const))
+        | IOther (q, t) -> Some (scale sort q (term t)))
+    in
+    sum sort parts
+  and formula phi =
+    match phi with
+    | Formula.Atom (Atom.App (Predicate.Psym psym, [ t1; t2 ], ainfo), info)
+      when comparison psym && numeric (Term.sort_of t1) -> (
+        try
+          Formula.mk_atom ~info
+            (Atom.mk_psym_app ~info:ainfo psym [ term t1; term t2 ])
+        with No_merge ->
+          let s1 = Term.sort_of t1 in
+          let diff =
+            if Term.is_int_sort s1 then T_int.mk_sub t1 t2
+            else T_real.mk_rsub t1 t2
+          in
+          Formula.mk_atom ~info
+            (Atom.mk_psym_app ~info:ainfo psym [ term diff; literal s1 Q.zero ]))
+    | Formula.Atom (Atom.App ((Predicate.Psym _ as p), ts, ainfo), info)
+    | Formula.Atom (Atom.App ((Predicate.Var _ as p), ts, ainfo), info) ->
+        Formula.mk_atom ~info (Atom.mk_app ~info:ainfo p (List.map ts ~f:term))
+    | Formula.Atom (Atom.App (Predicate.Fixpoint _, _, _), _) -> raise No_merge
+    | Formula.Atom ((Atom.True _ | Atom.False _), _) -> phi
+    | Formula.UnaryOp (op, p, info) -> Formula.mk_unop ~info op (formula p)
+    | Formula.BinaryOp (op, p, q, info) ->
+        Formula.mk_binop ~info op (formula p) (formula q)
+    | Formula.Bind (b, senv, p, info) ->
+        if List.exists senv ~f:(fun (x, _) -> Set.mem params x) then
+          raise No_merge;
+        Formula.mk_bind ~info b senv (formula p)
+    | Formula.LetFormula (x, s, d, p, info) ->
+        if Set.mem params x then raise No_merge;
+        Formula.mk_let_formula ~info x s (term d) (formula p)
+    | Formula.LetRec _ -> raise No_merge
+  in
+  term
+
+(* [forms ~params t]: the candidate merged parts of [t]: for each arithmetic
+   node of [t] (and each difference of a comparison's sides), its
+   coefficients on the parameters [params] (all of one sort) when at least
+   two are non-zero, in the order met *)
+let forms ~params t =
+  let is_s x = List.mem params x ~equal:Ident.tvar_equal in
+  let found = ref [] in
+  let record items =
+    let v =
+      List.fold items ~init:Map.Poly.empty ~f:(fun acc -> function
+        | IParam (x, c) -> Map.Poly.update acc x ~f:(function
+            | None -> c
+            | Some d -> Q.add c d)
+        | _ -> acc)
+      |> Map.Poly.filter ~f:(fun c -> not (Q.equal c Q.zero))
+    in
+    if Map.Poly.length v >= 2 then found := v :: !found
+  in
+  let rec term t =
+    if arith_node ~is_s t then (
+      let items = flatten ~is_s t in
+      record items;
+      List.iter items ~f:(function IOther (_, t) -> sub t | _ -> ()))
+    else sub t
+  and sub t =
+    match t with
+    | Term.Var _ -> ()
+    | Term.FunApp (T_bool.Formula phi, args, _) ->
+        formula phi;
+        List.iter args ~f:term
+    | Term.FunApp (_, args, _) -> List.iter args ~f:term
+    | Term.LetTerm (_, _, d, b, _) ->
+        term d;
+        term b
+  and formula phi =
+    match phi with
+    | Formula.Atom (Atom.App (Predicate.Psym psym, [ t1; t2 ], _), _)
+      when comparison psym && numeric (Term.sort_of t1) ->
+        term t1;
+        term t2;
+        let s1 = Term.sort_of t1 in
+        record
+          (flatten ~is_s
+             (if Term.is_int_sort s1 then T_int.mk_sub t1 t2
+              else T_real.mk_rsub t1 t2))
+    | Formula.Atom (Atom.App (_, ts, _), _) -> List.iter ts ~f:term
+    | Formula.Atom _ -> ()
+    | Formula.UnaryOp (_, p, _) -> formula p
+    | Formula.BinaryOp (_, p, q, _) ->
+        formula p;
+        formula q
+    | Formula.Bind (_, _, p, _) -> formula p
+    | Formula.LetFormula (_, _, d, p, _) ->
+        term d;
+        formula p
+    | Formula.LetRec _ -> ()
+  in
+  term t;
+  List.rev !found
+
+(* [map_apps ~f t]: [t] with every application [f args] of the function [f]
+   replaced by [app sym args'], [args'] the arguments rewritten, and nothing
+   else touched (no guard is decided); [Unsupported] when a formula inside
+   [t] mentions [f], which this traversal does not enter *)
+let map_apps ~f:fn ~app =
+  let rec go t =
+    match t with
+    | Term.Var _ -> t
+    | Term.FunApp ((FVar (g, _, _) as sym), args, _) when Ident.tvar_equal g fn
+      ->
+        app sym (List.map args ~f:go)
+    | Term.FunApp (T_bool.Formula phi, _, _)
+      when Set.mem (Formula.tvs_of phi) fn ->
+        raise Unsupported
+    | Term.FunApp (sym, args, info) ->
+        Term.mk_fsym_app ~info sym (List.map args ~f:go)
+    | Term.LetTerm (x, s, d, b, info) -> Term.mk_let_term ~info x s (go d) (go b)
+  in
+  go
+
+(* [merge_affine qfl]: positions of one function merged into one where the
+   function reads them only through one linear form.  For a function [F]
+   with parameters [p], a set [S] of at least two of them of one numeric
+   sort, and a linear form [l = sum_{x in S} a_x x] (every [a_x] non-zero;
+   integers with no common divisor for an integer sort), when every read of
+   [S] in [F]'s body -- after [F]'s own applications are rewritten as below
+   -- lies inside an arithmetic node whose [S]-part is [c * l], [F]'s
+   positions [S] are replaced by one, [y] (the first of them, keeping its
+   name): each node becomes [c * y] plus its other items, and every
+   application [F e], in every body and in the query, passes [l(e_S)] at
+   [y].
+   Exactness: with [G] the rewritten function, every Kleene iterate satisfies
+   [F_n p = G_n (l p_S) p_rest] (induction on [n]: the body rewritten
+   reads [S] only through [l], and the applications are rewritten the same
+   way), so the least solutions satisfy [F = G o l], and every other function
+   and the query keep their values; recursive functions included.
+   Assumes the shape [applies] checks (least fixpoints only).  Leaves a
+   function whose argument constraints mention a position of [S] alone (the
+   constraints would have to be read through [l] too).  Each merge removes
+   a position, so the loop ends; [qfl] is returned itself when nothing
+   merges. *)
+let merge_affine (qfl : QFL.Problem.t) : QFL.Problem.t =
+  match query_head qfl.query with
+  | None -> qfl
+  | Some _ ->
+      let try_merge (qfl : QFL.Problem.t) (p : QFL.Pred.t) =
+        let by_sort =
+          List.filter_map p.args ~f:(fun (_, s) ->
+              if numeric s then Some s else None)
+          |> List.dedup_and_sort ~compare:Stdlib.compare
+        in
+        let index x =
+          List.findi p.args ~f:(fun _ (y, _) -> Ident.tvar_equal x y)
+          |> Option.value_exn |> fst
+        in
+        let attempt sort (v : (Ident.tvar, Q.t) Map.Poly.t) =
+          let pivot =
+            List.min_elt (Map.Poly.keys v) ~compare:(fun x y ->
+                Int.compare (index x) (index y))
+            |> Option.value_exn
+          in
+          let form =
+            if Term.is_int_sort sort then
+              let g =
+                Map.Poly.fold v ~init:Z.zero ~f:(fun ~key:_ ~data:c g ->
+                    Z.gcd g (Q.num c))
+              in
+              let g = if Q.sign (Map.Poly.find_exn v pivot) < 0 then Z.neg g else g in
+              Map.Poly.map v ~f:(fun c -> Q.div c (Q.of_bigint g))
+            else
+              let a = Map.Poly.find_exn v pivot in
+              Map.Poly.map v ~f:(fun c -> Q.div c a)
+          in
+          let merged x = Map.Poly.mem form x in
+          if
+            List.exists p.arg_constrs ~f:(fun phi ->
+                Set.exists (Formula.tvs_of phi) ~f:merged)
+          then None
+          else
+            let positions =
+              List.filter_mapi p.args ~f:(fun i (x, _) ->
+                  if merged x then Some i else None)
+            in
+            let keep i = not (List.mem positions i ~equal:Int.equal) || i = index pivot in
+            (* [F e] -> [F (l e_S) e_rest] *)
+            let app sym args =
+              let l_of =
+                List.filter_mapi args ~f:(fun i e ->
+                    let x, _ = List.nth_exn p.args i in
+                    Option.map (Map.Poly.find form x) ~f:(fun a -> (a, e)))
+              in
+              let l =
+                match Option.all (List.map l_of ~f:(fun (_, e) -> constant e)) with
+                | Some vs ->
+                    literal sort
+                      (List.fold2_exn l_of vs ~init:Q.zero ~f:(fun acc (a, _) v ->
+                           Q.add acc (Q.mul a v)))
+                | None -> sum sort (List.map l_of ~f:(fun (a, e) -> scale sort a e))
+              in
+              let args =
+                List.filter_mapi args ~f:(fun i e ->
+                    if i = index pivot then Some l
+                    else if keep i then Some e
+                    else None)
+              in
+              match sym with
+              | FVar (g, sorts, sret) ->
+                  Term.mk_fvar_app g
+                    (List.filteri sorts ~f:(fun i _ -> keep i))
+                    sret args
+              | _ -> assert false
+            in
+            let rw = map_apps ~f:p.name ~app in
+            match
+              abstract ~sort ~form ~pivot (rw p.body)
+            with
+            | exception No_merge -> None
+            | body ->
+                let preds =
+                  List.map qfl.preds ~f:(fun (q : QFL.Pred.t) ->
+                      if Ident.tvar_equal q.name p.name then
+                        { q with args = List.filteri q.args ~f:(fun i _ -> keep i); body }
+                      else { q with body = rw q.body })
+                in
+                let query =
+                  match query_head qfl.query with
+                  | Some (head, args) when Ident.tvar_equal head p.name -> (
+                      match
+                        rw
+                          (Term.mk_fvar_app head
+                             (List.map p.args ~f:snd)
+                             T_real.SReal args)
+                      with
+                      | Term.FunApp (FVar (_, _, _), args, _) ->
+                          with_query_args qfl.query head args
+                      | _ -> assert false)
+                  | _ -> qfl.query
+                in
+                Some QFL.Problem.{ preds; query }
+        in
+        List.find_map by_sort ~f:(fun sort ->
+            let params =
+              List.filter_map p.args ~f:(fun (x, s) ->
+                  if Stdlib.(s = sort) then Some x else None)
+            in
+            if List.length params < 2 then None
+            else
+              forms ~params p.body
+              |> List.dedup_and_sort ~compare:(fun v w ->
+                     Stdlib.compare (Map.Poly.to_alist v) (Map.Poly.to_alist w))
+              |> List.find_map ~f:(attempt sort))
+      in
+      let rec loop qfl =
+        match
+          List.find_map qfl.QFL.Problem.preds ~f:(try_merge qfl)
+        with
+        | None -> qfl
+        | Some qfl ->
+            Common.ActCensus.note "pgcl_reduce.merge_affine";
+            loop qfl
+      in
+      loop qfl
+
+(* [reduce qfl]: the five rewrites, in the order that lets each feed the
    next: specialisation decides the flag's guards and leaves copies whose
    values are constants, whose substitution exposes the query's guard, and
-   all three leave arguments the last rewrite drops.  Returns [qfl] itself
-   when the problem is not of the shape every rewrite assumes ([applies]) *)
+   all three leave arguments the fourth rewrite drops; the positions left
+   are then merged where a function reads them through one linear form.
+   Returns [qfl] itself when the problem is not of the shape every rewrite
+   assumes ([applies]) *)
 let reduce (qfl : QFL.Problem.t) : QFL.Problem.t =
+  (* reported so that a census of [pgcl_reduce.merge_affine] can tell a run
+     that never reached the rewrites from one where nothing merged *)
+  Common.ActCensus.note "pgcl_reduce.reached";
   if not (applies qfl) then qfl
   else
     match
       let qfl = Option.value (specialise qfl) ~default:qfl in
-      drop_unread (lift_query_guard (inline_closed qfl))
+      merge_affine (drop_unread (lift_query_guard (inline_closed qfl)))
     with
     | reduced -> reduced
     | exception Unsupported -> qfl

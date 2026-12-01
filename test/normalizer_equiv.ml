@@ -10,6 +10,9 @@
    The shapes [Evaluator.simplify_normal_forms] changes are checked with it on:
    equivalent to the input, different from the switch-off output, and a fixed
    point of a second pass.
+   The Boolean conditionals [Evaluator.simplify_bool_ite_connectives] rewrites
+   into connectives are checked with it on: equivalent to the input,
+   different from the switch-off output, and free of conditionals.
    The two sequence rewrites beside the simplifier -- a read of a concatenation
    split by index, and a clause's definition of a sequence variable substituted
    away -- are checked here too, the second under the universal closure. *)
@@ -23,6 +26,19 @@ let z = Term.mk_var (Ident.Tvar "z") T_int.SInt
 let r = Term.mk_var (Ident.Tvar "r") T_real.SReal
 let i n = T_int.mk_int (Z.of_int n)
 let big = T_int.mk_int Z.(pow (of_int 2) 70)
+
+let shadowed_quantifiers () =
+  let name = Ident.Tvar "shadowed" in
+  let int_var = Term.mk_var name T_int.SInt in
+  let bool_var = Term.mk_var name T_bool.SBool in
+  Formula.
+    [
+      mk_forall [ (name, T_int.SInt) ]
+        (mk_forall [ (name, T_bool.SBool) ]
+           (eq bool_var (T_bool.mk_true ())));
+      mk_exists [ (name, T_bool.SBool) ]
+        (mk_exists [ (name, T_int.SInt) ] (eq int_var (i 0)));
+    ]
 
 (* Formulas chosen to exercise the rewrites the two functions actually do:
    monomial collection, coefficient normalisation, [Geq]/[Gt] conversion, datatype
@@ -59,6 +75,12 @@ let cases : Formula.t list =
     exists [ (Ident.Tvar "x", T_int.SInt) ]
       (exists [ (Ident.Tvar "y", T_int.SInt) ]
          (and_of [ lt x y; eq (T_int.mk_add x y) z ]));
+    (* Shadowing is legal in the typed API.  These two blocks must stay nested:
+       one name-keyed quantifier block cannot represent both declarations. *)
+    List.nth_exn (shadowed_quantifiers ()) 0;
+    List.nth_exn (shadowed_quantifiers ()) 1;
+    mk_neg (List.nth_exn (shadowed_quantifiers ()) 0);
+    mk_neg (List.nth_exn (shadowed_quantifiers ()) 1);
     (* constants beyond a native int, which the simplifier must fold in [Z] *)
     geq (T_int.mk_add x big) (T_int.mk_add big (i 1));
     eq
@@ -77,6 +99,7 @@ let () =
       binders_outer_first = false;
       evaluate_sequences = false;
       skip_settled_bv_eval = false;
+      bool_ite_connectives = false;
     }
   in
   let on : Evaluator.simplifier_policy =
@@ -88,6 +111,7 @@ let () =
       binders_outer_first = true;
       evaluate_sequences = true;
       skip_settled_bv_eval = true;
+      bool_ite_connectives = true;
     }
   in
   let observes expected =
@@ -98,6 +122,7 @@ let () =
     && Bool.equal (Evaluator.binders_outer_first_on ()) expected
     && Bool.equal (Evaluator.evaluate_sequences_on ()) expected
     && Bool.equal (Evaluator.skip_settled_bv_eval_on ()) expected
+    && Bool.equal (Evaluator.bool_ite_connectives_on ()) expected
   in
   Evaluator.with_simplifier_policy on (fun () ->
       assert (observes true);
@@ -105,6 +130,40 @@ let () =
       assert (observes true);
       assert (Domain.join (Domain.spawn (fun () -> observes true))));
   assert (observes false);
+  let has_nested_shadow = function
+    | Formula.Bind
+        ( binder,
+          [ (x, _) ],
+          Formula.Bind (binder', [ (y, _) ], _, _),
+          _ ) ->
+        Stdlib.(binder = binder') && Ident.tvar_equal x y
+    | _ -> false
+  in
+  let is_merged_pair = function
+    | Formula.Bind (_, [ _; _ ], _, _) -> true
+    | _ -> false
+  in
+  let distinct =
+    Formula.mk_forall [ (Ident.Tvar "outer", T_int.SInt) ]
+      (Formula.mk_forall [ (Ident.Tvar "inner", T_bool.SBool) ]
+         (Formula.eq
+            (Term.mk_var (Ident.Tvar "inner") T_bool.SBool)
+            (T_bool.mk_true ())))
+  in
+  List.iter [ off; { off with binders_outer_first = true } ] ~f:(fun policy ->
+      Evaluator.with_simplifier_policy policy (fun () ->
+          List.iter (shadowed_quantifiers ()) ~f:(fun phi ->
+              let simplified = Evaluator.simplify phi in
+              assert (has_nested_shadow simplified);
+              ignore
+                (Typeinf.typeinf_formula ~print:(fun _ -> ()) ~default:None
+                   ~to_sus:true simplified);
+              let negated = Evaluator.simplify_neg phi in
+              assert (has_nested_shadow negated);
+              ignore
+                (Typeinf.typeinf_formula ~print:(fun _ -> ()) ~default:None
+                   ~to_sus:true negated));
+          assert (is_merged_pair (Evaluator.simplify distinct))));
   (* NORMALIZER_EQUIV_OUTER_FIRST=1: every check with the simplifier merging
      a nested quantifier block outer variables first *)
   if Option.is_some (Sys.getenv "NORMALIZER_EQUIV_OUTER_FIRST") then
@@ -464,6 +523,55 @@ let () =
           (Formula.str_of phi) (Formula.str_of on) (Formula.str_of twice)));
   printf "normal-form cases changed by the switch: %d of %d\n" !nf_changed
     (List.length nf_cases);
+  (* The Boolean conditionals of [Evaluator.simplify_bool_ite_connectives]:
+     each case, simplified with the switch on, is equivalent to the input in
+     every model, comes out differently than with the switch off (so the rule
+     fires and the check cannot pass on an inert switch), and keeps no
+     conditional.  The first is a frontend's unsigned comparison [x <u y] over
+     integers; the second the same with [x] fixed to 1, where the sign test
+     folds and one comparison and one sign test remain; the rest are the four
+     constant-branch shapes. *)
+  let tf phi = T_bool.of_formula phi in
+  let tt = T_bool.mk_true () and ff = T_bool.mk_false () in
+  let bite c a b = T_bool.mk_if_then_else (tf c) a b in
+  let unsigned_lt u v =
+    Formula.(
+      bite (geq u (i 0))
+        (bite (geq v (i 0)) (tf (lt u v)) tt)
+        (bite (lt v (i 0)) (tf (lt u v)) ff))
+  in
+  let truth t = Formula.eq t (T_bool.mk_true ()) in
+  let bite_cases =
+    Formula.
+      [
+        truth (unsigned_lt x y);
+        or_of [ truth (unsigned_lt (i 1) y); leq z (i 0) ];
+        mk_neg (truth (unsigned_lt y x));
+        truth (bite (leq x y) (tf (lt z (i 0))) ff);
+        truth (bite (leq x y) (tf (lt z (i 0))) tt);
+        truth (bite (leq x y) tt (tf (lt z (i 0))));
+        truth (bite (leq x y) ff (tf (lt z (i 0))));
+      ]
+  in
+  let bite_changed = ref 0 in
+  List.iteri bite_cases ~f:(fun k phi ->
+      Atomic.set Evaluator.simplify_bool_ite_connectives false;
+      let off = Evaluator.simplify phi in
+      Atomic.set Evaluator.simplify_bool_ite_connectives true;
+      let on = Evaluator.simplify phi in
+      Atomic.set Evaluator.simplify_bool_ite_connectives false;
+      pointwise "simplify (Boolean conditionals)" phi on;
+      let has_ite =
+        Set.exists (Formula.funsyms_of on) ~f:(function
+          | T_bool.IfThenElse -> true
+          | _ -> false)
+      in
+      if (not (Stdlib.( = ) off on)) && not has_ite then incr bite_changed
+      else
+        printf "BOOLEAN-CONDITIONAL CASE %d NOT REWRITTEN: %s\n  became: %s\n" k
+          (Formula.str_of phi) (Formula.str_of on));
+  printf "Boolean-conditional cases rewritten by the switch: %d of %d\n"
+    !bite_changed (List.length bite_cases);
   (* The one-point rule beside the simplifier: a bound variable that an
      equation of its block defines, isolated through [+], [-], unary [-] (integer
      and real) and, with [isolate_through_ite] on, a conditional whose branches
@@ -543,4 +651,8 @@ let () =
      failing: whoever runs it in a script sees success.  A DIFFERING formula is a
      violation; an UNDECIDED one is not -- it is the solver declining, and
      turning that into a failure would be the opposite mistake. *)
-  if !diff > 0 || !nf_changed < List.length nf_cases then exit 1
+  if
+    !diff > 0
+    || !nf_changed < List.length nf_cases
+    || !bite_changed < List.length bite_cases
+  then exit 1

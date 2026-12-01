@@ -1,6 +1,8 @@
 # Expected result per source of benchmarks/upstream/infinite-state-reactive-synthesis-benchmarks (b6f045ae) and of the thesis-only sources below, read by script/gen_issy_hes.py.
 # Columns: source <TAB> thesis artifact (Zenodo 21706885, scripts/benchmarks.py) <TAB> TACAS 2026 artifact (Zenodo 18163658, artifact/scripts/benchmarks.py). <TAB> (optional) the verdict the source's own paper reports, where no artifact annotates it (each section below names the paper).
 # REAL = realizable (MuVal answers valid), UNREAL = unrealizable (invalid), - = not annotated or not listed.
+# cav25-heim-empty-add-rem-2-1-unreal: fourth field REAL from a hand proof, not a paper: the system wins by
+#   emptying one queue at a time and switching when it is empty; both artifacts' UNREAL comes from issy, so the source reads `disputed`.
 cav24-schmuck-chain-4.rpg	REAL	REAL
 cav24-schmuck-chain-5.rpg	REAL	REAL
 cav24-schmuck-chain-6.rpg	REAL	REAL
@@ -52,7 +54,7 @@ cav25-heim-counter-3-10-formula.issy	REAL	REAL
 cav25-heim-counter-3-10-game.issy	REAL	REAL
 cav25-heim-counter-3-7-formula.issy	REAL	REAL
 cav25-heim-counter-3-7-game.issy	REAL	REAL
-cav25-heim-empty-add-rem-2-1-unreal.issy	UNREAL	UNREAL
+cav25-heim-empty-add-rem-2-1-unreal.issy	UNREAL	UNREAL	REAL
 cav25-heim-empty-add-rem-2-1.issy	REAL	REAL
 cav25-heim-empty-balance-add-rem-2-1-2.issy	REAL	REAL
 cav25-heim-example-v1.issy	REAL	REAL
@@ -293,6 +295,6 @@ thesis-heim-simple-symbolic-reasoning-3.issy	UNREAL	-
 thesis-heim-simple-symbolic-reasoning-4.issy	UNREAL	-
 thesis-heim-simple-symbolic-reasoning-5.issy	REAL	-
 thesis-heim-simple-symbolic-reasoning-6.issy	REAL	-
-# In-house hand encodings (benchmarks/issy_inhouse, generated with --src benchmarks/issy_inhouse): third label column from the paper the
+# In-house hand encodings (benchmarks/Issy, generated with --src benchmarks/Issy): third label column from the paper the
 # file encodes, as its header says.  isola24-*: Maderbacher, Windisch and Bloem, ISoLA 2024, Table 1 (column R.).
 isola24-maderbacher-intro-example.issy	-	-	REAL

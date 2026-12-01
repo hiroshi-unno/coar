@@ -21,6 +21,7 @@ let () =
   let floats_havoc = ref false in
   let wrap_cases = ref false in
   let signed_overflow_stops = ref false in
+  let signed_overflow_arbitrary = ref false in
   let output = ref None in
   let passes = ref Passes.default in
   let switch name ~default what set =
@@ -89,14 +90,27 @@ let () =
          on stderr, since an answer holds only under that assumption" );
       ( "--signed-overflow",
         Arg.Symbol
-          ([ "continues"; "stops" ], fun v -> signed_overflow_stops := v = "stops"),
-        " with --mode int or int-bitwise, what a signed overflow (an add, sub, \
-         mul or shl with nsw leaving the signed range, INT_MIN / -1, the \
-         absolute value of INT_MIN) does: the execution goes on with the \
-         mathematical value (continues, the default), or it is undefined \
-         behaviour and the execution stops there (stops), as in bv and \
-         int-wrap-unsigned.  Not for an input whose signed wrap-around the \
-         rewriting has made explicit (Ptr2Arr's --wrap-integers=all)" );
+          ( [ "continues"; "stops"; "arbitrary" ],
+            fun v ->
+              signed_overflow_stops := v = "stops";
+              signed_overflow_arbitrary := v = "arbitrary" ),
+        " what a signed overflow (an add, sub, mul or shl with nsw leaving \
+         the signed range, INT_MIN / -1 and INT_MIN % -1, the absolute value \
+         of INT_MIN) does.  With --mode int or int-bitwise: the execution \
+         goes on with the mathematical value (continues, the default), or it \
+         is undefined behaviour and the execution stops there (stops), as in \
+         bv and int-wrap-unsigned.  In every mode but int-wrap-all and \
+         --unbounded-nondet: it yields an arbitrary value of its type, each \
+         choice an execution of its own (arbitrary): any vector in bv, any \
+         representative in int-wrap-unsigned, any value of the signed range \
+         in int and int-bitwise; so does a left shift that clang's \
+         -fsanitize=shift-base -fsanitize-trap=shift-base check rejects, \
+         which the input must have been compiled with for its shifts to be \
+         read so.  A YES then holds for every implementation in which such \
+         an operation yields some value of its type or ends the program; a \
+         NO may rest on a chosen value.  stops and continues are not for an \
+         input whose signed wrap-around the rewriting has made explicit \
+         (Ptr2Arr's --wrap-integers=all)" );
       ( "--wrap-form",
         Arg.Symbol ([ "modulo"; "cases" ], fun v -> wrap_cases := v = "cases"),
         " with --mode int or int-bitwise, how a reduction of Ptr2Arr's \
@@ -186,6 +200,7 @@ let () =
       floats_havoc = !floats_havoc;
       wrap_cases = !wrap_cases;
       signed_overflow_stops = !signed_overflow_stops;
+      signed_overflow_arbitrary = !signed_overflow_arbitrary;
       external_no_effect = !external_no_effect;
       dump_ll = !dump_ll;
     }

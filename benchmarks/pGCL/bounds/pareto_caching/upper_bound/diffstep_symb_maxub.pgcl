@@ -1,0 +1,14 @@
+# A query with one bound per post-condition, written in-house from Kazuki Watanabe's hand-written QFL problem
+# upper_bound/diffstep_symb_maxub by its structure: one loop, a tick for each constant reward, a nondeterministic
+# choice for max (min against a lower bound), a diverging branch for missing probability mass, and the
+# post-expectation and the bound as vectors (one query per index, as the QFL problem's lists are read).
+real x;
+real y;
+
+x := 4;
+y := 1;
+while (x >= 2) {
+	{ tick(2); { x := x - 1 } [2/3] { x := x - 2 } } [] { tick(3); { x := x - 2 } [2/3] { x := x - 1 } }
+}
+
+?Ert[[not (x >= 2)] * ([not (y = 0)] * ([y <= 4] * ([x = 0] * (100 - 10 * y) + [not (x = 0)] * ([x = 1] * (10 * y))) + [not (y <= 4)] * ([y <= 8] * ([x = 0] * (10 * (y - 4)) + [not (x = 0)] * ([x = 1] * (100 - 10 * (y - 4)))))))] <= 70

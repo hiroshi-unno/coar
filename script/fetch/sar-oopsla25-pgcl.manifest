@@ -1,5 +1,5 @@
-# sar-oopsla25-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.7.16 (branch benchauto-1122).
+# sar-oopsla25-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.7.16.
 gen_sar_pgcl.py	benchmarks/pGCL/bounds/sar-oopsla25/refused.tsv	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 gen_sar_pgcl.py	benchmarks/pGCL/bounds/sar-oopsla25/table1_colorado/_10_Cart_0.5.pgcl	00cdf9d4ae35c72d573a656f0c0590ea72821dc6dcd50fbf9d4624057e2a4452
 gen_sar_pgcl.py	benchmarks/pGCL/bounds/sar-oopsla25/table1_colorado/_11_Carton5_5_0.2.pgcl	9a0094cb9426c2b79fa6b911db4f73379f8670a8326e3695dfe65ffd694d494b

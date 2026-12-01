@@ -20,7 +20,14 @@
    - [Athena.Pipeline.run_overrides]: the angelic value choice in the run
      with undefined behaviour read as stopping under [Arbitrary_value] only;
    - the same for [progress_rule]: read with [Is_violation] or [Three_valued]
-     on the direct route only.
+     on the direct route only;
+   - [run_overrides ~witness]: both runs print their certificates and only
+     the run reading undefined behaviour as anything labels its guards;
+   - [verdict_line], [after_verdict_lines] and [ub_events_reached] on a
+     run's output with certificate lines after the verdict, and without,
+     MuVal's own [error-reached] line among them (one site, not repeated);
+   - [input_position]: a prepared program's position mapped to the input
+     statement holding it through the rewriting's source map.
 
    One line per case, then the count; exits 1 when a case differs.
    Run with ./_build/default/test/athena_three_valued.exe *)
@@ -196,5 +203,98 @@ let () =
         (sprintf "progress %s %s %s" route ub progress)
         (String.equal got want)
         (sprintf "want %s, got %s" want got));
+  (* with Athena's [witness]: both runs map their predicates and print their
+     certificates, and only the run reading undefined behaviour as anything
+     names each guard's failure; the members stated once *)
+  List.iter
+    [ (true, "Literal_c", true); (true, "Stop_path", false);
+      (false, "Literal_c", false); (false, "Stop_path", false) ]
+    ~f:(fun (witness, reading, events) ->
+      let o =
+        run_overrides ~witness ~arbitrary:false reading
+          [ ("ub_events", `Bool false); ("witness", `Bool false) ]
+      in
+      let count k = List.count o ~f:(fun (k', _) -> String.equal k k') in
+      let is k v =
+        List.exists o ~f:(fun (k', v') ->
+            String.equal k k' && Yojson.Safe.equal v' (`Bool v))
+      in
+      check
+        (sprintf "witness members %b %s" witness reading)
+        (count "ub_events" <= 1 && count "witness" = 1
+        && count "ub_only_errors" <= 1
+        && Bool.equal (is "witness" true) witness
+        && Bool.equal (is "ub_events" true) events
+        && Bool.equal (is "ub_only_errors" true) events)
+        (Yojson.Safe.to_string (`Assoc o)));
+  (* the verdict line of a run that writes certificate lines after it, and
+     those lines; a run without a verdict line *)
+  let file = Stdlib.Filename.temp_file "athena_three_valued" ".out" in
+  let with_lines lines f =
+    Out_channel.write_lines file lines;
+    f ()
+  in
+  List.iter
+    [ ([ "NO"; "(error-event \"ub_add_12_7\")"; "(end (function \"main\"))" ],
+       "NO", 2, [ "add at line 12, column 7" ]);
+      ([ "YES" ], "YES", 0, []);
+      ([ "noise"; "MAYBE" ], "MAYBE", 0, []);
+      ([ "NO"; "(error-event \"ub_llvm_ubsantrap_0_0\")" ], "NO", 1,
+       [ "llvm_ubsantrap at line 0, column 0" ]);
+      ([ "NO"; "(error-event \"overflow\")" ], "NO", 1, []);
+      ([ "NO"; "(error-reached Error_event_ub_add_6_9__8 (evidence ground-leaf))";
+         "(error-event \"ub_add_6_9\")" ], "NO", 2, [ "add at line 6, column 9" ]);
+      ([ "NO"; "(error-reached Error_event_overflow__2 (evidence ground-leaf))" ],
+       "NO", 1, []);
+      ([ "partial" ], "partial", 0, []) ]
+    ~f:(fun (lines, want, after, sites) ->
+      with_lines lines (fun () ->
+          let got = verdict_line file in
+          let rest = after_verdict_lines file in
+          let reached = ub_events_reached rest in
+          check
+            (sprintf "verdict line of %s" (String.concat ~sep:"|" lines))
+            (String.equal got want
+            && List.length rest = after
+            && List.equal String.equal reached sites)
+            (sprintf "got %s, %d after, sites %s" got (List.length rest)
+               (String.concat ~sep:";" reached))));
+  Stdlib.Sys.remove file;
+  (* a prepared program's position mapped to the input statement holding it
+     through the rewriting's source map: the last statement at or before
+     it; none for a statement the rewriting made, before every statement,
+     or without a record *)
+  let record = Stdlib.Filename.temp_file "athena_three_valued" ".p2a.json" in
+  let stmt ol oc input =
+    `Assoc
+      [ ("output_line", `Int ol); ("output_column", `Int oc);
+        ( "input",
+          match input with
+          | Some (l, c) -> `Assoc [ ("line", `Int l); ("column", `Int c) ]
+          | None -> `Null ) ]
+  in
+  Yojson.Safe.to_file record
+    (`Assoc
+       [ ( "source_map",
+           `Assoc
+             [ ( "statements",
+                 `List
+                   [ stmt 5 3 (Some (3, 18)); stmt 6 3 (Some (3, 41));
+                     stmt 7 1 None ] ) ] ) ]);
+  List.iter
+    [ ((6, 12), Some (3, 41)); ((5, 9), Some (3, 18)); ((7, 4), None);
+      ((4, 1), None) ]
+    ~f:(fun ((line, col), want) ->
+      let got = input_position record ~line ~col in
+      check
+        (sprintf "input position of %d:%d" line col)
+        (Option.equal (fun (a, b) (c, d) -> a = c && b = d) got want)
+        (match got with
+        | Some (l, c) -> sprintf "%d:%d" l c
+        | None -> "none"));
+  check "input position without a record"
+    (Option.is_none (input_position (record ^ ".missing") ~line:6 ~col:12))
+    "a position";
+  Stdlib.Sys.remove record;
   printf "%d cases, %d not as expected\n" !cases !bad;
   exit (if !bad = 0 then 0 else 1)

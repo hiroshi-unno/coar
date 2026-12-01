@@ -1,9 +1,5 @@
 # outputs of script/gen_muclp_pbes.sh merc-pbes, pinned: name<TAB>sha256 of the .hes, or REFUSED or TOOLARGE
-# 2026-11-10 (task pbesall-1110): mCRL2 202607.0 outputs added; a name on several lines accepts each (mCRL2 prints some PBESs in another order of summands or variables from run to run)
-# 2026-11-10 (task pbeslist-1110): lists, sets over enumerations and map graphs translated; TXT_LIMIT 256 MiB
-# extended 2026-11-10: the outputs the extended translator adds, and mCRL2 202607.0's further print orders seen in that run
-# extended 2026-11-11: sets over non-enumerations, bags, lambda, maps over infinite domains, flexray; bakery_0 changed (=> in negation normal form)
-# 2026-11-11: flexray_0..2 again after the shared-recognizer fix (364ccf6cc9)
+# a name on several lines accepts each output: mCRL2 prints some PBESs in another order of summands or variables from run to run, and every order seen with mCRL2 202607.0 is pinned
 1394	43fc9308f019742fb2efa982639f8fd32401457d5f9647e88fad7c3f36a261b5
 DIRAC_0	a2c9264f782a14131b12a79d4bc87790ac6eb1562e0b869c1871079c4408cf13
 DIRAC_1	fedc7db6514881578c4347fb6424be0cd6e9409051c7d3efaa79d5f511f323ac

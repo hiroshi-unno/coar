@@ -629,7 +629,12 @@ module LIA = struct
     | None -> None
     | Some c -> Some (c, Affine.remove tvar a)
 
-  let subst_atom tvar (t, a, b) = function
+  (* [subst_atom_over residues x (t, a, b)] replaces [x] by the virtual term
+     [t / a + b] in an atom, keeping the disjuncts whose residue of [t] modulo
+     [a] is in [residues].  Each disjunct fixes the residue with a divisibility
+     and states the atom multiplied through by [a], which is positive, so that
+     the quotient becomes exact. *)
+  let subst_atom_over residues tvar (t, a, b) = function
     | Gt0 s -> (
         match find_var_affine tvar s with
         | None -> Atom (Gt0 s)
@@ -637,7 +642,7 @@ module LIA = struct
             if Z.(Compare.(c = zero)) then Atom (Gt0 rest)
             else
               Or
-                (list_init_z a ~f:(fun i ->
+                (List.map residues ~f:(fun i ->
                      let div = Div (a, Affine.(t - of_z i)) in
                      let gt0 =
                        Gt0
@@ -649,7 +654,7 @@ module LIA = struct
         | None -> Atom (Div (d, s))
         | Some (c, rest) ->
             Or
-              (list_init_z a ~f:(fun i ->
+              (List.map residues ~f:(fun i ->
                    let div = Div (a, Affine.(t - of_z i)) in
                    let div' =
                      Div
@@ -658,6 +663,30 @@ module LIA = struct
                        )
                    in
                    And [ Atom div; Atom div' ])))
+
+  (* every residue, so that the substitution is exact *)
+  let subst_atom tvar ((_, a, _) as t) =
+    subst_atom_over (list_init_z a ~f:Fn.id) tvar t
+
+  (* [subst_atom_at_model M x t] keeps the one disjunct [M] takes.
+
+     The exact substitution is as wide as the virtual term's divisor, and a
+     divisor is a coefficient of the input: where an integer is read out of a
+     machine word the coefficients are powers of two around 2^20, at which the
+     disjunction cannot be built at all.
+
+     It is sound for a sequence of model-guided choices, which is what it is
+     for, and for nothing else.  The single disjunct implies the exact form, so
+     a term the shorter formula admits the exact one admits as well; and [M]
+     satisfies the disjunct it was taken from, so the next choice is still made
+     against a formula the model satisfies, which is the invariant such a
+     sequence rests on.  It is not an equivalence, so it may not be used where
+     the substituted formula has to stand for the exact one -- in a strategy,
+     say, which is read at models other than this one. *)
+  let subst_atom_at_model model tvar ((t, a, _) as vt) =
+    subst_atom_over
+      [ Z.erem (Affine.eval ~default_value:(Some default_value) model t) a ]
+      tvar vt
 
   let eval_affine m a = Affine.eval ~default_value:(Some default_value) m a
 
@@ -1404,6 +1433,25 @@ module LRA = struct
         | None, Some glb -> RTerm.(glb + RTerm.of_q Q.one)
         | None, None -> RTerm.of_q default_value)
 
+  (* [select_midpoint M x F]: [select] with the midpoint [(l + u) / 2] in the
+     case of both bounds, the rule the stepped term replaced; the same
+     contract, and its image over all models of one [F] is finite (a bound
+     pair or an equality's solution per case).  Not used by [select]; kept for
+     the QSat term selection, where a stepped term chosen at each refuted
+     model of one level can differ in its constant every time, so that the
+     same exclusion is learned again with a new constant, while the digit
+     growth that motivated the step needs a long chain of universal binders. *)
+  let select_midpoint model tvar f =
+    match eq model tvar f with
+    | Some t -> t
+    | None -> (
+        let ub, lb = ub_and_lb model tvar f in
+        match (lub model ub, glb model lb) with
+        | Some lub, Some glb -> RTerm.div RTerm.(lub + glb) (Q.of_int 2)
+        | Some lub, None -> RTerm.(lub - RTerm.of_q Q.one)
+        | None, Some glb -> RTerm.(glb + RTerm.of_q Q.one)
+        | None, None -> RTerm.of_q default_value)
+
   (* [select_bounds M x F], beside [select] and not used by it: when no
      equality fixes [x] at [M] and [F] bounds it from both sides there, a pair
      of terms at the two ends of the admissible interval, the end nearer
@@ -1436,6 +1484,112 @@ module LRA = struct
             let mid = Q.((eval_term model u + eval_term model l) / of_int 2) in
             if Q.(v >= mid) then Some (u', l') else Some (l', u')
         | _ -> None)
+
+  (* A test point of Loos and Weispfenning's linear elimination set with
+     infinitesimals ("Applying linear quantifier elimination", The Computer
+     Journal 36(5), 1993, Theorem 3.5): a term [At t], the point just below a
+     term [Below u] (that is, [u - eps] for every small enough [eps > 0]),
+     [PosInf] (every large enough value), and their mirror images [Above l]
+     ([l + eps]) and [NegInf] (every small enough value). *)
+  type point =
+    | At of RTerm.t
+    | Below of RTerm.t
+    | PosInf
+    | Above of RTerm.t
+    | NegInf
+
+  (* [select_point M x F], beside [select]: the equality's term where one fixes
+     [x] at [M], as [select] does; otherwise the upper end of the cell of
+     [M(x)], taken virtually: [Below u] for the least strict upper bound [u]
+     of [x] at [M], or [PosInf] where there is none.  Every atom of [F] true at
+     [M] stays true on [[M(x), u)]: an equality true at [M] mentioning [x] is
+     the first case, a lower bound only gets truer upwards, and every upper
+     bound true at [M] is at least [u].  An atom false at [M] that becomes true
+     cannot falsify [F], whose negations are inside atoms.  So [M] satisfies
+     [F] after [subst_atom_point] for [x], which is [select]'s contract with the
+     point in place of a term.
+
+     With [~lower:true], the lower end instead: [Above l] for the greatest
+     strict lower bound [l] of [x] at [M], or [NegInf] where there is none.
+     The argument is the one above under the reflection [x |-> -x]: every atom
+     of [F] true at [M] stays true on [(l, M(x)]]. *)
+  let select_point ?(lower = false) model tvar f =
+    match eq model tvar f with
+    | Some t -> At t
+    | None -> (
+        let ub, lb = ub_and_lb model tvar f in
+        if lower then
+          match glb model lb with Some l -> Above l | None -> NegInf
+        else match lub model ub with Some u -> Below u | None -> PosInf)
+
+  (* Loos and Weispfenning's substitution of a point into an atom (pp. 453-454
+     of the paper above), for [c x + r] with a numeric [c <> 0] and [q] the
+     value [c u + r] at the end: [c (u - eps) + r = 0] never holds; [c (u - eps)
+     + r > 0] holds iff [q > 0] when [c > 0] and iff [q >= 0] when [c < 0]; at
+     [PosInf] the atom's truth is the sign of [c].  Mirrored, with [q = c l +
+     r]: [c (l + eps) + r > 0] holds iff [q >= 0] when [c > 0] and iff [q > 0]
+     when [c < 0]; at [NegInf] the atom's truth is the sign of [-c]. *)
+  let subst_atom_point tvar p a =
+    match p with
+    | At t -> subst_atom tvar t a
+    | Above l -> (
+        match a with
+        | Eq0 s -> (
+            match find_var_term tvar s with
+            | None -> Atom a
+            | Some (c, rest) ->
+                if Q.(c = zero) then Atom (Eq0 rest) else Or [])
+        | Gt0 s -> (
+            match find_var_term tvar s with
+            | None -> Atom a
+            | Some (c, rest) ->
+                let q = RTerm.(rest + RTerm.mul c l) in
+                if Q.(c = zero) then Atom (Gt0 rest)
+                else if Q.(c > zero) then Or [ Atom (Eq0 q); Atom (Gt0 q) ]
+                else Atom (Gt0 q)))
+    | NegInf -> (
+        match a with
+        | Eq0 s -> (
+            match find_var_term tvar s with
+            | None -> Atom a
+            | Some (c, rest) ->
+                if Q.(c = zero) then Atom (Eq0 rest) else Or [])
+        | Gt0 s -> (
+            match find_var_term tvar s with
+            | None -> Atom a
+            | Some (c, rest) ->
+                if Q.(c = zero) then Atom (Gt0 rest)
+                else if Q.(c > zero) then Or []
+                else And []))
+    | Below u -> (
+        match a with
+        | Eq0 s -> (
+            match find_var_term tvar s with
+            | None -> Atom a
+            | Some (c, rest) ->
+                if Q.(c = zero) then Atom (Eq0 rest) else Or [])
+        | Gt0 s -> (
+            match find_var_term tvar s with
+            | None -> Atom a
+            | Some (c, rest) ->
+                let q = RTerm.(rest + RTerm.mul c u) in
+                if Q.(c = zero) then Atom (Gt0 rest)
+                else if Q.(c > zero) then Atom (Gt0 q)
+                else Or [ Atom (Eq0 q); Atom (Gt0 q) ]))
+    | PosInf -> (
+        match a with
+        | Eq0 s -> (
+            match find_var_term tvar s with
+            | None -> Atom a
+            | Some (c, rest) ->
+                if Q.(c = zero) then Atom (Eq0 rest) else Or [])
+        | Gt0 s -> (
+            match find_var_term tvar s with
+            | None -> Atom a
+            | Some (c, rest) ->
+                if Q.(c = zero) then Atom (Gt0 rest)
+                else if Q.(c > zero) then And []
+                else Or []))
 
   (* [select_snapped ?image M x F ~existing], beside [select] and not used by
      it: a constant [c] with [M[x := c] |= F] -- so [select]'s contract
@@ -2011,24 +2165,226 @@ module Old = struct
                ( Map.Poly.set
                    (Map.Poly.map sub ~f:(LogicOld.Term.subst one))
                    ~key:x ~data:told,
-                 subst_in ~subst_atom x t f )))
+                 subst_in ~subst_atom:(subst_atom model) x t f )))
 
-  let select_terms model xs atoms =
+  (* [~midpoint] selects reals by [LRA.select_midpoint] instead of
+     [LRA.select]; integers are unaffected. *)
+  let select_terms ?(midpoint = false) model xs atoms =
     try
       let sorts_are p = List.for_all xs ~f:(fun (_, s) -> p s) in
       let names = List.map xs ~f:fst in
       if List.is_empty xs then Some Map.Poly.empty
       else if sorts_are LogicOld.Term.is_int_sort then
         run ~formula_of_term:LIA.formula_of_term ~select:LIA.select
-          ~subst_atom:LIA.subst_atom ~term_of_term:LIA.term_of_term
+          ~subst_atom:LIA.subst_atom_at_model ~term_of_term:LIA.term_of_term
           ~model:(model_of model ~f:(function Value.Int i -> Some i | _ -> None))
           names atoms
       else if sorts_are LogicOld.Term.is_real_sort then
-        run ~formula_of_term:LRA.formula_of_term ~select:LRA.select
-          ~subst_atom:LRA.subst_atom ~term_of_term:LRA.term_of_term
+        run ~formula_of_term:LRA.formula_of_term
+          ~select:(if midpoint then LRA.select_midpoint else LRA.select)
+          ~subst_atom:(fun _ -> LRA.subst_atom)
+          ~term_of_term:LRA.term_of_term
           ~model:
             (model_of model ~f:(function Value.Real r -> Some r | _ -> None))
           names atoms
       else None
     with e when not (Common.Timer.is_async e) -> None
+
+  type point =
+    | At of LogicOld.Term.t
+    | Below of LogicOld.Term.t
+    | PosInf
+    | Above of LogicOld.Term.t
+    | NegInf
+
+  let str_of_point = function
+    | At t -> LogicOld.Term.str_of t
+    | Below u -> LogicOld.Term.str_of u ^ " - eps"
+    | PosInf -> "+oo"
+    | Above l -> LogicOld.Term.str_of l ^ " + eps"
+    | NegInf -> "-oo"
+
+  (* [select_points M xs atoms]: for real [xs] only, one point per variable in
+     order, each chosen by [LRA.select_point] against the conjunction with the
+     earlier points already put in, so that [M] satisfies the conjunction once
+     all of them are ([LRA.select_point]'s contract, kept at each step).  A
+     point's term may mention later variables of [xs]; [subst_points] puts the
+     points in the same order, so those are replaced in turn.  [None] where
+     [select_terms] would decline on reals.  [~lower] picks the end of each
+     cell as in [LRA.select_point]. *)
+  let select_points ?(lower = false) model xs atoms =
+    try
+      if List.is_empty xs then Some []
+      else if
+        List.for_all xs ~f:(fun (_, s) -> LogicOld.Term.is_real_sort s)
+      then
+        let model =
+          model_of model ~f:(function Value.Real r -> Some r | _ -> None)
+        in
+        let senv = senv_of_atoms atoms in
+        let old t =
+          ExtTerm.to_old_trm Map.Poly.empty senv (LRA.term_of_term t)
+        in
+        Option.map (LRA.formula_of_term (term_of_atoms atoms)) ~f:(fun f ->
+            List.rev @@ fst
+            @@ List.fold xs ~init:([], f) ~f:(fun (pts, f) (x, _) ->
+                   let p = LRA.select_point ~lower model x f in
+                   let p' =
+                     match p with
+                     | LRA.At t -> At (old t)
+                     | LRA.Below u -> Below (old u)
+                     | LRA.PosInf -> PosInf
+                     | LRA.Above l -> Above (old l)
+                     | LRA.NegInf -> NegInf
+                   in
+                   ( (x, p') :: pts,
+                     subst_in ~subst_atom:LRA.subst_atom_point x p f )))
+      else None
+    with e when not (Common.Timer.is_async e) -> None
+
+  (* [subst_points pts phi]: Loos and Weispfenning's virtual substitution of
+     each point, in order, into every atom of [phi] (Def. 2.1 of the paper
+     cited at [LRA.point]).  An atom on reals whose difference of sides is
+     affine in the variable with a numeric coefficient gets the rule of
+     [LRA.subst_atom_point]; an [At] point is an ordinary substitution.  The
+     result implies the existential closure of [phi] over the variables
+     ([phi] at [u - eps] or [l + eps] for all small [eps], or at all large or
+     all small values, implies [phi] at some value), whatever the points are, so soundness does not
+     rest on the selection.  [None] where a variable survives: an atom where
+     it is not affine, or occurs outside a real comparison (an uninterpreted
+     function, an array, a conversion to integers). *)
+  let subst_points pts phi =
+    let open LogicOld in
+    let exception Decline in
+    try
+      Some
+        (List.fold pts ~init:phi ~f:(fun phi (x, p) ->
+             (* the atom [d r 0] *)
+             let rel_atom r d =
+               let zero = T_real.rzero () in
+               Formula.mk_atom
+               @@
+               if Stdlib.( = ) r T_bool.Eq then T_bool.mk_eq d zero
+               else if Stdlib.( = ) r T_bool.Neq then T_bool.mk_neq d zero
+               else if Stdlib.( = ) r T_real.RGt then T_real.mk_rgt d zero
+               else if Stdlib.( = ) r T_real.RGeq then T_real.mk_rgeq d zero
+               else if Stdlib.( = ) r T_real.RLt then T_real.mk_rlt d zero
+               else T_real.mk_rleq d zero
+             in
+             let rule atm =
+               let rel =
+                 match atm with
+                 | Atom.App
+                     ( Predicate.Psym
+                         (T_real.(RGt | RGeq | RLt | RLeq) as r),
+                       [ t1; t2 ],
+                       _ )
+                 | Atom.App
+                     ( Predicate.Psym ((T_bool.Eq | T_bool.Neq) as r),
+                       [ t1; t2 ],
+                       _ )
+                   when Term.is_real_sort (Term.sort_of t1) ->
+                     Some (r, t1, t2)
+                 | _ -> None
+               in
+               match (p, rel) with
+               | At t, Some (r, t1, t2) when Set.mem (Atom.fvs_of atm) x -> (
+                   (* back to affine form after each point: a point's term
+                      mentions every later variable, so substituting the
+                      points one after another without collecting terms
+                      doubles the occurrences of each later variable per
+                      point (2^30 copies of the last one after 31 points) *)
+                   let sub = Map.Poly.singleton x t in
+                   match
+                     Normalizer.linear_real_monomials_of (Value.Real Q.one)
+                       (T_real.mk_rsub (Term.subst sub t1) (Term.subst sub t2))
+                   with
+                   | mono -> rel_atom r (AffineTerm.mk_real_term mono)
+                   | exception e when not (Common.Timer.is_async e) ->
+                       Formula.mk_atom (Atom.subst sub atm))
+               | At t, _ ->
+                   Formula.mk_atom (Atom.subst (Map.Poly.singleton x t) atm)
+               | _, None -> Formula.mk_atom atm
+               | (Below _ | PosInf | Above _ | NegInf), Some (r, t1, t2) -> (
+                   if not (Set.mem (Atom.fvs_of atm) x) then Formula.mk_atom atm
+                   else
+                     let mono =
+                       Normalizer.linear_real_monomials_of (Value.Real Q.one)
+                         (T_real.mk_rsub t1 t2)
+                     in
+                     match
+                       AffineTerm.find_var_monomial
+                         (Term.mk_var x T_real.SReal) mono
+                     with
+                     | None ->
+                         (* [x] cancels out of the difference of the sides, as
+                            after an earlier point put in a term mentioning
+                            it: the atom over that difference does not depend
+                            on [x] *)
+                         rel_atom r (AffineTerm.mk_real_term mono)
+                     | Some (c, rest) ->
+                         if
+                           Map.Poly.existsi rest ~f:(fun ~key ~data:_ ->
+                               match key with
+                               | None -> false
+                               | Some t -> Set.mem (Term.fvs_of t) x)
+                         then raise Decline;
+                         let c =
+                           match c with
+                           | Value.Real c -> c
+                           | Value.Int n -> Q.of_bigint n
+                           | _ -> raise Decline
+                         in
+                         let up = Q.(c > zero) in
+                         if Q.(c = zero) then raise Decline;
+                         let is_eq = Stdlib.( = ) r T_bool.Eq
+                         and is_neq = Stdlib.( = ) r T_bool.Neq
+                         and is_gt =
+                           Stdlib.( = ) r T_real.RGt || Stdlib.( = ) r T_real.RGeq
+                         in
+                         if is_eq then Formula.mk_false ()
+                         else if is_neq then Formula.mk_true ()
+                         else
+                           match p with
+                           | PosInf ->
+                               if Bool.(is_gt = up) then Formula.mk_true ()
+                               else Formula.mk_false ()
+                           | NegInf ->
+                               if Bool.(is_gt = not up) then Formula.mk_true ()
+                               else Formula.mk_false ()
+                           | Above l ->
+                               (* the mirror image of [Below]: the value at
+                                  [l + eps] is [q + c eps] *)
+                               let q =
+                                 T_real.mk_radd
+                                   (AffineTerm.mk_real_term rest)
+                                   (T_real.mk_rmul (T_real.mk_real c) l)
+                               in
+                               let zero = T_real.rzero () in
+                               Formula.mk_atom
+                                 (if is_gt then
+                                    if up then T_real.mk_rgeq q zero
+                                    else T_real.mk_rgt q zero
+                                  else if up then T_real.mk_rlt q zero
+                                  else T_real.mk_rleq q zero)
+                           | Below u ->
+                               let q =
+                                 T_real.mk_radd
+                                   (AffineTerm.mk_real_term rest)
+                                   (T_real.mk_rmul (T_real.mk_real c) u)
+                               in
+                               let zero = T_real.rzero () in
+                               Formula.mk_atom
+                                 (if is_gt then
+                                    if up then T_real.mk_rgt q zero
+                                    else T_real.mk_rgeq q zero
+                                  else if up then T_real.mk_rleq q zero
+                                  else T_real.mk_rlt q zero)
+                           | At _ -> assert false)
+             in
+             let phi = Formula.map_atom phi ~f:rule in
+             if Set.mem (Formula.fvs_of phi) x then raise Decline else phi))
+    with
+    | Decline -> None
+    | e when not (Common.Timer.is_async e) -> None
 end

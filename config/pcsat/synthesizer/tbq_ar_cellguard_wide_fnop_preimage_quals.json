@@ -6,6 +6,7 @@
         "update_strategy": [
           "UnsatCore"
         ],
+        "coupled_sign_rank": true,
         "compute_ucores": true,
         "learn_quals_from_ucores": true,
         "qualifier_generator": [

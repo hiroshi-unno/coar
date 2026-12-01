@@ -34,15 +34,14 @@ for f in "$SRC"/*.hosat; do
   printf '%s\t%s\t%s\n' "$f" "$(sha256sum < "$f" | cut -d' ' -f1)" "$(sha256sum < "$OUT/$n.hrs" | cut -d' ' -f1)" >> "$body"
 done
 { echo "# HOSAT/AAAI2025 as recursion schemes, HOMCSat's reduction (script/gen_hors_aaai2025.sh)"
-  echo "# date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "# coar commit: $(git rev-parse HEAD 2>/dev/null || echo unknown); main.exe md5 $(md5sum < "$BIN" | cut -d' ' -f1)"
+  echo "# regenerate: script/fetch_benchmarks.sh ${FETCH_ENTRY:-<the entry that runs script/gen_hors_aaai2025.sh>}"
   echo "# command: main.exe -c ./config/solver/printer.json -p hosat <source>"
   echo "# source_path	sha256_source	sha256_output"
   cat "$body"; } > "$OUT/MANIFEST.tsv"
 echo "$OUT: $(wc -l < "$body") recursion schemes written"
 if [ -n "${PIN_WRITE:-}" ]; then
   { echo "# outputs of script/gen_hors_aaai2025.sh, pinned: source_path<TAB>sha256 of the output"
-    echo "# from CoAR $(git rev-parse HEAD 2>/dev/null)"
+    echo "# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it"
     cut -f1,3 "$body"; } > "$PIN_WRITE"
   echo "wrote the pin $PIN_WRITE ($(wc -l < "$body") outputs)"
 fi

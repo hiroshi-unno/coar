@@ -1,7 +1,7 @@
 open Core
 
 module Solver = HorSat2.Solver.Make (struct
-  let config = HorSat2.Config.{ verbose = false; noce = false; merge = false; gfp = false }
+  let config = HorSat2.Config.{ verbose = false; noce = false; merge = false; gfp = false; lazy_ = false }
 end)
 
 let () =

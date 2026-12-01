@@ -1,5 +1,5 @@
-# absynth-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.10.18 (the converter needs 3.8 or later; branch benchauto2-1122).
+# absynth-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.10.18 (the converter needs 3.8 or later).
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/absynth/examples__no_loop_lb.pgcl	e46c52dcec66fcca5487512725ce791de0a9b2f5c9ca1fcaa8829ea3c86420d0
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/absynth/examples__no_loop_ub.pgcl	395a6d4769c4d17ef2bba13e86307cc7cb06d3c59634b50de7f611685bf7111f
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/absynth/examples__prnes_absynth_ub.pgcl	b355dc269fa37d97ea9d4017acdb320083f26562f8f3d14308fedd33f31a9462

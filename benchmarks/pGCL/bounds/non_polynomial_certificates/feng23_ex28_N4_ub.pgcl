@@ -1,0 +1,37 @@
+# Source: S. Feng, M. Chen, H. Su, B. L. Kaminski, J.-P. Katoen, N. Zhan, "Lower Bounds for Possibly Divergent
+# Probabilistic Programs", OOPSLA 2023 (PACMPL 7, OOPSLA1, Article 99), https://doi.org/10.1145/3586051:
+# Example 28 (Zeroconf protocol), written by hand from the example as an integer pGCL program, at N = 4.
+# Program: start := 1; established := 0; probe := 0;
+#   while (start <= 1 and established <= 0 and probe < N and N >= 4) { if (start = 1) { { start := 0 } [0.5]
+#   { start := 0; established := 1 } } else { { probe := probe + 1 } [0.001] { start := 1; probe := 0 } } }.
+# The quantity is the probability of terminating with established = 1 (post-expectation [established = 1]).
+# Value: 10^12 / (10^12 + 1) at N = 4 (the loop's equations solved in exact rational arithmetic).
+#
+# This file: asked as an upper bound at the value.
+# Expected: valid.
+const N := 4;
+int start;
+int established;
+int probe;
+
+start := 1;
+established := 0;
+probe := 0;
+while ((start <= 1) & (established <= 0) & (probe < N) & (N >= 4)) {
+	if (start = 1) {
+		{
+			start := 0;
+		}[0.5]{
+			start := 0;
+			established := 1;
+		}
+	} else {
+		{
+			probe := probe + 1;
+		}[0.001]{
+			start := 1;
+			probe := 0;
+		}
+	}
+}
+?Ex[[established = 1]] <= 1000000000000 / 1000000000001

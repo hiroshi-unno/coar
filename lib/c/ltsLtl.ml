@@ -465,21 +465,76 @@ let formula_of_label aps l =
      [d] that do not, and every product run must be such a run.  The
      non-accepting sink of [product] (where [d] has no edge, so [d]'s run
      ends) is then at priority 0: every run reaching it is fine.
-   The fresh start is visited once and gets the greatest priority. *)
-let parity_product ~types ~start ~init ~trans ~aps ~shift (d : OmegaAutomata.Dpa.t) =
+   The fresh start is visited once and gets the greatest priority.
+   An automaton state [q] from which every state reachable along an edge
+   whose label is not [False] has an even priority (after [shift]) accepts
+   every word from [q] on: every run of the product that reaches a location
+   [(l, q)] is accepted, whatever the program does from there.  Such a state
+   is given no edge, so the copy of the program behind [q] is not built.
+   The location [(l, q)] is then left without outgoing transitions, and the
+   parity encoding reads a location without transitions as [true] (no run
+   passes it).  The sink of [product] is dropped here for the same reason,
+   since every run reaching it is fine at either [shift]: routing [(l, q)]
+   to a sink that loops at priority 0 is the same predicate, but it reached
+   the solver as a nullary greatest fixpoint [sink = sink] that the muCLP
+   optimiser does not reduce to [true], and the solver then searched for
+   1,981 ranking candidates on a file that the unpruned product answers
+   with one.  Exact, since the state predicate of [(l, q)] is [true] either
+   way (a program state at [l] with no enabled transition has no run, which
+   is [true] too).  It removes the part of the product that the existential
+   route's automaton of the negation never builds: once [F p] is met, the
+   deterministic automaton's accepting sink would span a second copy of the
+   program whose predicate the solver then had to find.
+   The pruning and the dropped sink are done only when [reduce] holds;
+   otherwise every state gets its edges and the sink, when used, is kept
+   with its self-loop at priority 0.  Both give the same question, so
+   [reduce] moves only which answers a budget reaches; it is
+   [LTS.Problem.automaton]'s [frozen_location_invariants], whose comment
+   says why one field sets it. *)
+let parity_product ~reduce ~types ~start ~init ~trans ~aps ~shift
+    (d : OmegaAutomata.Dpa.t) =
+  let accept_all =
+    let succ q =
+      List.filter_map d.OmegaAutomata.Dpa.edges.(q) ~f:(fun (l, q') ->
+          match l with OmegaAutomata.Dpa.False -> None | _ -> Some q')
+    in
+    if not reduce then Array.create ~len:d.OmegaAutomata.Dpa.states false
+    else
+      Array.init d.OmegaAutomata.Dpa.states ~f:(fun q ->
+          let seen = Hash_set.Poly.create () in
+          let rec all_even q =
+            Hash_set.mem seen q
+            || (Hash_set.add seen q;
+                (d.OmegaAutomata.Dpa.priority.(q) + shift) % 2 = 0
+                && List.for_all (succ q) ~f:all_even)
+          in
+          all_even q)
+  in
+  if Array.exists accept_all ~f:Fn.id then
+    Common.PhaseTime.event "ltl-accept-all-pruned";
   let edges q =
-    List.map d.OmegaAutomata.Dpa.edges.(q) ~f:(fun (l, q') ->
-        (formula_of_label aps l, q'))
+    if accept_all.(q) then []
+    else
+      List.map d.OmegaAutomata.Dpa.edges.(q) ~f:(fun (l, q') ->
+          (formula_of_label aps l, q'))
   in
   let prio q = d.OmegaAutomata.Dpa.priority.(q) + shift in
   let (s, ty, e, c, trans, _), seen =
     product ~types ~start ~init ~trans ~q0:d.OmegaAutomata.Dpa.initial ~edges
       ~accepting:(fun _ -> false)
   in
-  let sink_used = List.exists trans ~f:(fun (_, _, d) -> String.equal d product_sink) in
+  let sink_used =
+    List.exists trans ~f:(fun (_, _, d) -> String.equal d product_sink)
+  in
+  let trans =
+    if not reduce then trans
+    else
+      List.filter trans ~f:(fun (s, _, d) ->
+          not (String.equal s product_sink || String.equal d product_sink))
+  in
   let assigned =
     List.map seen ~f:(fun (l, q) -> (ploc l q, prio q))
-    @ if sink_used then [ (product_sink, 0) ] else []
+    @ if sink_used && not reduce then [ (product_sink, 0) ] else []
   in
   let top = List.fold assigned ~init:0 ~f:(fun m (_, p) -> Int.max m p) in
   let priority =
@@ -510,11 +565,243 @@ let dpa_of ~print ltl =
      ^ "); taking the existential route");
     None
 
-(* [ltl_problem ~print ~route ctx phi]: the reduction of the module header *)
-let ltl_problem ~print ~route (ctx : MuCLP.LtsMuCal.context) ltl =
+(* [written_of_command c]: the variables [c] may change: every [Subst] target
+   whose right-hand side is not the variable itself *)
+let rec written_of_command = function
+  | LTS.Problem.Skip | LTS.Problem.Assume _ -> Set.Poly.empty
+  | LTS.Problem.Subst ((x, _), t) ->
+      if Term.is_var t && Ident.tvar_equal (fst (fst (Term.let_var t))) x then
+        Set.Poly.empty
+      else Set.Poly.singleton x
+  | LTS.Problem.Seq (c1, c2) | LTS.Problem.Choice (c1, c2) ->
+      Set.union (written_of_command c1) (written_of_command c2)
+
+(* [fix_frozen_atoms ~init ~trans ltl]: [ltl] with each atom that mentions
+   only variables no transition of [trans] changes, and whose truth [init]
+   decides, replaced by that truth.  Exact for the question every [(ltl
+   ...)] route asks (every run from a state satisfying [init]): such a
+   variable keeps its initial value in every state of every run, so the atom
+   has the same truth in every letter of every run, and that truth is the
+   one [init] forces.  Atoms naming a location ([at(l)]) are left alone.
+   The validity questions are quantifier-free and asked only of atoms whose
+   variables are all unchanged.  Why: LTL-VerP's properties name an input
+   that a program never changes (lcm1's [a], with [a >= 1] initially) in
+   [G(F(a >= 0))] or [G(a >= 0)]; the automaton then carries a component the
+   initial condition already excludes, and the deterministic automaton's
+   product kept a copy of the program behind it whose predicate the solver
+   did not find within 600 s, while the formula is true (or reduces to its
+   other conjunct) once the atom is fixed.
+   Also returns the facts it used: each fixed atom, or its negation when
+   [init] forces it false.  Each holds in every state of every run, for the
+   same reason. *)
+let fix_frozen_atoms ~init ~trans ltl =
+  let written =
+    Set.Poly.union_list
+      (List.map trans ~f:(fun (_, c, _) -> written_of_command c))
+  in
+  let fenv = LogicOld.get_fenv () in
+  let facts = ref [] in
+  let fix phi =
+    let tvs = Formula.tvs_of phi in
+    if
+      Set.is_empty tvs
+      || (not (Set.is_empty (Formula.pvs_of phi)))
+      || Set.exists tvs ~f:(Set.mem written)
+    then phi
+    else if Z3Smt.Z3interface.is_valid ~id:None fenv (Formula.mk_imply init phi)
+    then (
+      facts := phi :: !facts;
+      Formula.mk_true ())
+    else if
+      Z3Smt.Z3interface.is_valid ~id:None fenv
+        (Formula.mk_imply init (Formula.mk_neg phi))
+    then (
+      facts := Formula.mk_neg phi :: !facts;
+      Formula.mk_false ())
+    else phi
+  in
+  let rec go = function
+    | Ltl.P phi -> Ltl.P (fix phi)
+    | Ltl.F a -> Ltl.F (go a)
+    | Ltl.G a -> Ltl.G (go a)
+    | Ltl.X a -> Ltl.X (go a)
+    | Ltl.NEG a -> Ltl.NEG (go a)
+    | Ltl.U (a, b) -> Ltl.U (go a, go b)
+    | Ltl.AND (a, b) -> Ltl.AND (go a, go b)
+    | Ltl.OR (a, b) -> Ltl.OR (go a, go b)
+  in
+  let ltl' = go ltl in
+  if not (List.is_empty !facts) then
+    Common.PhaseTime.event "ltl-frozen-atom-fixed";
+  (ltl', List.rev !facts)
+
+(* [assume_frozen_facts facts trans]: [trans] with each transition guarded
+   by [facts] first, when there are any.  Requires: every formula of [facts]
+   holds in every state of every run from the initial condition (the facts
+   of [fix_frozen_atoms]).  Exact for the same question, since a guard that
+   holds in every reachable state removes no step of a run.  Why: before an
+   atom over a frozen variable is fixed, the automaton's edges carried it
+   into every guard of the product, and the solver used it there (LTL-VerP's
+   mannadiv, where the loop's guard bounded the never-written [x1]: answered
+   in a second with it, not within 60 s once the fixed atom took it away);
+   this keeps that fact where it was without the automaton component. *)
+let assume_frozen_facts facts trans =
+  if List.is_empty facts then trans
+  else
+    let g = Formula.and_of facts in
+    List.map trans ~f:(fun (s, c, d) ->
+        (s, LTS.Problem.seq [ LTS.Problem.Assume g; c ], d))
+
+(* [frozen_location_invariants ~start ~types trans]: [trans] with each
+   transition [(l, c, d)] guarded first by the atoms of [inv l] that [c]
+   does not already assume on every path, where [inv l] is a set of atoms
+   that hold in every reachable state at [l].  Also returns the number of
+   atoms added.
+   The atoms: a conjunct of some [Assume] of [trans] that mentions at least
+   one variable, no predicate variable, and only frozen variables -- the
+   variables of [types] or of [trans] that no transition writes
+   ([written_of_command]; a T2 file states [types] only in its TYPE lines,
+   so most give none),
+   less any nondeterministic value ([LTS.Problem.nondet_prefix]), which is
+   fresh at every step and so holds no fact from one step to the next.
+   [inv] is the greatest solution, over the reachable locations, of
+     inv start = {}
+     inv l     = /\ over the transitions (s, c, l) with s reachable of
+                 inv s u must c
+   where [must c] is the set of atoms [c] assumes on every path through it:
+   [must (Assume phi)] its atom conjuncts, [must (Seq (a, b))] = [must a] u
+   [must b], [must (Choice (a, b))] = [must a] n [must b], [must Skip] =
+   [must (Subst _)] = {}.  It is computed by iteration from "every atom"
+   (an absent entry) at every location but [start], decreasing; a location
+   no transition from a reachable one enters keeps the absent entry and its
+   transitions are left alone, and [start] gets {} even when transitions
+   enter it, because the initial condition is not consulted.
+   Exactness.  Requires: [start] is the location of every initial state.
+   Claim: every reachable state at [l] satisfies every atom of [inv l], by
+   induction on the length of the run.  An initial state is at [start],
+   where [inv start] = {}.  A step [(s, v) -c-> (l, v')] from a reachable
+   state: [s] is reachable, so the entry of [s] is present and [v]
+   satisfies [inv s] (induction); [v'] agrees with [v] on every frozen
+   variable (no command writes one), so the atoms of [inv s] still hold;
+   and every atom of [must c] was assumed at some intermediate state of the
+   step, which also agrees with [v'] on the frozen variables, so it holds
+   at [v'].  Hence [v'] satisfies [inv s] u [must c], which contains
+   [inv l].  So the added guard holds whenever the transition is taken from
+   a reachable state, and the product's runs are the same runs: no step is
+   removed, none is added (the guard only conjoins), and the verdict of
+   every [(ltl ...)] route is unchanged.  This is [assume_frozen_facts]'s
+   argument, with a fact per location in place of one for every state.
+   Why: an invariant a location owes to the guard of the edge that enters
+   it is otherwise in no clause of the product's loop at that location, and
+   the termination encoding's ranking search then sees the loop without it.
+   LTL-VerP's PastaA9 enters location 9 only through [assume(y >= 1)], and
+   its loop there ([x >= z], [z := y + z], [y] never written) has a linear
+   ranking function ([x - z]) only under [y >= 1]; without the atom the
+   loop's region had no linear ranking and the solver did not answer within
+   600 s, with it (stated by hand in the program) it answered at once. *)
+let frozen_location_invariants ~start ~types trans =
+  let written =
+    Set.Poly.union_list
+      (List.map trans ~f:(fun (_, c, _) -> written_of_command c))
+  in
+  let frozen =
+    Set.filter
+      (Set.union
+         (Set.Poly.of_list (List.map types ~f:fst))
+         (Set.Poly.union_list
+            (List.map trans ~f:(fun (_, c, _) -> LTS.Problem.tvs_of_command c))))
+      ~f:(fun x ->
+        not
+          (Set.mem written x
+          || String.is_prefix (Ident.name_of_tvar x)
+               ~prefix:LTS.Problem.nondet_prefix))
+  in
+  let is_atom phi =
+    let tvs = Formula.tvs_of phi in
+    (not (Set.is_empty tvs))
+    && Set.is_empty (Formula.pvs_of phi)
+    && Set.for_all tvs ~f:(Set.mem frozen)
+  in
+  let rec must = function
+    | LTS.Problem.Skip | LTS.Problem.Subst _ -> Set.Poly.empty
+    | LTS.Problem.Assume phi -> Set.filter (Formula.conjuncts_of phi) ~f:is_atom
+    | LTS.Problem.Seq (c1, c2) -> Set.union (must c1) (must c2)
+    | LTS.Problem.Choice (c1, c2) -> Set.inter (must c1) (must c2)
+  in
+  if Set.is_empty frozen then (trans, 0)
+  else
+    let trans = List.map trans ~f:(fun (s, c, d) -> (s, c, d, must c)) in
+    (* [None] is "every atom": no reachable state found at that location *)
+    let inv = String.Table.create () in
+    Hashtbl.set inv ~key:start ~data:Set.Poly.empty;
+    let changed = ref true in
+    while !changed do
+      changed := false;
+      let incoming = String.Table.create () in
+      List.iter trans ~f:(fun (s, _, d, m) ->
+          if not (String.equal d start) then
+            match Hashtbl.find inv s with
+            | None -> ()
+            | Some a ->
+                let a = Set.union a m in
+                Hashtbl.update incoming d ~f:(function
+                  | None -> a
+                  | Some b -> Set.inter a b));
+      Hashtbl.iteri incoming ~f:(fun ~key ~data ->
+          match Hashtbl.find inv key with
+          | Some old when Set.equal old data -> ()
+          | _ ->
+              Hashtbl.set inv ~key ~data;
+              changed := true)
+    done;
+    let added = ref 0 in
+    let trans =
+      List.map trans ~f:(fun (s, c, d, m) ->
+          match Hashtbl.find inv s with
+          | None -> (s, c, d)
+          | Some a ->
+              let extra = Set.diff a m in
+              if Set.is_empty extra then (s, c, d)
+              else (
+                added := !added + Set.length extra;
+                ( s,
+                  LTS.Problem.seq
+                    [ LTS.Problem.Assume (Formula.and_of (Set.to_list extra)); c ],
+                  d )))
+    in
+    (trans, !added)
+
+(* [ltl_problem ~print ~route ?frozen_invariants ctx phi]: the reduction of
+   the module header.  [frozen_invariants] (default false) runs, before the
+   product, [fix_frozen_atoms], [assume_frozen_facts] and
+   [frozen_location_invariants], in that order, and prunes the parity
+   product ([parity_product ~reduce]); without it the formula and the
+   transitions reach the product as read.  Each step is exact, so the flag
+   moves only which answers a budget reaches. *)
+let ltl_problem ~print ~route ?(frozen_invariants = false)
+    (ctx : MuCLP.LtsMuCal.context) ltl =
   let lts0 = ctx.MuCLP.LtsMuCal.lts in
   let _, types, _, _, _, _ = lts0 in
   let start, init, trans = prepare ~init:ctx.MuCLP.LtsMuCal.init lts0 in
+  let ltl, trans =
+    if not frozen_invariants then (ltl, trans)
+    else
+      let ltl, facts = fix_frozen_atoms ~init ~trans ltl in
+      let trans = assume_frozen_facts facts trans in
+      let trans, added = frozen_location_invariants ~start ~types trans in
+      (* one event per added atom, and one "-none" event when the pass ran
+         and added nothing, so that a run's report shows the field was read *)
+      if added = 0 then
+        Common.PhaseTime.event "ltl-frozen-location-invariant-none"
+      else
+        for _ = 1 to added do
+          Common.PhaseTime.event "ltl-frozen-location-invariant"
+        done;
+      print
+      @@ lazy
+           (sprintf "ltsmucal: %d frozen location invariant atoms added" added);
+      (ltl, trans)
+  in
   let existential () =
     let ba = LogicConverter.ba_of_ltl ~print (Ltl.simplify_neg ltl) in
     let _states, q0, finals, transition = BuchiAutomaton.let_ba ba in
@@ -541,7 +828,9 @@ let ltl_problem ~print ~route (ctx : MuCLP.LtsMuCal.context) ltl =
              checked over the propositions, since the product is exact only
              then *)
           match OmegaAutomata.Hoa.deterministic_complete dpa with
-          | `Yes -> parity_product ~types ~start ~init ~trans ~aps ~shift:0 dpa
+          | `Yes ->
+              parity_product ~reduce:frozen_invariants ~types ~start ~init
+                ~trans ~aps ~shift:0 dpa
           | _ ->
               prerr_endline
                 "ltsmucal: Spot's parity automaton is not deterministic and \
@@ -626,8 +915,11 @@ let state_formula_of ~var ~loc s =
    over its sets (Buechi, co-Buechi, parity; [OmegaAutomata.Hoa.to_parity]),
    otherwise converted to parity by [autfilt]; every use of [autfilt] says
    so on standard error.  Requires Spot's [autfilt] only for those
-   conversions. *)
-let automaton_problem ~print ~route ~var ~loc (ctx : MuCLP.LtsMuCal.context) file kind =
+   conversions.  [frozen_invariants] (default false) prunes the parity
+   product ([parity_product ~reduce]); the frozen-variable rewrites of
+   [ltl_problem] are not applied here. *)
+let automaton_problem ~print ~route ?(frozen_invariants = false) ~var ~loc
+    (ctx : MuCLP.LtsMuCal.context) file kind =
   let lts0 = ctx.MuCLP.LtsMuCal.lts in
   let _, types, _, _, _, _ = lts0 in
   let start, init, trans = prepare ~init:ctx.MuCLP.LtsMuCal.init lts0 in
@@ -645,7 +937,7 @@ let automaton_problem ~print ~route ~var ~loc (ctx : MuCLP.LtsMuCal.context) fil
       | Some d -> d
       | None -> refuse "autfilt's automaton of %s has no parity condition" file
     in
-    let parity_args = [ "--parity=\"min even\"" ] in
+    let parity_args = [ "--parity=min even" ] in
     let parity_of h =
       match OmegaAutomata.Hoa.to_parity h with
       | Some d -> d
@@ -664,7 +956,8 @@ let automaton_problem ~print ~route ~var ~loc (ctx : MuCLP.LtsMuCal.context) fil
                     (List.dedup_and_sort ~compare:Int.compare
                        (Array.to_list d.OmegaAutomata.Dpa.priority))))
               shift);
-      parity_product ~types ~start ~init ~trans ~aps ~shift d
+      parity_product ~reduce:frozen_invariants ~types ~start ~init ~trans ~aps
+        ~shift d
     in
     let h = OmegaAutomata.Hoa.of_string text in
     match kind with
@@ -750,12 +1043,14 @@ let of_c_program ((start, types, error, cut, trans, buchi) : LTS.Problem.lts) =
   in
   ((start, types, error, cut, trans, buchi), init)
 
-(* [problem_of_file ~print ~division ~route ~semantics ?translate filename]:
+(* [problem_of_file ~print ~division ~route ?frozen_invariants ?blocks ~semantics ?translate filename]:
    what the backend is handed for the [.mucal] specification in [filename],
    read as [semantics] says.  A program in C or LLVM IR ([.c], [.i], [.ll],
    [.bc]) is read through [translate] (llvm2lts, with every global [g_x]
-   named [x]) and [of_c_program]; without [translate] it is refused. *)
-let problem_of_file ~print ~division ~route
+   named [x]) and [of_c_program]; without [translate] it is refused.  A T2
+   program is read sequentially unless [blocks] says otherwise. *)
+let problem_of_file ~print ~division ~route ?frozen_invariants
+    ?(blocks = LTS.Problem.Sequential)
     ?(semantics = LTS.TemporalSemantics.default) ?translate filename =
   let spec = MuCLP.LtsMuCal.spec_of_file filename in
   let program =
@@ -784,7 +1079,7 @@ let problem_of_file ~print ~division ~route
     | _ -> None
   in
   let ctx =
-    MuCLP.LtsMuCal.context_of_spec ~division
+    MuCLP.LtsMuCal.context_of_spec ~division ~blocks
       ?program:(Option.map program ~f:fst)
       ~print spec
   in
@@ -833,8 +1128,10 @@ let problem_of_file ~print ~division ~route
   | `Automaton (file, kind) ->
       check_linear ~what:"(automaton ...)" semantics;
       let var, loc = readers ~what:"the automaton" ctx in
-      automaton_problem ~print ~route ~var ~loc ctx file kind
+      automaton_problem ~print ~route ?frozen_invariants ~var ~loc ctx file
+        kind
   | `Ltl s ->
       let var, loc = readers ~what:"the LTL formula" ctx in
       check_linear ~what:"(ltl ...)" semantics;
-      ltl_problem ~print ~route ctx (ltl_of_string ~var ~loc s)
+      ltl_problem ~print ~route ?frozen_invariants ctx
+        (ltl_of_string ~var ~loc s)

@@ -3,8 +3,8 @@
    lines on stdout -- the problem's statistics, each loop event, candidates,
    examples, unsat cores, as the [show_*] fields select -- for an external
    agent that drives PCSat's choices, and may ask that agent for an SMT
-   timeout.  [lock]/[unlock] serialise the writers when several solver
-   domains share stdout. *)
+   timeout.  [with_lock] serialises complete output and input transactions
+   when several solver domains share the channel. *)
 open Core
 open Common.Util
 
@@ -67,5 +67,4 @@ let disabled : t =
 
 (* For concurrency control in RL mode *)
 let mutex = Caml_threads.Mutex.create ()
-let lock () = Caml_threads.Mutex.lock mutex
-let unlock () = Caml_threads.Mutex.unlock mutex
+let with_lock f = Stdlib.Mutex.protect mutex f

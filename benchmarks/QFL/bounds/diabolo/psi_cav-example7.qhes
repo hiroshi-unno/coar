@@ -1,3 +1,0 @@
-X 0.0 1.0 >= 10.4
-s.t.
-X (count:real) (i:real): real =mu if (i < 5.0) then if (i = 1.0) then (4.0/5.0) * X (count + 1.0) (i + 1.0) + (1.0 - (4.0/5.0)) * X (count + 1.0) i else if (i = 2.0) then (3.0/5.0) * X (count + 1.0) (i + 1.0) + (1.0 - (3.0/5.0)) * X (count + 1.0) i else if (i = 3.0) then (2.0/5.0) * X (count + 1.0) (i + 1.0) + (1.0 - (2.0/5.0)) * X (count + 1.0) i else if (i = 4.0) then (1.0/5.0) * X (count + 1.0) (i + 1.0) + (1.0 - (1.0/5.0)) * X (count + 1.0) i else X (count + 1.0) i else count;

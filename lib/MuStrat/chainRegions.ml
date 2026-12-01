@@ -191,6 +191,76 @@ let chain_pairs_of ?nearest_only ~print ~pred_index ~splice_chain_revisits tree
    refinement. *)
 let side_node_budget = 64
 
+(* [transition_rows xs ys phi model]: the transition polyhedron of a play
+   segment -- the segment's clause instances [phi], with every variable but
+   the upper visit's state [xs] and the lower visit's state [ys] projected
+   away exactly over the rationals -- as rows [k . z <= b] over the columns
+   [xs @ ys] (see [RankingCheck.project_rows]), or [None].
+
+   Pre: [model] assigns ground terms to variables of [phi] (the play's
+   values of the path's and the side derivations' arguments) and satisfies
+   [phi] when completed.
+   Post: a [Some rows] answer is the exact rational projection onto
+   [xs @ ys] of a conjunction that implies [phi] and holds at [model]: each
+   disjunction of [phi] is replaced by its first disjunct that evaluates to
+   true at [model] (completed by the values [phi]'s equations force on the
+   clause-local variables, when they force all of them), and every other
+   conjunct is kept.  So the rows contain the play's pair, and every pair
+   they contain over the integers that extends to an integer point of the
+   conjunction is joined by the segment's clauses; over the rationals they
+   may contain more.  Nothing here is relied on for soundness: the rows
+   only add sets to a ranking question whose answer is checked against the
+   regions.  [None] when a disjunction has no disjunct decided true at the
+   model, when a conjunct is not a linear comparison over integer or real
+   columns (a negation, a [mod], an uninterpreted term), when the projection
+   is empty, or when anything raises; then the segment has no transition
+   polyhedron and only its region speaks for it.  Asks no SMT question.
+
+   Why: a region read at a play's point by model-based projection keeps,
+   for each eliminated variable, the bound the model makes tightest, so the
+   regions of a loop step read along a play are slices of the step near the
+   play's points, and a ranking fitted to their hull can miss the step's
+   other pairs; the next play then refutes it. *)
+let transition_rows xs ys phi model =
+  let open Ast.LogicOld in
+  try
+    let n = List.length xs in
+    if n = 0 || List.length ys <> n then None
+    else
+      let phi = Evaluator.simplify phi in
+      let full =
+        match
+          Interpolation.MbpProject.forced_assignment
+            (Evaluator.simplify (Formula.subst model phi))
+        with
+        | Some sub -> Map.force_merge model sub
+        | None -> model
+        | exception exn_ when not (Common.Timer.is_async exn_) -> model
+      in
+      let holds d =
+        try Evaluator.eval (Evaluator.simplify (Formula.subst full d))
+        with exn_ when not (Common.Timer.is_async exn_) -> false
+      in
+      let rec lits phi =
+        List.concat_map (Formula.conjuncts_list_of phi) ~f:(fun c ->
+            if Formula.is_or c then
+              match List.find (Formula.disjuncts_list_of c) ~f:holds with
+              | Some d -> lits d
+              | None -> raise Exit
+            else [ c ])
+      in
+      let conj = Formula.and_of (lits phi) in
+      let kept = Set.Poly.of_list (List.map (xs @ ys) ~f:fst) in
+      let es =
+        Set.to_list
+          (Set.filter (Formula.term_sort_env_of conj) ~f:(fun (v, _) ->
+               not (Set.mem kept v)))
+      in
+      Option.bind
+        (RankingCheck.region_rows_over (xs @ ys @ es) conj)
+        ~f:(RankingCheck.project_rows ~n)
+  with exn_ when not (Common.Timer.is_async exn_) -> None
+
 (* [chain_regions_of ... tree ~wf_key ~arity]: per chain pair of [tree] for
    the ranking key [wf_key], the pair and its region [(vars, region, cert)]:
    the two visits' states [vars] (the upper visit first), a quantifier-free
@@ -221,11 +291,11 @@ let repair_log =
    pure part, its side premises and its [i]-th premise's equations with the
    next node's variables [xs'] (the instrument states the ranked side's
    choice between alternative clauses there); [None] keeps the instance. *)
-let chain_regions_of ~print ~pred_index ~drop_implied
+let chain_regions_of ~print ~pred_index ~drop_implied ?(eq_before_value = false)
     ?(passed = fun ~visit:_ _ _ -> []) ?(by_mbp = false)
     ?(problem_sides_only = false) ?(multiphase_depth = 1) ?(window = 0)
     ?(window_min_pairs = 0) ?(window_key = false) ?bind_decision ?bind_step
-    ?observe ~decisions tree ~wf_key ~arity =
+    ?observe ?on_clause_rows ~decisions tree ~wf_key ~arity =
   let open Ast.LogicOld in
   let n = arity / 2 in
   match rank_target_of wf_key with
@@ -539,7 +609,7 @@ let chain_regions_of ~print ~pred_index ~drop_implied
                   (Ident.name_of_tvar wf_key)
                   (side_node_budget - !side_budget));
         let result =
-        match MbpRegion.project ~model ~kept phi with
+        match MbpRegion.project ~eq_before_value ~model ~kept phi with
         | None ->
             print @@ lazy "## region dropped (not a region)";
             None
@@ -580,7 +650,10 @@ let chain_regions_of ~print ~pred_index ~drop_implied
                            region): %s"
                           (Formula.str_of region));
                   None
-            | `Plain -> Some (kept, region, None)
+            | `Plain ->
+                Option.iter on_clause_rows ~f:(fun f ->
+                    Option.iter (transition_rows xs ys phi model) ~f);
+                Some (kept, region, None)
         in
         if !freed_drops > 0 then
           FreedValues.log

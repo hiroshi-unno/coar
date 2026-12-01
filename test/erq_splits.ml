@@ -24,6 +24,7 @@ let cfg rule ~none =
            Erase
              { keep_query_binder = true; same_scc_calls = rule; made_bodies = Copy_and_erase });
       elim_irrelevant_args = false;
+      erase_determined_args = false;
       inline_cycle_passthrough = No_passthrough;
       passthrough_growth_bound = None;
       passthrough_size_cap = None;
@@ -32,6 +33,7 @@ let cfg rule ~none =
       one_point_split_factor = false;
       one_point_linear_real = false;
       one_point_linear_real_atomic = false;
+      topbot_exact_qe = false;
       verbose = false;
     }
 

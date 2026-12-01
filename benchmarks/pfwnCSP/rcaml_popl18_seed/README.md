@@ -52,7 +52,7 @@ restricted to `y <= 0` (the choice has type `{y | y <= 0}`), and the same claim,
 
 | file | label | evidence |
 | --- | --- | --- |
-| `angelic_choice_some_run_diverges_sat.smt2` | sat | the solution `Inv := true`, `Sk(x, y) := (y = 1)`, checked: Z3 5.1.0 finds the negation of the clauses with this solution substituted, and of `Sk`'s totality and single-valuedness, unsatisfiable. PCSat's own `sat` is not used as evidence: on 2026-11-10 the model it printed gave `Sk` a placeholder, `Sk(x, y) := (y = 0)`, that violates the third clause, and its solution check said so |
+| `angelic_choice_some_run_diverges_sat.smt2` | sat | the solution `Inv := true`, `Sk(x, y) := (y = 1)`, checked: Z3 5.1.0 finds the negation of the clauses with this solution substituted, and of `Sk`'s totality and single-valuedness, unsatisfiable. PCSat's own `sat` is not used as evidence: a model it printed gave `Sk` a placeholder, `Sk(x, y) := (y = 0)`, that violates the third clause, and its solution check said so |
 | `angelic_choice_some_run_terminates_sat.smt2` | sat | PCSat's solution re-verified by its own solution check (`check_solution`: 7 passed, 0 failed, the `WF` and `FN` kinds included); and the solution `Inv := true`, `Sk(x, y) := (y = 1)`, `R(x, x') := x > x' /\ x' >= 0` checked by Z3 5.1.0 as above (`R` is well-founded: `x'` is bounded below by 0 and decreases strictly) |
 | `angelic_choice_nonpositive_step_no_run_terminates_unsat.smt2` | unsat | by hand: the entry clause makes `Inv` hold everywhere; `Sk` is total, so at `x0 = 1` some `y0` has `Sk(1, y0)`, and `y0 <= 0`, so `R(1, x1)` with `x1 = 1 - y0 >= 1 > 0`; repeating from `x1` gives an infinite chain `R(x0, x1), R(x1, x2), ...`, so no well-founded `R` satisfies the clauses |
 

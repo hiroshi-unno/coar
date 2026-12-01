@@ -23,8 +23,8 @@ open Core
 
 type scheme = O24 | Selective_atp
 
-let from_ml_file ~verbose ~mbcsol ?(options = CpsHors.legacy_options) scheme
-    filename =
+let from_ml_file ~verbose ~mbcsol ?(options = CpsHors.legacy_options)
+    ?coerce_branches ?answer_coercion ?narrow_rec_sig scheme filename =
   let atp_operations =
     match scheme with
     | O24 -> RCaml.MBcgen.Config.Off
@@ -51,7 +51,9 @@ let from_ml_file ~verbose ~mbcsol ?(options = CpsHors.legacy_options) scheme
           let rules =
             match scheme with
             | O24 -> CpsHors.of_program ~options program n
-            | Selective_atp -> CpsEpcf.of_program ~print program n
+            | Selective_atp ->
+                CpsEpcf.of_program ~print ?coerce_branches ?answer_coercion
+                  ?narrow_rec_sig program n
           in
           match rules with
           | Ok rules ->

@@ -53,23 +53,17 @@ let parse_from_lexbuf ~print lexbuf =
       @@ Parser.toplevel Lexer.main lexbuf)
   with
   | Parser.Error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error"
               (LexingHelper.get_position_string lexbuf))
   | Lexer.SyntaxError error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error: %s"
               (LexingHelper.get_position_string lexbuf)
               error)
   | Problem.Syntax_error error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error: %s"
@@ -167,7 +161,15 @@ let split_datatype_prelude text =
   let decls = loop [] 0 in
   (decls, Bytes.to_string buf)
 
-(* Registers the datatypes a prelude declares in the process-wide
+(* the size functions ([SizeOf_<name>]) of [dtenv]'s monomorphic datatypes *)
+let size_functions dtenv =
+  Z3Smt.Z3interface.generated_size_function_map
+  @@ List.map ~f:LogicOld.Datatype.size_fun_of
+  @@ LogicOld.Datatype.with_reached_instances
+  @@ List.filter (Map.Poly.data dtenv) ~f:(Fn.non LogicOld.Datatype.is_poly)
+
+(* Registers the datatypes [dtenv] declares (a [.hes] file's prelude, or the
+   [declare-datatype(s)] of an SMT-LIB2 fixpoint file) in the process-wide
    environment, which the grammar reads to resolve constructors, selectors,
    testers and sorts, and which every later stage (the reductions, Z3's
    conversion) reads in turn.  The declarations are read by the SMT-LIB
@@ -176,8 +178,13 @@ let split_datatype_prelude text =
    known function as well, as the constraint reader does for an SMT-LIB
    input: a ranking template over a datatype-sorted argument is built from
    it, and a candidate mentioning a function the environment does not define
-   has a free name and is refused.  This runs before any solver domain
-   exists. *)
+   has a free name and is refused.  A datatype registered before is accepted
+   again only as it was; any other redeclaration of a name is a conflict.
+   This runs before any solver domain exists. *)
+let register_dtenv dtenv =
+  LogicOld.update_dtenv dtenv;
+  LogicOld.update_fenv (size_functions dtenv)
+
 let register_datatypes ~print = function
   | [] -> ()
   | decls ->
@@ -185,11 +192,7 @@ let register_datatypes ~print = function
         SMT.Smtlib2.from_string ~print ~inline:false
           (String.concat ~sep:"\n" decls)
       in
-      LogicOld.update_dtenv envs.dtenv;
-      LogicOld.update_fenv @@ Z3Smt.Z3interface.generated_size_function_map
-      @@ List.map ~f:LogicOld.Datatype.size_fun_of
-      @@ List.filter (Map.Poly.data envs.dtenv)
-           ~f:(Fn.non LogicOld.Datatype.is_poly)
+      register_dtenv envs.dtenv
 
 let from_text ~print text =
   let decls, text = split_datatype_prelude text in
@@ -206,6 +209,149 @@ let from_string ~print = from_text ~print
 
 let query_from_string ~print =
   Lexing.from_string >> parse_query_from_lexbuf ~print
+
+(* [lexes_as_name s]: the [.hes] reader reads [s] as exactly one identifier.
+   The character classes are the lexer's identifier rule; the lexer itself is
+   then asked, because a spelling of that shape can still be a keyword ([int],
+   [mu]) or an operator with a width ([add32], [sle8]), which lex as other
+   tokens.  The lexer steps the fresh-name counter past an identifier it reads,
+   as it does for every identifier of a file; the names asked about here are
+   already in the problem or are about to be. *)
+let name_char c =
+  Char.is_alphanum c || List.mem [ '\''; '_'; '#'; '@' ] c ~equal:Char.equal
+
+let name_start c = Char.is_alpha c || Char.equal c '#' || Char.equal c '_'
+
+let lexes_as_name s =
+  (not (String.is_empty s))
+  && name_start s.[0]
+  && String.for_all s ~f:name_char
+  &&
+  let lexbuf = Lexing.from_string s in
+  match Lexer.main lexbuf with
+  | Parser.ID s' -> (
+      String.equal s s'
+      && match Lexer.main lexbuf with Parser.EOF -> true | _ -> false)
+  | _ -> false
+  | exception Lexer.SyntaxError _ -> false
+
+(* [readable_names muclp]: [muclp] with every name the [.hes] reader would
+   not read back as that name -- a term variable, bound or free, or a
+   predicate -- renamed to one it reads.  A transition system's variables and
+   locations keep the spelling of the program they came from, and T2 and
+   LLVM spell names with '.' and '!' ([x.0], [bb1.i], [x!1]), which this
+   format's lexer reads as other tokens: '.' ends a quantifier's binder list,
+   and accepting it inside a name would make [forall x. P] read [x.] as a name.
+
+   Contract.  Pre: none.  Post: the identity when every name lexes as itself;
+   otherwise each offending name [n] becomes [s] or [s_k], where [s] is [n]
+   with every character outside the identifier class replaced by '_' (and a
+   prefix [v_] when [n] does not start like an identifier), and [k] is the
+   least positive integer that gives a name which lexes as itself and is
+   spelled nowhere in the problem and by no earlier renaming.  So the renaming
+   is injective, avoids every name of the problem, and is a function of the
+   problem alone: names are renamed in their sorted order and no global
+   counter is read.  The result is the same problem up to that renaming of
+   its predicates and of its variables, bound and free; one name used as a
+   term variable and as a predicate gets one target in both name spaces.
+   Not covered: a quantifier inside an embedded formula term ([T_bool.Formula])
+   keeps its binder's name, since the formula renaming stops at such a
+   binder; no translation of a transition system builds one. *)
+let readable_names muclp =
+  let formulas =
+    muclp.query :: List.map muclp.preds ~f:(fun pred -> pred.Pred.body)
+  in
+  let spelled =
+    Set.Poly.union_list
+      (Set.Poly.of_list
+         (List.concat_map muclp.preds ~f:(fun pred ->
+              Ident.pvar_to_tvar pred.Pred.name :: List.map ~f:fst pred.args))
+      :: List.map formulas ~f:Formula.names_spelled_in)
+    |> Set.Poly.map ~f:Ident.name_of_tvar
+  in
+  let bad = Set.filter spelled ~f:(Fn.non lexes_as_name) in
+  if Set.is_empty bad then muclp
+  else
+    let taken = Hash_set.Poly.of_list (Set.to_list spelled) in
+    let target name =
+      let body = String.map name ~f:(fun c -> if name_char c then c else '_') in
+      let base =
+        if (not (String.is_empty body)) && name_start body.[0] then body
+        else "v_" ^ body
+      in
+      let rec draw k =
+        let cand = if k = 0 then base else sprintf "%s_%d" base k in
+        if Hash_set.mem taken cand || not (lexes_as_name cand) then draw (k + 1)
+        else (
+          Hash_set.add taken cand;
+          cand)
+      in
+      draw 0
+    in
+    let names = List.map (Set.to_list bad) ~f:(fun name -> (name, target name)) in
+    let tmap =
+      Map.Poly.of_alist_exn
+      @@ List.map names ~f:(fun (n, n') -> (Ident.Tvar n, Ident.Tvar n'))
+    in
+    let pmap =
+      Map.Poly.of_alist_exn
+      @@ List.map names ~f:(fun (n, n') -> (Ident.Pvar n, Ident.Pvar n'))
+    in
+    let rename_var x = Option.value ~default:x (Map.Poly.find tmap x) in
+    let rename_senv = List.map ~f:(fun (x, s) -> (rename_var x, s)) in
+    (* each binder renamed with its scope's occurrences, inner binders first;
+       no capture, since every target is spelled nowhere in the problem *)
+    let restrict senv =
+      Map.Poly.filter_keys tmap ~f:(fun x ->
+          List.exists senv ~f:(fst >> Ident.tvar_equal x))
+    in
+    let binders =
+      Formula.fold
+        ~f:
+          (object
+             method fatom atom = Formula.mk_atom atom
+             method fnot phi1 = Formula.mk_neg phi1
+             method fand phi1 phi2 = Formula.mk_and phi1 phi2
+             method for_ phi1 phi2 = Formula.mk_or phi1 phi2
+             method fimply phi1 phi2 = Formula.mk_imply phi1 phi2
+             method fiff phi1 phi2 = Formula.mk_iff phi1 phi2
+             method fxor phi1 phi2 = Formula.mk_xor phi1 phi2
+
+             method fbind binder senv phi1 =
+               Formula.mk_bind binder (rename_senv senv)
+                 (Formula.rename (restrict senv) phi1)
+
+             method fletrec funcs phi1 =
+               Formula.mk_letrec
+                 (List.map funcs ~f:(fun def ->
+                      {
+                        def with
+                        Formula.args = rename_senv def.Formula.args;
+                        body = Formula.rename (restrict def.args) def.body;
+                      }))
+                 phi1
+
+             method flet x sort def body =
+               Formula.mk_let_formula (rename_var x) sort def
+                 (Formula.rename (restrict [ (x, sort) ]) body)
+          end)
+    in
+    (* then the free occurrences: a predicate's parameters, the query's
+       variables, and the predicates *)
+    let rename phi =
+      Formula.rename_pvars pmap @@ Formula.rename tmap @@ binders phi
+    in
+    make
+      (List.map muclp.preds ~f:(fun pred ->
+           {
+             pred with
+             Pred.name =
+               Option.value ~default:pred.Pred.name
+                 (Map.Poly.find pmap pred.Pred.name);
+             args = rename_senv pred.Pred.args;
+             body = rename pred.Pred.body;
+           }))
+      (rename muclp.query)
 
 (* [get_dual_with_pairs muclp]: the dual problem (each fixpoint flipped, each
    body and the query negated with every predicate occurrence complemented),
@@ -626,6 +772,85 @@ let branch_conjunctive_problem muclp =
   in
   (muclp, !rewritten)
 
+(* [definitional_binder ?tvs_of binder senv body]: for the block
+   [binder senv. body] ([binder] [Forall] or [Exists]), [Some (x, v, rest)]
+   when a guard [g] of the body defines a variable [x] of [senv] with a value
+   [v] that mentions no variable of [senv] ([definition_of]), [rest] (forced
+   only when wanted) being the body without that guard; [None] otherwise.
+   The guards of a universal are the premise of [g => r] and each disjunct
+   [not g] of a disjunction of at least two (also in negation normal form: a
+   disjunct [x <> t], or a conjunction of at most 64 nodes whose simplified
+   negation is [g]); those of an existential are its conjuncts.
+
+   Guarantee: [forall senv. body] is equivalent to
+   [forall (senv - x). rest[v/x]] and [exists senv. body] to
+   [exists (senv - x). rest[v/x]], under every valuation of the other free
+   variables and every interpretation of the predicate variables (the
+   one-point rule: [g] holds exactly when [x = v], and quantifiers of one
+   block commute).  [tvs_of] must return [Term.tvs_of]'s set (a caller may
+   pass a memoised version). *)
+let definitional_binder ?(tvs_of = Term.tvs_of) binder senv body =
+  (* whether [phi] has at most [n] formula nodes (an atom counts one) *)
+  let size_at_most n phi =
+    let rec go budget phi =
+      if budget < 0 then budget
+      else
+        match phi with
+        | Formula.Atom _ -> budget - 1
+        | UnaryOp (_, p, _) -> go (budget - 1) p
+        | BinaryOp (_, a, b, _) -> go (go (budget - 1) a) b
+        | Bind (_, _, b, _) -> go (budget - 1) b
+        | LetRec _ | LetFormula _ -> -1
+    in
+    go n phi >= 0
+  in
+  (* the candidate guards of a universal's body, each with the rest of the
+     body (lazily: most candidates define nothing) *)
+  let forall_guards body =
+    match body with
+    | Formula.BinaryOp (Formula.Imply, g, r, _) -> [ (g, lazy r) ]
+    | _ ->
+        let ds = Formula.disjuncts_list_of body in
+        if List.length ds < 2 then []
+        else
+          List.filter_mapi ds ~f:(fun i d ->
+              let g =
+                match d with
+                | Formula.UnaryOp (Formula.Not, g, _) -> Some g
+                | Formula.Atom
+                    (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _) ->
+                    Some (Formula.eq t1 t2)
+                | Formula.BinaryOp (Formula.And, _, _, _) when size_at_most 64 d ->
+                    Some (Evaluator.simplify_neg d)
+                | _ -> None
+              in
+              Option.map g ~f:(fun g ->
+                  ( g,
+                    lazy
+                      (Formula.or_of (List.filteri ds ~f:(fun j _ -> j <> i)))
+                  )))
+  in
+  let exists_guards body =
+    let cs = Formula.conjuncts_list_of body in
+    List.mapi cs ~f:(fun i c ->
+        (c, lazy (Formula.and_of (List.filteri cs ~f:(fun j _ -> j <> i)))))
+  in
+  let guards =
+    match binder with
+    | Formula.Forall -> forall_guards body
+    | Formula.Exists -> exists_guards body
+    | Formula.Random _ -> []
+  in
+  let in_block v =
+    let tvs = tvs_of v in
+    List.exists senv ~f:(fun (y, _) -> Set.mem tvs y)
+  in
+  List.find_map guards ~f:(fun (g, rest) ->
+      List.find_map senv ~f:(fun (x, _) ->
+          match definition_of x g with
+          | Some v when not (in_block v) -> Some (x, v, rest)
+          | _ -> None))
+
 (* The substitution [definitional_binders_as_values] carries down a formula:
    each name taken so far mapped to its value, and the free variables of
    those values (a superset is allowed: it is used only to detect a binder
@@ -710,7 +935,7 @@ let definitional_binders_as_values ?(count = fun _ -> ()) phi =
         @@
         match fsym with
         | FVar (tvar, _, _)
-          when not @@ Hash_set.Poly.mem LogicOld.defined_fvars tvar ->
+          when not @@ LogicOld.is_defined_fvar tvar ->
             Set.Poly.singleton tvar :: args
         | T_bool.Formula phi -> Formula.tvs_of phi :: args
         | T_array.ALambda ((x, _), _) -> List.map args ~f:(Fn.flip Set.remove x)
@@ -721,51 +946,6 @@ let definitional_binders_as_values ?(count = fun _ -> ()) phi =
   let empty = { sub = Map.Poly.empty; range_fvs = Set.Poly.empty } in
   let apply env phi =
     if Map.Poly.is_empty env.sub then phi else Formula.subst env.sub phi
-  in
-  (* whether [phi] has at most [n] formula nodes (an atom counts one) *)
-  let size_at_most n phi =
-    let rec go budget phi =
-      if budget < 0 then budget
-      else
-        match phi with
-        | Formula.Atom _ -> budget - 1
-        | UnaryOp (_, p, _) -> go (budget - 1) p
-        | BinaryOp (_, a, b, _) -> go (go (budget - 1) a) b
-        | Bind (_, _, b, _) -> go (budget - 1) b
-        | LetRec _ | LetFormula _ -> -1
-    in
-    go n phi >= 0
-  in
-  (* the candidate guards of a universal's body, each with the rest of the
-     body (lazily: most candidates define nothing) *)
-  let forall_guards body =
-    match body with
-    | Formula.BinaryOp (Formula.Imply, g, r, _) -> [ (g, lazy r) ]
-    | _ ->
-        let ds = Formula.disjuncts_list_of body in
-        if List.length ds < 2 then []
-        else
-          List.filter_mapi ds ~f:(fun i d ->
-              let g =
-                match d with
-                | Formula.UnaryOp (Formula.Not, g, _) -> Some g
-                | Formula.Atom
-                    (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _) ->
-                    Some (Formula.eq t1 t2)
-                | Formula.BinaryOp (Formula.And, _, _, _) when size_at_most 64 d ->
-                    Some (Evaluator.simplify_neg d)
-                | _ -> None
-              in
-              Option.map g ~f:(fun g ->
-                  ( g,
-                    lazy
-                      (Formula.or_of (List.filteri ds ~f:(fun j _ -> j <> i)))
-                  )))
-  in
-  let exists_guards body =
-    let cs = Formula.conjuncts_list_of body in
-    List.mapi cs ~f:(fun i c ->
-        (c, lazy (Formula.and_of (List.filteri cs ~f:(fun j _ -> j <> i)))))
   in
   let rec go env phi =
     let cached =
@@ -790,23 +970,7 @@ let definitional_binders_as_values ?(count = fun _ -> ()) phi =
               else Formula.mk_binop ~info op a' b'
           | Bind (((Formula.Forall | Formula.Exists) as binder), senv, body, info)
             -> (
-              let guards =
-                match binder with
-                | Formula.Forall -> forall_guards body
-                | _ -> exists_guards body
-              in
-              let in_block v =
-                let tvs = tvs_of v in
-                List.exists senv ~f:(fun (y, _) -> Set.mem tvs y)
-              in
-              let found =
-                List.find_map guards ~f:(fun (g, rest) ->
-                    List.find_map senv ~f:(fun (x, _) ->
-                        match definition_of x g with
-                        | Some v when not (in_block v) -> Some (x, v, rest)
-                        | _ -> None))
-              in
-              match found with
+              match definitional_binder ~tvs_of binder senv body with
               | Some (x, v, rest) ->
                   count `Rewritten;
                   let v =
@@ -1474,6 +1638,36 @@ let of_chc_with_fixpoints ~print ~(fixpoints : Pred.t list) chc =
   in
   Ok (of_chc ~print ~fixpoints:ordered chc)
 
+(* [lts_conversion_scope f]: [f ()] inside one memo scope of the simplifier
+   (formulas and terms) and one of the normaliser, each keyed by node
+   identity ([Evaluator.with_shared_simplify_scope],
+   [Normalizer.with_shared_normalize]).  Exact: both memos store a node's
+   result only when computing it drew no fresh name, and a node's simplified
+   or normal form is a function of the node and of environments neither pass
+   changes, so every result and every draw is the one without the scope; the
+   results are only more shared.
+   Why: the weakest preconditions of a transition system's location are a
+   DAG whose tree is far larger (the continuation of a choice is shared by
+   its branches), and a simplifier or normaliser without a memo returns the
+   tree.  On a C program translated through LLVM to a transition system the
+   preconditions of all locations were 135 thousand blocks (8 thousand
+   distinct) after the weakest precondition, 6.9 million after simplifying
+   and 10.5 million after normalising, and the larger of two such programs
+   reached 29 million.  [COAR_LTS_SHARED_CONVERSION=0] turns the scope off,
+   for checking that the converted problem is the same. *)
+let lts_shared_conversion =
+  match Sys.getenv "COAR_LTS_SHARED_CONVERSION" with
+  | Some v -> not (String.equal (String.strip v) "0")
+  | None -> true
+
+let lts_conversion_scope f =
+  if not lts_shared_conversion then f ()
+  else
+    Evaluator.with_sharing_policy ~formulas:true ~terms:true @@ fun () ->
+    Evaluator.with_shared_simplify_scope @@ fun () ->
+    Normalizer.with_normalize_policy true @@ fun () ->
+    Normalizer.with_shared_normalize f
+
 (*val of_lts :
     ?live_vars:(string -> sort_env_set) option ->
     ?cut_points:string Set.Poly.t option ->
@@ -1522,6 +1716,7 @@ let rec of_lts ~print ?(live_vars = None) ?(cut_points = None) = function
         ~items:(List.length transitions)
         "of_lts: transitions" transitions;
       let preds_nu, preds_mu =
+        lts_conversion_scope @@ fun () ->
         transitions
         |> List.classify (fun (s1, _, _) (s2, _, _) -> String.(s1 = s2))
         |> List.partition_map ~f:(function
@@ -1624,6 +1819,7 @@ let rec of_lts ~print ?(live_vars = None) ?(cut_points = None) = function
       in
       print @@ lazy (sprintf "LTS:\n%s" @@ LTS.Problem.str_of_lts lts);
       let preds_nu, preds_mu =
+        lts_conversion_scope @@ fun () ->
         transitions
         |> List.classify (fun (s1, _, _) (s2, _, _) -> String.(s1 = s2))
         |> List.partition_map ~f:(function
@@ -1775,6 +1971,7 @@ and parity_of_lts ~print ~live_vars ~cut_points ~significant ~priority lts =
   let cut_points = Option.map cut_points ~f:(Set.union significant) in
   print @@ lazy (sprintf "LTS:\n%s" @@ LTS.Problem.str_of_lts lts);
   let classified =
+    lts_conversion_scope @@ fun () ->
     transitions
     |> List.classify (fun (s1, _, _) (s2, _, _) -> String.(s1 = s2))
     |> List.map ~f:(function

@@ -258,7 +258,7 @@ let measure_scope_tests () =
         ~fresh_solver:true ~id:None (FunEnv.mk_empty ())
         (necessary_instance :: pins) with `Unsat -> true | _ -> false);
   let saved = get_declared_measures () in
-  Exn.protect ~finally:(fun () -> Atomic.set ref_declared_measures saved)
+  Exn.protect ~finally:(fun () -> set_declared_measures saved)
     ~f:(fun () ->
       add_declared_measure f mx;
       check "measure scope: unsafe totality certificate is refused"
@@ -414,7 +414,88 @@ let lambda_query_tests () =
   check "lambda query: shadowing lambda refused"
     (not (accepted (certify shadowing_query indicator)))
 
+let omission_memo_context_test () =
+  let si = T_int.SInt in
+  let f = Ast.Ident.Tvar "omission_memo_measure_freshness" in
+  let n = Ast.Ident.Tvar "omission_memo_measure_n" in
+  let m = Ast.Ident.Tvar "omission_memo_measure_m" in
+  let vn = Term.mk_var n si in
+  let vm = Term.mk_var m si in
+  let zero = T_int.zero () in
+  let one = T_int.one () in
+  let two = T_int.mk_int (Z.of_int 2) in
+  let measure = T_int.mk_add vn vm in
+  let call args = Term.mk_fvar_app f [ si; si ] si args in
+  let body =
+    T_bool.ifte (Formula.gt measure zero)
+      (T_bool.ifte (Formula.gt vn zero)
+         (call [ T_int.mk_sub vn two; T_int.mk_add vm one ])
+         (call [ T_int.mk_add vn one; T_int.mk_sub vm two ]))
+      zero
+  in
+  let fenv =
+    Map.Poly.singleton f
+      ([ (n, si); (m, si) ], si, body, false, Formula.mk_true ())
+  in
+  let saved = get_declared_measures () in
+  Exn.protect
+    ~finally:(fun () -> set_declared_measures saved)
+    ~f:(fun () ->
+      set_declared_measures (Map.Poly.remove (get_declared_measures ()) f);
+      check "omission memo: context without its declared measure is refused"
+        (not (!(Z3Smt.Z3interface.omission_certified) fenv));
+      add_declared_measure f measure;
+      check "omission memo: adding a measure invalidates the cached refusal"
+        (!(Z3Smt.Z3interface.omission_certified) fenv))
+
+let model_element_sort_tests () =
+  let f = Ast.Ident.Tvar "audit_element_sort_function" in
+  let fenv =
+    Map.Poly.singleton f
+      ([], T_bool.SBool, T_bool.make true, false, Formula.mk_true ())
+  in
+  let query =
+    Formula.eq (Term.mk_fvar_app f [] T_bool.SBool []) (T_bool.make true)
+  in
+  let poly_sort () =
+    Sort.SPoly
+      ( Set.Poly.of_list
+          [ Ast.Ident.Svar "audit_a"; Ast.Ident.Svar "audit_b" ],
+        T_int.SInt )
+  in
+  let unused i =
+    let sort = poly_sort () in
+    let var = Ast.Ident.Tvar (sprintf "audit_unused_%d" i) in
+    let element = Ast.Ident.Tvar (sprintf "audit_poly!val!%d" i) in
+    ((var, sort), Some (Term.mk_var element sort))
+  in
+  check "unused polymorphic model values do not enter the certificate"
+    (Z3Smt.Z3interface.known_function_sat_is_certified ~id:None fenv
+       [ query ] [ unused 0; unused 1 ]);
+  let x = Ast.Ident.Tvar "audit_poly_binder" in
+  let poly = poly_sort () in
+  let poly_phi =
+    Formula.mk_forall [ (x, poly) ]
+      (Formula.eq (Term.mk_var x poly) (Term.mk_var x poly))
+  in
+  check "polymorphic values are not domain-closure carriers"
+    (Option.is_none
+       (Z3Smt.Z3interface.expand_over_elements
+          ~elements:[ (Ast.Ident.Tvar "audit_poly!val!0", poly) ] poly_phi));
+  let carrier = T_dt.SUS ("audit_element_carrier", []) in
+  let e = Ast.Ident.Tvar "audit_element_carrier!val!0" in
+  let vx = Term.mk_var x carrier and ve = Term.mk_var e carrier in
+  check "declared-sort values remain domain-closure carriers"
+    (match
+       Z3Smt.Z3interface.expand_over_elements ~elements:[ (e, carrier) ]
+         (Formula.mk_forall [ (x, carrier) ] (Formula.eq vx ve))
+     with
+    | Some expanded -> Formula.is_true (Ast.Evaluator.simplify expanded)
+    | None -> false)
+
 let () =
+  omission_memo_context_test ();
+  model_element_sort_tests ();
   if Array.exists (Sys.get_argv ()) ~f:(String.equal "--measure-scope-only") then (
     measure_scope_tests ();
     printf "measure_scope: %d ok, %d failed\n" !ok !bad;

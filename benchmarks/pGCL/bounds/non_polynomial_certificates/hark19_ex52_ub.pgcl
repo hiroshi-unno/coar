@@ -1,0 +1,24 @@
+# Source: M. Hark, B. L. Kaminski, J. Giesl, J.-P. Katoen, "Aiming Low Is Harder: Induction for Lower Bounds in
+# Probabilistic Program Verification", POPL 2020 (PACMPL 4, POPL, Article 37), https://doi.org/10.1145/3371105; the
+# example numbers are those of the extended version, arXiv:1904.01117v3 (https://doi.org/10.48550/arXiv.1904.01117),
+# Example 52 (probabilistic doubling with bounded looping time, p. 34), written by hand from the example as a pGCL
+# program.
+# Program: while (x > 0) { x := x - 1; { y := 2 y } [1/2] { skip } }, x, y in N; post-expectation y.
+# Value: each iteration multiplies the expected value of y by 3/2, so from (x, y) = (2, 1) it is 9/4.
+#
+# This file: asked as an upper bound at 2, below the value 9/4.
+# Expected: invalid.
+nat x;
+nat y;
+
+x := 2;
+y := 1;
+while (x > 0) {
+	x := x - 1;
+	{
+		y := 2 * y;
+	}[1 / 2]{
+		skip;
+	}
+}
+?Ex[y] <= 2

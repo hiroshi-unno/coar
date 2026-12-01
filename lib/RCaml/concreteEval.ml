@@ -22,8 +22,9 @@
    refinement, evaluated with [Evaluator] on the value read as a term under
    the earlier arguments' binders (an argument whose refinement cannot be
    decided is not used).  Integer constants of the solver's refutation, when
-   given ([seeds]), are tried first as the integer arguments' values; that
-   changes only the order, since every input is checked and run alike.
+   given ([seeds]), and of the library's bounds out of the enumeration's
+   reach ([library_seeds]), are tried first as the integer arguments' values;
+   that changes only the order, since every input is checked and run alike.
 
    A function-typed argument [(y1:S1) -> ... -> (yk:Sk) -> T] with first-order
    [Si] and [T], no control effect and an unrefined function value ranges
@@ -46,8 +47,11 @@
    For each input the whole structure is evaluated afresh (so a run never
    sees another run's store), [fname]'s top-level binding is applied to the
    inputs, and the outcome is classified.  A run *fails* when
-   - an [assert] fails ([Assert_failure] escapes) or [Division_by_zero]
-     escapes (the constraint generator encodes both as failures);
+   - an [assert] fails ([Assert_failure] escapes), [Division_by_zero]
+     escapes, or the [Invalid_argument "Random.int"] of a [Random.int] call
+     whose bound is outside [0 < n <= 2^30 - 1] escapes (the constraint
+     generator encodes the three as failures: an assertion, a divisor's
+     non-zeroness and the bound's range are obligations);
    - an operation of the program's own effect type is performed and not
      handled, or a value of the program's own [exn] variant is raised and not
      caught, and no computation type along [rty] lists that name in its
@@ -75,8 +79,10 @@
    [match_with], [raise] (and [Stdlib.raise]) have their OCaml 5 meaning with
    deep handlers: [continue k v] resumes the captured computation under the
    same handler, [effc] answering [None] forwards the operation to the next
-   handler, [exnc] catches what the handled computation raises, [retc] its
-   value.  Continuations are multi-shot, as in the calculus RCaml implements
+   handler, [exnc] catches what the handled computation raises of the
+   program's own [exn] variant (a predefined exception the evaluator raises,
+   such as [Division_by_zero] of [/], passes it, as OCaml's does a handler
+   of a different type), [retc] its value.  Continuations are multi-shot, as in the calculus RCaml implements
    (an OCaml run would raise [Continuation_already_resumed] on a second
    resumption; such a run is reported as a run of RCaml's language).  [shift]
    and [shift0] capture up to the nearest [reset]; for [shift] the body runs
@@ -84,8 +90,8 @@
    a function that reinstates the delimiter.  An external with no known
    meaning and a result of type [int], [bool] or [unit] is a
    nondeterministic input, as RCaml's constraints read it (its result is
-   unconstrained); [Random.int n] draws from [0, n) and does not return for
-   [n <= 0].  Such choices are enumerated depth first within the run bound.
+   unconstrained); [Random.int n] draws from [0, n) for [0 < n <= 2^30 - 1]
+   and raises [Invalid_argument "Random.int"] otherwise, as OCaml's does.  Such choices are enumerated depth first within the run bound.
    The evaluator is implemented in continuation-passing style: an evaluation
    returns an [answer] to the nearest delimiter (a value, a raised exception,
    a performed operation or a [shift] with the continuation up to that
@@ -135,8 +141,9 @@ let int_choices = List.map [ 0; 1; -1; 2; -2; 3; -3 ] ~f:Z.of_int
 
 type prim =
   | Named of string
-  | Nondet of string * [ `Int | `Bool | `Unit ]
-      (** an external with no known meaning, by name and result type *)
+  | Nondet of string * [ `Int | `Bool | `Unit ] * bool
+      (** an external with no known meaning, by name, result type and
+          whether it is read as a pure function (see [exec_prim]) *)
   | Native of string * (value list -> (value -> answer) -> answer)
       (** a function given by its implementation here, by name: a candidate
           function argument of the asserted function (see [candidate_value]) *)
@@ -254,6 +261,13 @@ type state = {
   forced : value array option;
       (** under a witness check, the values the choices must take, in order
           (see [pick]) *)
+  all_pure : bool;
+      (** every external of unknown meaning is read as a pure function, as
+          the constraint generator reads it under [external_determinism =
+          Pure] (an external with [[@@pure]] is read so in any case) *)
+  mutable pure_calls : (string * value list * value) list;
+      (** the calls of pure externals made so far in this run: name,
+          arguments, result (see [exec_prim]) *)
 }
 
 let tick st =
@@ -389,7 +403,14 @@ let rec arrow_arity ty =
   | Types.Tpoly (t, _) -> arrow_arity t
   | _ -> (0, ty)
 
-let prim_of_external (vd : value_description) =
+(* whether the external [vd] carries the attribute [[@@pure]]: the
+   constraint generator reads it as a pure total function *)
+let has_pure_attribute (vd : value_description) =
+  List.exists vd.val_attributes ~f:(fun a ->
+      String.equal a.Parsetree.attr_name.txt "pure")
+
+(* [pure]: the external is read as a pure function (see [exec_prim]) *)
+let prim_of_external ~pure (vd : value_description) =
   let name = vd.val_name.txt in
   match keyword_arity name with
   | Some n -> VPrim (Named name, n, [])
@@ -404,17 +425,25 @@ let prim_of_external (vd : value_description) =
       if n = 0 then stuck "the external value %s" name
       else
         match kind with
-        | Some kind -> VPrim (Nondet (name, kind), n, [])
+        | Some kind -> VPrim (Nondet (name, kind, pure), n, [])
         | None -> stuck "the external %s, whose result is not a base value" name
       )
 
 (* the ghost instantiation [GhostParams] declares is not unknown: its value
-   is never read by the program, so any integer is a faithful reading *)
+   is never read by the program, so any integer is a faithful reading; nor
+   are the choices the exception rewrite declares for an external that
+   raises, whose meaning is exactly "any value of the type, at each call" *)
 let is_unknown_external (vd : value_description) =
   Option.is_none (keyword_arity vd.val_name.txt)
-  && not (String.equal vd.val_name.txt GhostParams.inst_name)
+  && (not (String.equal vd.val_name.txt GhostParams.inst_name))
+  && not (ExnSyntax.is_choice_external vd.val_name.txt)
 
 let exn_v name = VExt (name, [], true)
+
+(* what OCaml's [Random.int n] raises for a bound outside [0 < n <= 2^30 - 1]
+   (its check is [n > 0x3FFFFFFF || n <= 0]); [failure_of] and
+   [toplevel_failure] match this value by its shape *)
+let random_int_invalid = VExt ("Invalid_argument", [ VStr "Random.int" ], true)
 
 let value_of_const : Asttypes.constant -> value = function
   | Const_int n -> VInt (Z.of_int n)
@@ -500,7 +529,8 @@ let rec same_value d a b =
   | VPrim (p, n, xs), VPrim (q, m, ys) ->
       n = m
       && (match (p, q) with
-        | Named a, Named b | Nondet (a, _), Nondet (b, _) -> String.equal a b
+        | Named a, Named b | Nondet (a, _, _), Nondet (b, _, _) ->
+            String.equal a b
         | Native _, Native _ -> phys_equal p q
         | _ -> false)
       && same_values d xs ys
@@ -721,13 +751,34 @@ and exec_prim st p args k =
   in
   match (p, args) with
   | Native (_, f), _ -> f args k
-  | Nondet (_, `Int), _ ->
+  | Nondet (name, kind, true), _ -> (
+      (* A pure external is one function for the whole run: a call with
+         arguments it was called with before returns the earlier result and
+         makes no choice, and a call with new arguments chooses as an
+         oracle's does and is remembered.  So every run is a run of the
+         program under the function that agrees with the run's calls, and a
+         failing run is a violation under a pure external too; a run that
+         gave two calls with equal arguments different results would not
+         be. *)
+      match
+        List.find st.pure_calls ~f:(fun (n, xs, _) ->
+            String.equal n name
+            && List.length xs = List.length args
+            && List.for_all2_exn xs args ~f:(fun a b -> compare_values a b = 0))
+      with
+      | Some (_, _, v) -> k v
+      | None ->
+          exec_prim st (Nondet (name, kind, false)) args (fun v ->
+              st.pure_calls <- (name, args, v) :: st.pure_calls;
+              k v))
+  | Nondet (_, `Int, false), _ ->
       k
         (chosen st
            (pick st (List.length int_choices) (fun i ->
                 VInt (List.nth_exn int_choices i))))
-  | Nondet (_, `Bool), _ -> k (chosen st (pick st 2 (fun i -> VBool (i = 1))))
-  | Nondet (_, `Unit), _ -> k unit_v
+  | Nondet (_, `Bool, false), _ ->
+      k (chosen st (pick st 2 (fun i -> VBool (i = 1))))
+  | Nondet (_, `Unit, false), _ -> k unit_v
   | Named name, _ -> (
       match (name, args) with
       | "Stdlib.+", [ a; b ] -> k (native_int Z.(int_arg a + int_arg b))
@@ -801,7 +852,9 @@ and exec_prim st p args k =
           Raise (VExt ("Invalid_argument", [ s ], true))
       | "Stdlib.Random.int", [ a ] ->
           let n = int_arg a in
-          if Z.(leq n zero) then stuck "Random.int of a non-positive bound"
+          if Z.(leq n zero || gt n (of_int 0x3FFFFFFF)) then (
+            effect_point st;
+            Raise random_int_invalid)
           else
             let m = if Z.(lt n (of_int 8)) then Z.to_int n else 8 in
             k (chosen st (pick st m (fun i -> VInt (Z.of_int i))))
@@ -838,11 +891,20 @@ and exec_prim st p args k =
           delimit st (nested st (fun () -> apply st th unit_v done_k)) k
       | _ -> stuck "the primitive %s on these arguments" name)
 
-(* the answer of a computation run under a handler, given to [k] *)
+(* the answer of a computation run under a handler, given to [k].  A
+   predefined exception raised by the evaluator itself ([Division_by_zero] of
+   [/] and [mod], [Assert_failure], [Failure] and [Invalid_argument] of the
+   library) passes a declared [exnc] unhandled: the program's handlers take
+   values of its own [exn] variant, and wherever one of them can catch such
+   an exception the exception syntax has already rewritten the library call
+   into a raise of that variant's constructor, so a predefined value reaching
+   [exnc] is one no clause of it names (applying [exnc] to it left the run
+   stuck on a match failure, where OCaml propagates the exception). *)
 and handle st ~retc ~exnc ~effc ans k =
   let again ans k = nested st (fun () -> handle st ~retc ~exnc ~effc ans k) in
   match ans with
   | Done v -> ( match retc with None -> k v | Some r -> apply st r v k)
+  | Raise (VExt (_, _, true)) -> ans
   | Raise e -> ( match exnc with None -> Raise e | Some h -> apply st h e k)
   | Perform (op, k') ->
       apply st effc op (function
@@ -1111,7 +1173,13 @@ let eval_structure ?(on_item = fun (_ : structure_item) -> ()) st
           ignore (closed env e : value);
           env
       | Tstr_primitive vd -> (
-          match prim_of_external vd with
+          match
+            prim_of_external
+              ~pure:
+                ((st.all_pure && not (ExnSyntax.is_choice_external vd.val_name.txt))
+                || has_pure_attribute vd)
+              vd
+          with
           | v -> bind env vd.val_id v
           | exception Stuck _ -> env (* refused when it is used *))
       | Tstr_type _ | Tstr_attribute _ | Tstr_exception _ -> env
@@ -1696,6 +1764,23 @@ type domain = DVal of LO.Sort.t | DFun of fun_arg
 (* an argument of one input *)
 type input = IVal of AValue.t | IFun of fun_arg * fcand
 
+(* A pure function parameter's result type [{r | r = u[x1]...[xn]}] (an
+   annotation's [pure] binder, or an entry point's function-typed parameter
+   under [external_determinism = Pure]) names the universal function [u],
+   which ranges over every total function of the parameter's sort.  A
+   candidate below is a function (it returns equal results for equal
+   arguments) and a run calls it only where it returns, so it agrees with
+   one value of [u] on every call of the run: the run is a run under the
+   pure reading, and the candidate is checked against the parameter's type
+   with the result unrefined, since no evaluation can decide a refinement
+   naming [u]. *)
+let forget_universal_result = function
+  | Rtype.RGeneral (ps, sort, (v, phi))
+    when Set.exists (LO.Formula.tvs_of phi)
+           ~f:Rtype.is_universal_function_var ->
+      Rtype.RGeneral (ps, sort, (v, LO.Formula.mk_true ()))
+  | r -> r
+
 let fun_arg_of t =
   let rec go acc = function
     | Rtype.RArrow (y, t, c, (_, phi)) -> (
@@ -1710,6 +1795,7 @@ let fun_arg_of t =
         match c.val_type with
         | Rtype.RArrow _ -> go acc c.val_type
         | (Rtype.RGeneral _ | Rtype.RTuple _) as r ->
+            let r = forget_universal_result r in
             let fparams = List.rev acc in
             {
               fparams;
@@ -2066,6 +2152,28 @@ let seeds_of_refutation (r : PCSP.Problem.refutation option) =
    ranges over [seeds], a boolean over both values, an argument of another
    sort over its values of size at most 1, a function argument over its
    candidates of size at most 1 *)
+(* The integer constants at which a library function [program] calls
+   changes behaviour beyond the exhaustive enumeration's reach: [2^30], the
+   least bound [Random.int] rejects from above (OCaml's check is
+   [0 < n <= 0x3FFFFFFF]; the rejected bounds [n <= 0] are within reach).  A
+   failure that only such a bound triggers has no small input, and the
+   solver's refutation need not mention the constant.  Only an order for the
+   search, as the refutation's seeds are: a seeded input is checked and run
+   as any other. *)
+let library_seeds (program : structure) =
+  let random_int = ref false in
+  let expr self (e : expression) =
+    (match e.exp_desc with
+    | Texp_ident (p, _, _) when String.equal (Path.name p) "Stdlib.Random.int"
+      ->
+        random_int := true
+    | _ -> ());
+    Tast_iterator.default_iterator.expr self e
+  in
+  let it = { Tast_iterator.default_iterator with expr } in
+  it.structure it program;
+  if !random_int then [ Z.of_int 0x40000000 ] else []
+
 let seeded_inputs doms seeds : input list Sequence.t =
   if List.is_empty seeds then Sequence.empty
   else
@@ -2283,6 +2391,8 @@ let failure_of ctx (spec : spec) env = function
       Some ("an assertion failed", None, None)
   | Raise (VExt ("Division_by_zero", _, true)) ->
       Some ("the exception Division_by_zero escaped", None, None)
+  | Raise (VExt ("Invalid_argument", [ VStr "Random.int" ], true)) ->
+      Some ("the exception Invalid_argument \"Random.int\" escaped", None, None)
   | Raise (VCon (c, _)) when not (spec.allowed c) ->
       Some (sprintf "the exception %s escaped" c, None, None)
   | Perform (VCon (c, _), _) when not (spec.allowed c) ->
@@ -2292,7 +2402,23 @@ let failure_of ctx (spec : spec) env = function
           None )
   | Raise _ | Perform _ | Shift _ -> None
 
-let fresh_state ?(prefix = [||]) ?forced () =
+(* The choice sequence that follows a run's [trail] (in the order made,
+   with the number of alternatives of each choice) in depth-first order: the
+   last choice that has an alternative left is advanced and the ones after
+   it are dropped, so they take their first alternative again.  [None] when
+   every choice of the trail is at its last alternative.  Successive calls
+   from the empty prefix visit every choice sequence of a finite tree of
+   runs exactly once. *)
+let next_prefix trail =
+  let rec bump = function
+    | [] -> None
+    | (i, n) :: rest ->
+        if i + 1 < n then Some (List.rev ((i + 1) :: List.map rest ~f:fst))
+        else bump rest
+  in
+  bump (List.rev trail)
+
+let fresh_state ?(prefix = [||]) ?forced ~all_pure () =
   {
     steps = 0;
     prefix;
@@ -2302,7 +2428,25 @@ let fresh_state ?(prefix = [||]) ?forced () =
     chosen = [];
     lasso = None;
     forced;
+    all_pure;
+    pure_calls = [];
   }
+
+(* Why a looping run of [program] is not searched for when its externals are
+   read as pure ([all_pure], or one with [[@@pure]]), or [None]: a looping
+   run's witness is a stem and a loop of choices, replayed with the loop
+   repeated; a pure external's repeated call makes no choice, and the
+   argument that the loop can repeat for ever has not been made for a run
+   that remembers calls. *)
+let lasso_pure_refusal ~all_pure (program : structure) =
+  if
+    List.exists program.str_items ~f:(fun it ->
+        match it.str_desc with
+        | Tstr_primitive vd ->
+            is_unknown_external vd && (all_pure || has_pure_attribute vd)
+        | _ -> false)
+  then Some "an external read as pure (the looping-run search does not model one)"
+  else None
 
 let make_ctx ~closed_only (program : structure) =
   {
@@ -2397,8 +2541,14 @@ let eval_asserted_call ?watch st ctx env (program : structure) ~fname vs =
    external that returns and emits events), which is what the evaluator
    makes it do. *)
 let find_violation ?(seeds = []) ?(closed_only = false) ?lasso
-    ~(program : structure) ~fname ~rty () =
-  match program_refusal ?admitted:lasso program ~fname with
+    ?(all_pure = false) ~(program : structure) ~fname ~rty () =
+  match
+    match program_refusal ?admitted:lasso program ~fname with
+    | Some why -> Some why
+    | None ->
+        if Option.is_some lasso then lasso_pure_refusal ~all_pure program
+        else None
+  with
   | Some why -> Error why
   | None -> (
       match spec_of rty with
@@ -2447,7 +2597,7 @@ let find_violation ?(seeds = []) ?(closed_only = false) ?lasso
                 |> Option.map ~f:(fun env -> (from_seed, vs, env)))
           in
           let run_once prefix vs env =
-            let st = fresh_state ~prefix:(Array.of_list prefix) () in
+            let st = fresh_state ~prefix:(Array.of_list prefix) ~all_pure () in
             let outcome =
               try
                 if Option.is_some lasso then (
@@ -2499,17 +2649,6 @@ let find_violation ?(seeds = []) ?(closed_only = false) ?lasso
             incr runs;
             (outcome, List.rev st.trail, List.rev st.chosen)
           in
-          (* the next choice sequence after [trail] in depth-first order *)
-          let next trail =
-            let rec bump = function
-              | [] -> None
-              | (i, n) :: rest ->
-                  if i + 1 < n then
-                    Some (List.rev ((i + 1) :: List.map rest ~f:fst))
-                  else bump rest
-            in
-            bump (List.rev trail)
-          in
           let try_input (from_seed, vs, env) =
             if !total > total_step_limit then None
             else (
@@ -2533,7 +2672,7 @@ let find_violation ?(seeds = []) ?(closed_only = false) ?lasso
                           refinement;
                         }
                   | None -> (
-                      match next trail with
+                      match next_prefix trail with
                       | Some prefix -> explore prefix (count + 1)
                       | None -> None)
               in
@@ -2585,12 +2724,16 @@ let find_violation ?(seeds = []) ?(closed_only = false) ?lasso
    for every round: an instance-level test of that argument, not a proof of
    it.  [Ok ()] when both rounds pass, [Error why] otherwise.  [lasso] is
    [find_violation]'s (the externals admitted). *)
-let check_lasso ?lasso ~(program : structure) ~fname ~rty (w : lasso_witness) =
+let check_lasso ?lasso ?(all_pure = false) ~(program : structure) ~fname ~rty
+    (w : lasso_witness) =
   let ( let* ) = Result.( >>= ) in
   let* () =
     match program_refusal ?admitted:lasso program ~fname with
     | Some why -> Error ("the program is refused: " ^ why)
-    | None -> Ok ()
+    | None -> (
+        match lasso_pure_refusal ~all_pure program with
+        | Some why -> Error ("the program is refused: " ^ why)
+        | None -> Ok ())
   in
   let* spec =
     match spec_of rty with
@@ -2616,7 +2759,7 @@ let check_lasso ?lasso ~(program : structure) ~fname ~rty (w : lasso_witness) =
         Error "the witness's arguments do not satisfy the argument types"
   in
   let round ~name ~skip choices ~stem =
-    let st = fresh_state ~forced:(Array.of_list choices) () in
+    let st = fresh_state ~forced:(Array.of_list choices) ~all_pure () in
     match eval_asserted_call st ctx env program ~fname w.w_inputs ~watch:skip with
     | exception Looping { line; arg; stem_choices; loop_choices; loop_steps }
       ->
@@ -2658,10 +2801,11 @@ let line_of_checked_witness (w : lasso_witness) =
 
 (* A failing run of the program's top level itself: the evaluation of its
    items in order, calling no asserted function, that ends in an escaping
-   [Assert_failure] or [Division_by_zero].  The constraint generator reads
-   both as failures wherever they are reached, in every [[@@@mode]] (an
-   [assert e] is "the path reaching it implies [e]", an integer division's
-   divisor is refined non-zero), and an assertion problem carries the
+   [Assert_failure], [Division_by_zero] or a [Random.int] call's
+   [Invalid_argument "Random.int"].  The constraint generator reads the three
+   as failures wherever they are reached, in every [[@@@mode]] (an [assert e]
+   is "the path reaching it implies [e]", an integer division's divisor is
+   refined non-zero, [Random.int]'s bound is refined into its range), and an assertion problem carries the
    constraints of the top-level items before the assertion, so such a run
    violates every assertion stated after the item that failed: it is evidence
    for [invalid] there whatever the type system's completeness, as a failing
@@ -2669,73 +2813,100 @@ let line_of_checked_witness (w : lasso_witness) =
    before that item, whose problem does not see it (the caller compares the
    offsets).
 
-   Contract: [Ok (Some (offset, run))] only when, under the empty choice
-   prefix (every nondeterministic [int] choice 0, [bool] choice [false]), the
-   evaluation of the items raised one of the two exceptions out of the
-   top-level item that starts at source offset [offset], within the step
-   bound.  The run is an execution of the program under
+   Contract: [Ok (Some (offset, run))] only when, under some choice
+   sequence, the evaluation of the items raised one of the three exceptions
+   out of the top-level item that starts at source offset [offset], within
+   the step bound; [run.choices] are the values that sequence chose.  The
+   sequences are tried depth first from the empty one (every
+   nondeterministic [int] choice 0, [bool] choice [false]), as
+   [find_violation] tries them for one input, at most [max_runs_per_input]
+   of them and while the runs' steps total at most [total_step_limit]:
+   bounds on the tree of runs, not clocks.  Every choice is one the
+   program's semantics leaves open -- an external of unknown meaning
+   returns any value of its type, at each call or once per argument when
+   read as pure, and an oracle the exception rewrite puts at a call of an
+   external that declares [[@@raises]] decides whether that call raises and
+   with which payload -- so a failing run under any sequence is an
+   execution of the program and evidence for [invalid].  Without the
+   enumeration such a raise is never seen, since the first sequence answers
+   [false] at every oracle.  The run is an execution of the program under
    [find_violation]'s semantics (the header's), in which a [let ... and ...]
    evaluates its bindings left to right, as OCaml does.  A program with a
    [[@@@mode]] annotation is searched (the annotation changes what an
    assertion's result type means, which this run does not read: it reaches
-   no result), but a run of it that made a nondeterministic choice is not
-   reported, since in a lambda-HFL reading an external need not be a choice.
-   [Ok None] when the evaluation returned, got stuck, ran out of steps or
-   ended otherwise; [Error why] for [structure_refusal]'s other reasons.  The
-   printed call is [()], so that a native replay appending it to the source
-   runs only the top level. *)
-let toplevel_failure ~(program : structure) =
+   no result), but under the empty sequence only, and a run of it that
+   made a nondeterministic choice is not reported, since in a lambda-HFL
+   reading an external need not be a choice.  [Ok None] when no sequence
+   within the bounds failed (each run returned, got stuck, ran out of steps
+   or ended otherwise); [Error why] for [structure_refusal]'s other
+   reasons.  The printed call is [()], so that a native replay appending it
+   to the source runs only the top level. *)
+let toplevel_failure ~all_pure ~(program : structure) =
   match structure_refusal ~mode_ok:true program with
   | Some why -> Error why
-  | None -> (
+  | None ->
       let has_mode =
         List.exists program.str_items ~f:(fun it ->
             match it.str_desc with
             | Tstr_attribute a -> String.equal a.Parsetree.attr_name.txt "mode"
             | _ -> false)
       in
-      let st =
-        {
-          steps = 0;
-          prefix = [||];
-          pos = 0;
-          trail = [];
-          depth = 0;
-          chosen = [];
-          lasso = None;
-          forced = None;
-        }
+      (* one run under the choice sequence [prefix]: its failure, if any
+         (the offset of the item that failed and the outcome), and the state
+         it ended in *)
+      let run_once prefix =
+        let st = fresh_state ~prefix:(Array.of_list prefix) ~all_pure () in
+        (* the item being evaluated when the evaluation stopped *)
+        let failed_at = ref None in
+        let outcome =
+          match
+            eval_structure
+              ~on_item:(fun it ->
+                failed_at := Some it.str_loc.loc_start.pos_cnum)
+              st program
+          with
+          | _ -> None
+          | exception
+              Toplevel_failure (Raise (VExt ("Assert_failure", _, true))) ->
+              Some "an assertion failed during the top-level evaluation"
+          | exception
+              Toplevel_failure (Raise (VExt ("Division_by_zero", _, true))) ->
+              Some
+                "the exception Division_by_zero escaped during the top-level \
+                 evaluation"
+          | exception
+              Toplevel_failure
+                (Raise (VExt ("Invalid_argument", [ VStr "Random.int" ], true)))
+            ->
+              Some
+                "the exception Invalid_argument \"Random.int\" escaped \
+                 during the top-level evaluation"
+          | exception (Toplevel_failure _ | Stuck _ | Out_of_steps) -> None
+        in
+        (Option.both !failed_at outcome, st)
       in
-      (* the item being evaluated when the evaluation stopped *)
-      let failed_at = ref None in
-      let outcome =
-        match
-          eval_structure
-            ~on_item:(fun it -> failed_at := Some it.str_loc.loc_start.pos_cnum)
-            st program
-        with
-        | _ -> None
-        | exception Toplevel_failure (Raise (VExt ("Assert_failure", _, true)))
-          ->
-            Some "an assertion failed during the top-level evaluation"
-        | exception
-            Toplevel_failure (Raise (VExt ("Division_by_zero", _, true))) ->
-            Some
-              "the exception Division_by_zero escaped during the top-level \
-               evaluation"
-        | exception (Toplevel_failure _ | Stuck _ | Out_of_steps) -> None
+      let total = ref 0 in
+      let rec explore prefix count =
+        if count >= max_runs_per_input || !total > total_step_limit then None
+        else
+          let found, st = run_once prefix in
+          total := !total + st.steps;
+          match found with
+          | Some _ when has_mode && not (List.is_empty st.trail) -> None
+          | Some (offset, outcome) ->
+              Some
+                ( offset,
+                  {
+                    call = "()";
+                    choices = List.rev st.chosen;
+                    outcome;
+                    ret = None;
+                    refinement = None;
+                  } )
+          | None when has_mode -> None
+          | None -> (
+              match next_prefix (List.rev st.trail) with
+              | Some prefix -> explore prefix (count + 1)
+              | None -> None)
       in
-      match (outcome, !failed_at) with
-      | Some _, _ when has_mode && not (List.is_empty st.trail) -> Ok None
-      | Some outcome, Some offset ->
-          Ok
-            (Some
-               ( offset,
-                 {
-                   call = "()";
-                   choices = List.rev st.chosen;
-                   outcome;
-                   ret = None;
-                   refinement = None;
-                 } ))
-      | _ -> Ok None)
+      Ok (explore [] 0)

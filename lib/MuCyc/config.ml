@@ -127,6 +127,73 @@ type backtrack_strategy =
   | Deepest_any_variable
 [@@deriving yojson]
 
+(* Which model-based projection turns a refutation at the innermost quantifier block
+   into a lemma for the frame two levels out.  The two decide the same question and
+   neither is uniformly better.
+
+   [Resolve] resolves the bounds on each variable against each other (Bjorner and
+   Janota, "Playing with Quantified Satisfaction", LPAR-20 2015).  Its output never
+   exceeds the unsat core it is given, and where the core carries a divisibility
+   constraint one lemma describes one congruence class, so refutations that differ
+   only by residue need one lemma each.
+
+   [TermSelection] eliminates the whole block at once by choosing a witness term per
+   variable (Farzan and Kincaid, "Linear Arithmetic Satisfiability via Strategy
+   Improvement", IJCAI 2016) and instantiating the matrix with them.  The instance
+   keeps the matrix's disjunctions, so one lemma can do the work of many, and its
+   size is the matrix's rather than the core's -- the trade is the number of lemmas
+   against the size of each.  It applies only to the innermost block, where every
+   remaining variable belongs to the refuted player and the instance therefore stays
+   quantifier-free, and only where the selection covers every variable of the block;
+   [Resolve] runs wherever it does not.
+
+   On reals, instead of a real term, [TermSelection] takes the upper end of the cell
+   of the model's value among the core's bounds, virtually (the end minus an
+   infinitesimal, or plus infinity where there is no upper bound), and substitutes it
+   into the whole matrix atom by atom by Loos and Weispfenning's rules ("Applying
+   linear quantifier elimination", The Computer Journal 36(5), 1993, Theorem 3.5 and
+   pp. 453-454), so that no infinitesimal survives in the lemma.  The model satisfies
+   the core at the point.  The lemma keeps the refuted level's variables free, so the
+   point is taken only where no atom of the matrix mentions both one of them and a
+   variable the point replaces (elsewhere one value of them would have to win for
+   every small infinitesimal at once, which the win does not give), and a real term is
+   selected otherwise.  Where a variable is not affine in some atom of the matrix, the
+   core is projected instead.  No effect on integers. *)
+
+(* Which end of the cell the virtual point is taken at: [Upper] (the least strict
+   upper bound minus an infinitesimal, or plus infinity), [Lower] (the greatest strict
+   lower bound plus an infinitesimal, or minus infinity; the same argument as [Upper]
+   under the reflection x |-> -x), or [Both] (one instance per end, each with its own
+   fresh copy of the refuted level's variables: with one shared copy the conjunction
+   is not implied by the win, as for (x > 0 /\ y > 0) \/ (x < 1 /\ y < 0) with the
+   cell (-1, 2), where the ends give y > 0 and y < 0). *)
+type virtual_end = Upper | Lower | Both [@@deriving yojson]
+
+type innermost_projection =
+  | Resolve
+  | TermSelection of {
+      (* whenever a level is satisfied, replace the fresh variables
+         of each selection lemma in that level's frame by terms selected at the model, and
+         add the atoms of the instance to the strategy's atoms.  On its own, a selection
+         lemma's atoms that mention its fresh variables never reach the strategy, so the
+         next level can propose a move in the region the lemma excludes and the same lemma
+         be learned again.  The instance is implied by the lemma's body at that model only;
+         it serves as a source of atoms and is never added to a frame, so the frames keep
+         the existential lemma.  This follows the elimination of a formula's existentials
+         by term selection in Bocevska et al. (CAV 2026, proof of Lemma 4); it changes the
+         search, not soundness *)
+      instantiate_fresh : bool; [@default false]
+      virtual_end : virtual_end; [@default Upper]
+      (* where neither a virtual point nor an equality applies and a real
+         variable is bounded on both sides at the model, select the midpoint of
+         the two bounds rather than the bound nearer the model moved by a step
+         computed from the model.  The midpoint has finitely many values over
+         the models of one formula; the step does not, so the same exclusion
+         can be learned again with a new constant *)
+      real_midpoint : bool; [@default false]
+    }
+[@@deriving yojson]
+
 (* A store, per predicate, of the cubes the blocking loop found blocked,
    indexed by the level (frames counted from the bottom) at which they were
    blocked.  [seed_by_level]: a call at level [j] seeds the cubes recorded at
@@ -293,17 +360,47 @@ type counterexample_projection = Mbp | Model_values [@@deriving yojson]
    [a[i] != e] becomes [a != K(e)], exactly.
    [Formula_term]: a subterm of the formula free of the block, under which every
    touched atom holds in the model, substituted for the variable.
+   [Quotient_purify]: integers only; each quotient [t div k] ([k] a positive
+   numeral) whose dividend mentions the variable becomes a fresh variable [q]
+   bounded by [k q <= t <= k q + k - 1], valued by the model, and the variable
+   and the fresh ones are eliminated by the arithmetic projection; declines when
+   no such quotient exists or any of them is left outside arithmetic positions.
+   The bounds determine each [q], so the result implies the existential
+   closure.  On integers term selection divides a bound by the variable's
+   coefficient, so its lemmas put such quotients into outer levels' cores, where
+   the variable would otherwise reach [Model_value], one point per refutation.
+   [Quotient_purify_upto n]: [Quotient_purify], declining when it would make
+   more than [n] fresh variables.  Each fresh variable adds a divisibility case
+   to the arithmetic projection, so a core carrying many quotients yields a
+   large congruence lemma; where finitely many points answer the question (a
+   bounded search such as the Frobenius instances) those point lemmas from
+   [Model_value] are the cheaper refutation.  The bound is a resource limit,
+   not a property of the problem: declining is always sound.
+   [Quotient_purify_flat]: [Quotient_purify], declining when the quotients are
+   nested, i.e. some purified quotient's dividend holds another one (a
+   mixed-radix form such as [(c + v - 11 ((v - 7) div 11)) div 7], which term
+   selection builds when it divides bounds by several coefficients in turn).
+   Eliminating a nest's fresh variables one after another multiplies the
+   divisibility modulus by every layer's divisor, so the lemma's congruence
+   classes become as thin as the point lemmas of [Model_value] while each later
+   query over them is slower; a flat quotient adds its one divisor only.  The
+   condition is on the shape of the atoms, not a size; declining is always
+   sound.
    [Model_value]: the variable's value in the model substituted; fails with an
    error for a variable of an uninterpreted sort (the model's name for an
    element is not a term), declines where the model has no value.
    Every step's result holds in the model and implies the existential closure;
-   the first four are determined by the formula, so they keep the set of
+   the steps before [Model_value] are determined by the formula (the model only
+   picks among finitely many cases), so they keep the set of
    projections finite, which [Model_value] does not. *)
 type qsat_projection =
   | Theory_mbp
   | Read_over_write
   | Extensionality
   | Formula_term
+  | Quotient_purify
+  | Quotient_purify_upto of int
+  | Quotient_purify_flat
   | Model_value
 [@@deriving yojson]
 
@@ -345,6 +442,13 @@ type frames = {
   update_only_atoms_j_and_before : bool; [@default false]
   update_all_frames_j_and_after : bool; [@default false]
   reuse_prev_frame : bool; [@default false]
+  (* compute the strategy on the solver's partial model: a variable the model of a
+     satisfiable check leaves without a value still gets a default value for the
+     projection (any value satisfying the core will do there), but an atom whose sign
+     would depend on such a default is left out of the next strategy instead of being
+     assumed with an arbitrary sign.  Assuming fewer atoms keeps every unsat core a
+     valid reason; it can cost termination, as any atom left out of the strategy does *)
+  strategy_on_partial_model : bool; [@default false]
 }
 [@@deriving yojson]
 
@@ -409,9 +513,6 @@ type t = {
          read only from the top-level configuration.  [false] (default): the
          bindings' release by the collector *)
   simplify : bool; [@default true]
-  reduce : bool; [@default true]
-  slice_forward : bool; [@default true]
-  slice_backward : bool; [@default true]
   gen_lemmas_with_ai : bool; [@default false]
   gen_determ_conjs : bool; [@default false]
   muclp_preprocessing : muclp_preprocessing; [@default As_converted]
@@ -580,6 +681,15 @@ type t = {
          every step declined *)
   projection_conditionals : projection_conditionals; [@default All_paths]
   projection_lets : projection_lets; [@default Inline_lets]
+  (* In the projection that refines the trace, eliminate an integer or a real variable by
+     substituting a term chosen under the model (the selection of Farzan and Kincaid,
+     "Linear Arithmetic Satisfiability via Strategy Improvement", IJCAI 2016) instead of
+     resolving its bounds against each other.  The instance [F[t/x]] implies [exists x. F]
+     and the model satisfies it, which is all a projection owes its caller, so this
+     changes which under-approximation is returned, not what holds of it.  An integer
+     term may carry a Euclidean quotient, which the later rules of the projection may
+     decline; a variable the selection declines is projected as before. *)
+  select_terms_in_projection : bool; [@default false]
   (* in the bit-vector projection, keep a literal that the slice reading of a left
      shift did not rewrite instead of renormalizing it (the distribution step always
      does so).  The prepass reads the output of the normalization, on which the
@@ -690,16 +800,48 @@ type t = {
           accumulator variant) from timeouts into answers within 8 s, and it
           adds nothing where no containment lemma exists; a false conjecture
           costs its per-conjecture budget *)
+  refute_goal_first : bool; [@default true]
+      (** relational search: before searching for a goal's proof, look for a
+          counterexample to the goal itself by derivations of bounded height
+          of its left atoms ([InductiveEntailmentSearch.counterexample_of]).
+          Sound: such a model makes the goal fail in the least model.  The
+          depth-first search otherwise refutes only at a leaf where every
+          atom has been unfolded, which a recursive case that grows a term
+          never reaches *)
+  weaken_invariant_context : bool; [@default false]
+      (** relational search: before Unfold and Induct, first try the sequent
+          without the left atoms that carry, unchanged along their own
+          recursion, a variable another left atom's recursion takes apart
+          ([InductiveEntailmentSearch.weakening_candidates]); fall back to
+          the full sequent when that attempt does not end in a proof.  Sound
+          (left weakening): a proof of the weakened sequent is a proof of
+          the full one, so it never makes an answer wrong.  Such an atom stays
+          in the induction hypothesis on the whole argument while subgoals
+          only hold atoms on its parts, so the hypothesis never applies.
+          Tried at most once on a path from a goal's root, so the two
+          attempts cost at most a weakened search plus the plain one.  It can
+          lose answers: a weakened attempt that does not terminate keeps the
+          full sequent from ever being tried, which happens on symmetric
+          goals such as commutativity, where each left atom is a candidate
+          for dropping against the other.  Off by default because, over the
+          relational corpora, it lost more answers than it gained *)
+  elim_read_only_arrays : bool; [@default true]
+      (** relational and frame search: before preprocessing, replace in each
+          clause a universally quantified array variable that occurs only
+          under reads [select x i_k] by one fresh element variable per
+          distinct read, with [i_k = i_l => v_k = v_l] (Ackermann's
+          reduction; [ReadOnlyArrays.elim_clause]).  Exact in
+          every model of the array theory.  Left in an atom argument, such an
+          array makes the induction hypothesis quantify over arrays, and every
+          query using it goes to the SMT solver with array quantifiers *)
   (* options for QSMT solving *)
-  (* what a refutation at the innermost level contributes to the frame two levels out.
-     [false] negates the model-based projection of the unsat core, which is a conjunction
-     of atoms and, where the core carries a divisibility constraint, describes one
-     congruence class at a time.  [true] replaces the refuted player's variables by witness
-     terms and instantiates the whole matrix with them, which implies the same refutation
-     and keeps the disjunctions of the matrix.  It applies only to the innermost level,
-     where every remaining variable belongs to that player and the instance therefore stays
-     quantifier-free *)
-  subst_lemma : bool; [@default false]
+  innermost_projection : innermost_projection; [@default Resolve]
+  (* in every projection of a real variable, eliminate a variable bounded on one side
+     only by dropping its bounds (the infinite test point of Loos and Weispfenning)
+     instead of keeping the order atoms between them; the result is equivalent to the
+     existential, where the default is a stronger under-approximation, so this changes
+     which projection is returned, not soundness.  Read only when the theory is LRA *)
+  lra_one_sided_rest : bool; [@default false]
   (* ask each countermodel question of a clause in one Z3 solver that holds the
      clause's constraint part at its root, the rest of the question asserted in
      a push/pop scope, as Spacer asserts a predicate's transition relation once
@@ -734,6 +876,41 @@ type t = {
   frames : frames; [@default Common.Util.config_default frames_of_yojson "{}"]
   backtrack_strategy : backtrack_strategy; [@default Deepest_any_variable]
   persistent_frames : persistent_frames option; [@default None]
+  qsat_pin_bound_pairs : bool; [@default false]
+      (* where the strategy of a level bounds an integer variable from below
+         and from above by the same value ([x >= v] and [x <= v]), the solver
+         call of that level is asked with [x := v] substituted into its main
+         formula, and an unsat core it returns is extended by those two
+         strategy atoms.  Both questions have the same answer, because the two
+         atoms are among the asserted ones and imply [x = v]; the extended
+         core is still refuted with the original main formula for the same
+         reason.  Z3 (5.1.0) in unsat-core mode was seen not to answer an
+         easy query of this shape in 60 s while answering the substituted one
+         at once; a tracked equation [x = v] instead of the substitution did
+         not help *)
+  qsat_universal_quotients : bool; [@default false]
+      (* an integer [div]/[rem] of the input whose operands are universally
+         quantified, and whose divisor is a nonzero numeral, becomes a
+         universally quantified quotient and remainder variable with its
+         definition as a hypothesis ([forall q r. def => body]) instead of an
+         existential one below the universal block ([exists q r. def /\ body]).
+         The two are equivalent because the definition has one solution; the
+         universal form adds no quantifier alternation, so the existential
+         player below is not left to choose the quotient and the universal
+         player's refuted moves are not generalised one residue class at a
+         time.  The projection then eliminates a block's dividends before
+         their quotients and remainders (an operation nested in another's
+         operand before the outer one), so the quotient is substituted away
+         through the dividend rather than bounded through the remainder *)
+  qsat_drop_implied_quotient_pairs : bool; [@default false]
+      (* integer [div]/[rem] operations introduced at one binder are not
+         related pairwise by [e1 = e2 /\ n1 = n2 => d1 = d2 /\ m1 = m2] when
+         either divisor is a nonzero numeral: the operations' definitions
+         already imply it (they have one solution for given operands), and
+         the pairs are quadratic in the number of operations (a prenexed input
+         with a few hundred operations in one block got 61,779 conjuncts, and
+         no solver call returned in 30 s).  Equivalent input; pairs with an
+         operation of an enclosing binder are kept *)
   qsat_projections : qsat_projection list;
       [@default
         [ Theory_mbp; Read_over_write; Extensionality; Formula_term; Model_value ]]
@@ -976,6 +1153,20 @@ type t = {
          decomposition of the uncovered part every round; the same disjuncts'
          contract, so the same set.  Falls back to the decompositions when Z3
          answers unknown. *)
+  stochastic_horn_cover_by_disjuncts : bool; [@default false]
+      (* whether a covering of a disjunction covers each top-level disjunct
+         by its own decomposition and returns the disjunction of the
+         results, instead of one decomposition adapted to the polynomials of
+         every disjunct at once; the existential distributes over the
+         disjunction, so the same set. *)
+  stochastic_horn_cover_coords_forms : bool; [@default false]
+      (* whether each covering (each disjunct's, with
+         [stochastic_horn_cover_by_disjuncts]) first makes linear forms of two
+         kept variables coordinates while that lowers the number of
+         (polynomial, variable) incidences -- x1 + x2 when cubics depend on
+         x1 and x2 only through it -- covers the transformed formula and maps
+         the cells back; the change mixes only kept variables and is
+         invertible, so the same set. *)
   stochastic_horn_cover_incremental : bool; [@default false]
       (* with [stochastic_horn_cover_by_models]: whether one covering asks
          its rounds of one incremental Z3 session (phi asserted once, each
@@ -996,6 +1187,14 @@ type t = {
          the two-form coordinates the covering's choice would take (two
          linear forms shared by the integrand's line polynomials as the
          first two variables) and mapped back; the same function. *)
+  stochastic_horn_integrate_linear_cells : bool; [@default false]
+      (* whether an integral whose formulas and denominators are all linear
+         (total degree at most one) is computed over the faces of the
+         arrangement of the x-only polynomials and of the differences of the
+         roots in the drawn variable, instead of a cylindrical decomposition
+         of all the variables; the same function on a coarser partition.  A
+         nonlinear integral, or an arrangement over the size bounds, uses the
+         decomposition as before. *)
   stochastic_horn_reading_by_models_signs : bool; [@default false]
       (* with [stochastic_horn_reading_by_models]: regions are the sign
          conditions of the polynomials asked at each model instead of
@@ -1136,6 +1335,32 @@ type t = {
          one piece (a counter bounded on one side gives no breakpoints) and
          such a draw declines the template, as before.  Only the proposal changes; a
          lemma is still admitted by the exact check, so both are sound. *)
+  stochastic_horn_template_query_cut_negated : bool; [@default false]
+      (* whether that query cut also reads the bound of the query's cell from
+         an else branch's condition: the cell [not (c <= 0)] of
+         [if c <= 0 then .. else ..] bounds the counter [c] below by 0 over
+         the reals, so a run with rounds left (c -> c - 1) is cut at the
+         query's [c] as a cell stated [c > 0] would be.  Off: such a cell
+         has no bound for the cut and stays one piece, as before.  Only the
+         proposal changes (the two parts still partition the cell exactly);
+         a lemma is still admitted by the exact check, so both are sound.
+         Read only with [stochastic_horn_template_query_cut]. *)
+  stochastic_horn_template_query_box : bool; [@default false]
+      (* whether that query cut also boxes the query's cell: every other
+         argument that no application of the query's predicate moves the
+         wrong way over the draws' supports (x -> x + z with z in [0, 1]
+         never lowers x) is cut at the query's coordinate, the side no
+         application moves towards read as the constant 1, and the reached
+         side closed, also read as 1, at the nearest point beyond the
+         query's coordinate at which a condition of the body compares that
+         argument with a constant (x >= 1).  The affine pieces then live on
+         a bounded box instead of an unbounded cell, where one affine
+         function over every value of the state could not stay below the
+         bound.  Off: only the counter is cut, as before.  Only the proposal
+         changes (the parts still partition the cell exactly and 1 is above
+         every one-step value); a lemma is still admitted by the exact
+         check, so both are sound.  Read only with
+         [stochastic_horn_template_query_cut]. *)
   stochastic_horn_template_sup_draws : bool; [@default false]
       (* whether those attempts' upper templates read a supremum together
          with a draw: a draw whose body takes a supremum (its conditions over
@@ -1368,6 +1593,20 @@ type t = {
          attempts.  0 (the default): conflict budgets only, and a query is
          never interrupted.  Answers do not change (the last attempt is
          unbounded); only which order answers and when. *)
+  stochastic_horn_sat_smt_work : int; [@default 0]
+      (* a positive value [w]: each of those satisfiability queries without
+         a resource budget of its own is first asked of Z3's SMT core (the
+         [smt] tactic) within Z3's resource limit [w], before the nlsat
+         attempts, and answers there only when it decides exactly (a model
+         is re-checked by exact arithmetic; an exhausted limit, an unknown or
+         a rejected model goes on to the attempts, the last of which is
+         unbounded).  0 (the default): no such attempt.  Answers do not
+         change; which step answers, its model and the time do.  Why an
+         option: the SMT core answered large violation queries (thousands of
+         atoms, one wide disjunction) in seconds where the nlsat attempts
+         took about 50 s or did not end; it is not the default because the
+         models it returns steer the search differently, which is
+         unmeasured. *)
   stochastic_horn_nlsat_fixed_tactic : bool; [@default false]
       (* whether those attempts' first and last steps run the fixed tactic
          [simplify; propagate-values; qfnra-nlsat] instead of Z3's QF_NRA
@@ -1573,6 +1812,20 @@ type t = {
          constraint [sum a <= 1] offers [sum] over [P]'s parameters and over
          the clause's.  Off: only premises whose arguments are distinct
          variables are read. *)
+  uchc_clause_shifted_directions : bool; [@default true]
+      (* with [uchc_shifted_directions], the shifted reading also (a) skips
+         a premise's constant arguments instead of giving up on the premise
+         ([P(x1 + a1, 0)] is read through [a1] alone), and (b) changes the
+         variables clause-wide: a quantified variable [w] of the clause
+         whose every occurrence in the premises' arguments is one same
+         linear argument [t = c w + r] at one position of one predicate
+         ([r] free of the clause's quantified variables) is replaced by that
+         argument, so a constraint [sum a = 1] of a clause with premises
+         [P(x1 + a1, x2 + a2, 0)] and [P(0, x2 + a2, x3 + a3)] offers
+         [sum x] over the clause's parameters and over [P]'s, which no
+         single premise gives (the printed UCHC form of a game whose move
+         adds a distribution [a] to the state).  Off: each premise is read
+         alone and one with a constant argument gives nothing. *)
   uchc_drop_self_instances : bool; [@default false]
       (* a clause of a predicate with a premise over the predicate itself
          loses the instances where that premise's state is the head state
@@ -1811,7 +2064,7 @@ type t = {
          different start; a new level-free lemma is what can make a later
          search succeed where an earlier one failed.  Skipping is sound: the
          search only adds lemmas it has validated.  0: no cap *)
-  uchc_constant_search_won_prune : bool; [@default false]
+  uchc_constant_search_won_prune : bool; [@default true]
       (* the inductive-region constant search of a predicate stops at the
          first round whose region contains a state at which a refinement of
          the same predicate has answered Win.  Exact for the search: its
@@ -1819,7 +2072,9 @@ type t = {
          contains no state of any level, while a Win puts its state in a
          level, so such a search could not succeed.  Aimed at lost games,
          where no inductive region exists and the searches otherwise run to
-         their last round *)
+         their last round.  On by default: stopping a search that could not
+         succeed changes no region the procedure adds, only how long a lost
+         search runs *)
   uchc_level_free_closure : bool; [@default false]
       (* after a depth that did not refute, the frontier lemmas are pushed
          jointly to every level (Houdini over the lemmas whose reason a region
@@ -1951,6 +2206,13 @@ type t = {
          [-16, 16].  Not part of the refinement procedure: an order of the
          ranked search's candidates only, the answer resting on the same
          re-check *)
+  uchc_rank_check_certificate : bool; [@default false]
+      (* a certificate [uchc_rank_refute] found is checked again by a
+         separate construction of its conditions from the certificate alone
+         (regions and lower bounds, the unfolding's universals kept as
+         quantifiers, each negated condition asked of a fresh solver
+         context); a condition found invalid refuses the certificate.  One
+         stderr line per condition and a summary ([rank-cert-check]) *)
   uchc_pfwn_translation : bool; [@default false]
       (* under [Uchc_refine], a predicate constraint problem read from a
          clause file (functional and well-founded unknowns allowed) is

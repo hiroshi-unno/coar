@@ -1,0 +1,34 @@
+# Source: K. Chatterjee, A. K. Goharshady, T. Meggendorfer, D. Zikelic, "Sound and Complete Certificates for
+# Quantitative Termination Analysis of Probabilistic Programs", CAV 2022, LNCS 13371, pp. 55-78,
+# https://doi.org/10.1007/978-3-031-13185-1_4: Fig. 1, the running example, written by hand from its description in
+# Sect. 2 (p. 58) as a pGCL program over the reals; Table 1 (p. 74) reports the lower bound 0.99.
+# Program (Sect. 2): a random walk on the real line from x = 0 that terminates once x < 0; each step adds a value
+#   drawn from Uniform([-1, 0.5]), and at a point with x >= 100 it may also add a value drawn independently from
+#   Uniform([-1, 2]), the choice whether to being nondeterministic.
+# Translation: x := unif_c(a, b) draws from [a, b]; the nondeterministic choice is {S}[]{T}, resolved against the
+#   claim (a lower bound holds for every resolution); -1 is written 0 - 1. The figure itself is an image that the
+#   text of the paper available here does not carry, so the program is the prose description's.
+# Value: the paper proves termination with probability at least 1 - p = 0.99.
+#
+# This file: the termination probability asked as a lower bound at 0.99.
+# Expected: valid.
+real x;
+real r1;
+real r2;
+
+x := 0;
+while (x >= 0) {
+	r1 := unif_c(0 - 1, 0.5);
+	x := x + r1;
+	if (x >= 100) {
+		{
+			r2 := unif_c(0 - 1, 2);
+			x := x + r2;
+		}[]{
+			skip;
+		}
+	} else {
+		skip;
+	}
+}
+?Ex[1] >= 0.99

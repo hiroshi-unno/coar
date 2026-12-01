@@ -374,15 +374,11 @@ let parse_from_lexbuf ~print lexbuf =
     Ok sgcl
   with
   | Parser.Error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error"
               (LexingHelper.get_position_string lexbuf))
   | Lexer.SyntaxError error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error: %s"
@@ -408,15 +404,11 @@ let parse_expr_from_lexbuf ~print lexbuf =
     Ok expr
   with
   | Parser.Error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error"
               (LexingHelper.get_position_string lexbuf))
   | Lexer.SyntaxError error ->
-      print_endline
-      @@ sprintf "%s: syntax error" (LexingHelper.get_position_string lexbuf);
       Result.fail
       @@ Error.of_string
            (sprintf "%s: syntax error: %s"

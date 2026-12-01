@@ -41,19 +41,23 @@ let run ?cwd prog args =
 
 (* Starts [prog args] in a session of its own, with its standard output
    written to the file [stdout] (created or truncated) and its standard
-   error this process's, so that [stop] can end it with everything it
-   started.  The process id. *)
-let spawn_session prog args ~stdout =
+   error this process's, or the file [stderr] when given, so that [stop]
+   can end it with everything it started.  The process id. *)
+let spawn_session ?stderr prog args ~stdout =
   match Common.ForkGuard.fork () with
   | `In_the_child -> (
       try
         ignore (Unix.setsid ());
-        let fd =
-          Unix.openfile stdout [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
-            0o644
+        let redirect file target =
+          let fd =
+            Unix.openfile file [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
+              0o644
+          in
+          Unix.dup2 fd target;
+          Unix.close fd
         in
-        Unix.dup2 fd Unix.stdout;
-        Unix.close fd;
+        redirect stdout Unix.stdout;
+        Option.iter (fun file -> redirect file Unix.stderr) stderr;
         Unix.execv prog (Array.of_list (prog :: args))
       with _ (* catch-all-ok: the forked copy ends here whatever failed *) ->
         Common.ProcessExit.immediately 127)

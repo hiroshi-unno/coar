@@ -1,5 +1,5 @@
-# qvbs-mdp-qhes: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.7.16 (branch benchauto-1122).
+# qvbs-mdp-qhes: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.7.16.
 gen_qvbs_qhes.py	benchmarks/QFL/bounds/qvbs-mdp-qhes/MANIFEST.tsv	ef7ca0b88a50cfc4ef3d35c4252972cf0aca94fb1053a1c251ffb8b51843c648
 gen_qvbs_qhes.py	benchmarks/QFL/bounds/qvbs-mdp-qhes/cdrive2_lambda_0_5_invalid.qhes	d220328274370bb7f5c4515f45b9671798a0119a49d593f4827a37f21905a8b6
 gen_qvbs_qhes.py	benchmarks/QFL/bounds/qvbs-mdp-qhes/cdrive2_lambda_0_75_invalid.qhes	29ba6dab0abe82b23c5d9975e92f87e6985d87312c8759749ca2e7588e53c697

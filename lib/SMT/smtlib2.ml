@@ -2937,6 +2937,78 @@ let logic_reading = function
              SYGUS, ALL, ALL_SUPPORTED or SAT)")
 
 let mk_dt_sel ?(implicit_params = false) ~print uni_sort dtenv params dt dts =
+  (* A member of the group being declared that occurs inside another sort
+     constructor's arguments, as [Tree] does in a field [(Lst Tree)], is a
+     nested datatype.  z3 accepts it (cvc5 1.4.2 rejects the [(Lst Tree)] form
+     as not well-founded; SMT-LIB 2.6 asks only that every sort be inhabited).
+     A field's sort is a complete sort value, so the member cannot appear in it
+     as itself (the group would contain itself); it appears as the member's
+     reference variable ([Datatype.member_ref_sort]), which
+     [Datatype.sort_of_sel] replaces by the member's instance in the group the
+     selector is asked of.  Read here: each such occurrence is a bare nullary
+     member, or the owner applied to exactly its own formals, and it stands
+     only as an argument of datatype sort constructors.  Refused by name, as
+     no other representation is in place: a member under [Array]/[Seq] or
+     another non-datatype sort, a parametric member applied to other
+     arguments, and a member inside a recursive member's arguments.  A local
+     sort parameter that shadows a member's name is not a member. *)
+  let is_member n =
+    (not (is_local_sort_parameter params n))
+    && List.exists dts ~f:(Datatype.name_of_dt >> String.( = ) n)
+  in
+  let rec mentions_member = function
+    | Sexp.Atom n -> is_member n
+    | Sexp.List l -> List.exists l ~f:mentions_member
+  in
+  let refuse_nested name ret why =
+    Common.Refusal.refuse
+      "[declare-datatypes] unsupported nested datatype: %s (field %s of %s, \
+       sort %s)"
+      why name (Datatype.name_of_dt dt) (Sexp.to_string ret)
+  in
+  let nested_field name ret =
+    let rec check = function
+      | Sexp.Atom n when is_member n -> (
+          match List.find dts ~f:(Datatype.name_of_dt >> String.( = ) n) with
+          | Some m when not (List.is_empty (Datatype.params_of_dt m)) ->
+              refuse_nested name ret
+                (sprintf "the parametric member %s is used without arguments" n)
+          | _ -> ())
+      | Sexp.Atom _ -> ()
+      | Sexp.List (Sexp.Atom n :: args) when is_member n ->
+          if
+            not
+              (String.equal n (Datatype.name_of_dt dt)
+              && Stdlib.( = )
+                   (List.map args ~f:(sort_of_sexp ~print uni_sort dtenv params))
+                   (Datatype.params_of_dt dt))
+          then
+            refuse_nested name ret
+              (sprintf
+                 "%s is nested at arguments other than its owner's own formals"
+                 n)
+      | Sexp.List l -> List.iter l ~f:check
+    in
+    check ret;
+    let dtenv =
+      List.fold dts ~init:dtenv ~f:(fun env m ->
+          let n = Datatype.name_of_dt m in
+          DTEnv.update_dt env
+            (Datatype.mk_alias ~params:(Datatype.params_of_dt m) n
+               (Datatype.member_ref_sort n)))
+    in
+    let sort = sort_of_sexp ~print uni_sort dtenv params ret in
+    (* only as arguments of datatype sort constructors, at any depth *)
+    let rec direct = function
+      | T_dt.SDT u -> List.iter (Datatype.params_of u) ~f:arg
+      | s ->
+          if Datatype.mentions_member_ref s then
+            refuse_nested name ret
+              "a member occurs under a sort that is not a datatype"
+    and arg s = if Option.is_none (Datatype.member_of_ref_sort s) then direct s in
+    direct sort;
+    Datatype.mk_sel name sort
+  in
   let recursive name target args =
     let ret_name = Datatype.name_of_dt target in
     let expected = List.length (Datatype.params_of_dt target) in
@@ -2948,16 +3020,35 @@ let mk_dt_sel ?(implicit_params = false) ~print uni_sort dtenv params dt dts =
     (* A self reference in the native group denotes the current instance.
        Substituting the owner's parameters for different written arguments
        would change the selector's range (next : Tree(T) -> Tree(Bool) read
-       as Tree(T) -> Tree(T)). Non-uniform recursion needs
-       a representation of distinct recursive instances, not a local index. *)
-    if
-      String.equal (Datatype.name_of_dt dt) ret_name
-      && not Stdlib.(args = Datatype.params_of_dt dt)
-    then
-      failwith
-      @@ sprintf
-           "[mk_dt_sel] unsupported non-uniform recursive datatype instance: %s"
-           ret_name;
+       as Tree(T) -> Tree(T)), so the written arguments are kept.
+       Each argument is one of the declaration's formals or mentions none:
+       then the instances reached from any instance are finitely many (their
+       arguments are drawn from the root's and the written closed ones), and
+       [Datatype.update_params] builds each distinct one apart.  An argument
+       that wraps a formal, as in [(Tree (Pair T T))], reaches infinitely many
+       instances (polymorphic recursion) and is refused by name. *)
+    let formals =
+      Option.value_map params ~default:[] ~f:(fun ps ->
+          List.filter_map ps ~f:(function
+            | Sort.SVar sv -> Some sv
+            | _ -> None))
+    in
+    List.iter args ~f:(fun a ->
+        let is_formal =
+          match a with
+          | Sort.SVar sv -> List.mem formals sv ~equal:Stdlib.( = )
+          | _ -> false
+        in
+        if
+          (not is_formal)
+          && Set.exists (Term.svs_of_sort a)
+               ~f:(List.mem formals ~equal:Stdlib.( = ))
+        then
+          Common.Refusal.refuse
+            "[mk_dt_sel] unsupported non-uniform recursive datatype \
+             instance: %s is applied to %s, which wraps a formal parameter \
+             (polymorphic recursion)"
+            ret_name (Term.str_of_sort a));
     Datatype.mk_insel name ret_name args
   in
   function
@@ -2983,10 +3074,16 @@ let mk_dt_sel ?(implicit_params = false) ~print uni_sort dtenv params dt dts =
       [ Sexp.Atom name; (Sexp.List (Sexp.Atom ret_name :: args) as ret) ] -> (
       match List.find dts ~f:(Datatype.name_of_dt >> String.( = ) ret_name) with
       | Some target ->
+          if List.exists args ~f:mentions_member then
+            refuse_nested name ret
+              (sprintf "a member occurs inside the arguments of %s" ret_name);
           recursive name target
             (List.map args ~f:(sort_of_sexp ~print uni_sort dtenv params))
       | None ->
-          Datatype.mk_sel name @@ sort_of_sexp ~print uni_sort dtenv params ret)
+          if List.exists args ~f:mentions_member then nested_field name ret
+          else
+            Datatype.mk_sel name
+            @@ sort_of_sexp ~print uni_sort dtenv params ret)
   | sexp -> failwith @@ Sexp.to_string sexp
 
 let mk_dt_cons ?(implicit_params = false) ~print uni_sort dtenv params dt dts =
@@ -3111,6 +3208,49 @@ let split_datatype_group names bodies =
       List.filter_map (List.zip_exn names bodies) ~f:(fun (n, b) ->
           if List.mem c n ~equal:String.equal then Some (n, b) else None))
 
+(* A codatatype is read only with uniform recursion: every argument of a
+   recursive reference a sort variable, and no member nested in another sort.
+   The separate-instance reading of a recursive reference at other arguments
+   (a field of [Stream(T)] of sort [Stream(Bool)]) is argued for inductive
+   datatypes only; for a codatatype it is refused by name before any verdict.
+   Requires the members' fields already read by [mk_dt_sel]. *)
+let refuse_nonuniform_codatatypes flag dts =
+  match flag with
+  | Datatype.FCodt ->
+      List.iter dts ~f:(fun dt ->
+          List.iter (Datatype.conses_of_dt dt) ~f:(fun cons ->
+              List.iter (Datatype.sels_of_cons cons) ~f:(function
+                | Datatype.InSel (sel, target, args) ->
+                    if
+                      not
+                        (List.for_all args ~f:(function
+                          | Sort.SVar _ -> true
+                          | _ -> false))
+                    then
+                      Common.Refusal.refuse
+                        "[declare-codatatypes] unsupported non-uniform \
+                         recursive datatype instance: field %s of %s refers \
+                         to %s at other arguments"
+                        sel (Datatype.name_of_dt dt) target
+                | Datatype.Sel (sel, sort) ->
+                    if Datatype.mentions_member_ref sort then
+                      Common.Refusal.refuse
+                        "[declare-codatatypes] unsupported nested datatype: \
+                         field %s of %s"
+                        sel (Datatype.name_of_dt dt))))
+  | _ -> ()
+
+(* [mk_new_datatypes] and [mk_old_datatypes] read one [declare-datatypes]
+   group (the SMT-LIB 2.6 form and the older shared-parameter form).
+   Guarantees: each datatype keeps its constructors in the order the text
+   declares them, and each constructor its selectors (as [mk_dt_cons] does).
+   That order is what every later stage sees: the Z3 encoding declares the
+   constructors in it, the printers write them in it, and a problem printed
+   and read back therefore declares each datatype exactly as before, which the
+   process-wide datatype environment needs, since it accepts a datatype
+   registered again only when it is the same value.  No consumer may read a
+   meaning into the position of a constructor beyond that: which constructor
+   is first is a choice of the input's author, not a base case or a default. *)
 let mk_new_datatypes ~print uni_sort dtenv dts funcs flag =
   let datatypes =
     List.map2_exn funcs dts ~f:(fun func -> function
@@ -3146,15 +3286,15 @@ let mk_new_datatypes ~print uni_sort dtenv dts funcs flag =
       | Sexp.List (Sexp.List [ Sexp.Atom "par"; Sexp.List _ ] :: conses)
       | Sexp.List conses ->
           let conses =
-            List.fold_left ~init:[] conses ~f:(fun conses cons ->
-                mk_dt_cons ~print uni_sort dtenv (Some params) dt
-                  (List.map ~f:snd datatypes)
-                  cons
-                :: conses)
+            List.map conses
+              ~f:
+                (mk_dt_cons ~print uni_sort dtenv (Some params) dt
+                   (List.map ~f:snd datatypes))
           in
           { dt with conses }
       | _ -> assert false)
   in
+  refuse_nonuniform_codatatypes flag datatypes;
   List.map datatypes ~f:(fun dt ->
       Datatype.make (Datatype.name_of_dt dt) datatypes flag)
 
@@ -3172,16 +3312,16 @@ let mk_old_datatypes ~print uni_sort dtenv dts flag params =
     List.map2_exn datatypes dts ~f:(fun (params, dt) -> function
       | Sexp.List (_ :: conses) ->
           let conses =
-            List.fold_left conses ~init:[] ~f:(fun conses cons ->
-                mk_dt_cons ~implicit_params:true ~print uni_sort dtenv
-                  (Some params) dt
-                  (List.map ~f:snd datatypes)
-                  cons
-                :: conses)
+            List.map conses
+              ~f:
+                (mk_dt_cons ~implicit_params:true ~print uni_sort dtenv
+                   (Some params) dt
+                   (List.map ~f:snd datatypes))
           in
           { dt with conses }
       | _ -> assert false)
   in
+  refuse_nonuniform_codatatypes flag datatypes;
   List.map datatypes ~f:(fun dt ->
       Datatype.make (Datatype.name_of_dt dt) datatypes flag)
 
@@ -5875,6 +6015,7 @@ let of_smt2_sexps ~print ~inline ?check ?(decl_reading = Problem.Uninterpreted)
     ?(exi_senv = Map.Poly.empty) ?(dep_map = Map.Poly.empty)
     ?(kind_map = Map.Poly.empty) ?(fenv = Map.Poly.empty)
     ?(dtenv = Map.Poly.empty) ?(lifted_universals = Map.Poly.empty) sexps =
+  LogicOld.reset_declared_measures ();
   let phis, _envs =
     toplevel ~print ~inline ?stop_at:check []
       {
@@ -5990,9 +6131,10 @@ let from_string ~print ~inline ?(decl_reading = Problem.Synthesize)
     ?(uni_sort = Set.Poly.empty) ?(uni_senv = Map.Poly.empty)
     ?(exi_senv = Map.Poly.empty) ?(dep_map = Map.Poly.empty)
     ?(kind_map = Map.Poly.empty) ?(fenv = Map.Poly.empty)
-    ?(dtenv = Map.Poly.empty) ?(lifted_universals = Map.Poly.empty) =
-  Lexing.from_string >> Parser.program Lexer.token
-  >> toplevel ~print ~inline []
+    ?(dtenv = Map.Poly.empty) ?(lifted_universals = Map.Poly.empty) text =
+  LogicOld.reset_declared_measures ();
+  text |> Lexing.from_string |> Parser.program Lexer.token
+  |> toplevel ~print ~inline []
        {
          decl_reading;
          candidates = Map.Poly.empty;

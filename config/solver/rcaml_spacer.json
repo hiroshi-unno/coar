@@ -3,7 +3,7 @@
     {
         "solver": [
             "Filename",
-            "./config/solver/spacer.json"
+            "./config/solver/spacer_flat.json"
         ],
         "chc_optimizer": [
             "Filename",

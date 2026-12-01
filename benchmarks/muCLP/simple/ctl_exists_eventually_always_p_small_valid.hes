@@ -1,0 +1,31 @@
+/* Translated from the raw S-expression format of this repository's first MuVal inputs (2018-2019) by a
+   syntax-directed converter: the free variables of the query are universally quantified, each inline
+   fixpoint is a closed equation, and an enclosing fixpoint comes before the ones nested in its body.
+   The original's comments, written beside the S-expression and possibly abbreviating it:
+     forall y. F1 5 y 0
+     s.t.
+     F1 x y p =mu G1 x y p \/ (x < 0 => F2 x y p) /\ (x >= 0 => F1 (x-1) y p \/ F1 x y 0)
+     F2 x y p =mu G2 x y p \/ (y < 0 => F3 x y p) /\ (y >= 0 => F2 x (y-1) p)
+     F3 x y p =mu G3 x y p \/ F4 x y 1
+     F4 x y p =mu G4 x y p \/ F4 x y p
+     G1 x y p =mu p > 0 \/ (x < 0 => G2 x y p) /\ (x >= 0 => G1 (x-1) y p /\ G1 x y 0)
+     G2 x y p =mu p > 0 \/ (y < 0 => G3 x y p) /\ (y >= 0 => G2 x (y-1) p)
+     G3 x y p =mu p > 0 \/ G4 x y 1
+     G4 x y p =mu p > 0 \/ G4 x y p
+   Verdict: VALID */
+forall (y: int). (F1 5 y 0)
+s.t.
+F1 (x: int) (y: int) (p: int): bool =mu ((G1 x y p) \/ (((x < 0) => (F2 x y p)) /\ ((x >= 0) => ((F1 (x - 1) y p) \/ (F1 x y 0)))));
+G1 (x: int) (y: int) (p: int): bool =mu ((p > 0) \/ (((x < 0) => (G2 x y p)) /\ ((x >= 0) => ((G1 (x - 1) y p) /\ (G1 x y 0)))));
+G2 (x: int) (y: int) (p: int): bool =mu ((p > 0) \/ (((y < 0) => (G3 x y p)) /\ ((y >= 0) => (G2 x (y - 1) p))));
+G3 (x: int) (y: int) (p: int): bool =mu ((p > 0) \/ (G4 x y 1));
+G4 (x: int) (y: int) (p: int): bool =mu ((p > 0) \/ (G4 x y p));
+F2 (x: int) (y: int) (p: int): bool =mu ((G2_2 x y p) \/ (((y < 0) => (F3 x y p)) /\ ((y >= 0) => (F2 x (y - 1) p))));
+G2_2 (x: int) (y: int) (p: int): bool =mu ((p > 0) \/ (((y < 0) => (G3_2 x y p)) /\ ((y >= 0) => (G2_2 x (y - 1) p))));
+G3_2 (x: int) (y: int) (p: int): bool =mu ((p > 0) \/ (G4_2 x y 1));
+G4_2 (x: int) (y: int) (p: int): bool =mu ((p > 0) \/ (G4_2 x y p));
+F3 (x: int) (y: int) (p: int): bool =mu ((G3_3 x y p) \/ (F4 x y 1));
+G3_3 (x: int) (y: int) (p: int): bool =mu ((p > 0) \/ (G4_3 x y 1));
+G4_3 (x: int) (y: int) (p: int): bool =mu ((p > 0) \/ (G4_3 x y p));
+F4 (x: int) (y: int) (p: int): bool =mu ((G4_4 x y p) \/ (F4 x y p));
+G4_4 (x: int) (y: int) (p: int): bool =mu ((p > 0) \/ (G4_4 x y p));

@@ -1,7 +1,0 @@
-[
-    "RCaml",
-    {
-        "verbose": false,
-        "toplevel_failure_run": false
-    }
-]

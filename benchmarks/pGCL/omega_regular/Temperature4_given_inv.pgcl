@@ -1,7 +1,7 @@
 # Source: Abate, Giacobbe and Roy, CAV 2024, https://doi.org/10.1007/978-3-031-65633-0_18, Temperature4, Eq. (50),
 # with the invariant per automaton state that the authors' artifact supplies. Written from the .qhes, not the paper's
 # text: the file's question carries the automaton state q explicitly (for its invariant), which the paper's program
-# does not have. A rendering of QFL/omega_regular/Temperature4_given_inv.qhes (Abate, Giacobbe and Roy, CAV 2024,
+# does not have. A rendering of QFL/omega_regular/cav2024/Temperature4_given_inv.qhes (Abate, Giacobbe and Roy, CAV 2024,
 # Temperature4, with the invariant the authors' artifact gives per automaton state): the dynamics of Temperature4.pgcl
 # and the property G(Safe) and (GF Cold -> GF Hot), asked from every state (x and the automaton state q not assigned).
 # q records the label of the previous temperature (0 after Hot, 1 after Cold, 2 after neither; the source's q3 is the

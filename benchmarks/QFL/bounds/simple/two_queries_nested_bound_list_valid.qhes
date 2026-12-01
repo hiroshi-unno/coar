@@ -1,0 +1,6 @@
+F 1.0 <= [1.0; 2.0];
+G 1.0 <= [[1.0; 2.0; 3.0]; [2.0; 3.0]]
+s.t.
+F (x : real) : real =mu G x;
+G (x : real) : real =mu Post x;
+Post (x : real) : real =mu [x; 2.0 * x];

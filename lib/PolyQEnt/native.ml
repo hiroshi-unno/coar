@@ -98,7 +98,9 @@
    Integer universals (with [int_tighten]): a premise atom whose variables are
    all integer universals is replaced by its rounding ([tighten]), which has
    the same integer solutions, so the encoding still proves the case at every
-   integer point and finds a certificate more often.
+   integer point and finds a certificate more often.  A universal [x] with a
+   premise [is_int x] counts as an integer universal in its case whether or
+   not [int_tighten] is on, since the premise itself states its integrality.
 
    Solving: Z3 ([solve]), Yices's MCSAT ([solve_yices]) or both at once
    ([solve_race]); whichever answers, the caller checks the values found. *)
@@ -247,8 +249,8 @@ let rec poly_of_term (t : Term.t) : P.t =
 
 (* a literal: [p >= 0] ([Ge (p, false)]), [p > 0] ([Ge (p, true)]),
    [p = 0], a truth value, or whether a variable is an integer ([Int (x,
-   true)] for [is_int x], [Int (x, false)] for its negation; read only with
-   [int_tighten]) *)
+   true)] for [is_int x], [Int (x, false)] for its negation; [lits_of_atom]
+   reads it only when asked, and [encode] always asks) *)
 type lit = Ge of P.t * bool | Eq of P.t | Bool of bool | Int of string * bool
 
 (* the negation of a literal, as a disjunction of literals *)
@@ -352,6 +354,9 @@ type stats = {
       *)
   mutable tightened : int;
       (** premise atoms over integer universals rounded ([tighten]) *)
+  mutable int_premises : int;
+      (** cases with a premise [is_int x]: the encoding is over the reals, so
+          an unsatisfiable encoding says nothing about the integer points *)
   mutable multipliers : int;
   mutable products : int;  (** largest number of products in one certificate *)
   mutable undecided : int;
@@ -406,6 +411,13 @@ type stats = {
       (** with [putinar], the entries of every [L] of an [L D L^T] sum of
           squares ([gram]): variables an integer search may take integral
           beside the unknowns of sort Int *)
+  mutable omitted : int;
+      (** with [only_affine], the cases not affine in the universals, each
+          encoded as [true] (left out of the system); 0 otherwise *)
+  mutable atom_blocks : int;
+      (** with [putinar] and [putinar_atoms], the cases whose certificate got
+          a sum-of-squares multiplier on at least one premise atom; when it is
+          0 the system is the one encoded without [putinar_atoms] *)
 }
 
 let new_stats () =
@@ -420,6 +432,7 @@ let new_stats () =
     raised = 0;
     parametric = 0;
     tightened = 0;
+    int_premises = 0;
     multipliers = 0;
     products = 0;
     undecided = 0;
@@ -436,6 +449,8 @@ let new_stats () =
     shape_identity = 0;
     compositions = [];
     gram_ints = [];
+    omitted = 0;
+    atom_blocks = 0;
   }
 
 let str_of_stats st =
@@ -472,6 +487,14 @@ let str_of_stats st =
    leading terms by others.  A single atom is always kept, so the Farkas
    (degree-1) certificate is never narrowed.  Sound for any choice of
    products: every product of premise atoms is non-negative on the premise. *)
+(* the variables [in_x] holds of (the universals) occurring in [ps], sorted
+   and without duplicates *)
+let universals_in ~in_x (ps : P.t list) =
+  List.dedup_and_sort ~compare:String.compare
+  @@ List.concat_map ps ~f:(fun p ->
+         List.concat_map (Map.Poly.keys p) ~f:(fun m ->
+             List.filter_map m ~f:(fun (x, _) -> if in_x x then Some x else None)))
+
 let products ~xdeg d (atoms : patom list) : (P.t * bool) list =
   let atoms = Array.of_list atoms in
   let degs = Array.map atoms ~f:(fun a -> xdeg a.p) in
@@ -679,7 +702,7 @@ let str_of_map (s : P.t String.Map.t) =
    entailment outside the polynomial fragment.  Each element of [ents] is
    [(xs, ints, ants, concs)], the entailment [forall xs. /\ ants => \/ concs]
    with [ints] the universals of sort Int among [xs] (pre: [ints] is a subset
-   of [xs]; only [int_tighten] reads it).  With [linear_emptiness] (read
+   of [xs]; only [int_tighten] reads it; a premise [is_int x] is read always).  With [linear_emptiness] (read
    only with [infeasibility]) a case with one premise atom mentioning an
    unknown gets its emptiness certificate in the linear form of the header;
    the encoding has the same models in the unknowns either way.  With
@@ -688,8 +711,8 @@ let str_of_map (s : P.t String.Map.t) =
    without it, so the result is a restriction, sound and not complete. *)
 let encode ~degree ~infeasibility ?(int_tighten = false)
     ?(linear_emptiness = false) ?(fix_multipliers = false) ?(sos = false)
-    ?(putinar = 0) ?(putinar_atoms = true) ?(raise_degree = true)
-    ~unknowns
+    ?(putinar = 0) ?(putinar_atoms = true) ?(univariate_skip = false)
+    ?(raise_degree = true) ?(only_affine = false) ~unknowns
     (ents :
       (Ident.tvar Set.Poly.t
       * Ident.tvar Set.Poly.t
@@ -762,8 +785,12 @@ let encode ~degree ~infeasibility ?(int_tighten = false)
      [atoms] and the atom [pivot] taken with the fixed multiplier 1 (so a
      strict [pivot] makes the strict weight positive by itself); with
      [fix_multipliers], the multiplier of a product mentioning an unknown is
-     0 or 1, written as the header says *)
-  let cert ?pivot ?watch ~in_x d atoms target =
+     0 or 1, written as the header says; with [farkas_exact], no Putinar
+     multiplier (below), which the caller asserts changes no model in the
+     unknowns; with [atoms_exact], no Putinar multiplier on a premise atom
+     (the constant 1's is kept), which the caller asserts likewise *)
+  let cert ?pivot ?watch ?(farkas_exact = false) ?(atoms_exact = false) ~in_x
+      d atoms target =
     let prods = products ~xdeg:(P.degree_in in_x) d atoms in
     st.products <- Int.max st.products (List.length prods);
     let base, base_strict =
@@ -824,13 +851,7 @@ let encode ~degree ~infeasibility ?(int_tighten = false)
                   if e = 0 then m else Mono.mul [ (x, e) ] m))
     in
     (* the universals of [ps], sorted *)
-    let universals_of ps =
-      List.dedup_and_sort ~compare:String.compare
-      @@ List.concat_map ps ~f:(fun p ->
-             List.concat_map (Map.Poly.keys p) ~f:(fun m ->
-                 List.filter_map m ~f:(fun (x, _) ->
-                     if in_x x then Some x else None)))
-    in
+    let universals_of = universals_in ~in_x in
     (* a fresh sum of squares over [basis] and its constraints.  Without
        [putinar], the Gram matrix [L L^T]: [sum_j (sum_{i >= j} L_ij m_i)^2],
        [L] lower triangular with [L_jj >= 0].  With [putinar >= 2], the form
@@ -903,9 +924,14 @@ let encode ~degree ~infeasibility ?(int_tighten = false)
        degree must cancel, which the coefficient equations demand.  These
        multipliers do not count for strictness (a strict conclusion still
        needs a strict product with a positive multiplier), which only
-       narrows the encoding.  Left out above 12 monomials, as above. *)
+       narrows the encoding.  Left out above 12 monomials, as above, and
+       left out with [farkas_exact] (an affine case whose premise is
+       nonempty or has an emptiness disjunct: see [encode_case]). *)
     let sum, nonneg =
       match target with
+      | Some _ when putinar >= 2 && farkas_exact ->
+          ActCensus.note "pqe_native.putinar.affine_case_skipped";
+          (sum, nonneg)
       | Some _ when putinar >= 2 ->
           let basis =
             Array.of_list
@@ -935,12 +961,20 @@ let encode ~degree ~infeasibility ?(int_tighten = false)
                 (P.add sum h0, cs @ nonneg)
             in
             (* without [putinar_atoms], the constant 1's multiplier only:
-               the products of premises keep their constant multipliers *)
+               the products of premises keep their constant multipliers;
+               with [atoms_exact] likewise (a univariate case of degree 2
+               whose premise atoms are affine and unknown-free: see
+               [encode_case]) *)
             if not putinar_atoms then (sum, nonneg)
-            else
+            else if atoms_exact then (
+              ActCensus.note "pqe_native.putinar.univariate_case_skipped";
+              (sum, nonneg))
+            else (
+              if not (List.is_empty atoms) then
+                st.atom_blocks <- st.atom_blocks + 1;
               List.fold atoms ~init:(sum, nonneg) ~f:(fun (sum, nonneg) a ->
                   let h, cs = sos_multiplier () in
-                  (P.add sum (P.mul h a.p), cs @ nonneg)))
+                  (P.add sum (P.mul h a.p), cs @ nonneg))))
       | _ -> (sum, nonneg)
     in
     let eqs =
@@ -975,22 +1009,36 @@ let encode ~degree ~infeasibility ?(int_tighten = false)
           | Bool _ | Int _ -> [])
       in
       (* a premise [is_int x] makes [x] an integer in this case; a premise
-         [not (is_int x)] is left out, which only weakens the premise *)
-      let is_int x =
-        is_int x
-        || List.exists lits ~f:(function
+         [not (is_int x)] is left out, which only weakens the premise.  The
+         atoms over such variables are rounded ([tighten]) whether or not
+         [int_tighten] is on: the premise states their integrality, so the
+         rounded atom has the same points in the case and a certificate over
+         the reals exists more often (with [x] an integer, [x < 1] is [x <=
+         0]; over the reals the gap [0 < x < 1] can leave every affine
+         certificate out).  [int_tighten] adds the universals of sort Int,
+         which state no such premise. *)
+      let premise_int x =
+        List.exists lits ~f:(function
           | Int (y, true) -> in_x x && String.equal x y
           | _ -> false)
       in
+      let is_int x = (int_tighten && is_int x) || premise_int x in
+      let int_premise =
+        List.exists lits ~f:(function Int (_, true) -> true | _ -> false)
+      in
+      if int_premise then st.int_premises <- st.int_premises + 1;
       let atoms =
-        if not int_tighten then atoms
+        if not (int_tighten || int_premise) then atoms
         else
           List.map atoms ~f:(fun a ->
               let a' = tighten ~is_int a in
               if
                 (not (Bool.equal a.strict a'.strict))
                 || not (Map.Poly.equal Q.equal a.p a'.p)
-              then st.tightened <- st.tightened + 1;
+              then (
+                st.tightened <- st.tightened + 1;
+                if not int_tighten then
+                  ActCensus.note "pqe_native.is_int_premise_rounded");
               a')
       in
       let fixed, param =
@@ -1037,11 +1085,25 @@ let encode ~degree ~infeasibility ?(int_tighten = false)
         let affine_atoms =
           List.for_all atoms ~f:(fun a -> P.degree_in in_x a.p <= 1)
         in
+        let affine_case =
+          affine_atoms
+          && Option.for_all target ~f:(fun (g, _) -> P.degree_in in_x g <= 1)
+        in
+        (* [only_affine]: a case not affine in the universals is left out
+           (encoded as [true]), so the system is the conjunction of the
+           affine cases' certificates alone.  Its models include every model
+           of the whole system at the same unknowns' values projected, and it
+           has none when no stage's system has one, provided every affine
+           case kept without an emptiness certificate has a premise proved
+           satisfiable (Farkas's lemma and Motzkin's transposition theorem
+           at the fixed unknowns: an affine case that holds has a degree-1
+           certificate, whatever certificate another stage gave it). *)
+        if only_affine && not affine_case then (
+          st.omitted <- st.omitted + 1;
+          Some (Formula.mk_true ()))
+        else
         let d =
-          if
-            affine_atoms
-            && Option.for_all target ~f:(fun (g, _) -> P.degree_in in_x g <= 1)
-          then (
+          if affine_case then (
             st.affine <- st.affine + 1;
             1)
           else (
@@ -1099,15 +1161,101 @@ let encode ~degree ~infeasibility ?(int_tighten = false)
                    else "pqe_native.empty1.bilinear_undecided");
                 [ cert ~in_x 1 atoms None ]
         in
+        (* [farkas_exact]: the case's Putinar multipliers can be left out
+           without changing the models of the system in the unknowns.
+           Contract: true only for an affine case (conclusion and every
+           premise atom of degree at most 1 in the universals) without
+           [fix_multipliers] whose premise either has no atom with an
+           unknown and was proved satisfiable, or carries the emptiness
+           disjunct ([infeasibility] with an atom with an unknown).  Why
+           exact: fix the unknowns' values.  A Putinar certificate is sound,
+           so the case then holds.  If its premise polyhedron is nonempty,
+           the affine Farkas lemma (non-strict conclusion) or Motzkin's
+           transposition theorem (strict conclusion: a positive multiplier
+           on the constant 1 or on a strict atom) gives a certificate from
+           the degree-1 products [cert] already offers, the constant 1
+           included and strict; if it is empty, the same theorems give the
+           emptiness disjunct's certificate of [0 > 0].  So every model of
+           the case's constraint with the multipliers is, in the unknowns,
+           a model of it without them.  The proviso matters: on an empty
+           premise without the emptiness disjunct, sums of squares can
+           certify a conclusion no Farkas combination reaches ([x >= 1],
+           [-x >= 0] entail [y >= 0]; [y = (y + 1/2)^2 - (y^2 + 1/4)] with
+           [y^2 + 1/4] times both premises, whose sum is [-1]); so can
+           unrestricted multipliers where [fix_multipliers] restricts the
+           Farkas ones to 0 or 1.  Over the affine cases the multipliers
+           were only cost: on a QFL lower-bound system with 51 cases, 45 of
+           them affine, the stage that gives every case the constant 1's
+           sum of squares did not return within 600 s with them and was
+           unsat within 20 s without them. *)
+        let farkas_exact =
+          affine_case && (not fix_multipliers)
+          &&
+          match param with
+          | [] -> Poly.equal fixed_status `Sat
+          | _ :: _ -> infeasibility
+        in
+        (* [atoms_exact] (with [univariate_skip]): the case's Putinar
+           multipliers on premise atoms can be left out, the constant 1's
+           kept, without changing the models of the system in the unknowns.
+           Contract: true only for a case with exactly one universal [x]
+           (over the conclusion and the premise atoms together), a
+           conclusion of degree at most 2 in it, products of degree [d = 2],
+           and premise atoms of degree at most 1 in [x] that mention no other
+           variable and were proved satisfiable together.  Why exact: fix
+           the unknowns' values; the conclusion is then a real polynomial
+           [g] of degree at most 2 in [x].  A Putinar certificate is an
+           identity in [x], so it shows [g >= 0] on the closed set [T] where
+           every premise atom is [>= 0] (strictness relaxed), a non-empty
+           interval: a point, a bounded interval [a, b], a half-line or the
+           line.  On such a [T] a [g] of degree at most 2 that is [>= 0] is
+           [s + l (x - a)(b - x) + u (x - a) + v (b - x)] with [s] a sum of
+           squares of degree at most 2 and [l, u, v >= 0] (the S-lemma at
+           degree 2 on [[a, b]]; on a half-line [s + u (x - a)]; on the line
+           [s]; on a point, [u] or [v] stands for [g'(a)] and [l] for a
+           negative leading coefficient), and [x - a], [b - x] are positive
+           multiples of the premise atoms that bound [T], so [g] has a
+           certificate from the constant 1's sum of squares and the
+           products of degree at most 2 alone.  A strict conclusion: the
+           same applied to [g] less the strict product the model weighted
+           positively (degree at most [d = 2]), with that product added
+           back.  Each proviso is needed: with an unknown-free atom of
+           degree 0 that is negative (an empty premise), [-1 >= 0] entails
+           [-x^2 >= 0] by [x^2 * (-1)] and by no product; with two
+           universals a degree-2 conclusion non-negative on a box need not
+           be a sum of squares plus products of degree 2; with products of
+           degree 3, the strict product removed may leave a cubic.  The
+           encoding of the system without these multipliers was unsat in
+           1-5 s where with them it did not return in 300 s (QFL lower
+           bounds over a premise [[99, 100]]). *)
+        let atoms_exact =
+          univariate_skip && d = 2 && Poly.equal fixed_status `Sat
+          && List.for_all atoms ~f:(fun a ->
+              P.degree_in in_x a.p <= 1
+              && not (P.mentions ~f:(fun v -> not (in_x v)) a.p))
+          &&
+          match target with
+          | Some (g, _) -> (
+              P.degree_in in_x g <= 2
+              &&
+              match universals_in ~in_x (g :: List.map atoms ~f:(fun a -> a.p))
+              with
+              | [ _ ] -> true
+              | _ -> false)
+          | None -> false
+        in
         let concl =
           match target with
           | None -> []
           | Some _ -> (
               match composition with
-              | None -> [ cert ~in_x d atoms target ]
+              | None -> [ cert ~farkas_exact ~atoms_exact ~in_x d atoms target ]
               | Some (f, s) ->
                   let r = ref None in
-                  let c = cert ~watch:(f, r) ~in_x d atoms target in
+                  let c =
+                    cert ~watch:(f, r) ~farkas_exact ~atoms_exact ~in_x d atoms
+                      target
+                  in
                   Option.iter !r ~f:(fun l ->
                       st.compositions <-
                         (l, str_of_map s, List.is_empty fixed)
@@ -1122,7 +1270,7 @@ let encode ~degree ~infeasibility ?(int_tighten = false)
     let is_int x = Set.mem ints (Ident.Tvar x) in
     let premise =
       List.fold ants ~init:[ [] ] ~f:(fun acc a ->
-          let d = dnf ~read_is_int:int_tighten ~max:max_cases a in
+          let d = dnf ~read_is_int:true ~max:max_cases a in
           if List.length acc * List.length d > max_cases then
             unreadable "more than %d premise cases" max_cases
           else List.concat_map acc ~f:(fun x -> List.map d ~f:(fun y -> x @ y)))
@@ -1131,7 +1279,7 @@ let encode ~degree ~infeasibility ?(int_tighten = false)
        disjunctive normal form, negated literal by literal *)
     let clauses =
       List.filter_map
-        (dnf ~read_is_int:int_tighten ~max:max_cases
+        (dnf ~read_is_int:true ~max:max_cases
            (Formula.negate (Formula.or_of concs)))
         ~f:(fun negated ->
           let lits = List.concat_map negated ~f:negate_lit in
@@ -1521,6 +1669,76 @@ let extend { back; _ } values =
     in
     values @ added
 
+(* ---------------------------------------------------------------- *)
+(* a linear objective *)
+
+(* [linear_poly p]: [p] has degree at most 1 *)
+let linear_poly (p : P.t) =
+  Map.Poly.for_alli p ~f:(fun ~key ~data:_ ->
+      match key with [] | [ (_, 1) ] -> true | _ -> false)
+
+(* [linear_goal goal]: [goal] is a Boolean combination of linear
+   comparisons (no quantifier, no [is_int]), so that a linear objective over
+   it is an optimisation question of linear real arithmetic, which Z3's
+   optimiser answers exactly: a least value over a finite union of
+   polyhedra.  Decided from the formula's shape alone, before any call. *)
+let rec linear_goal (phi : Formula.t) =
+  match phi with
+  | Formula.Atom (atom, _) -> (
+      match lits_of_atom atom with
+      | Some lits ->
+          List.for_all lits ~f:(function
+            | Ge (p, _) | Eq p -> linear_poly p
+            | Bool _ -> true
+            | Int _ -> false)
+      | None -> false
+      | exception Unreadable _ -> false)
+  | Formula.UnaryOp (Not, a, _) -> linear_goal a
+  | Formula.BinaryOp ((And | Or | Imply | Iff), a, b, _) ->
+      linear_goal a && linear_goal b
+  | _ -> false
+
+(* the name of the constant an objective is bound to in the script; no
+   unknown or multiplier of the encoding has a name with a double
+   underscore followed by this word *)
+let objective_name = "coar__pqe_objective"
+
+(* [objective_text ?pre goal obj]: the SMT-LIB text of the linear term [obj]
+   over the encoding's unknowns, as a term over the variables of [goal]:
+   with [pre] ([goal] its reduced system) each eliminated variable replaced
+   by its definition, earliest elimination first (a definition mentions only
+   variables eliminated after it or kept), and a variable [goal] does not
+   mention read as 0, as a model's omission is read everywhere.  [None] when
+   [obj] is not a linear polynomial. *)
+let objective_text ?pre goal (obj : Term.t) =
+  match poly_of_term obj with
+  | exception Unreadable _ -> None
+  | p when not (linear_poly p) -> None
+  | p ->
+      let subst_var x def (p : P.t) =
+        match Map.Poly.find p [ (x, 1) ] with
+        | None -> p
+        | Some c -> P.add (Map.Poly.remove p [ (x, 1) ]) (P.scale c def)
+      in
+      let p =
+        match pre with
+        | None -> p
+        | Some { back; _ } ->
+            List.fold (List.rev back) ~init:p ~f:(fun p (x, def) ->
+                subst_var x def p)
+      in
+      if not (linear_poly p) then None
+      else
+        let present =
+          String.Set.of_list
+            (List.map (Set.to_list (Formula.term_sort_env_of goal))
+               ~f:(fun (x, _) -> Ident.name_of_tvar x))
+        in
+        let p =
+          Map.Poly.filter_keys p ~f:(List.for_all ~f:(fun (x, _) -> Set.mem present x))
+        in
+        Some (SMT.Smtlib2.str_of_term (P.to_term p))
+
 (* [solve ~timeout ~unknowns script]: the values Z3 gives the [unknowns] in a
    model of [script], [`Sat values] (an unknown the model leaves out is
    absent), or why there is none.
@@ -1542,26 +1760,75 @@ let extend { back; _ } values =
    a rational lower bound to 30 decimal digits beside it.  The caller checks
    the values against the entailments; a value Z3 prints in a form this
    reader does not parse falls back to that bound alone ([Rat]), which the
-   check may then reject: it costs the answer and nothing else. *)
-let solve_z3 ctx ~timeout ~unknowns script =
+   check may then reject: it costs the answer and nothing else.
+
+   With [objective] (the text of a linear term over the script's variables,
+   [objective_text]) the script is asked of Z3's optimiser instead, which
+   returns a model where the term takes its least value: the caller passes
+   one only for a linear script ([linear_goal]), where that least value is
+   exact (Z3's optimiser over linear real arithmetic; with a strict bound
+   at the infimum, a model just above it).  The model is still checked by
+   the caller like any, so the objective changes which model is returned,
+   never whether an answer is right. *)
+let solve_z3 ?objective ctx ~timeout ~unknowns script =
+  let script =
+    match objective with
+    | None -> script
+    | Some text ->
+        (* the objective as a defined constant, declared before the script's
+           closing [check-sat] *)
+        let body =
+          Option.value ~default:script
+            (String.chop_suffix script ~suffix:"(check-sat)\n")
+        in
+        body
+        ^ sprintf "(declare-const %s Real)\n(assert (= %s %s))\n"
+            objective_name objective_name text
+  in
   match Z3.SMT.parse_smtlib2_string ctx script [] [] [] [] with
   | exception Z3.Error msg -> `Unknown ("Z3 could not read the encoding: " ^ msg)
   | assertions -> (
-      let solver =
-        Z3.Solver.mk_solver_t ctx
-          (Z3.Tactic.par_or ctx
-             [ Z3.Tactic.mk_tactic ctx "smt"; Z3.Tactic.mk_tactic ctx "qfnra" ])
+      let params () =
+        Option.map timeout ~f:(fun ms ->
+            let params = Z3.Params.mk_params ctx in
+            Z3.Params.add_int params (Z3.Symbol.mk_string ctx "timeout") ms;
+            params)
       in
-      Option.iter timeout ~f:(fun ms ->
-          let params = Z3.Params.mk_params ctx in
-          Z3.Params.add_int params (Z3.Symbol.mk_string ctx "timeout") ms;
-          Z3.Solver.set_parameters solver params);
-      Z3.Solver.add solver (Z3.AST.ASTVector.to_expr_list assertions);
-      match Z3.Solver.check solver [] with
+      let status, model, reason =
+        match objective with
+        | None ->
+            let solver =
+              Z3.Solver.mk_solver_t ctx
+                (Z3.Tactic.par_or ctx
+                   [
+                     Z3.Tactic.mk_tactic ctx "smt";
+                     Z3.Tactic.mk_tactic ctx "qfnra";
+                   ])
+            in
+            Option.iter (params ()) ~f:(Z3.Solver.set_parameters solver);
+            Z3.Solver.add solver (Z3.AST.ASTVector.to_expr_list assertions);
+            let status = Z3.Solver.check solver [] in
+            ( status,
+              (fun () -> Z3.Solver.get_model solver),
+              fun () -> Z3.Solver.get_reason_unknown solver )
+        | Some _ ->
+            let opt = Z3.Optimize.mk_opt ctx in
+            Option.iter (params ()) ~f:(Z3.Optimize.set_parameters opt);
+            Z3.Optimize.add opt (Z3.AST.ASTVector.to_expr_list assertions);
+            let (_ : Z3.Optimize.handle) =
+              Z3.Optimize.minimize opt
+                (Z3.Arithmetic.Real.mk_const_s ctx objective_name)
+            in
+            let status = Z3.Optimize.check opt in
+            ( status,
+              (fun () -> Z3.Optimize.get_model opt),
+              fun () -> Z3.Optimize.get_reason_unknown opt )
+      in
+      match status with
       | Z3.Solver.UNSATISFIABLE -> `Unsat
-      | Z3.Solver.UNKNOWN -> `Unknown (Z3.Solver.get_reason_unknown solver)
+      | Z3.Solver.UNKNOWN -> `Unknown (reason ())
       | Z3.Solver.SATISFIABLE -> (
-          match Z3.Solver.get_model solver with
+          match model () with
           | None -> `Unknown "Z3 gave no model"
           | Some model ->
               let rational e =
@@ -1591,8 +1858,9 @@ let solve_z3 ctx ~timeout ~unknowns script =
                          ~f:rational
                        |> Option.map ~f:(fun q -> (name, q))))))
 
-let solve ~timeout ~unknowns script =
-  solve_z3 (Z3.mk_context [ ("model", "true") ]) ~timeout ~unknowns script
+let solve ?objective ~timeout ~unknowns script =
+  solve_z3 ?objective (Z3.mk_context [ ("model", "true") ]) ~timeout ~unknowns
+    script
 
 (* [start_int_search ~timeout ~unknowns ~ints goal]: in a thread of its own,
    [goal] asked under [bounded_ints] with the bound 1, 2, 4, ... in turn,

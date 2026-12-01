@@ -1,0 +1,6 @@
+# A vector query is one query per component: E[x] <= 1 holds and E[2 * x] <= 1 fails at x = 1.
+real x;
+
+x := 1;
+
+?Ex[(x, 2 * x)] <= (1, 1)

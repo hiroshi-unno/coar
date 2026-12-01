@@ -62,5 +62,29 @@ let () =
   check "a ground atom is unchanged" (ExAtom.equal ground (ExAtom.canon_key ground));
   check "a raw construction is NOT canonicalised"
     (not (ExAtom.equal (atom_raw "$1" "$2") (atom_raw "$7" "$9")));
+  let a = Ident.Svar "exatom_poly_a" in
+  let poly1 = Sort.SPoly (Set.Poly.singleton a, Sort.SVar a) in
+  let poly2 = Sort.SPoly (Set.add Set.Poly.empty a, Sort.SVar a) in
+  let px1 = v "poly_x" poly1 and px2 = v "poly_x" poly2 in
+  let papp1 = ExAtom.mk_papp (Ident.Pvar "PolyP") [ poly1 ] [ px1 ] in
+  let papp2 = ExAtom.mk_papp (Ident.Pvar "PolyP") [ poly2 ] [ px2 ] in
+  check "equal polymorphic predicate applications are identified"
+    (ExAtom.equal papp1 papp2);
+  check "a different polymorphic application sort is not identified"
+    (not
+       (ExAtom.equal papp1
+          (ExAtom.mk_papp (Ident.Pvar "PolyP") [ int ] [ v "poly_x" int ])));
+  let guard = Formula.mk_atom (T_bool.mk_eq px1 px1) in
+  let pp1 = ExAtom.mk_ppapp (Map.Poly.singleton (p "poly_x") poly1, guard)
+      (Ident.Pvar "PolyP") [ poly1 ] [ px1 ] in
+  let pp2 = ExAtom.mk_ppapp (Map.Poly.singleton (p "poly_x") poly2, guard)
+      (Ident.Pvar "PolyP") [ poly2 ] [ px2 ] in
+  check "shared-guard polymorphic parametric applications are identified"
+    (ExAtom.equal pp1 pp2);
+  let guard2 = Formula.mk_atom (T_bool.mk_eq px2 px2) in
+  check "distinct closure-bearing guards conservatively decline without raising"
+    (not
+       (ExAtom.equal (ExAtom.mk_fcon (Map.Poly.empty, guard))
+          (ExAtom.mk_fcon (Map.Poly.empty, guard2))));
   printf "%d ok, %d violations\n" !ok !bad;
   if !bad > 0 then exit 1

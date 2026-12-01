@@ -1,0 +1,5 @@
+// An infimum over an empty interval ([x + 1, x]) is worth 0: the chooser has no move and the run stops.  Read as
+// the lattice infimum of the empty set (+oo) the bound would fail.
+X 0.0 <= 0.0
+s.t.
+X (x : real) : real =mu inf z in [x + 1.0, x]. 5.0 + X z;

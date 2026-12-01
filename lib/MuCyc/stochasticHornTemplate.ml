@@ -167,12 +167,23 @@ let bounds_of ?(negated = false) (phi : F.t) d =
    reached, lo, hi)], [unreached] the part of the cell beyond [s0]'s
    coordinate on the unbounded side (no chain of applications from [s0]
    enters it) and [reached] the rest, bounded on both sides by [lo] and [hi].
-   [None] otherwise.  Why: a counter bounded on one side (t <= 100, stepped
-   t -> t + 1) gives the cell no breakpoints, and an inductive bound of a
-   run cut after a number of rounds depends on the rounds left, affinely on
-   each side of the cut but not across the unreached side, where it must
-   stay nonnegative at every value of the counter. *)
-let query_cut ~cut j form leaf =
+   [None] otherwise.  With [~negated:true], the bound may also come from an
+   else branch's condition (the cell of [if c <= 0 then .. else ..] that
+   holds a run with rounds left is [not (c <= 0)], which bounds [c] below by
+   0); without it only a condition stated positively bounds the cell, as
+   before.  Contract: the two parts returned partition [form] exactly
+   ([form] and [x_d < s0_d], [form] and [s0_d <= x_d], or the mirror),
+   whatever bound was read; [lo] and [hi] are bounds of the reached part
+   over the reals (a closure point of a strict bound included), used only
+   to place the pieces' breakpoints.  So reading an else branch's bound
+   changes which proposals are made and never what a lemma must satisfy:
+   every candidate still passes the exact check.  Why: a counter bounded on
+   one side (t <= 100, stepped t -> t + 1) gives the cell no breakpoints,
+   and an inductive bound of a run cut after a number of rounds depends on
+   the rounds left, affinely on each side of the cut but not across the
+   unreached side, where it must stay nonnegative at every value of the
+   counter. *)
+let query_cut_counter ?(negated = false) ~cut j form leaf =
   match cut with
   | Some (init, (s0 : Q.t array))
     when j = init && F.eval_q (fun w -> s0.(w)) form ->
@@ -198,7 +209,7 @@ let query_cut ~cut j form leaf =
         List.find_map
           (fun d ->
             let x = s0.(d) in
-            match (side d, bounds_of form d) with
+            match (side d, bounds_of ~negated form d) with
             | 1, (None, Some hi) when Q.compare x hi < 0 ->
                 Some
                   ( d,
@@ -219,6 +230,182 @@ let query_cut ~cut j form leaf =
       found
   | _ -> None
 
+(* the applications in a body with the support of each drawn variable
+   bound above them ([lo], [hi] of its draw; a variable bound by an exists
+   has none) *)
+let rec calls_supp ~dom supp acc = function
+  | BTop | BBot -> acc
+  | BOr (a, b) | BAnd (a, b) | BIte (_, a, b) ->
+      calls_supp ~dom supp (calls_supp ~dom supp acc a) b
+  | BExists a -> calls_supp ~dom:(dom + 1) supp acc a
+  | BRnd ((r : rnd), a) ->
+      calls_supp ~dom:(dom + 1) ((dom, (r.lo, r.hi)) :: supp) acc a
+  | BCall (j, ts) -> (j, ts, supp) :: acc
+
+(* [shift_range ~supp k]: the least and the greatest value of the shift [k]
+   over the box of the draws' supports, when [k] mentions only drawn
+   variables with a support and is of degree at most 1 in each (a
+   multilinear polynomial takes its extremes over a box at the box's
+   corners, so the corners are evaluated); [None] otherwise *)
+let shift_range ~supp k =
+  let vs = P.vars k in
+  if
+    List.length vs > 6
+    || not
+         (List.for_all
+            (fun w -> List.mem_assoc w supp && P.degree w k <= 1)
+            vs)
+  then None
+  else
+    let corners =
+      List.fold_left
+        (fun envs w ->
+          let lo, hi = List.assoc w supp in
+          List.concat_map (fun env -> [ (w, lo) :: env; (w, hi) :: env ]) envs)
+        [ [] ] vs
+    in
+    let vals = List.map (fun env -> P.eval (fun w -> List.assoc w env) k) corners in
+    Some
+      ( List.fold_left Q.min (List.hd vals) vals,
+        List.fold_left Q.max (List.hd vals) vals )
+
+(* the points at which a condition anywhere in [b] compares argument [d]
+   alone with a constant ([a x_d + c rel 0] gives -c/a) *)
+let thresholds b d =
+  let acc = ref [] in
+  let rec form = function
+    | F.True | F.False -> ()
+    | F.And fs | F.Or fs -> List.iter form fs
+    | F.Not f -> form f
+    | F.Atom (p, _) -> (
+        match (P.vars p, P.coeffs_in d p) with
+        | [ w ], [| P.C c; P.C a |] when w = d && Q.sign a <> 0 ->
+            acc := Q.div (Q.neg c) a :: !acc
+        | _ -> ())
+  in
+  let rec go = function
+    | BTop | BBot | BCall _ -> ()
+    | BOr (a, b) | BAnd (a, b) -> go a; go b
+    | BIte (c, a, b) -> form c; go a; go b
+    | BExists a | BRnd (_, a) -> go a
+  in
+  go b;
+  !acc
+
+(* [query_cut ?negated ?box ~cut ~body j form leaf]: [query_cut_counter]'s
+   cut, and with [~box:true] also the query's box: for every other argument
+   [e] that no application of [j] in [leaf] moves the wrong way -- each
+   shift [x_e' - x_e] is, over the supports of the draws above it, never
+   negative (or never positive) -- the states on the side of [s0_e] that
+   no application moves towards are cut off, and the reached side is
+   closed at the nearest point beyond [s0_e] at which a condition of
+   [body] compares [x_e] with a constant (none: left open).  Answer
+   [Some (closed, reached, dir)]: [closed] cells read as the constant 1,
+   [reached] the rest of [form], [dir] the counter's direction and bounds
+   for the pieces (None: one piece); [None] when nothing is cut.
+   Contract: [closed] and [reached] partition [form] exactly (each closed
+   cell is [form], the box's conditions on the arguments before [e], and
+   one side outside the box on [e]); whether a state outside the box is
+   reachable from [s0] is not on the soundness path, since 1 is above
+   every one-step value and every candidate passes the exact check. *)
+let query_cut ?(negated = false) ?(box = false) ~cut ~body j form leaf =
+  let counter = query_cut_counter ~negated ~cut j form leaf in
+  let boxed =
+    match cut with
+    | Some (init, (s0 : Q.t array))
+      when box && j = init && F.eval_q (fun w -> s0.(w)) form ->
+        let n = Array.length s0 in
+        let apps =
+          List.filter_map
+            (fun (j', ts, supp) -> if j' = j then Some (ts, supp) else None)
+            (calls_supp ~dom:n [] [] leaf)
+        in
+        let skip = match counter with Some (d, _, _, _, _) -> d | None -> -1 in
+        if List.is_empty apps then []
+        else
+          List.filter_map
+            (fun e ->
+              if e = skip then None
+              else
+                let ranges =
+                  List.map
+                    (fun (ts, supp) ->
+                      shift_range ~supp (P.sub ts.(e) (P.var e)))
+                    apps
+                in
+                if List.exists Option.is_none ranges then None
+                else
+                  let ranges = List.filter_map Fun.id ranges in
+                  let x = s0.(e) in
+                  let ts = thresholds body e in
+                  if List.for_all (fun (lo, _) -> Q.sign lo >= 0) ranges then
+                    (* never lowered: below x unreached; closed at the
+                       nearest threshold above x *)
+                    let k =
+                      List.fold_left
+                        (fun b t ->
+                          if Q.compare t x > 0 then
+                            match b with
+                            | Some b when Q.compare b t <= 0 -> Some b
+                            | _ -> Some t
+                          else b)
+                        None ts
+                    in
+                    Some
+                      ( e,
+                        lt (v e) (qc x),
+                        Option.map (fun k -> le (qc k) (v e)) k,
+                        F.and_
+                          (le (qc x) (v e)
+                          :: Option.to_list
+                               (Option.map (fun k -> lt (v e) (qc k)) k)) )
+                  else if List.for_all (fun (_, hi) -> Q.sign hi <= 0) ranges
+                  then
+                    let k =
+                      List.fold_left
+                        (fun b t ->
+                          if Q.compare t x < 0 then
+                            match b with
+                            | Some b when Q.compare b t >= 0 -> Some b
+                            | _ -> Some t
+                          else b)
+                        None ts
+                    in
+                    Some
+                      ( e,
+                        lt (qc x) (v e),
+                        Option.map (fun k -> le (v e) (qc k)) k,
+                        F.and_
+                          (le (v e) (qc x)
+                          :: Option.to_list
+                               (Option.map (fun k -> lt (qc k) (v e)) k)) )
+                  else None)
+            (List.init n Fun.id)
+    | _ -> []
+  in
+  match (counter, boxed) with
+  | None, [] -> None
+  | _ -> (
+      let base, closed0, dir =
+        match counter with
+        | Some (d, unreached, reached, lo, hi) ->
+            (reached, [ unreached ], Some (d, lo, hi))
+        | None -> (form, [], None)
+      in
+      (* peel the box one argument at a time: what lies outside it on [e]
+         (within the box on the arguments before) is closed *)
+      let reached, closed =
+        List.fold_left
+          (fun (inside, closed) (_, below, beyond, within) ->
+            ( F.and_ [ inside; within ],
+              closed
+              @ List.map
+                  (fun side -> F.and_ [ inside; side ])
+                  (below :: Option.to_list beyond) ))
+          (base, closed0) boxed
+      in
+      Some (closed, reached, dir))
+
 (* whether the note of a query cut was printed (once per process: the
    firing census of the field reads it from stderr without a trace) *)
 let cut_noted = Atomic.make false (* global-ok: once per process *)
@@ -228,8 +415,10 @@ let cut_noted = Atomic.make false (* global-ok: once per process *)
    bounds; with [cut] (the query's predicate and point), a cell that
    [query_cut] splits is two cells: its unreached part read as the constant
    1 (always above the one-step value, which is at most 1) and its reached
-   part cut into [pieces] pieces along the counter *)
-let build ?cut ?(negated = false) (sys : system) ~pieces =
+   part cut into [pieces] pieces along the counter; [cut_negated] and
+   [cut_box] are [query_cut]'s [negated] and [box] *)
+let build ?cut ?(cut_negated = false) ?(cut_box = false) ?(negated = false)
+    (sys : system) ~pieces =
   let next = ref 0 and cut_done = ref false in
   let cells =
     Array.mapi
@@ -303,20 +492,29 @@ let build ?cut ?(negated = false) (sys : system) ~pieces =
                         | _ -> Some (d, lo, hi))
                       None dirs
                   in
-                  match (dir, query_cut ~cut j form leaf) with
-                  | None, Some (d, unreached, reached, lo, hi) ->
+                  match
+                    ( dir,
+                      query_cut ~negated:cut_negated ~box:cut_box ~cut ~body:b j
+                        form leaf )
+                  with
+                  | None, Some (closed, reached, cdir) ->
                       count "template_query_cut";
                       cut_done := true;
                       if not (Atomic.exchange cut_noted true) then
                         prerr_endline
                           (Printf.sprintf
                              "[stochastic-horn] template: cell of %s cut at \
-                              the query's point along argument %d"
-                             sys.names.(j) d);
-                      [
-                        { form = unreached; kind = Const Q.one };
-                        pieces_cell reached (Some (d, lo, hi));
-                      ]
+                              the query's point along argument %s%s"
+                             sys.names.(j)
+                             (match cdir with
+                             | Some (d, _, _) -> string_of_int d
+                             | None -> "-")
+                             (if List.length closed > 1 || Option.is_none cdir then
+                                Printf.sprintf " (boxed: %d closed parts)"
+                                  (List.length closed)
+                              else ""));
+                      List.map (fun form -> { form; kind = Const Q.one }) closed
+                      @ [ pieces_cell reached cdir ]
                   | _ -> [ pieces_cell form dir ]))
           (paths [] b))
       sys.bodies
@@ -823,6 +1021,48 @@ let rec cases ~pos (f : F.t) : P.t list list =
   | F.Or fs -> chain ~first:false ~rest:true fs
   | F.And fs -> chain ~first:true ~rest:false fs
 
+(* A diagnostic of STOCHASTIC_HORN_PROFILE, read by nothing: per domain, the
+   calls and the wall-clock seconds of the template's steps (the process's
+   CPU time that [timed] reads also counts the other domains of a parallel
+   portfolio), printed as one line by [tprof_line] after each round and
+   every hundredth draw read over regions, so that a run stopped inside an
+   attempt still shows where the attempt went. *)
+let tprof_key : (string, int * float) Hashtbl.t Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> Hashtbl.create 16)
+
+let tprof name f =
+  if not profiling then f ()
+  else
+    let t0 = Unix.gettimeofday () in
+    let record () =
+      let t = Domain.DLS.get tprof_key in
+      let c, w = Option.value (Hashtbl.find_opt t name) ~default:(0, 0.) in
+      Hashtbl.replace t name (c + 1, w +. (Unix.gettimeofday () -. t0))
+    in
+    match f () with
+    | r ->
+        record ();
+        r
+    | exception e ->
+        record ();
+        raise e
+
+let tprof_count name =
+  if profiling then
+    let t = Domain.DLS.get tprof_key in
+    let c, w = Option.value (Hashtbl.find_opt t name) ~default:(0, 0.) in
+    Hashtbl.replace t name (c + 1, w)
+
+let tprof_line why =
+  if profiling then
+    prerr_endline
+      (Printf.sprintf "[stochastic-horn template-profile] %s: %s" why
+         (String.concat ", "
+            (List.sort compare
+               (Hashtbl.fold
+                  (fun k (c, w) acc -> Printf.sprintf "%s %d/%.2fs" k c w :: acc)
+                  (Domain.DLS.get tprof_key) []))))
+
 (* [integrate_region cons vars p]: the integral of the polynomial [p] over
    the region where every polynomial of [cons] is >= 0, in the variables
    [vars] (decreasing: the innermost first); every other variable has been
@@ -835,11 +1075,13 @@ let rec cases ~pos (f : F.t) : P.t list list =
    in z is A(U_j) - A(L_i) with A an antiderivative of [p] in z. *)
 let rec integrate_region cons vars p =
   let consts, cons = List.partition P.is_const cons in
-  if List.exists (function P.C q -> Q.sign q < 0 | _ -> false) consts then
-    Q.zero
+  if List.exists (function P.C q -> Q.sign q < 0 | _ -> false) consts then (
+    if profiling then tprof_count "template_integrate_empty";
+    Q.zero)
   else
     match vars with
     | [] -> (
+        if profiling then tprof_count "template_integrate_leaf";
         match p with
         | P.C q -> q
         | _ -> raise (Decline "an integrand with a free variable"))
@@ -879,6 +1121,31 @@ let rec integrate_region cons vars p =
                   Q.add acc (integrate_region c' rest p'))
                 acc ups)
             Q.zero lows
+
+(* A diagnostic of STOCHASTIC_HORN_PROFILE, read by nothing: how often an
+   integral's region (its constraints and variables) and the whole integral
+   (with its integrand) were asked before in the same domain. *)
+module RegionKeyTbl = Hashtbl.Make (struct
+  type t = P.t list * int list * P.t option
+
+  let equal = Stdlib.( = )
+  let hash = Hashtbl.hash_param 200 400
+end)
+
+let region_seen_key = Domain.DLS.new_key (fun () -> RegionKeyTbl.create 64)
+
+let note_region cons vars p =
+  if profiling then begin
+    let t = Domain.DLS.get region_seen_key in
+    let cons = List.sort_uniq P.compare cons in
+    List.iter
+      (fun (k, name) ->
+        if RegionKeyTbl.mem t k then tprof_count name else RegionKeyTbl.replace t k ())
+      [
+        ((cons, vars, None), "template_region_repeat");
+        ((cons, vars, Some p), "template_integral_repeat");
+      ]
+  end
 
 (* the candidates of a supremum over variable [z]: the roots of the
    conditions at the top of its body (after [sub]) that are linear in [z]
@@ -1156,7 +1423,15 @@ let eval_body ?(side = Upper) ?(regions = false) ?(mixed = false)
         (Decline "an application argument mentions a state and a drawn variable");
     count "template_regions";
     StochasticHornSearch.trace (fun () -> "template: a draw read over regions");
+    tprof_count "template_draws";
+    (if profiling then
+       match Hashtbl.find_opt (Domain.DLS.get tprof_key) "template_draws" with
+       | Some (c, _) when c mod 100 = 0 -> tprof_line "draws"
+       | _ -> ());
+    tprof "template_by_regions" @@ fun () ->
     let sub = Array.map P.const env in
+    let leaves = tprof "template_sym" (fun () -> sym tpl ~sub ~dom b) in
+    if profiling then List.iter (fun _ -> tprof_count "template_sym_leaf") leaves;
     List.fold_left
       (fun acc lf ->
         let vars = List.sort (fun a b -> compare b a) (List.map fst lf.draws) in
@@ -1185,7 +1460,11 @@ let eval_body ?(side = Upper) ?(regions = false) ?(mixed = false)
         List.fold_left
           (fun acc conj ->
             let cons = conj @ box in
-            let w p = integrate_region cons vars (P.mul dens p) in
+            let w p =
+              let p = P.mul dens p in
+              note_region cons vars p;
+              tprof "template_integrate" (fun () -> integrate_region cons vars p)
+            in
             let at_mid =
               List.for_all (fun c -> Q.sign (P.eval mid c) >= 0) cons
             in
@@ -1210,8 +1489,10 @@ let eval_body ?(side = Upper) ?(regions = false) ?(mixed = false)
             in
             ladd acc e)
           acc
-          (cases ~pos:true (F.and_ lf.conds)))
-      (lconst Q.zero) (sym tpl ~sub ~dom b)
+          (let cs = tprof "template_cases" (fun () -> cases ~pos:true (F.and_ lf.conds)) in
+           if profiling then List.iter (fun _ -> tprof_count "template_case_conj") cs;
+           cs))
+      (lconst Q.zero) leaves
   and one_draw ~dom ~drawn env denv r a =
     let z = dom in
     let polys =
@@ -1515,13 +1796,14 @@ let bounded_horizon tpl =
    answer is only ever a candidate that passed the exact check. *)
 let attempt ?(side = Upper) ?(regions = false) ?(query_cut = false)
     ?(sup_draws = false) ?(region_ends = false) ?(exceed_check = false)
-    ?(limit_ends = false) ?(mixed = false) (sys : system) ~init ~(s0 : Q.t array)
+    ?(limit_ends = false) ?(mixed = false) ?(cut_negated = false) ?(cut_box = false)
+    (sys : system) ~init ~(s0 : Q.t array)
     ~(p : Q.t) ~cap ~pieces ~rounds =
   timed "template" @@ fun () ->
   let name = match side with Upper -> "upper" | Lower -> "lower" in
   let query_cut = query_cut && side = Upper in
   let cut = if query_cut then Some (init, s0) else None in
-  match build ?cut ~negated:region_ends sys ~pieces with
+  match build ?cut ~cut_negated ~cut_box ~negated:region_ends sys ~pieces with
   | tpl when side = Lower && not (bounded_horizon tpl) ->
       trace (fun () ->
           "template: lower: no ranking function certifies a bounded horizon");
@@ -1554,14 +1836,15 @@ let attempt ?(side = Upper) ?(regions = false) ?(query_cut = false)
          [j]; whether the coefficients [theta] violate them (the progress
          property of the header) *)
       let add_cti theta (j, x) =
+        tprof "template_add_cti" @@ fun () ->
         let aux = Hashtbl.create 8 in
         match locate tpl j x with
         | `Const _ -> false
         | `Piece base ->
             let before = List.length prog.geq in
             let e =
-              eval_body ~side ~regions ~mixed ~sup_draws tpl prog theta
-                aux j x
+              eval_body ~side ~regions ~mixed ~sup_draws tpl
+                prog theta aux j x
             in
             let added =
               List.filteri
@@ -1903,8 +2186,9 @@ let attempt ?(side = Upper) ?(regions = false) ?(query_cut = false)
           None)
         else
           match
-            ctis ~side ~by_pieces:mixed ~exceed_check ?psis tpl theta
-              ~limit:16
+            tprof "template_ctis" (fun () ->
+                ctis ~side ~by_pieces:mixed ~exceed_check ?psis tpl theta
+                  ~limit:16)
           with
           | Error r ->
               trace (fun () -> "template: check undecided: " ^ r);
@@ -1940,6 +2224,7 @@ let attempt ?(side = Upper) ?(regions = false) ?(query_cut = false)
                   None)
           | Ok cs -> (
               count ~by:(List.length cs) "template_cti";
+              tprof_line (Printf.sprintf "%d pieces, round %d" pieces round);
               trace (fun () ->
                   Printf.sprintf
                     "template: %s: %d pieces, round %d: theta [%s]; CTIs %s"
@@ -1973,7 +2258,10 @@ let attempt ?(side = Upper) ?(regions = false) ?(query_cut = false)
                 count "template_no_progress";
                 None)
               else
-                match solve_program prog ~nparams with
+                match
+                  tprof "template_solve_program" (fun () ->
+                      solve_program prog ~nparams)
+                with
                 | None ->
                     trace (fun () ->
                         Printf.sprintf
@@ -2043,7 +2331,8 @@ let with_work_limit ~limit ~used f =
    [lower]; it answers the first [Proved] or [Refuted] found, [None]
    otherwise and after the last attempt.  [regions]: upper attempts read
    draws over regions (see [sym]).  [limit_ends] and [mixed] are passed to
-   [attempt]'s upper attempts.
+   [attempt]'s upper attempts, and [query_cut_negated] and [query_box] as
+   its [cut_negated] and [cut_box].
    [work_share] (rho; 0: no limit) and [work_first] (A_0): the attempts'
    total work W_t (counted by [work], from the closure's creation on) stays
    below max(A_0, W_s / rho) plus one unit, W_s being the rest of the work
@@ -2057,7 +2346,8 @@ let with_work_limit ~limit ~used f =
    argument follows it in that application), so it would stay in the
    closure's type and the closure would no longer fit the search's. *)
 let generaliser ~work_share ~work_first ~limit_ends ~mixed ~regions ~query_cut
-    ~sup_draws ~region_ends ~exceed_check ~max_pieces ~rounds ~lower
+    ~query_cut_negated ~query_box ~sup_draws ~region_ends ~exceed_check
+    ~max_pieces ~rounds ~lower
     (sys : system) ~init ~s0 ~p ~cap ~prove =
   let next = ref 1 in
   let base = work () and spent = ref 0 in
@@ -2095,8 +2385,8 @@ let generaliser ~work_share ~work_first ~limit_ends ~mixed ~regions ~query_cut
         if prove then
           limited (fun () ->
               attempt ~side:Upper ~regions ~query_cut ~sup_draws ~region_ends
-                ~exceed_check ~limit_ends ~mixed sys ~init ~s0 ~p ~cap ~pieces
-                ~rounds)
+                ~exceed_check ~limit_ends ~mixed ~cut_negated:query_cut_negated
+                ~cut_box:query_box sys ~init ~s0 ~p ~cap ~pieces ~rounds)
         else None
       in
       match up () with

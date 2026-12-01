@@ -9,9 +9,9 @@
    [valid], [invalid], [unknown], [timeout]; a run that prints none is
    reported by its exit status and its first line mentioning an error or a
    refusal.  Written to compare the QFL the printer generates from the
-   Diabolo SGCL sources ([qfl_print_round_trip.exe --dump]) with the
-   hand-adjusted files of benchmarks/QFL/bounds/diabolo, which the generated ones
-   may replace.  A verdict is a draw of one run; it is not a count.
+   Diabolo SGCL sources ([qfl_print_round_trip.exe --dump]) with hand-adjusted
+   QFL files of the same programs, which the generated ones have since
+   replaced.  A verdict is a draw of one run; it is not a count.
 
    Run from the repository root with
      ./_build/default/test/qfl_verdict_pairs.exe WRAPPER EXE CONFIG SECS GENDIR PREFIX HANDDIR

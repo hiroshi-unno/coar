@@ -1,0 +1,32 @@
+# Source: K. Chatterjee, A. K. Goharshady, T. Meggendorfer, D. Zikelic, "Sound and Complete Certificates for
+# Quantitative Termination Analysis of Probabilistic Programs", CAV 2022, LNCS 13371, pp. 55-78,
+# https://doi.org/10.1007/978-3-031-13185-1_4, extended version with appendices https://hal.science/hal-03675086v1:
+# Fig. 17 of Appendix J (PDF p. 39), "A Probabilistic Branch with Two Loops"; Table 2 (PDF p. 41) reports the lower
+# bound 1 - p = 0.6.
+# Program (Fig. 17, invariant annotations omitted):
+#   x = 10
+#   if prob(0.6) then
+#     while x >= 0 do x := x + Uniform([-2, 1])
+#   else
+#     while x >= 0 do x := x + Uniform([-1, 2])
+# Translation: x := x + Uniform([a, b]) is r := unif_c(a, b); x := x + r; if prob(p) then S else T is {S}[p]{T};
+#   negative bounds are written 0 - c.
+#
+# This file: the termination probability asked as a lower bound at 0.6.
+# Expected: valid.
+real x;
+real r;
+
+x := 10;
+{
+	while (x >= 0) {
+		r := unif_c(0 - 2, 1);
+		x := x + r;
+	}
+}[0.6]{
+	while (x >= 0) {
+		r := unif_c(0 - 1, 2);
+		x := x + r;
+	}
+}
+?Ex[1] >= 0.6

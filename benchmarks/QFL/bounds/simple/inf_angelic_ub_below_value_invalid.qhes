@@ -1,0 +1,5 @@
+// The minimising chooser must shift x by at least 1/4 each time, so every choice reaches x >= 1: the value is 1
+// and the bound 1/2 fails.  Reading the infimum by a witness proves only true upper bounds; this one is not proved.
+P 0.0 <= 0.5
+s.t.
+P (x : real) : real =mu if x >= 1.0 then 1.0 else (inf w in [0.25, 0.5]. P (x + w));

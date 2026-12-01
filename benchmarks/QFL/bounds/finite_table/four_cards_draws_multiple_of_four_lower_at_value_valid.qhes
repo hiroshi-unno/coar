@@ -1,0 +1,15 @@
+/* Four cards drawn uniformly with replacement until each has been seen; is
+   the number of draws a multiple of 4 with probability at least its exact value 786/2975?  The
+   states reachable from the query close in a finite set (the seen flags
+   c0..c3 and the draw count modulo 4), on which the exact value is
+   786/2975 = 0.26420...  The query parameter [answer] is copied unread and
+   [card] is overwritten before it is read. */
+forall (answer : int) (card : int). (answer >= 0 /\ card >= 0) => F answer card 0 0 0 0 0 >= (786.0 / 2975.0)
+where
+F (answer : int) (card : int) (c0 : int) (c1 : int) (c2 : int) (c3 : int) (k : int) : real requires answer >= 0, card >= 0, c0 >= 0, c1 >= 0, c2 >= 0, c3 >= 0, k >= 0 =mu
+  (if (((c0 = 0 \/ c1 = 0) \/ c2 = 0) \/ c3 = 0) then
+     ((0.25 * (if (k + 1) = 4 then (F answer 0 1 c1 c2 c3 0) else (F answer 0 1 c1 c2 c3 (k + 1))))
+    + ((0.25 * (if (k + 1) = 4 then (F answer 1 c0 1 c2 c3 0) else (F answer 1 c0 1 c2 c3 (k + 1))))
+    + ((0.25 * (if (k + 1) = 4 then (F answer 2 c0 c1 1 c3 0) else (F answer 2 c0 c1 1 c3 (k + 1))))
+    + (0.25 * (if (k + 1) = 4 then (F answer 3 c0 c1 c2 1 0) else (F answer 3 c0 c1 c2 1 (k + 1)))))))
+   else (if k = 0 then 1.0 else 0.0));

@@ -6,7 +6,10 @@
    comparisons of the universals, at several bounds, with and without
    [by_size], both are run from the same fresh-name counter and must return
    the same count of replaced formulas, the same names, the same formulas and
-   the same predicates.  Mutation: the reference run from another counter
+   the same predicates.  The reference follows the current function in
+   everything but the environment it reads, including the rule that a
+   formula with no name drawn is replaced by its rebuilt form when that form
+   counts fewer clauses.  Mutation: the reference run from another counter
    differs on some problem, so the comparison can fail.
 
    Build and run from the repository root with
@@ -42,6 +45,7 @@ let reference_name_problem ?(by_size = false) ~bound pcsp =
     in
     let exi_senv_of () = Map.force_merge exi_senv !new_senv in
     let replaced = ref 0 in
+    let simplified = ref 0 in
     let formulas =
       List.concat_map formulas ~f:(fun (uni_senv, phi) ->
           (* the steps below are phases of the account (a phase returns
@@ -81,7 +85,13 @@ let reference_name_problem ?(by_size = false) ~bound pcsp =
               in
               named < snd (C.cnf_weight exi_senv uni_senv nnf)
             in
-            if List.is_empty defs then [ (uni_senv, phi) ]
+            if List.is_empty defs then
+              if Option.is_some counted
+                 && C.cnf_size exi_senv uni_senv phi' < size
+              then (
+                incr simplified;
+                [ (uni_senv, phi') ])
+              else [ (uni_senv, phi) ]
             else if size > bound then (
               incr replaced;
               (uni_senv, phi') :: defs)
@@ -98,7 +108,7 @@ let reference_name_problem ?(by_size = false) ~bound pcsp =
               new_senv := names_before;
               [ (uni_senv, phi) ]))
     in
-    if Map.Poly.is_empty !new_senv then (0, 0, pcsp)
+    if Map.Poly.is_empty !new_senv && !simplified = 0 then (0, 0, pcsp)
     else
       let params =
         {

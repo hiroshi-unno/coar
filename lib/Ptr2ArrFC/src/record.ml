@@ -8,8 +8,9 @@
      the width of every integer type);
    - mode: "normal" | "memory-safety" | "memory-cleanup" | "assume-safety";
      wrap_integers: null (no --wrap-integers), "unsigned" (unsigned
-     operations wrap, signed ones are assumed not to overflow) or "all"
-     (signed ones wrap too); integers (only with --integers=auto): the
+     operations wrap, signed ones are assumed not to overflow), "all"
+     (signed ones wrap too) or "arbitrary" (unsigned ones wrap, and an
+     overflowing signed one yields an arbitrary value of its type); integers (only with --integers=auto): the
      reading chosen ("int" or "bv"), whether the value analysis was used
      ("used", "off", "fallback:<reason>"), the bitwise operations that made
      it "bv", the reductions kept, placed as non-negative and left out, the
@@ -71,7 +72,7 @@
      that found nothing), each null when the output has none; null in the
      other modes;
    - memtrack_points: the output statements of those checks (function-entry,
-     loop-head);
+     loop-head, goto-target);
    - region_exhausted: the function an allocation past the end of a
      region's array stops the execution at (name, exit_status 81), which
      reports neither a violation nor its absence; null when the output has

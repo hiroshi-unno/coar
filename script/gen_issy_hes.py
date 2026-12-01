@@ -31,6 +31,13 @@ Without rpgencode a .rpg source falls back to issy, whose encoding is the same g
 differs from one made with rpgencode.  Builds of all three from these sources on a fresh host, with binaries whose
 hashes differ from an earlier build's, gave every generated file byte for byte the same.
 
+A source whose generation took up to an hour is not generated twice from the same inputs: each `generated` output is
+stored in the local generation cache of script/gen_cache.py (set `issy-hes`; untracked, $COAR_GEN_CACHE, else
+~/.cache/coar/gen_cache; COAR_GEN_CACHE=off turns it off), keyed by the source's content, each generator command
+with its tools named by their binaries' sha256, and the post-processor's content, and a later run with the same key
+copies it (`gen_cache: HIT issy-hes <key>` on stderr; the row's detail says "from the generation cache").  A timeout,
+a refusal or a failure is not stored, so it is retried.
+
 Every output then goes through script/issy_hes_postprocess.py, given the generator's exit status.
 That pass writes the file unchanged and refuses -- writing nothing -- a partial output (issy
 prints its encoding lazily and fails after printing part of it when its printer meets a function
@@ -56,8 +63,9 @@ where `outcome` is one of
   gen-failed         the generator exited non-zero and wrote nothing
   gen-timeout        the generator ran past --timeout (killed, with its process group)
   gen-killed         the generator was killed by a signal from outside (a memory cap, typically)
-  check-killed       the post-processor was killed by a signal from outside (its parse of a very large output
-                     outgrew a memory cap); the output stays under OUT/raw/ unchecked
+  check-killed       the post-processor was killed by a signal from outside, or raised MemoryError under an
+                     address-space cap (its parse of a very large output outgrew a memory cap); the output stays
+                     under OUT/raw/ unchecked
   no-generator       a tool the source needs is not installed
 `expected` is REAL (realizable: a correct MuVal answer is `valid`), UNREAL (`invalid`), `-` when
 no artifact or paper annotates the source, and `disputed` when two of the annotations disagree
@@ -76,8 +84,8 @@ solvers are) and then on PATH.  Run from the repository root:
 Heim's thesis artifact (Zenodo 21706885), which the benchmark repository does not carry, are placed by
 `script/fetch_benchmarks.sh heim-thesis` and generated with
 `--src benchmarks/upstream/heim-thesis --out benchmarks/muCLP/issy-thesis`.
-The tracked in-house hand encodings in benchmarks/issy_inhouse (each file's header states the paper it encodes and
-every reading choice) are generated with `--src benchmarks/issy_inhouse --out benchmarks/muCLP/issy-inhouse`.
+The tracked in-house hand encodings in benchmarks/Issy (each file's header states the paper it encodes and
+every reading choice) are generated with `--src benchmarks/Issy --out benchmarks/muCLP/issy-inhouse`.
 
 Nothing outside OUT is written.  An existing OUT/<name>.hes is regenerated, so re-running the script
 gives the record of the run that wrote it.  Exit status 0 when every source has a record (whatever
@@ -101,6 +109,8 @@ ISSY_REPO = 'https://github.com/phheim/issy'
 ISSY_PIN = 'script/fetch/issy.pin'
 EXPECTED = 'script/issy_expected.txt'
 POSTPROCESS = 'script/issy_hes_postprocess.py'
+GEN_CACHE = 'script/gen_cache.py'
+CACHE_SET = 'issy-hes'
 
 
 def find_tool(name):
@@ -197,9 +207,12 @@ def read_expected(path):
         for line in f:
             if line.startswith('#') or not line.strip():
                 continue
-            # source, then one label per column (two artifacts, then optionally the source paper's own table)
+            # source, then one label per column (two artifacts, then optionally the source paper's own table).
+            # Only REAL, UNREAL and disputed are labels: the --expected files of the sweap, Temos and LTLt routes end
+            # each line with a free-text column saying how the labels are known, and counting that text as a third
+            # label made every annotated source of theirs read `disputed`.
             src, *cols = line.rstrip('\n').split('\t')
-            labels = {v for v in cols if v != '-'}
+            labels = {v for v in cols if v in ('REAL', 'UNREAL', 'disputed')}
             table[src] = labels.pop() if len(labels) == 1 else ('disputed' if labels else '-')
     return table
 
@@ -237,7 +250,41 @@ def classify_refusal(msg):
     return 'refused-other'
 
 
-def generate(src, tools, out_dir, timeout, src_dir=SUBMODULE):
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def cache_inputs(path, attempts, tool_ids):
+    """The inputs of one source's generation, for script/gen_cache.py: the source's content, each generator command
+    with every tool named by its binary's sha256 and the source by its extension (never by a path, so the key does not
+    depend on where the checkout or the tools are), and the post-processor's content.  Everything the output depends on
+    and nothing else: the timeout and the job count only decide whether a generation finishes, and only a
+    `generated` outcome is stored."""
+    lines = ['format\tgen_issy_hes.py source 1',
+             f'source\t{os.path.splitext(path)[1]}\t{sha256_of(path)}']
+    for gen, cmd, stdin_path in attempts:
+        words = [tool_ids.get(w, 'SRC' if w == path else w) for w in cmd]
+        lines.append(f'attempt\t{gen}\t{" ".join(words)}\tstdin={"SRC" if stdin_path else "-"}')
+    lines.append(f'postprocess\t{POSTPROCESS}\t{sha256_of(POSTPROCESS)}')
+    return '\n'.join(lines) + '\n'
+
+
+def cache_call(*args):
+    """Run script/gen_cache.py with args; its exit status (2 when it cannot be run).  Its HIT/MISS/STORED line goes
+    to stderr, which is the run's log."""
+    if os.environ.get('COAR_GEN_CACHE') == 'off':
+        return 1
+    try:
+        return subprocess.run([sys.executable, '-I', GEN_CACHE] + list(args)).returncode
+    except OSError:
+        return 2
+
+
+def generate(src, tools, out_dir, timeout, src_dir=SUBMODULE, tool_ids=None):
     name, ext = os.path.splitext(src)
     path = os.path.join(src_dir, src)
     raw = os.path.join(out_dir, 'raw', name + '.raw.hes')
@@ -257,6 +304,20 @@ def generate(src, tools, out_dir, timeout, src_dir=SUBMODULE):
         attempts.append(('issy', cmd + ['--caller-aut', ltl2tgba, path], None))
     if not attempts:
         return name, 'none', '-', 'no-generator', 0.0, 0, f'no tool for {ext}'
+    # the generation cache: a source generated before from the same inputs is copied, with the row it had then
+    inputs = os.path.join(out_dir, 'raw', name + '.cache_inputs.tsv')
+    with open(inputs, 'w', encoding='utf-8') as f:
+        f.write(cache_inputs(path, attempts, tool_ids or {}))
+    hit = os.path.join(out_dir, 'raw', name + '.cache_hit')
+    if os.path.isdir(hit):
+        shutil.rmtree(hit)
+    if cache_call('get', CACHE_SET, inputs, hit) == 0:
+        with open(os.path.join(hit, 'row.tsv'), encoding='utf-8') as f:
+            gen, status, secs, detail = f.read().rstrip('\n').split('\t')
+        shutil.copyfile(os.path.join(hit, name + '.hes'), final)
+        shutil.rmtree(hit)
+        return (name, gen, int(status), 'generated', 0.0, os.path.getsize(final),
+                f'from the generation cache (generated in {secs} s): {detail}')
     seconds = 0.0
     for gen, cmd, stdin_path in attempts:
         status, dt = run(cmd, stdin_path, raw, err, timeout)
@@ -284,11 +345,24 @@ def generate(src, tools, out_dir, timeout, src_dir=SUBMODULE):
     msg = ' '.join(pp.stderr.split())
     msg = msg.split(raw + ': ', 1)[-1]
     if pp.returncode == 0:
+        store = os.path.join(out_dir, 'raw', name + '.cache_store')
+        if os.path.isdir(store):
+            shutil.rmtree(store)
+        os.makedirs(store)
+        shutil.copyfile(final, os.path.join(store, name + '.hes'))
+        with open(os.path.join(store, 'row.tsv'), 'w', encoding='utf-8') as f:
+            f.write(f'{gen}\t{status}\t{seconds:.1f}\t{msg}\n')
+        cache_call('put', CACHE_SET, inputs, store, '--note', f'script/gen_issy_hes.py {src}')
+        shutil.rmtree(store)
         return name, gen, status, 'generated', seconds, os.path.getsize(final), msg
     if pp.returncode < 0:
         # the check itself was killed (a memory cap around the run, typically on an output of tens of MB):
         # nothing is known against the file, so it is not reported as a refusal
         return name, gen, status, 'check-killed', seconds, size, f'post-processor killed by signal {-pp.returncode}'
+    if pp.stderr.rstrip().endswith('MemoryError'):
+        # the same under an address-space cap (prlimit --as): the parse's allocation fails and Python exits 1 with a
+        # MemoryError traceback instead of being killed; a 36 MB output needs more than 5 GB of address space
+        return name, gen, status, 'check-killed', seconds, size, 'post-processor ran out of memory (MemoryError)'
     return name, gen, status, classify_refusal(msg), seconds, size, msg + (f' ({reason})' if reason else '')
 
 
@@ -318,6 +392,7 @@ def main(argv):
     for t, p in tools.items():
         print(f'gen_issy_hes: {t} = {p or "(absent)"} {tool_hash(p)}', file=sys.stderr)
     tools_line = '# tools: ' + ' '.join(f'{t}={p or "absent"} {tool_hash(p)}' for t, p in tools.items())
+    tool_ids = {p: f'{t}@sha256:{sha256_of(p)}' for t, p in tools.items() if p}
     expected = read_expected(a.expected)
     sources = sorted(f for f in os.listdir(a.src) if f.endswith(('.rpg', '.issy', '.tslmt')))
     if a.only:
@@ -329,7 +404,7 @@ def main(argv):
     os.makedirs(os.path.join(a.out, 'raw'), exist_ok=True)
     rows = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as ex:
-        futs = {ex.submit(generate, s, tools, a.out, a.timeout, a.src): s for s in sources}
+        futs = {ex.submit(generate, s, tools, a.out, a.timeout, a.src, tool_ids): s for s in sources}
         for fut in concurrent.futures.as_completed(futs):
             src = futs[fut]
             name, gen, status, outcome, secs, size, detail = fut.result()

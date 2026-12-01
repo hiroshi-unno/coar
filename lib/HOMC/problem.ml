@@ -31,7 +31,7 @@ let parse_channel ?(token = Lexer.token) parse ~name ic =
   let lexbuf = Lexing.from_channel ic in
   Lexing.set_filename lexbuf name;
   try parse token lexbuf
-  with e ->
+  with e when not (Common.Timer.is_async e) ->
     LexingHelper.print_error_information lexbuf;
     raise e
 

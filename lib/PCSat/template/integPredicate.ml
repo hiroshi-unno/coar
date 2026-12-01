@@ -281,6 +281,10 @@ module Make (Cfg : Config.ConfigType) (Arg : ArgType) : Function.Type = struct
 
   let reads_generated_qualifiers () = true
 
+  (* As in [AdmPredicate], qualifiers guard pieces and there is no guard in
+     the one-piece shape. *)
+  let reads_learned_qualifiers () = !param.nd > 1
+
   let kind_cert_template () = None
 
   let gen_template ~ucore:_ (hspace : HypSpace.hspace) =

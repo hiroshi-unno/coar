@@ -35,6 +35,8 @@ module type OptimizerType = sig
     CHCOpt.Problem.solution * int
 end
 
+let with_preprocessor_lock mutex f = Stdlib.Mutex.protect mutex f
+
 module Make
     (Solver : PCSPSolver.Solver.SolverType)
     (MaximalityChecker : OptimalityChecker.OptimalityCheckerType)
@@ -52,9 +54,7 @@ module Make
   (* for sequential optimizer *)
   let num_improved = ref 0
   let improve_until = 0
-  let mutex = Caml_threads.Mutex.create ()
-  let lock () = Caml_threads.Mutex.lock mutex
-  let unlock () = Caml_threads.Mutex.unlock mutex
+  let mutex = Stdlib.Mutex.create ()
 
   module Preprocessor = Preprocessor.Make (struct
     (* every preprocessing field not given here takes its default, as on the
@@ -62,11 +62,10 @@ module Make
     let config = Preprocessor.Config.make true config.verbose 4 0 true
   end)
 
-  let old_theta = Hashtbl.Poly.create ()
   let extract_tuple pcsp = TupleExtracter.extract_tuples pcsp
 
   let preprocessor bpvs pcsp =
-    lock ();
+    with_preprocessor_lock mutex @@ fun () ->
     let pcsp = extract_tuple pcsp in
     Debug.print_log
     @@ lazy
@@ -90,7 +89,6 @@ module Make
              *****************************\n\
              %s"
          @@ PCSP.Problem.str_of !pcsp');
-    unlock ();
     !pcsp'
 
   let old_formula_of_sol senv args sol =
@@ -98,7 +96,7 @@ module Make
     (* Debug.print_log ~tag:(name_of_tvar p) @@ ExtTerm.str_of sol; *)
     ExtTerm.to_old_fml Map.Poly.empty (Map.Poly.of_alist_exn senv) sol
 
-  let equiv_old_sol_of (p : tvar) (sol : term) =
+  let equiv_old_sol_of old_theta (p : tvar) (sol : term) =
     match Hashtbl.Poly.find old_theta p with
     | Some old_sol ->
         let senv, _ = ExtTerm.let_lam sol in
@@ -120,7 +118,7 @@ module Make
         Hashtbl.Poly.set old_theta ~key:p ~data:sol;
         sol
 
-  let simplify_theta delta =
+  let simplify_theta old_theta delta =
     Map.Poly.mapi ~f:(fun ~key:p ~data:sol ->
         let senv, _ = ExtTerm.let_lam sol in
         let args = List.map ~f:(fst >> ExtTerm.mk_var) senv in
@@ -142,7 +140,7 @@ module Make
         |> Z3Smt.Z3interface.simplify ~id:(Some 0) fenv ~timeout:(Some 20000)
         (* |> (fun phi -> Debug.print_log ~tag:"2" @@ LogicOld.Formula.str_of phi; phi) *)
         |> ExtTerm.of_old_formula
-        |> ExtTerm.mk_lambda senv |> equiv_old_sol_of p)
+        |> ExtTerm.mk_lambda senv |> equiv_old_sol_of old_theta p)
 
   let remove_unused_params pcsp =
     PCSP.Problem.update_params pcsp
@@ -184,6 +182,7 @@ module Make
         params.kind_map |> Kind.add_kinds (Map.Poly.key_set nepvs) (Kind.Tot [])
       in
       PCSP.Params.make ~dtenv:params.dtenv ~kind_map ~fenv:params.fenv
+        ~declared_measures:params.declared_measures
         ~sol_space:params.sol_space ~id
         ~sol_for_eliminated:params.sol_for_eliminated ~messenger delta
     in
@@ -365,8 +364,9 @@ module Make
     Debug.print_log @@ lazy "clean over";
     ignore @@ Core_unix.nanosleep 0.5
 
-  let improve (messenger, id) improved full_priority priority pcsp delta theta =
-    let theta = simplify_theta delta theta in
+  let improve old_theta (messenger, id) improved full_priority priority pcsp
+      delta theta =
+    let theta = simplify_theta old_theta delta theta in
     let c, nepvs =
       NonOptChecker.improve delta
         (if config.improve_current then full_priority else priority)
@@ -437,7 +437,7 @@ module Make
                    in
                    ExtTerm.mk_lambda senv @@ ExtTerm.mk_bool true)
                  theta'
-            |> simplify_theta delta
+            |> simplify_theta old_theta delta
           in
           (* a strictly improved solution found *)
           CHCOpt.Problem.Sat theta'
@@ -454,7 +454,8 @@ module Make
 
   let task_pool = Task.setup_pool ~num_additional_domains:2
 
-  let parallel_check_opt improved full_priority priority pcsp delta theta =
+  let parallel_check_opt old_theta improved full_priority priority pcsp delta
+      theta =
     match
       check_optimality ~only_simple:true ~targets:full_priority (None, Some 0)
         improved pcsp delta theta priority (List.hd_exn priority)
@@ -500,7 +501,7 @@ module Make
         let improve_task =
           Task.async task_pool (fun () ->
               match
-                improve
+                improve old_theta
                   (Some messenger, improve_task_id)
                   improved full_priority priority pcsp delta theta
               with
@@ -577,7 +578,8 @@ module Make
         clean ();
         sol
 
-  let sequential_check_opt improved full_priority priority pcsp delta theta =
+  let sequential_check_opt old_theta improved full_priority priority pcsp delta
+      theta =
     match
       check_optimality ~only_simple:true ~targets:full_priority
         (None, PCSP.Params.new_id ())
@@ -586,8 +588,8 @@ module Make
     | CHCOpt.Problem.OptSat sol, _ -> CHCOpt.Problem.OptSat sol
     | _ -> (
         if !num_improved < improve_until then
-          improve (None, Some 0) improved full_priority priority pcsp delta
-            theta
+          improve old_theta (None, Some 0) improved full_priority priority pcsp
+            delta theta
         else
           match
             check_optimality ~targets:full_priority
@@ -597,21 +599,22 @@ module Make
           | OptSat sol, true -> OptSat sol
           | (OptSat _ as sol), false -> (
               match
-                improve (None, Some 0) improved full_priority priority pcsp
-                  delta theta
+                improve old_theta (None, Some 0) improved full_priority priority
+                  pcsp delta theta
               with
               | Sat _ as sol' -> sol'
               | (OptSat _ | OptSatInSpace _) as sol' -> sol'
               | _ -> sol)
           | _ ->
-              improve (None, Some 0) improved full_priority priority pcsp delta
-                theta)
+              improve old_theta (None, Some 0) improved full_priority priority
+                pcsp delta theta)
 
   let check_opt =
     if enable_parallel then parallel_check_opt else sequential_check_opt
 
-  let rec optimize_aux iter improved full_priority priority pcsp delta theta =
-    let theta = simplify_theta delta theta in
+  let rec optimize_aux old_theta iter improved full_priority priority pcsp delta
+      theta =
+    let theta = simplify_theta old_theta delta theta in
     Debug.print_log
     @@ lazy
          (sprintf "Optimizing the current candidate for %s:\n%s\n"
@@ -628,11 +631,13 @@ module Make
          (String.concat_map_list ~sep:"," priority ~f:name_of_tvar)
     @@ CHCOpt.Problem.str_of_solution delta iter
     @@ Sat theta;
-    match check_opt improved full_priority priority pcsp delta theta with
+    match
+      check_opt old_theta improved full_priority priority pcsp delta theta
+    with
     | Sat theta' ->
         num_improved := !num_improved + 1;
-        optimize_aux (iter + 1) improved full_priority priority pcsp delta
-          theta'
+        optimize_aux old_theta (iter + 1) improved full_priority priority pcsp
+          delta theta'
     | sol -> (sol, iter)
 
   let add_side_conditions priority pcsp =
@@ -735,6 +740,7 @@ module Make
           raise (Missing_optimization_target (stage, target)))
 
   let optimize_checked ?(filename = None) full_priority pcsp =
+    let old_theta = Hashtbl.Poly.create () in
     let check_problem_targets stage pcsp =
       (* A false clause proves infeasibility independently of the objectives;
          it must not become unknown just because their signatures vanished. *)
@@ -850,7 +856,7 @@ module Make
                      @@ name_of_tvar p);
                 let res =
                   num_improved := 0;
-                  optimize_aux iter improved full_priority [ p ] pcsp delta
+                  optimize_aux old_theta iter improved full_priority [ p ] pcsp delta
                     theta
                 in
                 Debug.print_log
@@ -914,7 +920,7 @@ module Make
           inner false 0 Set.Poly.empty full_priority src_pcsp theta
         else (
           num_improved := 0;
-          optimize_aux 0 Set.Poly.empty full_priority full_priority src_pcsp
+          optimize_aux old_theta 0 Set.Poly.empty full_priority full_priority src_pcsp
             delta theta)
     | Error err -> failwith @@ Stdlib.Printexc.to_string @@ Error.to_exn err
 

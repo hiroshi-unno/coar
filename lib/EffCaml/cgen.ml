@@ -39,6 +39,15 @@ open Ast.LogicOld
 open HOMC
 open Automata
 
+(* Attach the current source position only to an ordinary parser failure.
+   Process-control and resource exceptions are not evidence about the input and
+   must reach the caller without a syntax diagnostic. *)
+let parse_with_diagnostic lexbuf parse =
+  try parse () with
+  | e when not (Common.Timer.is_async e) ->
+      LexingHelper.print_error_information lexbuf;
+      raise e
+
 let nt_of_tvar x = Ident.Tvar ("TL_" ^ Ident.name_of_tvar x)
 
 let rec nt_of_pat = function
@@ -233,9 +242,10 @@ module Make (Config : Config.ConfigType) = struct
       match op_sig with
       | Sort.OpSig (map, _) -> map
       | _ ->
-          failwith
-          @@ sprintf "[tl_handlers_of] an operation signature is required: %s"
-               (Term.str_of_opsig op_sig)
+          Common.Refusal.refuse
+            "EffCaml cannot generate top-level handlers from the inferred \
+             operation signature %s"
+            (Term.str_of_opsig op_sig)
     in
     List.unzip
     @@ List.map ~f:(fun (op, sort) ->
@@ -280,9 +290,10 @@ module Make (Config : Config.ConfigType) = struct
                   @@ List.map ~f:(EHMTT.app (EHMTT.mk_var k))
                   @@ enum_result op s_arity ) )
           | _ ->
-              failwith
-                (sprintf "[tl_handlers_of] %s not supported"
-                   (Term.str_of_sort sort)) ))
+              Common.Refusal.refuse
+                "EffCaml does not translate a top-level operation with the \
+                 inferred signature %s"
+                (Term.str_of_sort sort) ))
     @@ match eff_map with Some eff_map -> eff_map | None -> map
 
   type ctx = {
@@ -546,7 +557,11 @@ module Make (Config : Config.ConfigType) = struct
     let from_opsig hs op_sig =
       List.map (get_ops op_sig) ~f:(fun op ->
           try (op, ALMap.find_exn op hs)
-          with Stdlib.Not_found -> failwith (op ^ " handler not passed"))
+          with Stdlib.Not_found ->
+            Common.Refusal.refuse
+              "EffCaml cannot translate operation %s because its handler is \
+               not available in this translation context"
+              op)
     in
     let gen_hts ?also ctx op_sig =
       List.unzip3
@@ -689,8 +704,10 @@ module Make (Config : Config.ConfigType) = struct
                  match cons_name with
                  | "()" -> term_unit
                  | s ->
-                     failwith
-                       (sprintf "[cgen_expr] constructor %s not supported" s)
+                     Common.Refusal.refuse
+                       "EffCaml does not translate the value constructor %s \
+                        in an expression"
+                       s
                in
                (apply_cont_if_any ctx term, [])
              else failwith "a constructor with arguments is not allowed"
@@ -1331,7 +1348,10 @@ module Make (Config : Config.ConfigType) = struct
                        ( EHMTT.apps (ALMap.find_exn op_name hs) (ts @ [ k ]),
                          rules )
                    with Stdlib.Not_found ->
-                     failwith (op_name ^ " handler not passed"))
+                     Common.Refusal.refuse
+                       "EffCaml cannot translate operation %s because its \
+                        handler is not available in this translation context"
+                       op_name)
              in
              snd
              @@ List.fold_right2_exn xs nexts_either
@@ -1448,7 +1468,11 @@ module Make (Config : Config.ConfigType) = struct
                @@ List.map (get_ops c_b.op_sig) ~f:(fun op ->
                    let i, _ =
                      try List.findi_exn names ~f:(fun _ -> String.( = ) op)
-                     with exn_ when not (Common.Timer.is_async exn_) -> failwith @@ op ^ " not found"
+                     with exn_ when not (Common.Timer.is_async exn_) ->
+                       Common.Refusal.refuse
+                         "EffCaml cannot translate operation %s because the \
+                          current handler has no clause for it"
+                         op
                    in
                    let next = List.nth_exn nexts i in
                    let x_args, sort_args, k_opt, sort_k, c_h =
@@ -1827,7 +1851,9 @@ module Make (Config : Config.ConfigType) = struct
                 | Ttype_variant tds ->
                     {
                       dt with
-                      conses = List.map tds ~f:(MBcgen.cons_of dtenv datatypes);
+                      conses =
+                        List.map tds
+                          ~f:(MBcgen.cons_of ~owner:dt dtenv datatypes);
                     }
                 | Ttype_abstract ->
                     failwith "unsupported type_declaration kind: Ttype_abstract"
@@ -2085,10 +2111,7 @@ module Make (Config : Config.ConfigType) = struct
       In_channel.with_file filename ~f:(fun ic ->
           let lexbuf = Lexing.from_channel ic in
           Lexing.set_filename lexbuf filename;
-          try Parse.implementation lexbuf
-          with e ->
-            LexingHelper.print_error_information lexbuf;
-            raise e)
+          parse_with_diagnostic lexbuf (fun () -> Parse.implementation lexbuf))
     in
     top_level (RCaml.EffectSyntax.desugar ~print:Debug.print res)
 end

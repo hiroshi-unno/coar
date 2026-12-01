@@ -1,0 +1,19 @@
+# Source: S. Feng, M. Chen, H. Su, B. L. Kaminski, J.-P. Katoen, N. Zhan, "Lower Bounds for Possibly Divergent
+# Probabilistic Programs", OOPSLA 2023 (PACMPL 7, OOPSLA1, Article 99), https://doi.org/10.1145/3586051:
+# Example 27 (fair-in-the-limit random walk), written by hand from the example as an integer pGCL program.
+# Program: while (n > 0) { n := n - 1 [(n+1)/(2n+1)] n := n + 1 }, n in Z; post-expectation 1.
+# Value: the example certifies 1 as a lower bound on the termination probability (almost-sure termination).
+#
+# This file: the termination probability from n = 1, asked as a lower bound at 1.
+# Expected: valid.
+int n;
+
+n := 1;
+while (n > 0) {
+	{
+		n := n - 1;
+	}[(n + 1) / (2 * n + 1)]{
+		n := n + 1;
+	}
+}
+?Ex[1] >= 1

@@ -71,7 +71,9 @@ type t = {
       (** with [Native], round each premise atom over integer universals only
           to an equivalent one over the integers with an integral constant and
           no strictness ([x > 0] becomes [x >= 1]), so that a certificate over
-          the reals exists more often; sound for integer universals *)
+          the reals exists more often; sound for integer universals.  A
+          universal with a premise [is_int x] is rounded with this off too:
+          the premise states its integrality *)
   native_linear_emptiness : bool; [@default true]
       (** with [Native] and [native_infeasibility], give a case with exactly one
           premise atom mentioning an unknown (or one such equation) its
@@ -121,6 +123,32 @@ type t = {
   native_check_timeout_ms : int; [@default 20000] (* wallclock-ok: bounds only how long an undecided check holds an answer back, and no work budget is calibrated for these validity questions *)
       (** with [Native], the Z3 budget of the check of each entailment under the
           values found; an undecided check makes the answer [unknown] *)
+  native_sample_refuter : bool; [@default false]
+      (** with [Native], when the encoding of a call gave no checked model
+          and did not refute the system itself (or could not read it), the
+          system is instantiated at finitely many points of its universals
+          found by counterexamples ([Samples.refute]); when the instantiation
+          has no model (confirmed on its core) the system has none either,
+          and the call is [unknown] ([unsat] under [-p pqe]).  Exact: it
+          changes no answer the encoding gives, only whether an [unknown] is
+          a refutation *)
+  native_sample_rounds : int; [@default 30]
+      (** with [native_sample_refuter], the most instantiations solved per
+          call; part of the procedure, which need not terminate otherwise *)
+  native_sample_conjuncts : int; [@default 200]
+      (** with [native_sample_refuter], the most conjuncts an instantiation may
+          have; a larger one is not asked and the encoding runs as without the
+          refuter *)
+  native_sample_gate : bool; [@default false]
+      (** with [native_sample_refuter], ask the refuter only on a call whose
+          shape it can refute quickly ([Samples.gate], decided from the
+          formulas before any solver call): every entailment is convex in the
+          unknowns, or every entailment has at most one universal.  A
+          declined call runs as without the refuter, so the gate changes no
+          answer the refuter alone could not change; it removes refuter time
+          on systems whose instantiations measured to stay satisfiable for
+          tens of rounds (an unknown in a premise and two or more
+          universals) *)
   native_sos : bool; [@default false]
       (** with [Native], when the other stages give no checked model, a last
           stage in which a conclusion of degree at least 2 in its universals
@@ -139,6 +167,62 @@ type t = {
           take one away.  Sound for every model; it certifies conclusions
           whose degree-bounded products of premises cannot (an invariant
           [Q >= 0] carried across a nonlinear guard [i j >= 1]) *)
+  native_putinar_univariate_skip : bool; [@default true]
+      (** with [native_putinar], leave out the sum-of-squares multipliers on
+          the premise atoms of a case with one universal [x], a conclusion of
+          degree at most 2 in [x], certificate products of degree 2, and
+          premise atoms affine in [x], free of every other variable and
+          satisfiable together (the constant 1's multiplier is kept); and
+          skip the stage with every premise atom's multiplier when no case
+          keeps one, its system being the previous stage's.  Exact: at fixed
+          unknowns a degree-2 conclusion non-negative on an interval [[a,
+          b]] is a degree-2 sum of squares plus [l (x - a)(b - x) + u (x -
+          a) + v (b - x)] with [l, u, v >= 0] (the S-lemma at degree 2; a
+          half-line, a point and the line likewise), which the previous
+          stage's products of premise atoms already express.  [false]: every
+          such case keeps them *)
+  native_sdp : bool; [@default false]
+      (** with [Native], at the candidate stage (the values of
+          [native_candidate_file]) every constraint is also checked at the
+          values by an exact certificate ([SdpCheck]: the encoding's case
+          system with the unknowns fixed, its Gram matrices found by the
+          external SDP solver at [native_sdp_path], then rounded and
+          projected to rationals and proved positive semidefinite by an
+          exact LDL^T factorisation).  This replaces the Z3 sum-of-squares
+          diagnostic there, and when the Z3 validity check of the values is
+          undecided and every constraint is certified, the values are
+          answered: each certificate is an exact rational identity, so the
+          answer holds in every model.  [false]: never *)
+  native_sdp_path : string; [@default "./csdp"]
+      (** the SDP solver [native_sdp] runs, with CSDP's command line (a
+          problem in SDPA sparse format, a solution file); when the file is
+          absent the check is skipped with one line on stderr *)
+  native_candidate_diagnostic : bool; [@default false]
+      (** with [Native] and [native_candidate_file], after a candidate vector
+          has been answered by [valid] while its fixed system had no model
+          (or was undecided), also ask whether the richer certificate spaces
+          express a certificate at those values: the Z3 system with the
+          [native_sos] addends and [native_putinar] multipliers, or, with
+          [native_sdp], the exact SDP certificate.  Diagnostic only: it
+          decides nothing, and it runs before the answer is returned, so it
+          holds a decided answer back for as long as it takes (the Z3 one
+          up to two minutes; on one query a valid answer found in 3.4 s was
+          returned after 125 s).  [false]: never, so an answer is returned as
+          soon as it is checked.  The [native_sdp] promotion of values whose
+          [valid] check was undecided is not a diagnostic and is not gated
+          by this field. *)
+  native_affine_refutation : bool; [@default true]
+      (** with [Native] and [native_infeasibility], when the stage with the
+          emptiness certificates answers [unsat] on a system that has both
+          cases affine in their universals and other cases, the system of
+          the affine cases alone is asked (stage [affine]); when it too is
+          [unsat] and every unknown-free premise was decided, the [native_sos]
+          and [native_putinar] stages are skipped.  Exact: an affine case
+          that holds at some values of the unknowns has a degree-1 Farkas or
+          Motzkin certificate there, so a model of any stage's system gives
+          one of the affine cases' system, and those stages could only fail
+          (answer [unsat] or not return).  A model of the [affine] system is
+          checked like every answer *)
   native_presolve : bool; [@default true]
       (** with [Native], a system that is a conjunction of linear real
           comparisons is asked over the reals after an exact Gaussian

@@ -120,6 +120,37 @@ let envelope_json =
 
 let () =
   check "initial ordinary scope" (not (is_full ()));
+  check "ordinary config-read failure remains an error"
+    (Result.is_error
+       (Common.Util.or_error_try_with_sync (fun () ->
+            raise (Invalid_argument "bad JSON"))));
+  List.iter
+    (fun exn ->
+      check "config read preserves a process-control exception"
+        (match Common.Util.or_error_try_with_sync (fun () -> raise exn) with
+        | exception caught -> caught == exn
+        | _ -> false))
+    [ Sys.Break; Common.Timer.Timeout ];
+  List.iter
+    (fun exn ->
+      check "config mutex preserves a process-control exception"
+        (match ConfigJsonRuntime.with_full (fun () -> raise exn) with
+        | exception caught -> caught == exn
+        | _ -> false);
+      check "config mutex reacquires after a process-control exception"
+        (ConfigJsonRuntime.with_full ConfigJsonRuntime.is_full))
+    [ Sys.Break; Common.Timer.Timeout ];
+  List.iter
+    (fun exn ->
+      check "full serialization preserves a process-control exception"
+        (match
+           Common.Util.ConfigRegistry.serialize_full (fun () -> raise exn)
+         with
+        | exception caught -> caught == exn
+        | _ -> false);
+      check "full serialization restores ordinary scope after control flow"
+        (not (is_full ())))
+    [ Sys.Break; Common.Timer.Timeout ];
   let registered =
     List.find
       (fun entry -> entry.Common.Util.ConfigRegistry.name = ThrowingPrinter.name)

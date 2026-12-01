@@ -413,3 +413,233 @@ let diff_body pvars body =
     | Opt _ -> not_unit "max/min is not affine"
   in
   try Ok (to_term (go (of_term pvars body))) with Not_unit r -> Error r
+
+(** {2 Functions of constant value, and closed forms}
+
+    [eliminate_constant_functions qfl] substitutes, into every body, the
+    functions whose solution it can read off the system's shape, and keeps
+    every equation (the eliminated ones with their constant or closed body),
+    so the query and the names stay as they were.  Three rules, applied until
+    none changes a body (each change removes an application, so this ends):
+
+    - a set [S] of [mu] equations such that every body of [S], with each
+      application of [S] read as 0, is the constant 0 at every state: the
+      subsystem [S] is closed (its bodies apply nothing else), all least
+      fixpoints, and 0 is a fixpoint of it; values are non-negative, so its
+      least solution is 0 (a rejecting loop of a product with an automaton,
+      [R =mu R]);
+    - dually, a set of [nu] equations whose bodies read 1 when the set does
+      ([T =nu T]): 1 is a fixpoint and the greatest value of [0, 1], so the
+      greatest solution is 1;
+    - an equation whose body applies no function (after the substitutions so
+      far) is its own solution: its applications are replaced by the body,
+      with the arguments substituted (a constant body is the case with no
+      variable).
+    In each case the subsystem of the substituted functions is closed, and a
+    closed subsystem has the same solution inside the whole system as alone
+    (the nesting of the other equations does not reach it), so substituting
+    its solution for its applications leaves every equation's solution
+    unchanged.  The greatest sets are found by removing, until none fails,
+    the members whose body does not read the constant (a body that applies a
+    function outside the set does not).  Taken as is: an equation with a
+    declared domain ([requires], read only on that domain) or a supplied
+    certificate, and a system outside the fragment (returned unchanged).
+    Constants under an integral or a draw stay constants (both are
+    expectations against probability measures, of total mass 1). *)
+
+(* the function an application [App t] applies *)
+let app_name = function
+  | Term.FunApp (FVar (y, _, _), _, _) | Term.Var (y, _, _) -> Some y
+  | _ -> None
+
+(* [const_value env u]: [Some c] when [u] is the constant [c] at every state,
+   each application of a function of [env] read as its value there; [None]
+   when that is not shown (an application outside [env], or two branches or
+   arguments of different values) *)
+let rec const_value env = function
+  | Const q -> Some q
+  | App t -> Option.bind (app_name t) ~f:(Map.Poly.find env)
+  | Ite (c, a, _) when T_bool.is_true c -> const_value env a
+  | Ite (c, _, b) when T_bool.is_false c -> const_value env b
+  | Ite (_, a, b) -> (
+      match (const_value env a, const_value env b) with
+      | Some x, Some y when Q.equal x y -> Some x
+      | _ -> None)
+  | Integ (_, a) | Draw (_, _, _, _, a) -> const_value env a
+  | Comb (ws, q) ->
+      List.fold ws ~init:(Some q) ~f:(fun acc (w, u) ->
+          Option.map2 acc (const_value env u) ~f:(fun a v -> Q.(a + (w * v))))
+  | Opt (Ident.Tvar op, _, us) -> (
+      match Option.all (List.map us ~f:(const_value env)) with
+      | Some (v :: vs) ->
+          Some
+            (List.fold vs ~init:v
+               ~f:(if String.equal op "max" then Q.max else Q.min))
+      | _ -> None)
+
+let rec has_app = function
+  | Const _ -> false
+  | App _ -> true
+  | Ite (_, a, b) -> has_app a || has_app b
+  | Integ (_, a) | Draw (_, _, _, _, a) -> has_app a
+  | Comb (ws, _) -> List.exists ws ~f:(fun (_, u) -> has_app u)
+  | Opt (_, _, us) -> List.exists us ~f:has_app
+
+(* constants folded: a combination's constant summands into its constant, a
+   conditional on [true] or [false] into its branch, a conditional with two
+   equal constant branches, and an expectation of a
+   constant (a probability measure's) into that constant *)
+let rec fold_consts u =
+  match u with
+  | Const _ | App _ -> u
+  | Ite (c, a, _) when T_bool.is_true c -> fold_consts a
+  | Ite (c, _, b) when T_bool.is_false c -> fold_consts b
+  | Ite (c, a, b) -> (
+      match (fold_consts a, fold_consts b) with
+      | Const x, Const y when Q.equal x y -> Const x
+      | a, b -> Ite (c, a, b))
+  | Integ (r, a) -> (
+      match fold_consts a with Const q -> Const q | a -> Integ (r, a))
+  | Draw (dist, params, z, sz, a) -> (
+      match fold_consts a with
+      | Const q -> Const q
+      | a -> Draw (dist, params, z, sz, a))
+  | Comb (ws, q) -> (
+      let ws, q =
+        List.fold ws ~init:([], q) ~f:(fun (ws, q) (w, u) ->
+            match fold_consts u with
+            | Const c -> (ws, Q.(q + (w * c)))
+            | u -> ((w, u) :: ws, q))
+      in
+      match List.rev ws with
+      | [] -> Const q
+      | [ (w, u) ] when Q.equal w Q.one && Q.equal q Q.zero -> u
+      | ws -> Comb (ws, q))
+  | Opt (op, sorts, us) -> (
+      let us = List.map us ~f:fold_consts in
+      match const_value Map.Poly.empty (Opt (op, sorts, us)) with
+      | Some c -> Const c
+      | None -> Opt (op, sorts, us))
+
+(* the greatest subset of [cands] whose bodies read [v] when each member
+   reads [v] *)
+let greatest_const_set bodies cands v =
+  let rec go s =
+    let env = Map.Poly.of_alist_exn (List.map s ~f:(fun y -> (y, v))) in
+    let s' =
+      List.filter s ~f:(fun y ->
+          match const_value env (Map.Poly.find_exn bodies y) with
+          | Some c -> Q.equal c v
+          | None -> false)
+    in
+    if List.length s' = List.length s then s else go s'
+  in
+  go cands
+
+(* [domains_closed]: the caller has proved that every call a body makes from
+   a state of its function's domain lands in the callee's domain; a function
+   with a declared domain is then taken too (the system restricted to its
+   domains is closed, its solution there is the one the input means, and the
+   three rules hold of it: a constant or a closed form substituted at a call
+   is read at a state of the callee's domain, and every domain is kept, so
+   the closure still holds afterwards).  Default [false]: such a function is
+   taken as it is. *)
+let eliminate_constant_functions ?(domains_closed = false) (qfl : Problem.t) :
+    Problem.t * (Ident.tvar * string) list =
+  let pvars = pvars_of qfl in
+  let eligible (p : Pred.t) =
+    (domains_closed || List.is_empty p.arg_constrs) && Option.is_none p.cert
+  in
+  let rec round (preds : Pred.t list) elim =
+    let bodies =
+      Map.Poly.of_alist_exn
+        (List.map preds ~f:(fun (p : Pred.t) -> (p.name, of_term pvars p.body)))
+    in
+    let of_kind k =
+      List.filter_map preds ~f:(fun (p : Pred.t) ->
+          if eligible p && Stdlib.(p.kind = k) then Some p.name else None)
+    in
+    let zeros = greatest_const_set bodies (of_kind Predicate.Mu) Q.zero in
+    let ones = greatest_const_set bodies (of_kind Predicate.Nu) Q.one in
+    let consts =
+      Map.Poly.of_alist_exn
+        (List.map zeros ~f:(fun y -> (y, Q.zero))
+        @ List.map ones ~f:(fun y -> (y, Q.one)))
+    in
+    (* closed forms: an eligible body with no application left once the
+       constants above are read; its function's applications become it *)
+    let closed =
+      Map.Poly.of_alist_exn
+      @@ List.filter_map preds ~f:(fun (p : Pred.t) ->
+          if (not (eligible p)) || Map.Poly.mem consts p.name then None
+          else
+            let u = Map.Poly.find_exn bodies p.name in
+            match const_value consts u with
+            | Some c -> Some (p.name, (p.args, `Const c))
+            | None ->
+                if has_app u then None
+                else Some (p.name, (p.args, `Body (to_term (fold_consts u)))))
+    in
+    let changed = ref false in
+    let replace y args =
+      match Map.Poly.find consts y with
+      | Some c -> Some (T_real.mk_real c)
+      | None -> (
+          match Map.Poly.find closed y with
+          | Some (_, `Const c) -> Some (T_real.mk_real c)
+          | Some (params, `Body body) ->
+              Some
+                (Term.subst
+                   (Map.Poly.of_alist_exn
+                   @@ List.map2_exn params args ~f:(fun (x, _) t -> (x, t)))
+                   body)
+          | None -> None)
+    in
+    let rec subst t =
+      match t with
+      | Term.FunApp (FVar (y, _, _), args, _) when Set.mem pvars y -> (
+          match replace y args with
+          | Some t' ->
+              changed := true;
+              t'
+          | None -> t)
+      | Term.Var (y, _, _) when Set.mem pvars y -> (
+          match replace y [] with
+          | Some t' ->
+              changed := true;
+              t'
+          | None -> t)
+      | Term.FunApp (sym, args, info) ->
+          Term.mk_fsym_app ~info sym (List.map args ~f:subst)
+      | t -> t
+    in
+    let any_change = ref false in
+    let preds' =
+      List.map preds ~f:(fun (p : Pred.t) ->
+          changed := false;
+          let body = subst p.body in
+          if !changed then (
+            any_change := true;
+            { p with body = to_term (fold_consts (of_term pvars body)) })
+          else p)
+    in
+    if not !any_change then (preds, List.rev elim)
+    else
+      let note =
+        List.map zeros ~f:(fun y -> (y, "0 (a closed least-fixpoint set)"))
+        @ List.map ones ~f:(fun y -> (y, "1 (a closed greatest-fixpoint set)"))
+        @ List.map (Map.Poly.to_alist closed) ~f:(fun (y, (_, c)) ->
+              ( y,
+                match c with
+                | `Const c -> Q.to_string c
+                | `Body _ -> "its closed form" ))
+      in
+      let fresh =
+        List.filter note ~f:(fun (y, _) ->
+            not (List.exists elim ~f:(fun (y', _) -> Ident.tvar_equal y y')))
+      in
+      round preds' (List.rev_append fresh elim)
+  in
+  match round qfl.preds [] with
+  | preds, elim -> ({ qfl with preds }, elim)
+  | exception Not_unit _ -> (qfl, [])

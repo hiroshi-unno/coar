@@ -989,6 +989,591 @@ let lex_ranking_small_first ?(id = None) ?(timeout_ms = 1000)
   | Some r -> Some r
   | None -> Option.map (unbounded ()) ~f:(fun fs -> (None, fs))
 
+(* Rational row algebra for [lex_nested_ranking]'s families.  A row is an
+   array of [w + 1] rationals [a_0 .. a_(w-1), a_w] standing for the affine
+   form [a . z + a_w]. *)
+
+(* [rref ~order rows]: the reduced row echelon form of [rows], pivots taken
+   in the column order [order] (columns not in [order] are never pivots), each
+   pivot scaled to 1.  Returns the pivot columns and the non-zero rows, in
+   pivot order.  For a fixed [order] the result depends only on the row space
+   of [rows], so two spanning sets of one space give equal results. *)
+let rref ~order rows =
+  let m = Array.of_list (List.map rows ~f:Array.copy) in
+  let nrows = Array.length m in
+  let r = ref 0 and pivots = ref [] in
+  List.iter order ~f:(fun c ->
+      if !r < nrows then
+        match
+          List.find (List.range !r nrows) ~f:(fun i ->
+              not (Q.equal m.(i).(c) Q.zero))
+        with
+        | None -> ()
+        | Some p ->
+            let t = m.(!r) in
+            m.(!r) <- m.(p);
+            m.(p) <- t;
+            let pv = m.(!r).(c) in
+            m.(!r) <- Array.map m.(!r) ~f:(fun v -> Q.div v pv);
+            for i = 0 to nrows - 1 do
+              if i <> !r && not (Q.equal m.(i).(c) Q.zero) then
+                let f = m.(i).(c) in
+                m.(i) <-
+                  Array.mapi m.(i) ~f:(fun j v -> Q.sub v (Q.mul f m.(!r).(j)))
+            done;
+            pivots := c :: !pivots;
+            incr r);
+  (List.rev !pivots, List.init !r ~f:(fun i -> m.(i)))
+
+(* [nested_families ~n polys]: the update families of [lex_nested_ranking],
+   over non-empty polyhedra of [2 n] columns (a pre-state then a post-state)
+   with their equalities [eqs] (rows over [2 n] columns, spanning the affine
+   hull).  A region is a *base* of the update [y = A x + a] when its affine
+   hull is exactly that update: [n] independent equalities that determine
+   every post-state position.  Every base with the same update is one
+   family (the update's reduced echelon form with post-state pivots first is
+   its key, which is unique for the affine space).  Any other region joins
+   the first family, in the order of first appearance, whose update its
+   affine hull implies (every update row is a combination of its
+   equalities), and is otherwise a family of its own.
+   Post: every member of a family with a key lies inside that key's update.
+   The trap this avoids: reading the update from an arbitrary member's
+   equalities.  A member with further equalities among the pre-state
+   positions has echelon rows that agree with the update only on its own
+   hull, so substituting them into another member is wrong. *)
+let nested_families ~n regions =
+  let order = List.range n (2 * n) @ List.range 0 n in
+  (* the rank of the rows with their constants: an update parallel to the
+     hull but off it raises it *)
+  let rank rows = List.length (fst (rref ~order:(List.range 0 ((2 * n) + 1)) rows)) in
+  let base_key eqs =
+    let piv, rows = rref ~order eqs in
+    if List.length piv = n && List.for_all piv ~f:(fun c -> c >= n) then
+      Some (List.map rows ~f:Array.to_list)
+    else None
+  in
+  let equal_key = List.equal (List.equal Q.equal) in
+  (* the bases, in order of first appearance *)
+  let keys =
+    List.fold regions ~init:[] ~f:(fun keys (_, eqs) ->
+        match base_key eqs with
+        | Some k when not (List.exists keys ~f:(equal_key k)) -> keys @ [ k ]
+        | _ -> keys)
+  in
+  let fams = Array.of_list (List.map keys ~f:(fun _ -> ref [])) in
+  let singles = ref [] in
+  List.iter regions ~f:(fun ((p, eqs) as r) ->
+      let rk = rank eqs in
+      match
+        List.findi keys ~f:(fun _ k ->
+            rank (eqs @ List.map k ~f:Array.of_list) = rk)
+      with
+      | Some (i, _) -> fams.(i) := p :: !(fams.(i))
+      | None -> singles := [ fst r ] :: !singles);
+  List.filter ~f:(Fn.non List.is_empty)
+    (List.map (Array.to_list fams) ~f:(fun l -> List.rev !l))
+  @ List.rev !singles
+
+(* [hull_generators ~n polys]: the vertices and rays of the closed convex
+   hull of the union of the polyhedra [polys] (over [2 n] real columns), each
+   as [2 n] rationals; a line is given as its two opposite rays.  The hull is
+   PolKa's join (Jeannet and Miné, "Apron: A library of numerical abstract
+   domains for static analysis", CAV 2009), which over closed polyhedra is
+   the closed convex hull, and its generators are PolKa's double-description
+   ones (Chernikova's algorithm), in exact rational arithmetic.  [None] when
+   a generator of another kind comes back (PolKa gives none). *)
+let hull_generators man ~n polys =
+  let hull = Apron.Abstract0.join_array man (Array.of_list polys) in
+  let q_of c = Q.of_string (Mpqf.to_string (Apronext.Coeffext.to_mpqf c)) in
+  let coords e = List.init (2 * n) ~f:(fun j -> q_of (Apron.Linexpr0.get_coeff e j)) in
+  Array.fold (Apron.Abstract0.to_generator_array man hull) ~init:(Some ([], []))
+    ~f:(fun acc g ->
+      Option.bind acc ~f:(fun (vs, rs) ->
+          let d = coords g.Apron.Generator0.linexpr0 in
+          match g.Apron.Generator0.typ with
+          | Apron.Generator0.VERTEX -> Some (d :: vs, rs)
+          | Apron.Generator0.RAY -> Some (vs, d :: rs)
+          | Apron.Generator0.LINE -> Some (vs, d :: List.map d ~f:Q.neg :: rs)
+          | _ -> None))
+
+(* [eliminate_defined_columns ~keep ~w rows]: the rows [k . z <= b] (each
+   [k] of length at most [w], missing entries zero) split into equalities and
+   inequalities, with every column [j >= keep] that an equality defines
+   substituted away.  A row whose exact negation (after division by the gcd of
+   its entries and bound) is also present is read as the equality
+   [k . z = b]; a column [j >= keep] with a nonzero coefficient [a_j] in an
+   equality [a . z = b] is solved for, [z_j = (b - sum_{i <> j} a_i z_i) / a_j],
+   and that value substituted into every other row in exact rationals, after
+   which the equality is dropped (the equality with the fewest nonzero
+   entries goes first, to keep the rows sparse).
+   Post: [`Empty] only when the rows have no real solution (a row reduced to
+   [0 <= b] with [b < 0], or to [0 = b] with [b <> 0]); otherwise
+   [`Rows (eqs, ineqs)], integer rows of length [w] (each primitive: the gcd
+   of its entries and bound is 1), in which no equality has a nonzero entry at
+   a column [>= keep], and whose real solutions projected onto the columns
+   below [keep] are exactly those of the input projected there.  Exactness:
+   an equality-defined column takes, at every solution of the other rows, the
+   one value the equality gives it, so eliminating it by substitution is its
+   projection (Gaussian elimination is the equality case of Fourier-Motzkin);
+   the other columns past [keep] are left for the caller to project. *)
+let eliminate_defined_columns ~keep ~w rows =
+  let pad ks = ks @ List.init (w - List.length ks) ~f:(fun _ -> Z.zero) in
+  let primitive (ks, b) =
+    let g = List.fold (b :: ks) ~init:Z.zero ~f:Z.gcd in
+    if Z.equal g Z.zero then (ks, b)
+    else (List.map ks ~f:(fun k -> Z.divexact k g), Z.divexact b g)
+  in
+  let key (ks, b) = String.concat ~sep:"," (List.map (b :: ks) ~f:Z.to_string) in
+  let is_zero_z = Z.equal Z.zero in
+  let rows = List.map rows ~f:(fun (ks, b) -> primitive (pad ks, b)) in
+  if
+    List.exists rows ~f:(fun (ks, b) ->
+        List.for_all ks ~f:is_zero_z && Z.lt b Z.zero)
+  then `Empty
+  else
+    let rows = List.filter rows ~f:(fun (ks, _) -> not (List.for_all ks ~f:is_zero_z)) in
+    let present = Hash_set.of_list (module String) (List.map rows ~f:key) in
+    let seen = Hash_set.create (module String) in
+    let neg (ks, b) = (List.map ks ~f:Z.neg, Z.neg b) in
+    let leading_positive ks =
+      match List.find ks ~f:(Fn.non is_zero_z) with
+      | Some k -> Z.gt k Z.zero
+      | None -> true
+    in
+    (* each equality once, oriented with a positive leading entry; its
+       negated partner contributes nothing more *)
+    let eqs, ineqs =
+      List.fold rows ~init:([], []) ~f:(fun (eqs, ineqs) r ->
+          let kr = key r in
+          if Hash_set.mem seen kr then (eqs, ineqs)
+          else (
+            Hash_set.add seen kr;
+            if Hash_set.mem present (key (neg r)) then
+              if leading_positive (fst r) then (r :: eqs, ineqs) else (eqs, ineqs)
+            else (eqs, r :: ineqs)))
+    in
+    let dense (ks, b) = (Array.of_list (List.map ks ~f:Q.of_bigint), Q.of_bigint b) in
+    let nonzero q = not (Q.equal q Q.zero) in
+    let eqs = ref (List.rev_map eqs ~f:dense) in
+    let ineqs = ref (List.rev_map ineqs ~f:dense) in
+    let rec loop () =
+      let pivot =
+        List.filter_mapi !eqs ~f:(fun i (a, _) ->
+            Option.map
+              (Array.findi a ~f:(fun j q -> j >= keep && nonzero q))
+              ~f:(fun (j, _) -> (Array.count a ~f:nonzero, i, j)))
+        |> List.min_elt ~compare:(fun (x, i, _) (y, i', _) ->
+               match Int.compare x y with 0 -> Int.compare i i' | c -> c)
+      in
+      match pivot with
+      | None -> ()
+      | Some (_, i, j) ->
+          let a, b = List.nth_exn !eqs i in
+          (* [c . z <op> d] with [z_j] replaced by its value: [c - f a], [d - f b]
+             for [f = c_j / a_j]; entry [j] becomes exactly zero *)
+          let subst ((c, d) as r) =
+            if not (nonzero c.(j)) then r
+            else
+              let f = Q.(c.(j) / a.(j)) in
+              (Array.mapi c ~f:(fun l cl -> Q.(cl - (f * a.(l)))), Q.(d - (f * b)))
+          in
+          eqs := List.filteri !eqs ~f:(fun i' _ -> i' <> i) |> List.map ~f:subst;
+          ineqs := List.map !ineqs ~f:subst;
+          loop ()
+    in
+    loop ();
+    let trivial (a, _) = not (Array.exists a ~f:nonzero) in
+    if
+      List.exists !eqs ~f:(fun ((_, b) as e) -> trivial e && nonzero b)
+      || List.exists !ineqs ~f:(fun ((_, d) as r) -> trivial r && Q.lt d Q.zero)
+    then `Empty
+    else
+      let to_int (a, b) = primitive (scale_to_integers (Array.to_list a, b)) in
+      let keep_rows l = List.filter_map l ~f:(fun r -> if trivial r then None else Some (to_int r)) in
+      `Rows (keep_rows !eqs, keep_rows !ineqs)
+
+(* [project_rows ~n rows]: the rows [k . z <= b] (over [2 n] columns and
+   any number of further, existential ones) with every column past [2 n]
+   projected away exactly over the reals, as rows over the [2 n] columns
+   with integer entries, sorted; [None] when the rows describe the empty set
+   over the reals or when a projected constraint is neither an inequality
+   nor an equality.
+   Post: a [Some r] answer describes exactly the real projection of the
+   input's real points (a strict constraint, which PolKa's loose manager does
+   not produce from non-strict input, would be read as non-strict, a
+   superset); two inputs with the same projection give the same sorted
+   [r] whenever PolKa returns the same minimal constraint system for it,
+   which the dedup of callers relies on only for speed.  The projection is
+   in exact rational arithmetic, in two steps: the existential columns an
+   equality defines (an equality being given as two opposite rows) are
+   substituted away first ([eliminate_defined_columns]), and the rest are
+   PolKa's ([remove_dimensions] over a closed polyhedron, Fourier-Motzkin in
+   its double-description form), handed the equalities as equalities.
+   Why the first step: PolKa's conversion (Chernikova's algorithm) of a
+   system whose equalities are only implicit -- each a pair of opposite
+   inequalities -- builds generator sets that grow exponentially with the
+   number of such pairs, inside a C call that no OCaml signal handler can
+   interrupt; transition relations of clause instances carry one equality
+   per local, over a hundred locals, and the conversion then ran for minutes
+   and gigabytes where the substitution leaves a handful of rows over the
+   [2 n] columns.  Neither step changes the projection. *)
+let project_rows ~n rows =
+  if n < 1 then None
+  else
+    let w =
+      List.fold rows ~init:(2 * n) ~f:(fun w (ks, _) -> max w (List.length ks))
+    in
+    match eliminate_defined_columns ~keep:(2 * n) ~w rows with
+    | `Empty -> None
+    | `Rows (eqs, ineqs) ->
+    let man = Polka.manager_alloc_loose () in
+    let coeff z = Apron.Coeff.s_of_mpqf (Mpqf.of_string (Z.to_string z)) in
+    (* the existential columns still occurring, renumbered after the [2 n]
+       kept ones *)
+    let occurs j = List.exists (eqs @ ineqs) ~f:(fun (ks, _) -> not (Z.equal (List.nth_exn ks j) Z.zero)) in
+    let rest = List.filter (List.range (2 * n) w) ~f:occurs in
+    let index = Array.create ~len:w (-1) in
+    List.iteri (List.range 0 (2 * n) @ rest) ~f:(fun i j -> index.(j) <- i);
+    let w' = (2 * n) + List.length rest in
+    let lincons typ (ks, b) =
+      Apron.Lincons0.make
+        (Apron.Linexpr0.of_list (Some w')
+           (List.filter_mapi ks ~f:(fun j k ->
+                if Z.equal k Z.zero then None else Some (coeff (Z.neg k), index.(j))))
+           (Some (coeff b)))
+        typ
+    in
+    let cons =
+      Array.of_list
+        (List.map eqs ~f:(lincons Apron.Lincons0.EQ)
+        @ List.map ineqs ~f:(lincons Apron.Lincons0.SUPEQ))
+    in
+    let p = Apron.Abstract0.of_lincons_array man 0 w' cons in
+    let p =
+      if w' = 2 * n then p
+      else
+        Apron.Abstract0.remove_dimensions man p
+          {
+            Apron.Dim.dim = Array.init (w' - (2 * n)) ~f:(fun i -> (2 * n) + i);
+            intdim = 0;
+            realdim = w' - (2 * n);
+          }
+    in
+    if Apron.Abstract0.is_bottom man p then None
+    else
+      let q_of c = Q.of_string (Mpqf.to_string (Apronext.Coeffext.to_mpqf c)) in
+      (* [a . z + c >= 0] is the row [-a . z <= c] *)
+      let ge e =
+        let a = List.init (2 * n) ~f:(fun j -> q_of (Apron.Linexpr0.get_coeff e j)) in
+        scale_to_integers (List.map a ~f:Q.neg, q_of (Apron.Linexpr0.get_cst e))
+      in
+      let neg (ks, b) = (List.map ks ~f:Z.neg, Z.neg b) in
+      Array.to_list (Apron.Abstract0.to_lincons_array man p)
+      |> List.map ~f:(fun c ->
+             let e = c.Apron.Lincons0.linexpr0 in
+             match c.Apron.Lincons0.typ with
+             | Apron.Lincons0.SUPEQ | Apron.Lincons0.SUP -> Some [ ge e ]
+             | Apron.Lincons0.EQ -> Some [ ge e; neg (ge e) ]
+             | _ -> None)
+      |> Option.all
+      |> Option.map ~f:(fun rs -> List.sort (List.concat rs) ~compare:Stdlib.compare)
+
+(* [lex_nested_ranking ~depth ~n regions]: affine functions [f_1 .. f_depth]
+   of one state (integer coefficients over the [n] positions and an integer
+   constant) such that every region of [regions] (rows [k . z <= b] over a
+   copy and a state, [region_rows]; columns past [2 n] existential) lies
+   inside [template_order] on them, or [None].
+
+   The class (lexicographic-nested, with a subset of earlier components):
+   each region is given a *role word* over the components -- [P]
+   (pass-through: [f_m(x) >= f_m(y)] on the region), [N] with a set [S] of
+   earlier [N] components ([f_m(x) - f_m(y) - 1 + sum_{l in S} f_l(x) >= 0]
+   on the region), or [U] (unconstrained) -- of the shape [P* N* U*], with
+   at least one [N], whose last [N] also has [f_m(x) >= 0] on the region (a
+   word with no [N] ranks nothing: [x >= 0, x' = x] passes [P] on [x]).  Under
+   [p_after_n] the shape is [{P, N}* N U*]: a [P] may follow an [N].  With [S] empty
+   and one [N] this is a lexicographic linear ranking ([lex_ranking]'s
+   class); with every component [N] and [S = {m - 1}] it is a nested ranking
+   function (Ben-Amram and Genaim, "On multiphase-linear ranking
+   functions", CAV 2017, Def. 3.1; Leike and Heizmann, "Ranking templates
+   for linear loops", LMCS 11(1:16), 2015, Def. 4.7).
+
+   Soundness (over the rationals, so over integer states too): such a word
+   puts every pair of its region inside [template_order].  Take the least
+   [N] component [k] with [f_k(x) >= 0] (the last [N] is one).  A [P]
+   before [k] has [f_l(x) >= f_l(y)]; an [N] before [k] has [f_l(x) < 0] and
+   so has every member of its [S], all being earlier [N]s, hence
+   [f_l(y) <= f_l(x) - 1 < f_l(x)]; and at [k] the members of [S] are
+   negative too, so [f_k(y) <= f_k(x) - 1] with [f_k(x) >= 0]: [k] is
+   [template_order]'s witness.  The argument reads of the shape only that
+   no [U] comes before the last [N], so it holds for [p_after_n]'s words
+   too.  Well-foundedness is [template_order]'s, not
+   this function's, and the caller checks containment again, so a wrong
+   answer here can only cost a candidate.
+
+   Completeness is restricted twice.  (1) One word per *update family*
+   ([nested_families]): every region whose affine hull is, or implies, the
+   same affine update [y = A x + a] shares its word and its sets [S]; a
+   ranking that needs two words within one branch is not found.  (2) Over
+   the rationals: an implication that holds only on the integer points of a
+   region is missed.  Within those restrictions the question is exact: with
+   the word fixed, each role is an affine inequality [G(x, y) >= 0] to hold
+   on every region of the family, and a closed half-space contains each
+   region iff it contains the closed convex hull of their union, which by
+   the Minkowski-Weyl theorem is [conv(V) + cone(R)] for its vertices [V]
+   and rays [R].  So the role holds on the family iff [G(v) >= 0] at every
+   vertex and [G]'s linear part is [>= 0] on every ray: plain linear
+   constraints over the unknown coefficients, with no Farkas multipliers.
+   The words are Boolean unknowns, the sets [S] enter as [ite(s, f_l(v), 0)],
+   and the question is one linear real arithmetic query with Booleans.  The
+   model read is the question's canonical one (the coefficients' L1 norm
+   minimal, then each coefficient minimal in a fixed order), so the answer
+   depends on the regions only, not on which model the solver returns.  An
+   empty region has no generators and adds nothing, which is right: every
+   role holds on it vacuously.  The model's coefficients are rational; each
+   component is scaled by its own denominators' common multiple
+   ([scale_to_integers]), which keeps every condition of [template_order]
+   ([f(x) >= 0], [f(x) >= f(y)], [f(x) < 0], and [f(x) - f(y) >= 1], which
+   becomes [>= L >= 1]).
+
+   [None] when [depth < 1], when a region has fewer than [2 n] columns, when
+   no region is non-empty, when the query is not answered [sat] within
+   [timeout_ms], or when anything raises (an undecided question is "no",
+   which loses a candidate only).  [log] receives one line of sizes
+   (families, regions per family, vertices and rays per family) and one of
+   the canonical model ([canon=undecided] when the optimiser gave none within
+   [timeout_ms], and the pooled context's model is then returned); with
+   [COAR_LEXNESTED_DRAWS] set, also the pooled context's model and that of a
+   context of its own ([draw=... fresh=...]), a diagnostic that asks the
+   question once more. *)
+let lex_nested_ranking ?(id = None) ?(timeout_ms = 1000) ?(log = fun _ -> ())
+    ?(p_after_n = false) ~depth ~n regions =
+  let open LogicOld in
+  Common.PhaseTime.with_phase "lex-nested" @@ fun () ->
+  try
+    if
+      depth < 1 || n < 1
+      || List.exists regions ~f:(List.exists ~f:(fun (ks, _) -> List.length ks < 2 * n))
+    then None
+    else
+      let families =
+        Common.PhaseTime.with_phase "lex-nested-hull" @@ fun () ->
+        (* a manager per call: PolKa's manager holds scratch state, and this
+           may run in several domains at once *)
+        let man = Polka.manager_alloc_loose () in
+        let coeff z = Apron.Coeff.s_of_mpqf (Mpqf.of_string (Z.to_string z)) in
+        let polys =
+          List.filter_map regions ~f:(fun rows ->
+              let w =
+                List.fold rows ~init:(2 * n) ~f:(fun w (ks, _) -> max w (List.length ks))
+              in
+              (* [k . z <= b] is [b - k . z >= 0] *)
+              let cons =
+                Array.of_list
+                  (List.map rows ~f:(fun (ks, b) ->
+                       Apron.Lincons0.make
+                         (Apron.Linexpr0.of_list (Some w)
+                            (List.filter_mapi ks ~f:(fun j k ->
+                                 if Z.equal k Z.zero then None
+                                 else Some (coeff (Z.neg k), j)))
+                            (Some (coeff b)))
+                         Apron.Lincons0.SUPEQ))
+              in
+              let p = Apron.Abstract0.of_lincons_array man 0 w cons in
+              (* the columns past the two states are existential: project *)
+              let p =
+                if w = 2 * n then p
+                else
+                  Apron.Abstract0.remove_dimensions man p
+                    {
+                      Apron.Dim.dim = Array.init (w - (2 * n)) ~f:(fun i -> (2 * n) + i);
+                      intdim = 0;
+                      realdim = w - (2 * n);
+                    }
+              in
+              if Apron.Abstract0.is_bottom man p then None
+              else
+                let q_of c =
+                  Q.of_string (Mpqf.to_string (Apronext.Coeffext.to_mpqf c))
+                in
+                let eqs =
+                  Array.to_list (Apron.Abstract0.to_lincons_array man p)
+                  |> List.filter_map ~f:(fun c ->
+                         match c.Apron.Lincons0.typ with
+                         | Apron.Lincons0.EQ ->
+                             let e = c.Apron.Lincons0.linexpr0 in
+                             Some
+                               (Array.init ((2 * n) + 1) ~f:(fun j ->
+                                    if j < 2 * n then q_of (Apron.Linexpr0.get_coeff e j)
+                                    else q_of (Apron.Linexpr0.get_cst e)))
+                         | _ -> None)
+                in
+                Some (p, eqs))
+        in
+        List.map (nested_families ~n polys) ~f:(fun ps ->
+            (List.length ps, hull_generators man ~n ps))
+      in
+      if List.is_empty families
+         || List.exists families ~f:(fun (_, g) -> Option.is_none g)
+      then None
+      else
+        let families =
+          List.map families ~f:(fun (k, g) -> (k, Option.value_exn g))
+        in
+        log
+          (sprintf "families=%d %s" (List.length families)
+             (String.concat ~sep:","
+                (List.map families ~f:(fun (k, (vs, rs)) ->
+                     sprintf "%d:%dv%dr" k (List.length vs) (List.length rs)))));
+        let bool_var prefix = Ident.mk_fresh_tvar ~prefix:(Some prefix) () in
+        (* [c.(m).(j)]: coefficient of position [j] of component [m]; [j = n]
+           is the constant *)
+        let cv =
+          Array.init depth ~f:(fun _ ->
+              Array.init (n + 1) ~f:(fun _ -> Ident.mk_fresh_tvar ~prefix:(Some "RN_") ()))
+        in
+        let c = Array.map cv ~f:(Array.map ~f:(fun v -> Term.mk_var v T_real.SReal)) in
+        let rzero = T_real.rzero () in
+        let lin m qs ~const =
+          T_real.mk_rsum
+            (if const then c.(m).(n) else rzero)
+            (List.filter_mapi qs ~f:(fun j q ->
+                 if Q.equal q Q.zero then None
+                 else Some (T_real.mk_rmul (T_real.mk_real q) c.(m).(j))))
+        in
+        let pre g = List.take g n and post g = List.drop g n in
+        let diff g = List.map2_exn (pre g) (post g) ~f:Q.sub in
+        let phis =
+          Common.PhaseTime.with_phase "lp-build" @@ fun () ->
+          List.concat_map families ~f:(fun (_, (vs, rs)) ->
+              let p = Array.init depth ~f:(fun _ -> bool_var "RNP_")
+              and nn = Array.init depth ~f:(fun _ -> bool_var "RNN_")
+              and u = Array.init depth ~f:(fun _ -> bool_var "RNU_") in
+              let s = Array.init depth ~f:(fun m -> Array.init m ~f:(fun _ -> bool_var "RNS_")) in
+              let b v = Formula.of_bool_var v and nb v = Formula.mk_neg (Formula.of_bool_var v) in
+              let last m =
+                if m + 1 < depth then Formula.and_of [ nb u.(m); b u.(m + 1) ] else nb u.(m)
+              in
+              let shape =
+                nb u.(0)
+                :: List.concat
+                     (List.init depth ~f:(fun m ->
+                          [
+                            Formula.or_of [ b p.(m); b nn.(m); b u.(m) ];
+                            Formula.or_of [ nb p.(m); nb nn.(m) ];
+                            Formula.or_of [ nb p.(m); nb u.(m) ];
+                            Formula.or_of [ nb nn.(m); nb u.(m) ];
+                            Formula.mk_imply (last m) (b nn.(m));
+                          ]
+                          @ (if m + 1 < depth then [ Formula.mk_imply (b u.(m)) (b u.(m + 1)) ] else [])
+                          @ List.concat
+                              (List.init m ~f:(fun l ->
+                                   [
+                                     Formula.mk_imply (b s.(m).(l))
+                                       (Formula.and_of [ b nn.(l); b nn.(m) ]);
+                                   ]
+                                   @
+                                   if p_after_n then []
+                                   else [ Formula.mk_imply (b p.(m)) (b p.(l)) ]))))
+              in
+              (* the roles at a vertex [g] ([const]) or along a ray *)
+              let roles ~const g =
+                let one = if const then T_real.mk_real Q.one else rzero in
+                List.concat
+                  (List.init depth ~f:(fun m ->
+                       let dm = lin m (diff g) ~const:false in
+                       let nested =
+                         List.init m ~f:(fun l ->
+                             T_bool.ifte (b s.(m).(l)) (lin l (pre g) ~const) rzero)
+                       in
+                       [
+                         Formula.mk_imply (b p.(m)) (Formula.geq dm rzero);
+                         Formula.mk_imply (b nn.(m))
+                           (Formula.geq (T_real.mk_rsum dm nested) one);
+                         Formula.mk_imply (last m) (Formula.geq (lin m (pre g) ~const) rzero);
+                       ]))
+              in
+              shape
+              @ List.concat_map vs ~f:(roles ~const:true)
+              @ List.concat_map rs ~f:(roles ~const:false))
+        in
+        let components model =
+          List.init depth ~f:(fun m ->
+              scale_to_integers
+                (List.init n ~f:(fun j -> model cv.(m).(j)), model cv.(m).(n)))
+        in
+        let str_of model = str_of_components (components model) in
+        match
+          Common.PhaseTime.with_phase "lp-ask" @@ fun () ->
+          rat_model ~id ~timeout_ms phis
+        with
+        | None -> None
+        | Some drawn ->
+            (* The canonical model: the coefficients' L1 norm minimal, then
+               each coefficient minimal in turn (component by component, the
+               constant last), asked in a context of its own.  The question's
+               models with a fixed role word form a closed polyhedron, and
+               there are finitely many words, so the set is closed; the norm
+               bounds every coefficient, so each stage's minimum is attained
+               and the last stage leaves one point.  Every model of the
+               question is a ranking of the class (the soundness argument
+               above holds for each), so the choice is among equally valid
+               answers and costs nothing in soundness; what it buys is that
+               the answer is a function of the regions alone.  The model the
+               pooled context returns ([drawn]) depends on the questions the
+               process asked before -- the identifiers Z3 gave earlier terms
+               order its search -- and runs asking this same question over the
+               same regions were seen to return different models, which
+               steered the rest of the run.  When the optimiser does not
+               answer within the budget, [drawn] is used, as before. *)
+            let canonical =
+              Common.PhaseTime.with_phase "lp-canon" @@ fun () ->
+              let avs =
+                Array.map cv ~f:(Array.map ~f:(fun _ -> Ident.mk_fresh_tvar ~prefix:(Some "RNA_") ()))
+              in
+              let a = Array.map avs ~f:(Array.map ~f:(fun v -> Term.mk_var v T_real.SReal)) in
+              let abs_rows =
+                List.concat
+                  (List.init depth ~f:(fun m ->
+                       List.concat
+                         (List.init (n + 1) ~f:(fun j ->
+                              [
+                                Formula.geq a.(m).(j) c.(m).(j);
+                                Formula.geq a.(m).(j) (T_real.mk_rneg c.(m).(j));
+                              ]))))
+              in
+              let norm =
+                T_real.mk_rsum rzero (List.concat_map (Array.to_list a) ~f:Array.to_list)
+              in
+              let coeffs =
+                List.concat_map (Array.to_list c) ~f:(fun row ->
+                    List.init (n + 1) ~f:(fun j -> row.(j)))
+              in
+              Option.bind
+                (Z3Smt.Z3interface.check_opt_lex ~timeout:(Some timeout_ms) ~id
+                   (phis @ abs_rows) (norm :: coeffs))
+                ~f:rat_of_model
+            in
+            if Option.is_some (Sys.getenv "COAR_LEXNESTED_DRAWS") then begin
+              (* the same question in a context of its own, read only to tell
+                 the pooled context's history apart from the question's text
+                 as the source of the varying [drawn] *)
+              let fresh =
+                match
+                  Z3Smt.Z3interface.check_sat ~timeout:(Some timeout_ms)
+                    ~fresh_solver:true ~id (get_fenv ()) [ Formula.and_of phis ]
+                with
+                | `Sat m -> Option.value_map (rat_of_model m) ~default:"?" ~f:str_of
+                | _ -> "-"
+              in
+              log (sprintf "draw=%s fresh=%s" (str_of drawn) fresh)
+            end;
+            (match canonical with
+            | Some model -> log ("canon=" ^ str_of model)
+            | None -> log "canon=undecided");
+            Some (components (Option.value canonical ~default:drawn))
+  with exn when not (Common.Timer.is_async exn) -> None
+
 (* [fixed_value rows col]: [Some v] when [rows] contain [z_col <= v] and
    [-z_col <= -v] as rows of their own, i.e. the region fixes the position
    [col] to [v] syntactically; [None] otherwise (the region may still fix it

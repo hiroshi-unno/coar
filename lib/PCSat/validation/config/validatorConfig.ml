@@ -156,6 +156,20 @@ type partial_model = {
           quantified clause variables is an instance of the clause's universal
           closure, so an unguarded result is a consequence of the clause, and
           the model's point is an instance of it. *)
+  bool_constants : bool; [@default false]
+      (** on a FACT clause's counterexample, replace the constant [b] of a
+          constant Boolean array the model gave ([const true], [const false])
+          by a fresh Boolean parameter [p], so that the example says
+          [P(..., const p, ...)] for both constants instead of the one the
+          solver happened to pick; the arrays with one constant are tried
+          together under one parameter, then one at a time.  A replacement is
+          kept only while every example stays an unguarded positive, the pure
+          part being decided over the new parameters by enumerating their
+          values with the evaluator ([ExClauseSet.bool_const_params]).
+          Sound: an instance of the clause for every value of the parameters,
+          with the model's point the instance [p := b], so the refuted
+          candidate is still excluded.  Applies after every other opening of
+          this record.  Needs [parametric_examples]. *)
   fact_examples : bool; [@default false]
       (** when a candidate violates a FACT clause, keep BESIDE the model's
           point its maximally partial form: the point with every assignment
@@ -280,6 +294,20 @@ type diversify = {
           beside a 0 cell (an index sent forward by one and back by the next)
           is never sampled.  It only chooses which counterexample is used, so
           it cannot change a verdict.  Off by default. *)
+  defined_divisions : bool; [@default false]
+      (** when a counterexample's model gives 0 to a divisor of an integer or
+          real division of the query (a term over the query's free variables,
+          not a numeral; a variable the model leaves unassigned is read at 0,
+          as the synthesis grounds it), ask the same query again with every
+          such divisor required to differ from 0, keeping the first model
+          unless the second query answers [Sat].  A solver returns the
+          cheapest model, so a clause dividing by a variable is sampled at a
+          zero divisor, where SMT-LIB leaves the quotient unspecified; the
+          example then holds a term every model chooses freely, and the
+          synthesis query must hold for every value of it, a universal over an
+          integer multiplied by template coefficients.  It only chooses which
+          counterexample is used, so it cannot change a verdict.  Off by
+          default. *)
   scalars_reals : bool; [@default false]
       (** with [scalars], the real variables of a counterexample count too:
           the distance is taken over the integer and real variables together,
@@ -500,6 +528,38 @@ type examples = {
           to be switched with this one: under the default reading of
           parametric examples an open integer is grounded at a dummy, which
           is why the point is kept).  Needs [parametric_examples]. *)
+  fn_results_open_heads : bool; [@default false]
+      (** with [fn_results_open], also leave open a result that occurs,
+          besides its own premise application, as an argument of positive
+          (head) applications: [ExClauseSet.fn_result_vars ~open_heads].
+          Exact for the same reason (the open example is an instance of the
+          clause and the model's point is one of its instances); meant to be
+          switched with the template synthesizer's [fn_one_point_open_heads],
+          which reads such a head, since without it the clause falls to the
+          ordinary reading of parametric examples.  Why: a witness whose
+          result is also an argument of the head (a forall-exists game whose
+          existential copy's next state is chosen by the witness) otherwise
+          gets only "move off the candidate's value" from each counterexample,
+          and its candidates wander. *)
+  fn_universals_open : bool; [@default false]
+      (** with [fn_results_open], add one more example beside the two: the
+          same clause instance with, besides the witness results, every
+          array-sorted variable of the clause that a functional premise
+          application takes bare as an argument ([ExClauseSet.fn_universal_vars])
+          left open too.  Such a variable is how a universally quantified
+          predicate a witness may depend on reaches the clause (a
+          [declare-forall-fun] is an array-sorted term variable), and the
+          model gives it the value that makes the clause fail at the
+          candidate's own witness values -- typically false exactly there --
+          so the example with the model's value says only "avoid this point".
+          Left open, the example is the clause at the model's first-order
+          values for EVERY value of the predicate: an instance of the clause,
+          hence a consequence of the problem, and the model's point is one of
+          its instances.  A synthesizer reads it by eliminating the universal
+          over the predicate's reads ([fn_one_point_universals] of the
+          template synthesizer); any other reader grounds the open array at a
+          default value, which is weaker than the point but still sound, and
+          the point and the results-only example are kept beside it. *)
   declined_models : bool; [@default false]
       (** read a counterexample from a native [sat] that the known-function
           certificate declined ([Z3interface.take_declined_sat_model]): a
@@ -564,7 +624,7 @@ type clause_check = {
   fp_cvc5_race : bool; [@default true]
       (** a clause's question with a floating-point symbol is also given to
           cvc5, started before Z3 is asked and running beside it
-          ([PCSatCommon.Cvc5Proof.start_valid]); a question Z3 leaves
+          ([PCSatCommon.Cvc5Proof.with_valid_race]); a question Z3 leaves
           undecided then waits for cvc5's proof, one Z3 decides cancels it.
           Only cvc5's [unsat] is read, so the race can only turn an undecided
           question into a proof of validity.  Why: on the floating-point
@@ -592,6 +652,65 @@ type clause_check = {
           rewritten.  On by default (an equivalence asked only after an
           undecided answer; no default configuration lost a verdict).
           [false]: never asked. *)
+  rejoin_concurrent : bool; [@default false]
+      (** with [rejoin_binders_retry], the rewritten question of a quantified
+          counterexample question is started in its killed copy, under the
+          same budget, when the question as built is asked, instead of after
+          it and the retries above have left it undecided; its answer is read
+          only when they leave it undecided, as [rejoin_binders_retry] reads
+          it, and the copy is killed unread when one of them decides.  So
+          the same questions are asked under the same budgets and read in the
+          same order of precedence; what changes is that the two budgets run
+          at once (and a copy is forked for questions the first ask decides).
+          Started only when the memory budget holds two copies, so the first
+          ask is never refused a copy for it.  Why: on a Thrust input whose
+          validation asked the same six clauses every round, each of them
+          was undecided as built at its 5 s budget and again rewritten at
+          5 s, about 11 s a clause, half of it waiting for the second budget
+          after the first had run out. *)
+  mbqi_only_retry : bool; [@default true]
+      (** a quantified counterexample question left undecided by its first
+          ask is asked once more, before the other retries, in a killed copy
+          under the same budget ([rejoin_binders_retry]'s), in a Z3 context of
+          its own with [smt.ematching] off, so that quantifiers are
+          instantiated by model-based instantiation alone
+          ([Z3interface.with_ematching]).  The question and the reading of its
+          answer are the same: [unsat] proves the clause, and on [sat] the
+          question is asked again in this process the same way for the model,
+          which is a countermodel of the clause as from the first ask; anything
+          else leaves the question to the retries after it.  Why: on a Thrust
+          input every validation round left the same ten clauses undecided,
+          each about 11 s; replayed alone, Z3 5.1.0 ran out of 30 s on such a
+          question with its defaults and with MBQI off, and answered [sat] in
+          0.12 s with E-matching off -- the matching rules over the universals
+          on ownership carriers (arrays from a sort variable to integer sets)
+          kept producing instances and MBQI never built its model.
+          Asked sequentially, each undecided first ask costs up to one more
+          budget, which on inputs answered close to the run's time limit
+          moved the answer past it (two files, 3 of 3 answers without it
+          against 0 and 1 of 3 with it); on by default together with
+          [mbqi_only_concurrent], which runs that budget beside the first
+          ask's instead of after it.
+          [false]: not asked. *)
+  mbqi_only_concurrent : bool; [@default true]
+      (** with [mbqi_only_retry], the E-matching-off question is started in
+          its killed copy, under the same budget, when the question as built
+          is asked, instead of after the first ask has left it undecided;
+          its answer is read only where the sequential retry would be read
+          (the first ask undecided), and the copy is killed unread as soon as
+          the first ask decides, at the latest when the check returns or
+          raises.  So the same questions are asked under the same budgets and
+          read in the same order of precedence: a question the first ask
+          decides is answered as without the retry.  What changes is that the
+          two budgets run at once, so an undecided retry no longer adds a
+          budget's wait to the check, and that a copy is forked for every
+          quantified question.  Started only when the memory budget holds
+          every copy the check may have running at once, so the first ask is
+          never refused a copy for it; otherwise the retry is asked after,
+          as without the switch.  Why: the retry's only cost on the inputs
+          it lost was its undecided asks, each up to one budget of wall time
+          on a file answered close to the run's limit, while the questions
+          it decides it decides within a fraction of the budget. *)
   affine_array_slopes : int list; [@default []]
       (** a clause's counterexample question that is still undecided after
           the retries above, and that has a free variable of sort
@@ -681,6 +800,57 @@ type clause_check = {
           [sat] in 0.2 s once the type parameter had one element; the
           clause stayed undecided in every round, and the same candidate
           was proposed again each time.  [[]]: never asked. *)
+  quorum_instance_sizes : int list; [@default []]
+      (** before a clause's counterexample question is asked, when it has
+          quantifiers, exactly one free variable [Q] of sort [Array (Array
+          Int Bool) Bool] (a set of quorums) and a free variable [N] of sort
+          [Array Int Bool] (a set of nodes), it is asked for each size [k]
+          listed, in order, with [N] fixed to [{1..k}], [Q] to the majorities
+          of [N], and every quantifier guarded by membership in a literal set
+          expanded over its members ([PCSatCommon.QuorumInstance]), in a
+          killed copy of [quorum_instance_ms] (capped by the question's
+          budget), or, when no copy can be made (other domains running, or
+          the memory budget), in this process with [quorum_instance_ms] as
+          Z3's own timeout and no other bound.  Only [sat] is read: a
+          model of the instance with those two values added is a model
+          of the question, so a countermodel of the clause, asked again in this process for its model and judged
+          like every answer found here.  [unsat] or no answer: the question
+          is asked as without the switch.  Asked inside the Houdini pre-pass
+          too, which is where such questions were asked.  Why: on TLA+
+          consensus protocols with quorums, Houdini's per-clause questions
+          carry [forall q1 q2 in Q. exists n. n in q1 /\ n in q2] and Z3
+          5.1.0 ran to 8 GB on them without an answer, while their instance
+          with at most three nodes was [sat] in 0.04 s or less.  [[]]: never
+          asked. *)
+  quorum_instance_ms : int; [@default 2000] (* wallclock-ok: a killed copy *)
+      (** the kill, in milliseconds, of each instance question of
+          [quorum_instance_sizes], and its Z3 timeout when it is asked in
+          this process; the question's own budget caps it *)
+  finite_support_stores : int option; [@default None]
+      (** with [Some k], before a clause's counterexample question is asked,
+          when it has quantifiers and a free variable of an array sort whose
+          elements hold arrays (arrays of arrays, or arrays of a datatype
+          with an array field), it is asked once with each such variable
+          fixed to [k] stores over a constant array, with fresh indices,
+          values and default ([PCSatCommon.FiniteSupport]), in a killed copy
+          of [finite_support_ms] (capped by the question's budget) or, when
+          no copy can be made, in this process with [finite_support_ms] as
+          Z3's own timeout.  Only [sat] is read: a model of the instance,
+          with the substituted variables bound to their store chains under
+          it, is a model of the question, so a countermodel of the clause,
+          asked again in this process for its model and judged like every
+          answer found here.  [unsat] or no answer: the question is asked as
+          without the switch; the instance never proves a clause.  Asked
+          inside the Houdini pre-pass too.  Why: on a TLA+ key-value store
+          whose state holds a map from nodes to sets and a table from keys
+          to functions, Z3 5.1.0 left Houdini's per-atom questions undecided
+          at 5, 60 and 600 s, while with both maps fixed to two stores over a
+          constant three of five were [sat] in 0.15 s or less.  [None]:
+          never asked. *)
+  finite_support_ms : int; [@default 1000] (* wallclock-ok: a killed copy *)
+      (** the kill, in milliseconds, of the instance question of
+          [finite_support_stores], and its Z3 timeout when it is asked in
+          this process; the question's own budget caps it *)
   seed_retry : int list; [@default []]
       (** Z3 random seeds under which a clause's counterexample question
           that is still undecided after every retry above is asked once
@@ -1130,8 +1300,47 @@ type questions = {
           the pooled context left undecided for 10 s each, 10-30 a round,
           were answered [sat] in under 0.2 s by a Z3 of the same version
           asked each question alone.  Off by default. *)
+  fresh_context_all : bool; [@default false]
+      (** ask EVERY counterexample query this process asks of Z3 through the
+          clause check (the pooled path otherwise), quantifier-free or not, the
+          way [fresh_context_quantified] asks a quantified one: as the first
+          question of a Z3 context of its own, in negation normal form, with
+          the definitions it reaches ([Z3interface.check_sat_fresh]).  A shape
+          that check refuses ([may_not_return]) is asked in the pooled context
+          as before.  The question is the same (negation normal form is an
+          equivalence), so a decided answer means the same.
+          What it guarantees: the answer to the question about a clause, and
+          the counterexample model Z3 picks for it, are a function of that
+          question (the clause with the candidate substituted, and the
+          definitions it reaches) and of Z3's fixed seed, never of the
+          questions asked before it in the run.  In particular they do not
+          depend on clauses that do not mention the clause's unknowns, nor
+          on the synthesis questions about other unknowns, which in the
+          pooled context share term identifiers and solver state with it.
+          Why: removing clauses about unknowns that cannot be derived (set
+          to false) left every clause about the other unknowns unchanged,
+          yet the validator returned a different counterexample to the same
+          candidate (the pooled context had answered different questions
+          before), and the run took another CEGIS path.  Costs one new
+          context per question.  Off by default. *)
   weaken : weaken; [@default Common.Util.config_default weaken_of_yojson {|["No_weaken"]|}]
   arrays_as_functions : bool; [@default true]
+  arrays_as_functions_length_restriction : bool; [@default false]
+      (** with [arrays_as_functions], before asking a translated question in
+          which a translated predicate takes a sequence-like argument (a
+          one-constructor datatype holding an array and exactly one [Int]
+          field, its length), ask once with the predicate restricted to that
+          length and the sequences then eliminated
+          ([Ast.ArrayLengthRestrict]), and take a [sat] of that, read back as
+          a model of the question.  [unsat], [unknown], a timeout or a model
+          that cannot be read back: the question is asked as without the
+          switch.  Sound for [sat] only, which is all it is used for: a
+          length-determined interpretation of a free predicate is one
+          interpretation of it.  Why: such questions carry the problem's laws
+          as universals over sequences, which Z3 answers [unknown] on, and the
+          restricted question is first-order without arrays under a binder.
+          Its asks are counted under the phase-time events
+          [arrays-as-functions/length-restriction/*].  Off by default. *)
   seq_as_array : bool; [@default false]
       (** ask a quantified counterexample query that mentions a sequence first
           with its positive existentials skolemised (free constants, an

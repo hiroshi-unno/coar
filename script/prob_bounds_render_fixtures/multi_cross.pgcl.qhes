@@ -1,0 +1,9 @@
+// component 1 of 2
+#tvar3 >= 0.5;
+// component 2 of 2
+#tvar1 >= 0.5
+where
+#tvar1  : real =mu
+  (0.5 + (0.5 * #tvar1));
+#tvar3  : real =mu
+  (0.5 * #tvar3);

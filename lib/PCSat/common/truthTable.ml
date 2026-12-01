@@ -523,6 +523,35 @@ let asks_for_a_deep_unfolding ~bound:k fenv phi =
    it was. *)
 let int_instances = Atomic.make false (* global-ok: a process-wide configuration switch, set once from the configuration before any solve *)
 
+(* [fresh_quantified] of the policy every caller without a policy of its own
+   reads ([default_policy]): the synthesizer's truth tables among them.
+   Process-wide, set from PCSat's [simplifier.truth_table_fresh_quantified]
+   before any solve; off, every cell question is asked in a pooled context. *)
+let fresh_quantified_cells = Atomic.make false (* global-ok: a process-wide configuration switch, set once from the configuration before any solve *)
+
+(* [ground_store_ranges] of the [default_policy]; set from PCSat's
+   [simplifier.truth_table_ground_store_ranges] before any solve, as
+   [fresh_quantified_cells] is. *)
+let ground_store_ranges_cells = Atomic.make true (* global-ok: a process-wide configuration switch, set once from the configuration before any solve *)
+
+(* [ematching_off_race] of the [default_policy]; set from PCSat's
+   [simplifier.truth_table_ematching_off_race] before any solve, as
+   [fresh_quantified_cells] is. *)
+let ematching_off_race_cells = Atomic.make false (* global-ok: a process-wide configuration switch, set once from the configuration before any solve *)
+
+(* [free_array_index_sets] of the [default_policy]; set from PCSat's
+   [simplifier.truth_table_free_array_index_sets] before any solve, as
+   [fresh_quantified_cells] is. *)
+let free_array_index_sets_check =
+  lazy (Option.is_some (Sys.getenv "COAR_TT_INDEX_SETS_CHECK"))
+
+let free_array_index_sets_cells = Atomic.make false (* global-ok: a process-wide configuration switch, set once from the configuration before any solve *)
+
+(* [fresh_quantified_pool] of the [default_policy]; set from PCSat's
+   [simplifier.truth_table_fresh_quantified_pool] before any solve, as
+   [fresh_quantified_cells] is. *)
+let fresh_quantified_pool_cells = Atomic.make false (* global-ok: a process-wide configuration switch, set once from the configuration before any solve *)
+
 type policy = {
   eval_ground_qualifiers : bool;
   skip_induction : bool;
@@ -533,13 +562,38 @@ type policy = {
   row_shared_simplify : bool;
       (* [update_with_atom] evaluates a row inside one scope of
          [Evaluator.with_shared_simplify_scope] *)
+  fresh_quantified : bool;
+      (* [z3_is_valid] asks a quantified question in a Z3 context of its own
+         ([fresh_context_quantified_cell]) *)
+  ematching_off_race : bool;
+      (* such a question is raced against the same question with E-matching
+         off ([race_ematching_off]) *)
+  fresh_quantified_pool : bool;
+      (* such a question's context of its own is a clean pooled one when one
+         that declares exactly the definitions the question reaches is
+         waiting ([Z3interface.with_clean_reset_pool_keyed]) *)
+  ground_store_ranges : bool;
+      (* a closed integer quantifier of a cell question whose bound variable
+         occurs only in comparisons with numerals and as the index of reads of
+         ground arrays is decided by evaluation
+         ([Ast.RangePin.decide_ground_store_ranges]) instead of being asked *)
+  free_array_index_sets : bool;
+      (* a quantified validity question of a cell whose quantifiers are
+         positive universals and positive integer existentials over reads of
+         free arrays at the bound variable is asked as the quantifier-free
+         question of the same validity
+         ([Ast.RangePin.free_array_index_sets]) *)
 }
 
 (* A solver owns this immutable policy.  The atomics remain only as the
    defaults of direct truth-table callers; production labelers pass their
    solver's policy explicitly, so concurrent solvers cannot overwrite one
    another's choices. *)
-let make_policy ?(row_shared_simplify = true) ~eval_ground_qualifiers
+let make_policy ?(row_shared_simplify = true) ?(fresh_quantified = false)
+    ?(ematching_off_race = false) ?(ground_store_ranges = true)
+    ?(free_array_index_sets = false)
+    ?(fresh_quantified_pool = false)
+    ~eval_ground_qualifiers
     ~skip_induction ~seq_length_form ~instantiate_ints ~long_sequence
     ~deep_unfolding () =
   let positive = function Some k when k > 0 -> k | _ -> 0 in
@@ -551,6 +605,11 @@ let make_policy ?(row_shared_simplify = true) ~eval_ground_qualifiers
     long_sequence = positive long_sequence;
     deep_unfolding = positive deep_unfolding;
     row_shared_simplify;
+    fresh_quantified;
+    ematching_off_race;
+    fresh_quantified_pool;
+    ground_store_ranges;
+    free_array_index_sets;
   }
 
 let policy_key : policy option Domain.DLS.key =
@@ -573,6 +632,11 @@ let default_policy () =
         long_sequence = Atomic.get long_sequence_bound;
         deep_unfolding = Atomic.get deep_unfolding_bound;
         row_shared_simplify = true;
+        fresh_quantified = Atomic.get fresh_quantified_cells;
+        ematching_off_race = Atomic.get ematching_off_race_cells;
+        fresh_quantified_pool = Atomic.get fresh_quantified_pool_cells;
+        ground_store_ranges = Atomic.get ground_store_ranges_cells;
+        free_array_index_sets = Atomic.get free_array_index_sets_cells;
       }
 
 (* Whether [phi] (in negation normal form) has an existential binding an
@@ -646,6 +710,143 @@ let with_int_instances ~enabled phi =
           Common.PhaseTime.event "tt-int-instances-failed";
           phi
 
+(* [fresh_context_quantified_cell policy phi]: whether a cell's validity
+   question is asked in a Z3 context of its own ([Z3interface.is_valid
+   ~fresh_solver:true]) rather than in a pooled one: with [policy]'s
+   [fresh_quantified], for a question that holds a quantifier.  The question
+   and the reading of the answer are the same.  A shape
+   [Z3interface.may_not_return] refuses is not kept out: the pooled ask has
+   no budget either, so the fresh one is not less likely to return, and the
+   question that showed the defect binds a tuple whose sort reaches a
+   sequence.  Why: a pooled context has been pushed, and Z3
+   then answers a quantified goal with its bare [smt] core and without its
+   default preprocessing (see [Z3interface.check_sat]'s [fresh_solver]); a cell
+   question over sort variables, sequences and a constant array, asked with no
+   budget, ran to the run's 400 s end in a pooled context in the labeller and in
+   the synthesizer's constraint generation, and the same question given alone
+   to the z3 5.1.0 binary was [unsat] in 0.04 s. *)
+let fresh_context_quantified_cell policy phi =
+  policy.fresh_quantified && not (Formula.is_quantifier_free phi)
+
+(* The wall-clock time a quantified cell question asked through
+   [race_ematching_off] is given before its E-matching-off copy is started.
+   It drops no work (the question as asked keeps running, and its answer is
+   read whenever it comes); it only decides which questions cost a second
+   copy.  The questions the race is for ran for minutes (to the end of 400 s
+   runs), and their E-matching-off asks answered in 0.1-0.3 s, so a second
+   spent first costs them little, while a question answered within it -- the
+   usual cell question -- forks no second copy. *)
+let ematching_off_race_delay_ms = 1000
+
+(* No budget of its own for either copy: each lives until the other decides
+   (or this process ends), as the in-process ask has no budget. *)
+let ematching_off_race_unbounded_ms = 7 * 24 * 3600 * 1000
+
+(* [race_ematching_off ~id fenv phi ~plain] answers a quantified cell
+   question [plain ()] (the validity of [phi], read as [Z3interface.is_valid]
+   reads it: [true] when proved valid, [false] otherwise), asking it in a forked
+   copy and, when that copy has not answered after
+   [ematching_off_race_delay_ms], also in a second copy with Z3's E-matching off
+   ([Z3interface.with_ematching false], a context of its own).
+
+   CONTRACT: the result is [plain ()]'s answer, except that a proof or a
+   refutation from the E-matching-off copy, when it comes first, is read
+   instead: [true] for valid, [false] for invalid.  Both are answers to the
+   same question (only Z3's instantiation strategy differs: an [unsat] is a
+   refutation of the same assertions, a [sat] a model MBQI has checked against
+   every quantifier), and [plain] reads them the same way; an undecided
+   answer of the E-matching-off copy is never read, and the question as asked
+   is then awaited as before.  So the result differs from [plain ()] only
+   where [plain ()] would have returned [false] for an undecided question
+   (Z3's "unknown") that the other ask proved valid, or would not have
+   returned at all.  Nothing is dropped and no answer is cut by a budget:
+   neither copy has one (the question as asked had none in process); the
+   E-matching-off copy is killed when the question as asked answers first
+   or when it is itself undecided, and the question as asked when the
+   E-matching-off copy decides.  When no copy can be made (another domain
+   runs, the memory budget does not hold it) or this process is itself a
+   question copy, [plain ()] is asked here, as without the race; a first copy
+   that dies is asked again here.  Every forked copy is killed and reaped
+   before this returns or raises.
+
+   Why race and not ask in turn: the in-process ask cannot be read before it
+   returns, and Z3 may not return at all, so the question as asked goes to a
+   copy too; asking the E-matching-off question first would add its time to
+   every cell question it does not decide, and asking it after a budget
+   would drop the work done.  Why: on a Thrust input the labeller's quantified
+   cell question (universals over sort variables, ownership carriers as nested
+   arrays, sequences) ran to the end of a 400 s run in a context of its own,
+   and the same question given alone to the z3 5.1.0 binary timed out at 60 s
+   with Z3's defaults and was [unsat] with [smt.ematching=false]. *)
+let race_ematching_off ~id fenv phi ~plain =
+  let ev s = Common.PhaseTime.event ("tt-ematching-off-race/" ^ s) in
+  if Atomic.get Common.ForkGuard.in_question_copy then (
+    ev "in-copy";
+    plain ())
+  else
+    match
+      ForkedQuery.start ~ms:ematching_off_race_unbounded_ms (fun () ->
+          Some (plain ()))
+    with
+    | None ->
+        ev "not-forked";
+        plain ()
+    | Some first ->
+        ev "asked";
+        let other = ref None in
+        Common.Timer.protect
+          ~finally:(fun () ->
+            ForkedQuery.cancel first;
+            Option.iter !other ~f:ForkedQuery.cancel)
+        @@ fun () ->
+        let as_asked () =
+          match ForkedQuery.await first with
+          | Some (Some b) -> b
+          | _ ->
+              ev "lost";
+              plain ()
+        in
+        if
+          not
+            (List.is_empty
+               (ForkedQuery.ready ~ms:(Some ematching_off_race_delay_ms)
+                  [ first ]))
+        then (
+          ev "within-delay";
+          as_asked ())
+        else
+          match
+            ForkedQuery.start ~ms:ematching_off_race_unbounded_ms (fun () ->
+                Z3Smt.Z3interface.with_ematching false (fun () ->
+                    match
+                      Z3Smt.Z3interface.decide_valid ~fresh_solver:true ~id
+                        fenv phi
+                    with
+                    | `Valid -> Some true
+                    | `Invalid -> Some false
+                    | `Undecided _ -> None))
+          with
+          | None ->
+              ev "other-not-forked";
+              as_asked ()
+          | Some e -> (
+              other := Some e;
+              ev "started";
+              match ForkedQuery.ready ~ms:None [ first; e ] with
+              | rs when List.exists rs ~f:(phys_equal first) ->
+                  ForkedQuery.cancel e;
+                  ev "as-asked-first";
+                  as_asked ()
+              | _ -> (
+                  match ForkedQuery.await e with
+                  | Some (Some b) ->
+                      ForkedQuery.cancel first;
+                      ev (if b then "valid" else "invalid");
+                      b
+                  | _ ->
+                      ev "undecided";
+                      as_asked ()))
+
 let z3_is_valid ~policy ~id fenv phi =
   if asks_for_a_deep_unfolding ~bound:policy.deep_unfolding fenv phi then
     raise Undecided_in_time;
@@ -659,8 +860,24 @@ let z3_is_valid ~policy ~id fenv phi =
       if asks_for_a_long_sequence ~bound:policy.long_sequence phi then
         raise Undecided_in_time
       else
-        Z3Smt.Z3interface.is_valid ~id fenv
-          (with_int_instances ~enabled:policy.instantiate_ints phi)
+        let phi = with_int_instances ~enabled:policy.instantiate_ints phi in
+        if fresh_context_quantified_cell policy phi then (
+          Common.PhaseTime.event "tt-fresh-quantified";
+          (* under [fresh_quantified_pool] the context of its own may be a
+             clean pooled one holding exactly the definitions this question
+             reaches, which spares a new context and its share of a forced
+             collection; the question is the same *)
+          let plain () =
+            (if policy.fresh_quantified_pool then
+               Z3Smt.Z3interface.with_clean_reset_pool_keyed
+             else fun f -> f ())
+            @@ fun () ->
+            Z3Smt.Z3interface.is_valid ~fresh_solver:true ~id fenv phi
+          in
+          if policy.ematching_off_race then
+            race_ematching_off ~id fenv phi ~plain
+          else plain ())
+        else Z3Smt.Z3interface.is_valid ~id fenv phi
 
 let z3_check_valid ~policy ~timeout ~id fenv phi =
   if asks_for_a_deep_unfolding ~bound:policy.deep_unfolding fenv phi then
@@ -684,6 +901,144 @@ let z3_check_valid ~policy ~timeout ~id fenv phi =
            variables, not [phi]'s; only the verdict is passed on *)
         | `Invalid _ when policy.instantiate_ints -> `Invalid []
         | r -> r
+
+(* [constructor_coverage_truth phi]: [Some b] when [phi] has one of the shapes
+   below and then has the truth value [b] under every model and every
+   valuation of its free variables, so that [phi] is valid exactly when
+   [b]; [None] (ask the solver) for every other formula.  The shapes, for one
+   variable [z] of an inductive datatype [D] (not a codatatype):
+     [exists z. L_1 /\ ... /\ L_n], each [L_i] an exclusion
+       [z <> C(a_1, ..., a_k)] or [forall ys. z <> C(a_1, ..., a_k)];
+     [forall z. E_1 \/ ... \/ E_n], each [E_i] the matching inclusion
+       [z = C(as)] or [exists ys. z = C(as)] (the negation of the first shape);
+     and the negation of either.
+   Each argument [a_j] is either one of the literal's own bound variables
+   [ys], each used at most once in the literal, or a term mentioning neither
+   [z] nor any of [ys]; anything else (a bound variable under a function, a
+   repeated one, a literal over another variable) declines.
+   Why the answer is the same in every model: SMT-LIB fixes the domain of an
+   inductive datatype to its constructor terms, constructors are injective
+   and pairwise distinct, and [Int] and [Real] are infinite in every model.
+   Read the first shape as "some value of [D] escapes every exclusion".  An
+   exclusion whose arguments are all its own distinct bound variables
+   removes every value built by [C] (a nullary [z <> C] is such an exclusion
+   with no arguments).  Any other exclusion pins at least one field [j] of
+   [C] to the value of a term [a_j] independent of [z] and [ys], so it
+   removes only values whose field [j] is that value.  Hence:
+   - a constructor that no exclusion removes wholly and that has no fields is
+     itself a value escaping every exclusion;
+   - one that no exclusion removes wholly and whose fields are all [Int] or
+     [Real] has an escaping value: at each field choose a number different
+     from the finitely many values pinned there (whatever the free variables
+     denote), and constructor injectivity keeps the result apart from every
+     instance of every exclusion over [C], and disjointness from those over
+     the other constructors;
+   - when every constructor is removed wholly, no value escapes, because
+     every value of [D] is built by some constructor.
+   The first two make the first shape true and the last makes it false, in
+   each case independently of the model and the valuation; a constructor with
+   a field of another sort that no exclusion removes wholly decides nothing
+   (finitely many values of a finite field sort could all be pinned), and
+   then the formula declines unless another constructor already escapes.
+   Such a cell (a qualifier saying that some value of a datatype avoids a few
+   constructor instances) took a pooled Z3 context more than 200 s where the
+   same question in a new process answered in 0.02 s, so it is decided here
+   before any solver is asked. *)
+let constructor_coverage_truth phi =
+  let module E = struct
+    exception Decline
+  end in
+  let is_var z = function
+    | Term.Var (x, _, _) -> Ident.tvar_equal x z
+    | _ -> false
+  in
+  (* [exclusion z ~bound eq]: [(cons name, all args own distinct bound vars)]
+     for an (in)equality [z ~ C(args)] whose other side is a constructor of
+     [z]'s datatype, with [bound] the literal's own binder *)
+  let exclusion dt z ~bound t1 t2 =
+    let cons_side =
+      if is_var z t1 then t2 else if is_var z t2 then t1 else raise E.Decline
+    in
+    match cons_side with
+    | Term.FunApp (T_dt.DTCons (name, _, dt'), args, _)
+      when String.(Datatype.name_of dt' = Datatype.name_of dt) ->
+        let bound_vars = Set.Poly.of_list (List.map bound ~f:fst) in
+        let used = ref Set.Poly.empty in
+        let all_bound =
+          List.fold args ~init:true ~f:(fun acc a ->
+              match a with
+              | Term.Var (y, _, _) when Set.mem bound_vars y ->
+                  if Set.mem !used y then raise E.Decline;
+                  used := Set.add !used y;
+                  acc
+              | _ ->
+                  let fv = Term.tvs_of a in
+                  if Set.mem fv z || not (Set.is_empty (Set.inter fv bound_vars))
+                  then raise E.Decline;
+                  false)
+        in
+        (name, all_bound)
+    | _ -> raise E.Decline
+  in
+  (* the exclusions of one conjunct ([`Neq]) or one disjunct ([`Eq]) *)
+  let rec literal dt z polarity ~bound = function
+    | Formula.Atom (Atom.App (Predicate.Psym T_bool.Neq, [ t1; t2 ], _), _)
+      when Stdlib.(polarity = `Neq) ->
+        exclusion dt z ~bound t1 t2
+    | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _)
+      when Stdlib.(polarity = `Eq) ->
+        exclusion dt z ~bound t1 t2
+    | Formula.UnaryOp
+        (Formula.Not, Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ t1; t2 ], _), _), _)
+      when Stdlib.(polarity = `Neq) ->
+        exclusion dt z ~bound t1 t2
+    | Formula.Bind (Formula.Forall, ys, body, _)
+      when Stdlib.(polarity = `Neq) && List.is_empty bound ->
+        literal dt z polarity ~bound:ys body
+    | Formula.Bind (Formula.Exists, ys, body, _)
+      when Stdlib.(polarity = `Eq) && List.is_empty bound ->
+        literal dt z polarity ~bound:ys body
+    | _ -> raise E.Decline
+  in
+  let rec flatten op = function
+    | Formula.BinaryOp (op', p1, p2, _) when Stdlib.(op = op') ->
+        flatten op p1 @ flatten op p2
+    | p -> [ p ]
+  in
+  (* the truth value of [exists z:dt. /\ exclusions] *)
+  let escapes dt exclusions =
+    let verdicts =
+      List.map (Datatype.conses_of dt) ~f:(fun cons ->
+          let name = Datatype.name_of_cons cons in
+          if
+            List.exists exclusions ~f:(fun (n, all_bound) ->
+                all_bound && String.(n = name))
+          then `Removed
+          else if
+            List.for_all (Datatype.sorts_of_cons dt cons) ~f:(fun s ->
+                Term.is_int_sort s || Term.is_real_sort s)
+          then `Escapes
+          else `Unknown)
+    in
+    if List.exists verdicts ~f:(Stdlib.( = ) `Escapes) then Some true
+    else if List.for_all verdicts ~f:(Stdlib.( = ) `Removed) then Some false
+    else None
+  in
+  let rec truth = function
+    | Formula.UnaryOp (Formula.Not, p, _) -> Option.map (truth p) ~f:not
+    | Formula.Bind (Formula.Exists, [ (z, T_dt.SDT dt) ], body, _)
+      when Datatype.is_dt dt ->
+        escapes dt
+          (List.map (flatten Formula.And body)
+             ~f:(literal dt z `Neq ~bound:[]))
+    | Formula.Bind (Formula.Forall, [ (z, T_dt.SDT dt) ], body, _)
+      when Datatype.is_dt dt ->
+        Option.map ~f:not
+          (escapes dt
+             (List.map (flatten Formula.Or body) ~f:(literal dt z `Eq ~bound:[])))
+    | _ -> None
+  in
+  try truth phi with E.Decline -> None
 
 (* [cond_of_qual], when given, must be [qdep_cond ~print qdeps qual]
    ([column_cond] supplies it), and is then used instead of recomputing it. *)
@@ -785,10 +1140,15 @@ let eval_pred_aux ?cond_of_qual ?policy ~print ~id fenv qdeps (params, qual)
      a stopped run leaves in [path]; every solver check the question makes
      is written as SMT-LIB to [path.q_k.smt2] before it is asked, and kept
      as [path.slow_<digest>_k.smt2] when the question was slow; a
-     diagnostic, inert without the variable *)
+     diagnostic, inert without the variable.  [path] is the main domain's
+     name: a question asked from domain N writes [path.d<N>] and its
+     derived files, and one asked in a forked process adds [.p<pid>]
+     ([Z3interface.diag_path]), so the primal and dual tasks solving at once
+     keep their own open question rather than overwrite each other's *)
   let ask f phi =
     match Sys.getenv "COAR_TT_ASK_LOG" with
     | Some path when not (String.is_empty path) ->
+        let path = Z3Smt.Z3interface.diag_path path in
         let text = Formula.str_of phi in
         let where = Common.PhaseTime.current_path () in
         Out_channel.write_all path ~data:(";; " ^ where ^ "\n" ^ text);
@@ -869,6 +1229,91 @@ let eval_pred_aux ?cond_of_qual ?policy ~print ~id fenv qdeps (params, qual)
             (fun () -> ask f phi)
         else ask f phi)
   in
+  (* [by_ranges is_valid]: [is_valid] for the validity questions
+     [Evaluator.check] makes of the cell (the cell's formula under its
+     condition, simplified), with each closed integer quantifier whose bound
+     variable occurs only in comparisons with numerals and as the index of
+     reads of ground arrays first decided by evaluating its body at one point
+     of each interval those numerals and the arrays' stored indices cut the
+     integers into ([Ast.RangePin.decide_ground_store_ranges], an equivalence
+     in every model).  A question left quantifier-free and closed
+     is answered by evaluation; one that does not evaluate, or keeps a
+     quantifier, is asked of [is_valid] as rewritten.  Same answers: the
+     question asked is equivalent to the one it replaces in every model *)
+  (* [by_index_sets is_valid phi]: with [policy]'s [free_array_index_sets],
+     a quantified [phi] that [Ast.RangePin.free_array_index_sets] makes
+     quantifier-free is asked in that form, which is valid exactly when [phi]
+     is, so in a pooled context rather than a fresh one; any other question
+     is asked as it is.  Same answers: only validity is read of it *)
+  let by_index_sets is_valid phi =
+    if (not policy.free_array_index_sets) || Formula.is_quantifier_free phi
+    then is_valid phi
+    else
+      match
+        Common.PhaseTime.with_phase "cell-free-array-index-sets" (fun () ->
+            Ast.RangePin.free_array_index_sets phi)
+      with
+      | Some psi ->
+          Common.PhaseTime.event "tt-free-array-index-sets/decided";
+          let r = is_valid psi in
+          (* a diagnostic, inert without the variable: the question as it
+             was is asked too, and a different answer is reported *)
+          if Lazy.force free_array_index_sets_check then (
+            let r0 = is_valid phi in
+            if Bool.(r <> r0) then (
+              Common.PhaseTime.event "tt-free-array-index-sets/MISMATCH";
+              Stdlib.Printf.eprintf
+                "[tt-free-array-index-sets] MISMATCH %b (rewritten) %b \
+                 (asked)\n  %s\n  %s\n%!"
+                r r0 (Formula.str_of phi) (Formula.str_of psi))
+            else Common.PhaseTime.event "tt-free-array-index-sets/checked");
+          r
+      | None ->
+          Common.PhaseTime.event "tt-free-array-index-sets/kept";
+          is_valid phi
+  in
+  (* every question [by_ranges] sends on is first offered to
+     [constructor_coverage_truth], which answers a datatype coverage
+     question without the solver; the answer is the one the solver would
+     have to give, since the formula's truth value is the same in every
+     model and valuation *)
+  let by_ranges is_valid phi =
+    let is_valid =
+      let is_valid = by_index_sets is_valid in
+      fun phi ->
+        match constructor_coverage_truth phi with
+        | Some b ->
+            Common.PhaseTime.event "tt-constructor-coverage/decided";
+            b
+        | None -> is_valid phi
+    in
+    if (not policy.ground_store_ranges) || Formula.is_quantifier_free phi then
+      is_valid phi
+    else
+      let phi', decided, kept =
+        Common.PhaseTime.with_phase "cell-ground-ranges" (fun () ->
+            Ast.RangePin.decide_ground_store_ranges phi)
+      in
+      if kept > 0 then
+        Common.PhaseTime.event "tt-ground-bounded-universal/kept";
+      if decided = 0 then is_valid phi
+      else (
+        Common.PhaseTime.event "tt-ground-bounded-universal/decided";
+        match
+          if
+            Formula.is_quantifier_free phi'
+            && Set.is_empty (Formula.tvs_of phi')
+            && Set.is_empty (Formula.fvar_apps_of phi')
+          then
+            try Some (Evaluator.eval phi')
+            with exn_ when not (Common.Timer.is_async exn_) -> None
+          else None
+        with
+        | Some b ->
+            Common.PhaseTime.event "tt-ground-bounded-universal/evaluated";
+            b
+        | None -> is_valid phi')
+  in
   let res =
     Common.PhaseTime.with_phase "cell-eval" @@ fun () ->
     (* a resource limit alone ([with_valid_rlimit]) also takes the budgeted
@@ -888,14 +1333,16 @@ let eval_pred_aux ?cond_of_qual ?policy ~print ~id fenv qdeps (params, qual)
           if Z3Smt.Z3interface.may_not_return phi then raise Undecided_in_time
           else ask (z3_is_valid ~policy ~id fenv) phi
         in
-        try Evaluator.check ~cond is_valid phi with Undecided_in_time -> None)
+        try Evaluator.check ~cond (by_ranges is_valid) phi
+        with Undecided_in_time -> None)
     | None -> (
         (* [z3_is_valid] raises [Undecided_in_time] on a question it refuses
            ([asks_for_a_long_sequence]); with the bound off it never does, and
            this is the call it always was *)
         try
           Evaluator.check ~cond
-            (fun phi -> ask (z3_is_valid ~policy ~id fenv) (shaped ~fenv phi))
+            (by_ranges (fun phi ->
+                 ask (z3_is_valid ~policy ~id fenv) (shaped ~fenv phi)))
             phi
         with Undecided_in_time -> None)
     | Some _ -> (
@@ -935,7 +1382,8 @@ let eval_pred_aux ?cond_of_qual ?policy ~print ~id fenv qdeps (params, qual)
                     false
                 | _ -> raise Undecided_in_time)
         in
-        try Evaluator.check ~cond is_valid phi with Undecided_in_time -> None)
+        try Evaluator.check ~cond (by_ranges is_valid) phi
+        with Undecided_in_time -> None)
   in
   (match census_class with
   | None -> ()
@@ -1117,8 +1565,8 @@ let update_with_qualifier ~print ~id (table : table) fenv qdeps qual =
                    table.aarr.(ai)))
     done
 
-type t = (Ident.pvar, table) Hashtbl.Poly.t
-(** map from pvar to table *)
+type t = (CellArray.table_key, table) Hashtbl.Poly.t
+(** map from a source predicate and its internal view to a table *)
 
 let create () = Hashtbl.Poly.create ()
 
@@ -1127,17 +1575,24 @@ let clone t =
       Hashtbl.Poly.add_exn ~key ~data:(clone_table data) acc;
       acc)
 
-let update_map t pvar table = Hashtbl.Poly.set t ~key:pvar ~data:table
+let ordinary_key = CellArray.ordinary_table_key
 
-let get_table t pvar =
-  match Hashtbl.Poly.find t pvar with
+let update_map_by_key t key table = Hashtbl.Poly.set t ~key ~data:table
+
+let update_map t pvar table = update_map_by_key t (ordinary_key pvar) table
+
+let find_table t pvar = Hashtbl.Poly.find t (ordinary_key pvar)
+
+let get_table_by_key t key =
+  match Hashtbl.Poly.find t key with
   | Some table -> table
   | None ->
-      (*if no table for pvar exists, create and return a new one *)
       let table = create_table () in
-      Hashtbl.Poly.add_exn ~key:pvar ~data:table t;
-      update_map t pvar table;
+      Hashtbl.Poly.add_exn ~key ~data:table t;
       table
+
+let get_table t pvar =
+  get_table_by_key t (ordinary_key pvar)
 
 let update_map_with_atom ~print ~id t fenv hspaces atom =
   match ExAtom.pvar_of atom with

@@ -152,9 +152,33 @@ and cell_array = {
           positions are cells is [0 <= j < seq.len s]. *)
 }
 
+(* [senv_with_dummies params] is [params] extended with every registered
+   [dummy_] constant ([LogicOld.get_dummy_term_senv]) that [params] does not
+   bind: a parameter of the example keeps its own sort and is never shadowed by
+   a registered constant of the same name.  It is the environment for
+   converting or simplifying a term built from an instantiated example through
+   the first-order representation.  The instantiation grounds a parameter of a
+   quantified sort at such a constant, so a cell value or an index can hold one
+   -- most often inside an [ite] -- and the first-order conversion's sort
+   inference for an [ite] looks every variable up in the environment it is
+   given only, not in the dummy registry (its variable case does fall back to
+   the registry, so a bare constant converts and the same constant under an
+   [ite] raises "... not found").  The constants come from the registry and not
+   from the term's free variables, which leave dummies out by definition.
+   Reads the registry at the call, so a constant registered later is seen by a
+   later call. *)
+let senv_with_dummies (params : Logic.sort_env_map) : Logic.sort_env_map =
+  List.fold (LogicOld.get_dummy_term_senv ()) ~init:params ~f:(fun senv (y, s) ->
+      if Map.Poly.mem senv y then senv
+      else Map.Poly.set senv ~key:y ~data:(Logic.ExtTerm.of_old_sort s))
+
 (* The conversion back to the first-order representation, with the example's
-   parameters in its environment: every index and value here may mention them. *)
-let to_old_in (arr : cell_array) t = Logic.ExtTerm.to_old_trm Map.Poly.empty arr.params t
+   parameters in its environment: every index and value here may mention them,
+   and the registered [dummy_] constants beneath them ([senv_with_dummies]): an
+   instantiated cell value that is an [ite] over such a constant made the
+   conversion raise when only the parameters were given. *)
+let to_old_in (arr : cell_array) t =
+  Logic.ExtTerm.to_old_trm Map.Poly.empty (senv_with_dummies arr.params) t
 (* The key is the Logic-level printed form and NOT the first-order conversion:
    a conversion with empty environments raises on a free variable that is not
    a [dummy_]-named parameter, which the instantiation happens to produce for
@@ -277,12 +301,7 @@ let literal_tests_of (x : Ident.tvar) (body : Logic.term) : Z.t Set.Poly.t optio
 let apply_lambda ~(params : Logic.sort_env_map) (x : Ident.tvar) (body : Logic.term)
     (it : Logic.term) : Logic.term =
   let t = Logic.ExtTerm.subst (Map.Poly.singleton x it : Logic.term_subst_map) body in
-  let senv =
-    List.fold (LogicOld.get_dummy_term_senv ()) ~init:params ~f:(fun senv (y, s) ->
-        if Map.Poly.mem senv y then senv
-        else Map.Poly.set senv ~key:y ~data:(Logic.ExtTerm.of_old_sort s))
-  in
-  Logic.ExtTerm.simplify_term Map.Poly.empty senv t
+  Logic.ExtTerm.simplify_term Map.Poly.empty (senv_with_dummies params) t
 
 let eval_array_expr ~(params : Logic.sort_env_map) (t : Logic.term) : cell_array =
   let open Logic in
@@ -2159,13 +2178,23 @@ let clause_has_celled_atom ~celled (clause : ExClause.t) =
 let expand_if_celled ~celled ~expand (clause : ExClause.t) : ExClause.t list =
   if clause_has_celled_atom ~celled clause then expand clause else [ clause ]
 
-(* The key of the truth table a predicate's rows live in.  The extended table
-   (the predicate's name with a [#cells] suffix) holds rows that carry cell
-   columns, and serves only a predicate whose template has them; every other
-   predicate keeps its ordinary table, whose rows, columns and parameter list
-   are the ones the labeler and the resolver see. *)
-let table_key ~celled_examples ~celled (Ident.Pvar name as pvar) =
-  if celled_examples > 0 && celled then Ident.Pvar (name ^ "#cells") else pvar
+(* A truth-table view is an internal namespace, not a predicate spelling.
+   Keeping the view in the key makes the mapping injective even when a legal
+   source predicate is itself named [P#cells]. *)
+type table_view = Ordinary | Celled
+
+type table_key = { source : Ident.pvar; view : table_view }
+
+let equal_table_key x y =
+  Ident.pvar_equal x.source y.source && Stdlib.( = ) x.view y.view
+
+let ordinary_table_key source = { source; view = Ordinary }
+
+let table_key ~celled_examples ~celled source =
+  {
+    source;
+    view = if celled_examples > 0 && celled then Celled else Ordinary;
+  }
 
 (* An example atom split for the cell expansion: the application its arrays
    are read from, the function that puts a rebuilt application back under the

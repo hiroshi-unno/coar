@@ -261,6 +261,7 @@ let pending_verdict :
 (* serialises [claim_verdict]: the main thread (about to print) and the
    watchers granting a final copy of this process's own may ask at once *)
 let claim_mutex = Caml_threads.Mutex.create ()
+let with_claim_lock f = Stdlib.Mutex.protect claim_mutex f
 
 (* the number of raced copies that exist; read by the tests *)
 let racing = Atomic.make 0
@@ -280,6 +281,10 @@ let handed = Common.ForkGuard.handed
 (* in the process's main thread: never return (the watcher that handed the
    process over exits it once its copy has finished) *)
 let wait_forever () =
+  (* on the main thread after a hand-over this is where the parked image is
+     replaced by the waiter ([Common.ForkGuard.park_hook]); the main thread
+     reaches no phase boundary from here *)
+  Common.ForkGuard.park_if_handed ();
   let rec wait () =
     Caml_threads.Thread.delay 1.;
     wait ()
@@ -316,10 +321,7 @@ let exit_status_code = function
    at once.  Called before the verdict is printed and before this process
    gives the verdict to a copy of its own. *)
 let claim_verdict () =
-  Caml_threads.Mutex.lock claim_mutex;
-  Exn.protect
-    ~finally:(fun () -> Caml_threads.Mutex.unlock claim_mutex)
-    ~f:(fun () ->
+  with_claim_lock (fun () ->
       match !pending_verdict with
       | None -> ()
       | Some (to_parent, grants) ->
@@ -349,6 +351,49 @@ let started_races : t list Atomic.t = Atomic.make []
    a copy busy in a solver call that keeps the runtime lock reports only once
    the call returns, and at the default grace a copy that had raced the whole
    run was seen to die unreported. *)
+(* in the process: every race it started that may still have a copy, newest
+   first (a race whose copy was reaped is dropped at the next start); emptied
+   in every copy at its fork.  Read at a hand-over, to kill the copies of the
+   races not handed over ([kill_other_copies]). *)
+let own_races : t list Atomic.t = Atomic.make [] (* global-ok: per process, emptied in every copy at its fork *)
+
+(* [kill_other_copies t]: in the process, right after it gave the copy of
+   [t] the right to answer: SIGKILL every other copy it started that has not
+   been reaped, with its group (under COAR_COPY_REPORT each is first given
+   its grace to report, [Common.ForkGuard.term_first]).
+   Why this is exact: [handed] is set and never set back, and a copy is given
+   anything only by this process through [read_copy] or [read_copy_two],
+   which require [handed] false (or, with [two_claims], claim the race only
+   to hand over): none of these copies can ever be granted, so whatever they
+   compute is never read; they would die with this process anyway (their
+   parent-death signal).  Killing them now only frees their memory and CPU
+   for the copy that runs on.  Their watcher threads read the end of file and
+   reap them as copies that found nothing. *)
+let kill_other_copies t =
+  let others =
+    List.filter (Atomic.get own_races) ~f:(fun r ->
+        (not (phys_equal r t)) && not (Atomic.get r.reaped))
+  in
+  if not (List.is_empty others) then (
+    Common.ForkGuard.term_first ~group:true
+      (List.map others ~f:(fun r -> Pid.to_int r.pid));
+    List.iter others ~f:(fun r ->
+        quietly (fun () -> Signal_unix.send_i Signal.kill (`Group r.pid));
+        quietly (fun () -> Signal_unix.send_i Signal.kill (`Pid r.pid))))
+
+(* The race handed over, with the reason its report gives, once the copy may
+   answer and the parked image may be replaced by a waiter
+   ([Common.ParkedWaiter]); set by [hand_over], read by the main thread at
+   its park ([exec_waiter]).  [exec_mutex] decides who ends the process: the
+   watcher thread of [hand_over] reaps the copy and exits only holding it, and
+   the main thread holds it from its decision to replace the image on (never
+   released when it does). *)
+let handoff : (t * string) option Atomic.t = Atomic.make None (* global-ok: per process, one hand-over ends it *)
+(* a ref, made anew in every copy at its fork: a copy forked while a watcher
+   held the mutex would otherwise inherit it locked by a thread it does not
+   have *)
+let exec_mutex = ref (Caml_threads.Mutex.create ()) (* global-ok: per process, made anew in every copy *)
+
 let stop_racing_copies () =
   Common.ForkGuard.term_first ~group:true ~grace:2.
     (List.filter_map (Atomic.get started_races) ~f:(fun t ->
@@ -517,8 +562,14 @@ let adopt role =
     spawn_copy_watcher role
 
 (* in the process: give the copy the right to answer, wait for it and exit with
-   its status *)
-let hand_over ~report ~log t =
+   its status.  After the grant the process keeps, until it exits, only its
+   pid, its parent link, the forwarding of a termination signal to the copy,
+   its report and the copy's exit status: every other copy of its own is
+   killed ([kill_other_copies]), and with [exec_ok] the main thread, at its
+   park, replaces the image by a waiter that holds just that
+   ([Common.ParkedWaiter]; [exec_waiter]).  [exec_ok] is false with
+   [two_claims], where a parked process may still be asked for the verdict. *)
+let hand_over ?(exec_ok = false) ~reason ~report ~log t =
   log "the copy answered; handing over";
   (* the copy carries the caller's budget from here (see "The caller's budget" above) *)
   Common.Timer.disarm_for_hand_over ();
@@ -548,13 +599,34 @@ let hand_over ~report ~log t =
   release_roles ();
   quietly (fun () ->
       ignore (Core_unix.single_write_substring t.to_copy ~buf:"g" : int));
-  let status = Core_unix.waitpid t.pid in
-  Atomic.set t.reaped true;
-  ForkedQuery.kill_live ();
-  stop_racing_copies ();
-  (try Stdlib.flush_all () with _ -> ());
-  report ();
-  exit_now (exit_status_code status)
+  kill_other_copies t;
+  if exec_ok then Atomic.set handoff (Some (t, reason));
+  (* the copy is waited for in steps, each holding [exec_mutex], so that the
+     main thread can take the process over in between ([exec_waiter]) *)
+  let rec wait () =
+    if Caml_threads.Mutex.try_lock !exec_mutex then (
+      match Core_unix.wait_nohang (`Pid t.pid) with
+      | Some (_, status) ->
+          (* the mutex is kept: the process ends here *)
+          Atomic.set t.reaped true;
+          ForkedQuery.kill_live ();
+          stop_racing_copies ();
+          (try Stdlib.flush_all () with Sys_error _ -> ());
+          report ();
+          exit_now (exit_status_code status)
+      | None ->
+          Caml_threads.Mutex.unlock !exec_mutex;
+          Caml_threads.Thread.delay 0.02;
+          wait ()
+      | exception exn when not (Common.Timer.is_async exn) ->
+          Caml_threads.Mutex.unlock !exec_mutex;
+          Caml_threads.Thread.delay 0.02;
+          wait ())
+    else (
+      Caml_threads.Thread.delay 0.02;
+      wait ())
+  in
+  wait ()
 
 (* in the process, with [two_claims]: the copy of [t] (holding the
    computation only) is superseded by a copy given the verdict; kill it and
@@ -572,11 +644,11 @@ let kill_superseded t =
    this process, if itself a copy given the computation only, has been given
    it by its parent), the copy holding the computation only being killed;
    otherwise it is left to die with the process. *)
-let answer_final ~report ~log t =
+let answer_final ~reason ~report ~log t =
   claim_verdict ();
   if Atomic.compare_and_set verdict_given false true then (
     Option.iter (Atomic.exchange computing None) ~f:kill_superseded;
-    hand_over ~report ~log t)
+    hand_over ~reason ~report ~log t)
   else log "the copy answered; the verdict is another's"
 
 (* in the process, with [two_claims]: give the copy of [t], whose answer is
@@ -809,18 +881,18 @@ let take_announced t =
   done;
   true
 
-let spawn_process_watcher ~report ~log t =
+let spawn_process_watcher ~reason ~report ~log t =
   let rec loop () =
     match Atomic.get t.state with
     | Racing when two_claims_on () -> (
         match read_copy_two t with
-        | `Final -> answer_final ~report ~log t
+        | `Final -> answer_final ~reason ~report ~log t
         | `Continue -> continue_copy ~report ~log t
         | `Nothing ->
             Caml_threads.Thread.delay 0.05;
             loop ())
     | Racing ->
-        if read_copy t then hand_over ~report ~log t
+        if read_copy t then hand_over ~exec_ok:true ~reason ~report ~log t
         else (
           Caml_threads.Thread.delay 0.05;
           loop ())
@@ -1007,6 +1079,15 @@ module Duplicate = struct
         if Pid.equal t.owner me then remove_files t.stem)
 
   let () = remove_own_files := remove_owned
+
+  (* the paths [remove_owned] removes, for a process that leaves their removal
+     to another image of itself ([exec_waiter]) *)
+  let owned_paths () =
+    let me = Core_unix.getpid () in
+    List.concat_map !active ~f:(fun t ->
+        if Pid.equal t.owner me then
+          List.map suffixes ~f:(fun sfx -> t.stem ^ sfx)
+        else [])
 
   (* [pid_of_race_file name]: [Some pid] when [name] is exactly
      [coar_race_<pid>_<n>] followed by one of [suffixes], both numbers
@@ -1285,13 +1366,13 @@ end
    done ([race-uncovered/<site>] is that report).  The only change from a
    copy that found nothing is this record and report, and, under
    COAR_RACE_STRICT ([strict]), the exception [finish] then raises. *)
-let start
-    ?(report = fun () -> Common.PhaseTime.report ~reason:"copy-answered")
+let start ?(reason = "copy-answered")
     ?(log = fun (_ : string) -> ()) ?(nice = 0) ?settle_by
     ?growth ?(final = fun (_ : 'a) -> true) ?(reads = (`Sat : reads))
     ?(site = "unnamed") ?(skips = false) (f : unit -> 'a option) :
     [ `Racing of t | `Won of 'a | `Not_started ] =
   Stdlib.flush_all ();
+  let report () = Common.PhaseTime.report ~reason in
   let growth =
     match growth with
     | Some g -> g
@@ -1322,6 +1403,9 @@ let start
       | `In_the_child ->
           (* the claims of the process are not the copy's *)
           Atomic.set started_races [];
+          Atomic.set own_races [];
+          Atomic.set handoff None;
+          exec_mutex := Caml_threads.Mutex.create ();
           Atomic.set verdict_given false;
           Atomic.set computing None;
           pending_verdict := None;
@@ -1455,10 +1539,38 @@ let start
           Duplicate.register t;
           if Common.ForkGuard.copy_report then
             Atomic.set started_races (t :: Atomic.get started_races);
+          Atomic.set own_races
+            (t
+            :: List.filter (Atomic.get own_races) ~f:(fun r ->
+                   not (Atomic.get r.reaped)));
           Atomic.incr racing;
           Atomic.incr started;
-          spawn_process_watcher ~report ~log t;
+          spawn_process_watcher ~reason ~report ~log t;
           `Racing t)
+
+(* [exec_waiter ()]: [Common.ForkGuard.park_hook] -- on the main thread of a
+   process parked after [hand_over] (one claim), replace the image by the
+   waiter ([Common.ParkedWaiter.exec]), which keeps this pid, waits for the
+   copy, prints this process's report and exits with the copy's status.
+   Not done -- the process stays parked as before -- when no race was handed
+   over this way, when the copy was reaped already (the watcher is exiting the
+   process), under COAR_COPY_REPORT (copies still racing are given a grace to
+   report there, [stop_racing_copies]), or when [ParkedWaiter.exec] declines.
+   The pipes of the race stay open across the replacement: the copy's watcher
+   kills the copy on their end of file. *)
+let exec_waiter () =
+  match Atomic.get handoff with
+  | None -> ()
+  | Some (t, reason) ->
+      if not Common.ForkGuard.copy_report then (
+        Caml_threads.Mutex.lock !exec_mutex;
+        if not (Atomic.get t.reaped) then
+          Common.ParkedWaiter.exec ~copy:(Pid.to_int t.pid)
+            ~keep:[ t.to_copy; t.from_copy ] ~paths:(Duplicate.owned_paths ())
+            ~reason;
+        Caml_threads.Mutex.unlock !exec_mutex)
+
+let () = Common.ForkGuard.park_hook := exec_waiter
 
 (* [park_if_handed ()]: called by the process's main thread at its own safe
    points; after any race of the process was handed over it never returns, so

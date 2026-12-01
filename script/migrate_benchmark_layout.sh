@@ -9,7 +9,7 @@
 # reported and left alone.  An absorbed submodule is renamed to its new path and its two links rewritten (with
 # --apply; nothing is copied, so a large one does not fill the disk); one with its git directory inside gets the
 # `mv` printed; one with local changes is only reported.  A parent directory the move leaves empty (benchmarks/sygus-comp19-inv,
-# benchmarks/fp_svcomp) is removed.  The links of sygus-comp19-inv/compare are relative and keep their depth, so they
+# benchmarks/fp_svcomp, benchmarks/QFL/stochastic_horn) is removed.  The links of sygus-comp19-inv/compare are relative and keep their depth, so they
 # stay valid where they already point into benchmarks/upstream/sygus-comp.  Exit 0, or 1 when a pair was left alone.
 set -u
 cd "$(dirname "$0")/.." || exit 2
@@ -47,6 +47,7 @@ QFL/pric3-cav20 QFL/bounds/pric3-cav20
 QFL/pric3-cav20-qhes QFL/bounds/pric3-cav20-qhes
 QFL/qvbs-mdp QFL/bounds/qvbs-mdp
 QFL/qvbs-mdp-qhes QFL/bounds/qvbs-mdp-qhes
+QFL/stochastic_horn/wang21-src QFL/bounds/wang21-src
 sygus-comp19-inv/compare SyGuS/sygus-comp19-xc-code2inv
 fp_svcomp/smt SMT/fp-svcomp
 fp_svcomp/chc CHC/fp-svcomp

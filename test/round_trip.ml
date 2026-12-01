@@ -76,6 +76,138 @@ let muclp_round_trip file =
             (if String.equal s1 s2 then sprintf "%d chars" (String.length s1)
              else keep_evidence name s1 s2))
 
+(* The SMT-LIB2 fixpoint form ([Printer.Smtlib2.of_muclp_fix], read by
+   [MuCLP.FixSmt2]): a problem printed in it reads back, and from the second
+   printed form on the text repeats with period two: the second and the
+   fourth are the same.  Not every pass: the SMT-LIB reader builds [and] and
+   [or] from their operands in reverse order, so each read reverses them; and
+   the first read may reorder the binders of one quantifier, after which
+   they stay (measured on law_function_increasing_mu_valid.hes: seven passes,
+   the second, fourth and sixth forms equal, the third, fifth and seventh
+   equal).  The input
+   may be a [.hes] file or a [.smt2] file of that form, a datatype's included:
+   the reader keeps a datatype's constructors in their declared order and the
+   printer writes them in it, so the second read registers the datatype the
+   first read registered, which the process-wide environment requires. *)
+let muclp_fix_smt2_round_trip file =
+  let name = sprintf "smt2 fix %s" (Filename.basename file) in
+  let read f =
+    if String.is_suffix f ~suffix:".smt2" then
+      MuCLP.FixSmt2.from_file ~print:print_none f
+    else MuCLP.Util.from_file ~print:print_none f
+  in
+  let print p = Printer.Smtlib2.of_muclp_fix ~id:None p in
+  let reread s =
+    let tmp = Filename_unix.temp_file "round_trip_fix" ".smt2" in
+    Out_channel.write_all tmp ~data:s;
+    let res =
+      try MuCLP.FixSmt2.from_file ~print:print_none tmp
+      with Common.Refusal.Refused m -> Result.fail (Error.of_string m)
+    in
+    Sys_unix.remove tmp;
+    res
+  in
+  match read file with
+  | Error e -> report name false ("cannot read: " ^ Error.to_string_hum e)
+  | Ok p1 -> (
+      match print p1 with
+      | exception Common.Refusal.Refused m ->
+          report name false ("the printer refuses it: " ^ m)
+      | s1 -> (
+          match reread s1 with
+          | Error e ->
+              report name false
+                ("printed form does not read: " ^ Error.to_string_hum e)
+          | Ok p2 -> (
+              let s2 = print p2 in
+              match Result.bind (reread s2) ~f:(fun p3 -> reread (print p3)) with
+              | Error e ->
+                  report name false
+                    ("reprinted form does not read: " ^ Error.to_string_hum e)
+              | Ok p4 ->
+                  let s4 = print p4 in
+                  report name (String.equal s2 s4)
+                    (if String.equal s2 s4 then
+                       sprintf "%d chars" (String.length s2)
+                     else keep_evidence name s2 s4))))
+
+(* a quantified subformula occurring more than once is printed in place:
+   Z3 names it with a [let] even with aliasing turned off, and the reader
+   refuses a [let] between a definition's [forall] and its [=] *)
+let muclp_fix_smt2_no_let file =
+  let name = sprintf "smt2 fix writes no let for %s" (Filename.basename file) in
+  match MuCLP.FixSmt2.from_file ~print:print_none file with
+  | Error e -> report name false ("cannot read: " ^ Error.to_string_hum e)
+  | Ok p ->
+      let s = Printer.Smtlib2.of_muclp_fix ~id:None p in
+      report name
+        (not (String.is_substring s ~substring:"(let "))
+        (sprintf "%d chars" (String.length s))
+
+(* [Printer.Smtlib2.expand_aliases] on hand-written text: Z3's aliases
+   expanded in place, any other [let] kept, and an alias that would be
+   captured by a later binder refused rather than substituted *)
+let expand_aliases_cases () =
+  let expand = Printer.Smtlib2.expand_aliases in
+  let expect name input output =
+    let got = expand input in
+    report name (String.equal got output) got
+  in
+  let refused name input =
+    match expand input with
+    | exception Common.Refusal.Refused m ->
+        report name (String.is_substring m ~substring:"binder") m
+    | got -> report name false ("expanded to " ^ got)
+  in
+  expect "expand_aliases: an alias used twice is written out twice"
+    "(assert (let ((a!1 (> y 0))) (and a!1 (forall ((x Int)) (> x 0)) a!1)))"
+    "(assert (and (> y 0) (forall ((x Int)) (> x 0)) (> y 0)))";
+  expect "expand_aliases: a let of other names is kept"
+    "(assert (let ((y 1)) (> y 0)))" "(assert (let ((y 1)) (> y 0)))";
+  expect "expand_aliases: an alias defined from an earlier one"
+    "(assert (let ((a!1 (> y 0))) (let ((a!2 (and a!1 a!1))) (or a!2 a!2))))"
+    "(assert (or (and (> y 0) (> y 0)) (and (> y 0) (> y 0))))";
+  refused "expand_aliases: an alias under a later binder of a name it uses is refused"
+    "(assert (forall ((x Int)) (let ((a!1 (> x 0))) (forall ((x Int)) a!1))))";
+  refused "expand_aliases: so is one whose earlier alias uses the rebound name"
+    "(assert (let ((a!1 (> x 0))) (let ((a!2 (and a!1 true))) (exists ((x Int)) a!2))))";
+  expect "expand_aliases: a later binder of another name is no capture"
+    "(assert (let ((a!1 (> x 0))) (forall ((z Int)) a!1)))"
+    "(assert (forall ((z Int)) (> x 0)))";
+  (* a [let]'s bindings are read outside the names it binds *)
+  expect "expand_aliases: an alias in a binding of a let of a name it uses"
+    "(assert (let ((a!1 (> y 0))) (let ((y a!1)) (and y y))))"
+    "(assert (let ((y (> y 0))) (and y y)))";
+  refused "expand_aliases: but not in that let's body"
+    "(assert (let ((a!1 (> y 0))) (let ((y true)) (and y a!1))))"
+
+(* a problem applying a recursive function is refused by the SMT-LIB2
+   fixpoint printer, which does not write [define-fun-rec], with a message
+   naming the function *)
+let muclp_fix_smt2_refuses_recursive_function file =
+  let name = sprintf "smt2 fix refuses %s" (Filename.basename file) in
+  match MuCLP.FixSmt2.from_file ~print:print_none file with
+  | Error e -> report name false ("cannot read: " ^ Error.to_string_hum e)
+  | Ok p -> (
+      match Printer.Smtlib2.of_muclp_fix ~id:None p with
+      | exception Common.Refusal.Refused m ->
+          report name
+            (String.is_substring m ~substring:"recursive function")
+            m
+      | _ -> report name false "printed, though it applies a recursive function")
+
+(* a predicate applied inside a term (here an [ite] condition) of a problem
+   with a universally quantified function is refused by name when the reader
+   threads the function: only atoms are rewritten, and the application would
+   keep its arity without the function *)
+let muclp_fix_smt2_refuses_predicate_in_term file =
+  let name = sprintf "smt2 fix reader refuses %s" (Filename.basename file) in
+  match MuCLP.FixSmt2.from_file ~print:print_none file with
+  | exception Common.Refusal.Refused m ->
+      report name (String.is_substring m ~substring:"applied inside a term") m
+  | Error e -> report name false ("an error, not the refusal: " ^ Error.to_string_hum e)
+  | Ok _ -> report name false "read, though a predicate is applied inside a term"
+
 let muclp_datatype_scope_round_trips () =
   let open Ast.LogicOld in
   let saved_dt = get_dtenv () and saved_fn = get_fenv () in
@@ -413,42 +545,93 @@ let lts_reads_all ?(bv_mode = false) file =
    it as it is gave a file the reader refused at its first such equation.
    In bit-vector mode the problem is over bit-vector sorts, literals and
    operators, and the reread problem must also print as the first print did,
-   so that a width or a signedness lost on the way shows as a difference. *)
+   so that a width or a signedness lost on the way shows as a difference;
+   [~reprint] asks the same of an integer-mode case. *)
+let lts_muclp_reads_back_of ?(bv_mode = false) ?(reprint = bv_mode) label lts =
+  List.iter
+    [ ("term", LTS.Problem.Term); ("nterm", LTS.Problem.NonTerm);
+      ("safe", LTS.Problem.Safe); ("nsafe", LTS.Problem.NonSafe) ]
+    ~f:(fun (mode_name, mode) ->
+      let name =
+        sprintf "t2->hes %s %s%s" label mode_name
+          (if bv_mode then " bv" else "")
+      in
+      match
+        MuCLP.Util.of_lts ~print:(fun _ -> ()) (lts, mode)
+        |> Printer.Solver.printable_muclp |> MuCLP.Problem.str_of
+      with
+      | exception e -> report name false ("not printed: " ^ Exn.to_string e)
+      | text -> (
+          match MuCLP.Util.from_string ~print:print_none text with
+          | Ok p when reprint ->
+              let text' = MuCLP.Problem.str_of p in
+              report name (String.equal text text')
+                (if String.equal text text' then
+                   sprintf "%d chars, reprinted the same" (String.length text)
+                 else keep_evidence name text text')
+          | Ok _ -> report name true (sprintf "%d chars" (String.length text))
+          | exception e when not (Common.Timer.is_async e) ->
+              report name false
+                ("printed form does not read back: " ^ Exn.to_string e)
+          | Error e ->
+              report name false
+                ("printed form does not parse: " ^ Error.to_string_hum e)))
+
 let lts_muclp_reads_back ?(bv_mode = false) file =
   match LTS.Parser.from_file
     ~integers:(Ast.IntegerReading.of_bit_vector bv_mode) file with
   | Error e ->
       report (sprintf "t2->hes %s" (Filename.basename file)) false
         ("cannot read: " ^ Error.to_string_hum e)
+  | Ok lts -> lts_muclp_reads_back_of ~bv_mode (Filename.basename file) lts
+
+(* T2 spells names the [.hes] lexer does not read as names: a variable
+   [x.0] or [y!1] (LLVM's SSA names) and a location [main.entry] (so a
+   predicate [state_main.entry]); '.' is the token ending a quantifier's
+   binder list there.  The printer renames them; [x_0] is also a variable of
+   the program, so the renaming must not merge [x.0] into it. *)
+let lts_muclp_dotted_names () =
+  let text =
+    "START: main.entry;\n\
+     FROM: main.entry;\n\
+     x.0 := nondet();\n\
+     x_0 := nondet();\n\
+     y!1 := 0;\n\
+     TO: loop.head;\n\
+     FROM: loop.head;\n\
+     assume(x.0 > x_0);\n\
+     x.0 := x.0 - 1;\n\
+     y!1 := y!1 + x_0;\n\
+     TO: loop.head;\n\
+     FROM: loop.head;\n\
+     assume(x.0 <= x_0);\n\
+     TO: done.ret;\n"
+  in
+  match LTS.Parser.from_string ~integers:(Ast.IntegerReading.of_bit_vector false) text with
+  | Error e ->
+      report "t2->hes dotted names" false
+        ("cannot read: " ^ Error.to_string_hum e)
   | Ok lts ->
-      List.iter
-        [ ("term", LTS.Problem.Term); ("nterm", LTS.Problem.NonTerm);
-          ("safe", LTS.Problem.Safe); ("nsafe", LTS.Problem.NonSafe) ]
-        ~f:(fun (mode_name, mode) ->
-          let name =
-            sprintf "t2->hes %s %s%s" (Filename.basename file) mode_name
-              (if bv_mode then " bv" else "")
-          in
-          match
-            MuCLP.Util.of_lts ~print:(fun _ -> ()) (lts, mode)
-            |> Printer.Solver.with_concrete_fixpoints |> MuCLP.Problem.str_of
-          with
-          | exception e -> report name false ("not printed: " ^ Exn.to_string e)
-          | text -> (
-              match MuCLP.Util.from_string ~print:print_none text with
-              | Ok p when bv_mode ->
-                  let text' = MuCLP.Problem.str_of p in
-                  report name (String.equal text text')
-                    (if String.equal text text' then
-                       sprintf "%d chars, reprinted the same" (String.length text)
-                     else keep_evidence name text text')
-              | Ok _ -> report name true (sprintf "%d chars" (String.length text))
-              | exception e when not (Common.Timer.is_async e) ->
-                  report name false
-                    ("printed form does not read back: " ^ Exn.to_string e)
-              | Error e ->
-                  report name false
-                    ("printed form does not parse: " ^ Error.to_string_hum e)))
+      lts_muclp_reads_back_of ~reprint:true "dotted names" lts;
+      (* injective: [x.0] and [x_0] stay two parameters with two names *)
+      let p =
+        MuCLP.Util.of_lts ~print:(fun _ -> ()) (lts, LTS.Problem.Term)
+        |> Printer.Solver.printable_muclp
+      in
+      let ok =
+        List.for_all p.MuCLP.Problem.preds ~f:(fun pred ->
+            let names = List.map pred.MuCLP.Pred.args ~f:(fun (x, _) -> Ast.Ident.name_of_tvar x) in
+            List.for_all names ~f:MuCLP.Util.lexes_as_name
+            && not (List.contains_dup names ~compare:String.compare))
+        && List.for_all p.MuCLP.Problem.preds ~f:(fun pred ->
+               MuCLP.Util.lexes_as_name (Ast.Ident.name_of_pvar pred.MuCLP.Pred.name))
+      in
+      report "t2->hes dotted names: renaming injective and readable" ok
+        (String.concat ~sep:"; "
+           (List.map p.MuCLP.Problem.preds ~f:(fun pred ->
+                sprintf "%s(%s)" (Ast.Ident.name_of_pvar pred.MuCLP.Pred.name)
+                  (String.concat ~sep:","
+                     (List.map pred.MuCLP.Pred.args ~f:(fun (x, _) -> Ast.Ident.name_of_tvar x))))))
 
 (* An SMT problem ([-p smt]) printed as an SMT-LIB2 script must read back as
    the problem it came from: read, print, read the print, print again, and
@@ -1963,6 +2146,30 @@ let () =
   muclp_datatype_scope_round_trips ();
   muclp_conditional_term_round_trips ();
   List.iter
+    [
+      (* universally quantified functions with laws, in both readers *)
+      "benchmarks/muCLP/simple/law_function_ground_nu_valid.hes";
+      "benchmarks/muCLP/simple/law_function_increasing_mu_valid.hes";
+      "benchmarks/muCLP/simple/smt2_law_function_ground_nu_valid.smt2";
+      (* both markers and an unmarked definition, an array *)
+      "benchmarks/muCLP/simple/smt2_marker_successor_loop_mu_invalid.smt2";
+      "benchmarks/muCLP/simple/array_fill_mu_valid.hes";
+      (* a datatype, read again in this process: the reprint must declare it
+         as the first read registered it *)
+      "benchmarks/muCLP/simple/smt2_datatype_option_nu_valid.smt2";
+      "benchmarks/muCLP/simple/smt2_datatype_option_nu_invalid.smt2";
+      (* a quantified subformula occurring three times *)
+      "benchmarks/muCLP/simple/smt2_repeated_quantified_subformula_nu_valid.smt2";
+    ]
+    ~f:(fun p -> muclp_fix_smt2_round_trip (file p));
+  muclp_fix_smt2_no_let
+    (file "benchmarks/muCLP/simple/smt2_repeated_quantified_subformula_nu_valid.smt2");
+  expand_aliases_cases ();
+  muclp_fix_smt2_refuses_recursive_function
+    (file "benchmarks/muCLP/simple/smt2_recursive_sum_nu_valid.smt2");
+  muclp_fix_smt2_refuses_predicate_in_term
+    (file "benchmarks/muCLP/simple/smt2_law_predicate_inside_term_unknown.smt2");
+  List.iter
     (take 16
        [
          "benchmarks/CHC/simple/sum.smt2";
@@ -2062,6 +2269,7 @@ let () =
          "benchmarks/LTS/safety/simple/sized_nondet_safe.t2";
        ])
     ~f:(fun p -> lts_muclp_reads_back (file p));
+  lts_muclp_dotted_names ();
   (* Euclidean division by a negative divisor, a negative real, an [ite]
      term, a [let]; a datatype with an array indexed by a selector *)
   smt_round_trip "arithmetic"
@@ -2117,8 +2325,8 @@ let () =
   List.iter
     (take 4
        [
-         "benchmarks/QFL/omega_regular/Temperature1.qhes";
-         "benchmarks/QFL/omega_regular/SafeRWalk1.qhes";
+         "benchmarks/QFL/omega_regular/cav2024/Temperature1.qhes";
+         "benchmarks/QFL/omega_regular/cav2024/SafeRWalk1.qhes";
        ])
     ~f:(fun p -> qfl_reads_all (file p) 1);
   List.iter
@@ -2149,11 +2357,11 @@ let () =
        [
          "benchmarks/QSAT/test.qdimacs";
          "benchmarks/QSAT/test.dqdimacs";
-         (* a plain DIMACS CNF is a QDIMACS file with an empty prefix; it is
-            here for its size -- 76 clauses after comment lines -- since the
-            only tracked files with a quantifier prefix are the two above,
-            with one and two clauses *)
-         "benchmarks/SAT/hard.dimacs";
+         (* a plain DIMACS CNF is a QDIMACS file with an empty prefix, here
+            nine clauses with no comment line *)
+         "benchmarks/SAT/easy1.dimacs";
+         (* a comment line before the header and a three-block prefix *)
+         "benchmarks/QSAT/alternation_aea_unsat.qdimacs";
        ])
     ~f:(fun p -> dqsat_reads_all (file p));
   List.iter

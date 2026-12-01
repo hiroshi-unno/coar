@@ -19,7 +19,9 @@
         "output_iteration": false,
         "qfl": {
             "exp_templates": {
-                "enabled": true
+                "enabled": true,
+                "poly_degree": 4,
+                "poly_lower": true
             },
             "output_time": true,
             "output_witness": true,

@@ -1,5 +1,5 @@
-# pric3-cav20-qhes: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.7.16 (branch benchauto-1122).
+# pric3-cav20-qhes: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.7.16.
 gen_pric3_qhes.py	benchmarks/QFL/bounds/pric3-cav20-qhes/MANIFEST.tsv	6276ed28431a34637b7fc4a3b5e6bdfc699db84c8b136f3232e36d878e2796e0
 gen_pric3_qhes.py	benchmarks/QFL/bounds/pric3-cav20-qhes/brp_small_lambda_0_005_invalid.qhes	590ac26fa2b8c6c58bc93c0dce44ea2d928fab4d6cbc1e5181318afde0d415b9
 gen_pric3_qhes.py	benchmarks/QFL/bounds/pric3-cav20-qhes/brp_small_lambda_0_01_invalid.qhes	28eadf7331c37f9c14b6aaac565a22c94593edf3c6fa00953559959d251cb3c4

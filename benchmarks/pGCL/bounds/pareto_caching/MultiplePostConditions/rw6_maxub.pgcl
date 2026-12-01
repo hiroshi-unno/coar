@@ -1,0 +1,18 @@
+# Written in-house by hand from the first query (X 4.0 <= [9.0; 17.0]) of Kazuki Watanabe's hand-written QFL problem
+# MultiplePostConditions/rw6_maxub: X is a loop that leaves to Inv with probability 1/2 and otherwise increments x
+# (the flag `phase` says which loop runs), Inv the walk of the second loop with a tick for its reward; the
+# post-expectation and the bound are vectors (one query per index). That problem's second query starts at Inv, so it
+# is another program: rw6_maxub_inv.pgcl.
+real x;
+real phase;
+
+x := 4;
+phase := 0;
+while (phase = 0) {
+	{ phase := 1 } [1/2] { x := x + 1 }
+}
+while (x >= 2) {
+	{ tick(1); { x := x - 1 } [2/3] { x := x + 1 } } [] { x := 0 }
+}
+
+?Ert[(0, [x = 0] * 10)] <= (9, 17)

@@ -316,8 +316,13 @@ let ground_instance_controls () =
       check "ground query literal cell refutes"
         (Z3Smt.Z3interface.refutes_defining_context_by_instances
            ~phis:[ Formula.eq (call "ground_f" five) zero ] ~id:None query_env);
-      check "ground query without the literal reads no extra cell"
-        (not (refutes query_env));
+      (* without the query's literal the context is still inconsistent
+         ([f 5 = f 5 + 1]): the base instances (0 only) do not read the
+         cell at 5, and the guard's region point 5 does *)
+      check "ground query without the literal: base instances read no extra cell"
+        (List.length (Z3Smt.Z3interface.defining_equation_instances_of query_env) = 1);
+      check "ground query without the literal is refuted at the guard's region point"
+        (refutes query_env);
       let bool_formals = [ (x, bsort); (y, bsort) ] in
       let xb = Term.mk_var x bsort in
       let yb = Term.mk_var y bsort in
@@ -770,18 +775,20 @@ let unsupported_shared_model_controls () =
      | Some (`Unsat | `Unknown _ | `Timeout) -> true | _ -> false);
   let stale = [((var "old_function", Sort.mk_fun [bsort; bsort]),
       { FunValue.params = params; entries = []; default = T_bool.mk_true () })] in
-  let out = ref stale in
+  let out = ref { Z.no_fun_model with Z.fm_values = stale } in
   check "extendable background drops uncertified known function table"
     (List.is_empty (Z.without_known_interpretations
        (Map.Poly.set real_env ~key:(var "old_function")
           ~data:(params, bsort, T_bool.mk_true (), true, Formula.mk_true ())) stale));
   ignore (Z.check_sat_without_retry ~timeout:(Some 1000) ~fresh_solver:true
             ~fun_values_out:out ~id:None real_env called);
-  check "declined shared positive clears stale function values" (List.is_empty !out);
-  out := stale;
+  check "declined shared positive clears stale function values"
+    (List.is_empty !out.Z.fm_values);
+  out := { Z.no_fun_model with Z.fm_values = stale };
   ignore (Z.check_sat_without_retry ~timeout:(Some 1000) ~fresh_solver:true
             ~fun_values_out:out ~id:None Map.Poly.empty [Formula.mk_false ()]);
-  check "negative shared answer clears stale function values" (List.is_empty !out)
+  check "negative shared answer clears stale function values"
+    (List.is_empty !out.Z.fm_values)
 
 
 let generated_size_alias_controls () =
@@ -1285,6 +1292,42 @@ let real_instance_controls () =
   check "real signatures stay outside full admission"
     (not (Z3Smt.Z3interface.supports_defining_equations (renv "real_ident" (rapp "real_ident" [ xt ]))))
 
+(* Region representatives: a definition whose guard changes at a constant is
+   instantiated around that constant, and the point is shared with a caller
+   that passes its formal unchanged.  [g x = ite (x > 5) 1 0] read by
+   [f x = ite (g x > 1/2) (f x + 1) (f x)] has no model ([f 6 = f 6 + 1]),
+   though its instances at 0 alone are consistent; the twin whose [f] adds
+   nothing has a model and must not be refuted. *)
+let region_instance_controls () =
+  let isort = T_int.SInt and rsort = T_real.SReal in
+  let x = var "reg_x" in
+  let xt = Term.mk_var x isort in
+  let half = T_real.mk_real (Q.of_string "1/2") in
+  let g_body =
+    T_bool.mk_if_then_else
+      (T_bool.of_formula (Formula.gt xt (T_int.mk_int (Z.of_int 5))))
+      (T_real.mk_real Q.one) (T_real.mk_real Q.zero) in
+  let gapp = Term.mk_fsym_app (FVar (var "reg_g", [ isort ], rsort)) [ xt ] in
+  let fapp = Term.mk_fsym_app (FVar (var "reg_f", [ isort ], isort)) [ xt ] in
+  let env inc =
+    let f_body =
+      T_bool.mk_if_then_else
+        (T_bool.of_formula (Formula.gt gapp half))
+        (if inc then T_int.mk_add fapp (T_int.mk_int Z.one) else fapp) fapp in
+    Map.Poly.of_alist_exn
+      [ (var "reg_g", ([ (x, isort) ], rsort, g_body, true, Formula.mk_true ()));
+        (var "reg_f", ([ (x, isort) ], isort, f_body, true, Formula.mk_true ())) ] in
+  let refutes fenv =
+    Z3Smt.Z3interface.refutes_defining_context_by_instances ~id:None fenv in
+  check "guard threshold through a callee is refuted" (refutes (env true));
+  check "guard threshold twin is no refutation" (not (refutes (env false)));
+  check "region points stay off by default"
+    (List.length (Z3Smt.Z3interface.defining_equation_instances_of (env true)) = 2);
+  check "region points instantiate both functions at 0 and 4, 5, 6"
+    (List.length
+       (Z3Smt.Z3interface.defining_equation_instances_of ~region_points:true (env true))
+     = 8)
+
 let () =
   let old_hook = !Z3Smt.Z3interface.rec_func_decl_hook in
   let native_declarations = ref 0 in
@@ -1586,5 +1629,6 @@ let () =
   optimizer_context_controls ();
   finite_count_witness_controls ();
   real_instance_controls ();
+  region_instance_controls ();
   printf "%d ok, %d failed\n%!" !ok !bad;
   if !bad > 0 then exit 1

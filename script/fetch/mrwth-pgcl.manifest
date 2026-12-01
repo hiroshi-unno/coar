@@ -1,5 +1,5 @@
-# mrwth-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.10.18 (the converter needs 3.8 or later; branch benchauto2-1122).
+# mrwth-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.10.18 (the converter needs 3.8 or later).
 gen_mrwth_pgcl.py	benchmarks/pGCL/bounds/mrwth/caesar/2drwalk.pgcl	9996106202b1bdbd70bef622119aee8e50480b2bf06db5457346922bba08723d
 gen_mrwth_pgcl.py	benchmarks/pGCL/bounds/mrwth/caesar/C4B_t303.pgcl	73a79a9b85b3000951f6e3c2378701a6c7631a68b07cb324eb168314bf26a141
 gen_mrwth_pgcl.py	benchmarks/pGCL/bounds/mrwth/caesar/ast-rule.pgcl	40c6e008ddd13bce0a0a7dfd3a84c50c6c7494a0d61d4183584a5660d6b0f98f

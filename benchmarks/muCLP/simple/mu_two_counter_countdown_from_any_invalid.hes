@@ -1,0 +1,9 @@
+/* Translated from the raw S-expression format of this repository's first MuVal inputs (2018-2019) by a
+   syntax-directed converter: the free variables of the query are universally quantified, each inline
+   fixpoint is a closed equation, and an enclosing fixpoint comes before the ones nested in its body.
+   The original's comments, written beside the S-expression and possibly abbreviating it:
+     (mu X(x,y). x+y=0 or X(x-1,y))(n,m)
+   Verdict: INVALID */
+forall (n: int) (m: int). (X n m)
+s.t.
+X (x: int) (y: int): bool =mu (((x + y) = 0) \/ (X (x - 1) y));

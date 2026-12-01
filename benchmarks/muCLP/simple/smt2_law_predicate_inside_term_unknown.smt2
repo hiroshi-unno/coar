@@ -1,0 +1,7 @@
+(set-logic ALL)
+(declare-fun P (Int) Bool)
+(declare-fun nu () Bool)
+(declare-forall-fun c () Int :law (>= c 0))
+(assert (P 0))
+(assert (and nu (forall ((n Int)) (= (P n) (>= (ite (P (+ n 1)) c 0) 0)))))
+(check-sat)

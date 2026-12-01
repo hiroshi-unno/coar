@@ -72,10 +72,87 @@ end = struct
       equations = PredSet.map Pred.simplify eqs.equations;
     }
 
+  (* [mentions names t]: [t] applies a function of [names] somewhere, under
+     a binder's lambda included *)
+  let mentions names t =
+    Set.exists (Term.funsyms_of t) ~f:(function
+      | FVar (x, _, _) -> Set.mem names x
+      | _ -> false)
+
+  let is_negative_literal = function
+    | Term.FunApp (T_real.Real q, [], _) -> Q.(q < zero)
+    | Term.FunApp (T_int.Int n, [], _) -> Z.(lt n zero)
+    | _ -> false
+
+  (* [negates names t]: some subterm of [t] negates a term that applies a
+     function of [names]: subtracts it, negates it, or multiplies it by a
+     negative literal *)
+  let rec negates names = function
+    | Term.Var _ -> false
+    | Term.LetTerm (_, _, def, body, _) ->
+        negates names def || negates names body
+    | Term.FunApp (fsym, args, _) -> (
+        List.exists args ~f:(negates names)
+        ||
+        match (fsym, args) with
+        | (T_real.RNeg | T_num.NNeg _ | T_int.Neg), [ a ] -> mentions names a
+        | (T_real.RSub | T_num.NSub _ | T_int.Sub), [ _; b ] ->
+            mentions names b
+        | (T_real.RMul | T_num.NMul _ | T_int.Mul), [ a; b ] ->
+            (is_negative_literal a && mentions names b)
+            || (is_negative_literal b && mentions names a)
+        | _ -> false)
+
+  (* [normalize_in_grammar names t]: a term equal to [t] at every state, in
+     the linear normal form of [Normalizer.normalize_term] wherever that form
+     negates no application of an unknown (a function of [names]).
+
+     Contract.  Returns [Normalizer.normalize_term t] itself when [t]
+     applies no unknown or that normal form [negates] none, so a term whose
+     normal form keeps its unknowns positive is reduced exactly as by the
+     plain normal form.  Otherwise each argument of [t]'s outermost operator
+     is treated the same way and the operator is kept: an unknown that [t]
+     does not negate is not negated in the result, and an unknown under a
+     subtraction in [t] stays there (an input outside the grammar is still
+     refused by the QFL checker, never made to look as if it were in it).
+     The unknowns are [FVar] applications (a loop's function, a named
+     continuation); [min], [max] and the integral and sampling binders are
+     walked into as ordinary applications.
+
+     Why: the normal form is a polynomial, which distributes a product over
+     a sum.  The weakest preexpectation of a choice whose weight [w] is over
+     program variables is [w * F + (1 - w) * G], in QFL's grammar ([t * F]
+     with [t] non-negative: [1 - w] is, wherever the choice is taken, since
+     the reduction tests [0 <= w <= 1] around it).  Distributed, [(1 - w) *
+     G] becomes [G - G * w], an unknown under a subtraction, which the
+     grammar does not contain and the QFL checker refuses.  A closed weight
+     is folded to two literals before this point ([Program.weights]), so its
+     choice never needs the fallback. *)
+  let rec normalize_in_grammar names t =
+    let n = Normalizer.normalize_term t in
+    if not (mentions names t && negates names n) then n
+    else
+      match t with
+      | Term.Var _ -> n
+      | Term.LetTerm (var, sort, def, body, info) ->
+          Term.mk_let_term ~info var sort
+            (normalize_in_grammar names def)
+            (normalize_in_grammar names body)
+      | Term.FunApp (fsym, args, info) ->
+          Term.mk_fsym_app ~info fsym
+            (List.map args ~f:(normalize_in_grammar names))
+
+  (* the unknowns of a system are the functions its equations define *)
   let normalize (eqs : t) : t =
+    let names =
+      Set.Poly.of_list
+        (List.map (PredSet.elements eqs.equations) ~f:(fun (p : Pred.t) ->
+             p.name))
+    in
     {
-      qf = Normalizer.normalize_term eqs.qf;
-      equations = PredSet.map Pred.normalize eqs.equations;
+      qf = normalize_in_grammar names eqs.qf;
+      equations =
+        PredSet.map (Pred.map (normalize_in_grammar names)) eqs.equations;
     }
 end
 
@@ -96,6 +173,10 @@ and Statement : sig
         (** emits a letter of the property's alphabet; no effect on the state *)
     | UNIFORM of Ident.tvar * Term.t * Term.t
         (** draws the variable uniformly from the interval [a, b] *)
+    | CHOOSE of Ident.tvar * Term.t * Term.t * bool
+        (** [CHOOSE (x, a, b, angelic)]: chooses the real variable [x] from
+            the interval [a, b], against the query's claim ([angelic] false,
+            as a nondeterministic choice is resolved) or in its favour *)
 
   val is_if : t -> bool
   val is_while : t -> bool
@@ -119,6 +200,7 @@ and Statement : sig
   val mk_skip : unit -> t
   val mk_event : string -> t
   val mk_uniform : Ident.tvar -> Term.t -> Term.t -> t
+  val mk_choose : Ident.tvar -> Term.t -> Term.t -> angelic:bool -> t
   val let_if : t -> Formula.t * t * t
   val let_loop : t -> Term.t * t
   val let_assign : t -> Ident.tvar * Term.t
@@ -145,6 +227,10 @@ end = struct
         (** emits a letter of the property's alphabet; no effect on the state *)
     | UNIFORM of Ident.tvar * Term.t * Term.t
         (** draws the variable uniformly from the interval [a, b] *)
+    | CHOOSE of Ident.tvar * Term.t * Term.t * bool
+        (** [CHOOSE (x, a, b, angelic)]: chooses the real variable [x] from
+            the interval [a, b], against the query's claim ([angelic] false,
+            as a nondeterministic choice is resolved) or in its favour *)
 
   let is_if = function IF _ -> true | _ -> false
   let is_while = function WHILE _ -> true | _ -> false
@@ -168,6 +254,7 @@ end = struct
   let mk_skip () = SKIP
   let mk_event a = EVENT a
   let mk_uniform x lo hi = UNIFORM (x, lo, hi)
+  let mk_choose x lo hi ~angelic = CHOOSE (x, lo, hi, angelic)
 
   let let_if = function
     | IF (cond_fml, t_stmt, f_stmt) -> (cond_fml, t_stmt, f_stmt)
@@ -244,6 +331,11 @@ end = struct
     | UNIFORM (x, lo, hi) ->
         sprintf "%s%s := unif_c(%s, %s);" (make_indent indent)
           (Ident.str_of_tvar x) (Term.str_of lo) (Term.str_of hi)
+    | CHOOSE (x, lo, hi, angelic) ->
+        sprintf "%s%s := %s(%s, %s);" (make_indent indent)
+          (Ident.str_of_tvar x)
+          (if angelic then "angelic" else "demonic")
+          (Term.str_of lo) (Term.str_of hi)
 
   let _subst_args sub = List.map ~f:(Term.subst sub)
 
@@ -276,6 +368,8 @@ end = struct
     | OBSERVE fml -> mk_observe (Formula.subst sub fml)
     | SKIP | EVENT _ -> stmt
     | UNIFORM (x, lo, hi) -> mk_uniform x (Term.subst sub lo) (Term.subst sub hi)
+    | CHOOSE (x, lo, hi, angelic) ->
+        mk_choose x (Term.subst sub lo) (Term.subst sub hi) ~angelic
 
   let get_inner_statements = function
     | IF (_, stmt1, stmt2)
@@ -284,7 +378,9 @@ end = struct
     | NDCHOICE (stmt1, stmt2) ->
         [ stmt1; stmt2 ]
     | LOOP (_, stmt) | WHILE (_, stmt) -> [ stmt ]
-    | ASSIGN _ | SAMPLE _ | TICK _ | OBSERVE _ | SKIP | EVENT _ | UNIFORM _ -> []
+    | ASSIGN _ | SAMPLE _ | TICK _ | OBSERVE _ | SKIP | EVENT _ | UNIFORM _
+    | CHOOSE _ ->
+        []
 
   let rec get_read_vars_rep used_labels = function
     | IF (cond_fml, t_stmt, f_stmt) ->
@@ -326,7 +422,7 @@ end = struct
           |> Variables.of_tvarset,
           used_labels )
     | SKIP | EVENT _ -> (Variables.empty, used_labels)
-    | UNIFORM (_, lo, hi) ->
+    | UNIFORM (_, lo, hi) | CHOOSE (_, lo, hi, _) ->
         ( Variables.union
             (Term.term_sort_env_of lo |> Variables.of_tvarset)
             (Term.term_sort_env_of hi |> Variables.of_tvarset),
@@ -524,7 +620,8 @@ end = struct
      distributes [(1 - 1/2) * X] into [X - X * 1/2]: an unknown under a
      subtraction, outside the QFL grammar, which the QFL checker refuses for
      every loop whose choice weight is written as a fraction.  A weight over
-     program variables keeps the symbolic form. *)
+     program variables keeps the symbolic form, and [EquationSystem.normalize]
+     keeps its complement from being distributed over the unknowns. *)
   let weights p =
     let complement p = T_num.mk_nsub (T_real.rone ()) p in
     if not (Set.is_empty (Term.fvs_of p)) then (p, complement p)
@@ -615,8 +712,34 @@ end = struct
         in
         if Z.fits_int n then power 1 (Z.to_int n) else 1_000_000
     | LOOP _ | WHILE _ | ASSIGN _ | SAMPLE _ | TICK _ | OBSERVE _ | SKIP
-    | EVENT _ | UNIFORM _ ->
+    | EVENT _ | UNIFORM _ | CHOOSE _ ->
         1
+
+  (* [named_continuation pgcl eqs]: [eqs] with [eqs.qf] replaced by
+     [G(x1, ..., xn)] over the declared variables and [G(x1, ..., xn) =mu
+     eqs.qf] added, [G] fresh; [eqs] itself when [eqs.qf] has a free variable
+     that is neither declared nor applied as a function.  Exact by the
+     argument given for [shared_continuation] below. *)
+  let named_continuation pgcl (eqs : EquationSystem.t) : EquationSystem.t =
+    let params = sort_env_list_of_decls pgcl in
+    let declared = Set.Poly.of_list (List.map params ~f:fst) in
+    let applied =
+      Set.Poly.filter_map (Term.funsyms_of eqs.qf) ~f:(function
+        | FVar (x, _, _) -> Some x
+        | _ -> None)
+    in
+    if
+      not
+        (Set.for_all (Term.fvs_of eqs.qf) ~f:(fun x ->
+             Set.mem declared x || Set.mem applied x))
+    then eqs
+    else
+      let name = Ident.mk_fresh_tvar () in
+      {
+        qf = Term.fvar_app_of_senv name params T_real.SReal;
+        equations =
+          PredSet.add (Pred.make Predicate.Mu name params eqs.qf) eqs.equations;
+      }
 
   (* [shared_continuation ~share pgcl stmt eqs]: [eqs] itself, or, when
      [share] is set and the continuation [eqs.qf] of the branching statement
@@ -657,29 +780,129 @@ end = struct
       let n = copies stmt in
       n > 1 && n * Term.ast_size eqs.qf > share_threshold
     in
-    if not (share && to_name ()) then eqs
-    else
-      let params = sort_env_list_of_decls pgcl in
-      let declared = Set.Poly.of_list (List.map params ~f:fst) in
-      let applied =
-        Set.Poly.filter_map (Term.funsyms_of eqs.qf) ~f:(function
-          | FVar (x, _, _) -> Some x
-          | _ -> None)
-      in
-      if
-        not
-          (Set.for_all (Term.fvs_of eqs.qf) ~f:(fun x ->
-               Set.mem declared x || Set.mem applied x))
-      then eqs
-      else
-        let name = Ident.mk_fresh_tvar () in
-        {
-          qf = Term.fvar_app_of_senv name params T_real.SReal;
-          equations =
-            PredSet.add
-              (Pred.make Predicate.Mu name params eqs.qf)
-              eqs.equations;
-        }
+    if not (share && to_name ()) then eqs else named_continuation pgcl eqs
+
+  (* [applies_unknown_choice t]: some [min] or [max] in [t] (the resolution of
+     a nondeterministic choice) has an argument that applies an unknown: a
+     function other than [min], [max] and QFL's binders, that is, a loop's
+     function, a named continuation or the post-expectation's function *)
+  let applies_unknown_choice t =
+    let is_choice = function
+      | Ident.Tvar ("min" | "max") -> true
+      | _ -> false
+    in
+    let is_binder f =
+      List.exists
+        [
+          QFL.Unif.name;
+          QFL.StochBinders.sup_name;
+          QFL.StochBinders.inf_name;
+          QFL.StochBinders.rnd_name;
+        ]
+        ~f:(Ident.tvar_equal f)
+      || List.exists QFL.Moments.names ~f:(fun d ->
+          Ident.tvar_equal f (QFL.Moments.symbol d))
+    in
+    Set.exists (Term.fvar_apps_of t) ~f:(function
+      | Term.FunApp (FVar (m, _, _), args, _) when is_choice m ->
+          List.exists args ~f:(fun a ->
+              Set.exists (Term.fvar_apps_of a) ~f:(function
+                | Term.FunApp (FVar (f, _, _), _, _) ->
+                    not (is_choice f || is_binder f)
+                | _ -> false))
+      | _ -> false)
+
+  (* [choice_outside_integral ~share pgcl eqs]: [eqs] itself, or, when
+     [share] is set and the continuation [eqs.qf] of a uniform sample resolves
+     a nondeterministic choice over an unknown ([applies_unknown_choice]),
+     [named_continuation pgcl eqs]: the continuation as an equation of its
+     own, so that the sample's integral [unif r. G(...)] applies [G] and the
+     [min] or [max] stays at the top of [G]'s body.
+
+     Why: [wp(x := unif_c(a, b), F)] is [unif r. F[x := a + (b - a) r]], so
+     a choice made after the sample ([F] a [min] of two branches) lands under
+     the integral.  The bound checker splits a [min] into one constraint per
+     argument, which is sound only at the top of a body (the integral of a
+     minimum is not the minimum of the integrals), and refuses a [min] under
+     an integral that applies an unknown.  A hand-written system writes the
+     choice as an equation of its own ([Y x =mu min (...) (...)], applied
+     under the integral), which it accepts.  The scheduler still sees the
+     sample: [G] is applied at each sampled state, so [unif r. G(...)] is the
+     integral of the pointwise minimum, the same value as before.
+
+     Exact: naming a subterm by a fresh non-recursive least-fixpoint equation
+     (Bekic's lemma, here plain definition unfolding) leaves every
+     function's least solution unchanged, as for [shared_continuation].
+     [share] is off for the side computations, which drop the equations; a
+     choice is resolved only where [share] is on (they pass no [nd]). *)
+  let choice_outside_integral ~share pgcl (eqs : EquationSystem.t) :
+      EquationSystem.t =
+    if share && applies_unknown_choice eqs.qf then named_continuation pgcl eqs
+    else eqs
+
+  (* [tests_sampled x t]: some if-then-else in [t] (outside a formula's own
+     connectives) has a condition in which [x] is free together with another
+     variable, so that the point where the condition changes, as a function
+     of [x], moves with the state *)
+  let rec tests_sampled x t =
+    match t with
+    | Term.Var _ -> false
+    | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], _) ->
+        (let vs = Term.fvs_of c in
+         Set.mem vs x
+         && Set.exists vs ~f:(fun v -> not (Ident.tvar_equal v x)))
+        || tests_sampled x a || tests_sampled x b
+    | Term.FunApp (_, args, _) -> List.exists args ~f:(tests_sampled x)
+    | Term.LetTerm (_, _, d, b, _) -> tests_sampled x d || tests_sampled x b
+
+  (* [applies_unknown t]: [t] applies a function other than [min], [max] and
+     QFL's binders: a loop's function, a named continuation or the
+     post-expectation's function *)
+  let applies_unknown t =
+    let known =
+      [ Ident.Tvar "min"; Ident.Tvar "max"; QFL.Unif.name;
+        QFL.StochBinders.sup_name; QFL.StochBinders.inf_name;
+        QFL.StochBinders.rnd_name ]
+      @ List.map QFL.Moments.names ~f:QFL.Moments.symbol
+    in
+    Set.exists (Term.fvar_apps_of t) ~f:(function
+      | Term.FunApp (FVar (f, _, _), _, _) ->
+          not (List.exists known ~f:(Ident.tvar_equal f))
+      | _ -> false)
+
+  (* [sampled_continuation ~share pgcl x eqs]: the continuation [eqs.qf] of
+     the sampling statement that draws [x], named ([named_continuation]) when
+     [share] is set and it applies an unknown and tests [x] against the state
+     in a conditional ([applies_unknown], [tests_sampled]); otherwise
+     [choice_outside_integral ~share pgcl eqs].  Named, the sample's binder
+     applies [G] at the sampled state and the conditional stays at the top of
+     [G]'s body, the form a hand-written system takes ([X x =mu ... unif r.
+     Y (x + r) ...] with [Y]'s body the conditional).
+
+     Why: inline, the conditional's condition mentions the binder's variable,
+     so a template that follows the input's conditionals over a function's
+     arguments has no piece for it, and the integral of the enclosing
+     function's piecewise template is taken across breakpoints that move with
+     the sampled value and the state: on a random walk whose second draw is
+     taken only past a threshold the first draw may cross, the inline form
+     gave obligations of degree three in the state and no degree-one
+     certificate, while the named form has one.  A condition on [x] alone
+     splits the integral at fixed points and is integrated exactly inline;
+     naming it only adds a function whose certificate must be searched for
+     (a race decided by one draw took 25-34 s named against 0.4 s inline),
+     so [tests_sampled] asks for another variable in the condition.
+
+     Exact: [named_continuation] adds a fresh non-recursive least-fixpoint
+     equation whose body is [eqs.qf] over the declared variables, so every
+     function's least solution is unchanged (Bekic's lemma) and the binder's
+     body is the same function of the sampled value.  Requires what
+     [named_continuation] requires, and leaves [eqs] as it is otherwise.
+     [share] is off for the side computations, which drop the equations. *)
+  let sampled_continuation ~share pgcl x (eqs : EquationSystem.t) :
+      EquationSystem.t =
+    if share && applies_unknown eqs.qf && tests_sampled x eqs.qf then
+      named_continuation pgcl eqs
+    else choice_outside_integral ~share pgcl eqs
 
   (* [binomial n i] is the binomial coefficient C(n, i), for [0 <= i <= n] *)
   let rec binomial n i =
@@ -754,6 +977,15 @@ end = struct
       let equations, qfs =
         List.fold_map eqs.qfs ~init:eqs.equations ~f:(fun equations qf ->
             let named = shared_continuation ~share pgcl stmt { qf; equations } in
+            (named.equations, named.qf))
+      in
+      { qfs; equations }
+    in
+    (* [sampled_continuation] on each component, likewise *)
+    let sampled_continuation x (eqs : moments) : moments =
+      let equations, qfs =
+        List.fold_map eqs.qfs ~init:eqs.equations ~f:(fun equations qf ->
+            let named = sampled_continuation ~share pgcl x { qf; equations } in
             (named.equations, named.qf))
       in
       { qfs; equations }
@@ -833,9 +1065,9 @@ end = struct
            resolving it separately in each moment bounds the moments without \
            being them, so neither verdict would be about the moment asked"
     | NDCHOICE (t_stmt, f_stmt) ->
-        (* the demonic reading ([`Min]) for a lower bound and the angelic one
-           ([`Max]) for an upper bound, so that the bound holds for every
-           resolution of the choice ([`Min]) or for some ([`Max]) *)
+        (* resolved against the bound: [min] for a lower bound ([`Min]) and
+           [max] for an upper one ([`Max]), so that in either direction the
+           bound holds for every resolution of the choice (every scheduler) *)
         let eqs = shared_continuation ~share pgcl pgcl.stmts eqs in
         let eq_t = wpt_rep { pgcl with stmts = t_stmt } eqs in
         let eq_f = wpt_rep { pgcl with stmts = f_stmt } eqs in
@@ -849,21 +1081,38 @@ end = struct
                  preexpectation of a bound (min for a lower bound, max for an \
                  upper bound), not in the side computations this query needs"
         in
+        (* a branch that is itself a choice of the same kind contributes its
+           alternatives: [max (max a b) c] is written [max a b c], the form a
+           hand-written system has (max is associative), and the one whose
+           monotonicity the bound checker recognises *)
+        let alternatives = function
+          | Term.FunApp (FVar (Ident.Tvar n, _, _), args, _)
+            when String.equal n name ->
+              args
+          | t -> [ t ]
+        in
         {
           qfs =
             List.map2_exn eq_t.qfs eq_f.qfs ~f:(fun t f ->
-                Term.mk_fvar_app (Ident.Tvar name) [ T_real.SReal; T_real.SReal ]
-                  T_real.SReal [ t; f ]);
+                let args = alternatives t @ alternatives f in
+                Term.mk_fvar_app (Ident.Tvar name)
+                  (List.map args ~f:(Fn.const T_real.SReal))
+                  T_real.SReal args);
           equations = PredSet.union eq_t.equations eq_f.equations;
         }
     | SAMPLE (varname, dist, params) ->
         (* [wp(x := D, f) = E_{v ~ D}[f[x := v]]]: the QFL sampling binder,
-           which the bound checker integrates by the distribution's moments *)
+           which the bound checker integrates by the distribution's moments;
+           a continuation that tests [x] is first named
+           ([sampled_continuation]), as for [unif_c] below *)
         let sort =
           List.Assoc.find (sort_env_list_of_decls pgcl) varname
             ~equal:Ident.tvar_equal
         in
-        map (QFL.Moments.mk ?sort dist params varname)
+        let eqs = sampled_continuation varname eqs in
+        { eqs with
+          qfs = List.map eqs.qfs ~f:(QFL.Moments.mk ?sort dist params varname);
+        }
     | TICK r when ert -> { eqs with qfs = time_elapse r eqs.qfs }
     | TICK _ -> eqs
     | OBSERVE fml ->
@@ -872,8 +1121,13 @@ end = struct
     | EVENT _ -> eqs
     (* [x := unif_c(a, b)]: the expectation of the continuation over [x]
        uniform on [a, b], written with the integral binder over [0, 1] at
-       [x = a + (b - a) r] *)
+       [x = a + (b - a) r]; a continuation that resolves a nondeterministic
+       choice over an unknown, or applies an unknown and tests [x] in a
+       conditional, is first named ([sampled_continuation]), so the choice or
+       the conditional is not under the integral.  [r] is taken after the
+       naming, apart from the named continuation's arguments too. *)
     | UNIFORM (x, lo, hi) ->
+        let eqs = sampled_continuation x eqs in
         let r =
           Ident.mk_fresh_tvar_avoiding ~prefix:"r"
             ~taken:(fun v ->
@@ -884,7 +1138,60 @@ end = struct
           T_real.mk_radd lo
             (T_real.mk_rmul (T_real.mk_rsub hi lo) (Term.mk_var r T_real.SReal))
         in
-        map (fun qf -> QFL.Unif.mk r (Term.subst (Map.Poly.singleton x at) qf))
+        {
+          eqs with
+          qfs =
+            List.map eqs.qfs ~f:(fun qf ->
+                QFL.Unif.mk r (Term.subst (Map.Poly.singleton x at) qf));
+        }
+    | CHOOSE _ when List.length eqs.qfs > 1 ->
+        Common.Refusal.refuse
+          "a real-valued choice in a moment query is not reduced: resolving it \
+           separately in each moment bounds the moments without being them"
+    | CHOOSE (x, lo, hi, angelic) -> (
+        (* [x := demonic(a, b)] is resolved like [{ S1 }[]{ S2 }], against
+           the claim: the supremum over [w] in [[a, b]] against an upper bound
+           ([`Max]) and the infimum against a lower one ([`Min]);
+           [x := angelic(a, b)] the other way.  The supremum is the QFL binder
+           [sup w. if a <= w /\ w <= b then F[x := w] else 0], exact because
+           every QFL value is at least 0 and an empty interval has supremum
+           0; the infimum is [inf w in [a, b]. F[x := w]], which is 0 on an
+           empty interval too (the chooser has no move and the run stops), so
+           both readings of a program give a blocked state the same value.
+           Which pairing of binder and bound a solver reads, and how, is the
+           solver's: MuVal reads a supremum against an upper bound as a
+           universal choice and the two angelic pairings by a witness, and
+           refuses an infimum against a lower bound (the demonic one). *)
+        let side =
+          match nd with
+          | None ->
+              Common.Refusal.refuse
+                "a real-valued choice is resolved only in the preexpectation \
+                 of a bound, not in the side computations this query needs"
+          | Some `Max -> if angelic then `Inf else `Sup
+          | Some `Min -> if angelic then `Sup else `Inf
+        in
+        let w =
+          Ident.mk_fresh_tvar_avoiding ~prefix:"w"
+            ~taken:(fun v ->
+              List.exists eqs.qfs ~f:(fun qf -> Set.mem (Term.tvs_of qf) v))
+            ()
+        in
+        let wv = Term.mk_var w T_real.SReal in
+        match side with
+        | `Inf ->
+            map (fun qf ->
+                QFL.StochBinders.mk_inf w lo hi
+                  (Term.subst (Map.Poly.singleton x wv) qf))
+        | `Sup ->
+            let inside =
+              Formula.and_of [ Formula.leq lo wv; Formula.leq wv hi ]
+            in
+            map (fun qf ->
+                QFL.StochBinders.mk_sup w
+                  (T_bool.mk_if_then_else (T_bool.of_formula inside)
+                     (Term.subst (Map.Poly.singleton x wv) qf)
+                     (T_real.rzero ()))))
 
   (* the preexpectation of the last component, with every equation *)
   let wpt_vector ~print ~share ~ert ~fail ~err ~nd (pgcl : t) fs =
@@ -947,11 +1254,20 @@ and Query : sig
       [phi] (Spot's syntax, events as propositions) *)
   type omega = { ltl : string; okind : bound_kind; ovalue : Term.t; ostrict : bool }
 
+  (** [?Dist[p1: c1, ..., pn: cn] spec]: [cells] are the names [pi] with
+      their conditions [ci] on a final state, in order (a final state is in
+      the cell of the first condition it satisfies, and in none if it
+      satisfies none); [spec] is a formula over the names, read as
+      probabilities.  The query asks that for every scheduler the
+      probabilities of terminating in the cells satisfy [spec]. *)
+  type dist = { cells : (Ident.tvar * Formula.t) list; spec : Formula.t }
+
   type t =
     | Expectation of Term.t
     | Probability of Formula.t
     | Bound of bound
     | Omega of omega
+    | Dist of dist
 
   val mk_expectation : Term.t -> t
   val mk_bound :
@@ -967,6 +1283,7 @@ and Query : sig
   val of_term : t -> Term.t
   val bound_of : t -> bound option
   val mk_omega : string -> bound_kind -> ?strict:bool -> Term.t -> t
+  val mk_dist : (Ident.tvar * Formula.t) list -> Formula.t -> t
 
   (** which of the three query forms this is, for a message the user reads *)
   val describe : t -> string
@@ -992,11 +1309,20 @@ end = struct
       [phi] (Spot's syntax, events as propositions) *)
   type omega = { ltl : string; okind : bound_kind; ovalue : Term.t; ostrict : bool }
 
+  (** [?Dist[p1: c1, ..., pn: cn] spec]: [cells] are the names [pi] with
+      their conditions [ci] on a final state, in order (a final state is in
+      the cell of the first condition it satisfies, and in none if it
+      satisfies none); [spec] is a formula over the names, read as
+      probabilities.  The query asks that for every scheduler the
+      probabilities of terminating in the cells satisfy [spec]. *)
+  type dist = { cells : (Ident.tvar * Formula.t) list; spec : Formula.t }
+
   type t =
     | Expectation of Term.t
     | Probability of Formula.t
     | Bound of bound
     | Omega of omega
+    | Dist of dist
 
   let mk_expectation expr = Expectation expr
   let mk_bound post kind ?(strict = false) ?(transformer = Cwp) value =
@@ -1016,6 +1342,8 @@ end = struct
   let mk_omega ltl okind ?(strict = false) ovalue =
     Omega { ltl; okind; ovalue; ostrict = strict }
 
+  let mk_dist cells spec = Dist { cells; spec }
+
   let transformer_of_string = function
     | "cwp" -> Some Cwp
     | "cwlp" -> Some Cwlp
@@ -1028,11 +1356,14 @@ end = struct
     | Expectation expr -> expr
     | Probability fml -> T_bool.of_formula fml
     | Bound { post; _ } -> post
-    | Omega _ -> T_real.rone ()
+    | Omega _ | Dist _ -> T_real.rone ()
 
   let bound_of = function Bound bound -> Some bound | _ -> None
 
   let describe = function
+    | Dist { cells; _ } ->
+        sprintf "a constraint on the distribution over %d final cells"
+          (List.length cells)
     | Omega { ltl; _ } -> sprintf "a bound on the probability of the property %s" ltl
     | Expectation _ -> "the expected value of an expression"
     | Probability _ -> "the probability of a condition"

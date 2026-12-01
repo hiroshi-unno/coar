@@ -22,6 +22,10 @@
 open Core
 open Ext
 
+let or_error_try_with_sync f =
+  try Ok (f ())
+  with exn when not (Timer.is_async exn) -> Error (Error.of_exn exn)
+
 let bvnot n x =
   let mask = Z.(shift_left one n - one) in
   Z.logand (Z.lognot x) mask
@@ -160,7 +164,7 @@ module ExtFile = struct
 
   let unwrap_or_abort = function
     | Filename name ->
-        ignore (printf "Filename %s cannot unwrap" name);
+        eprintf "Filename %s cannot unwrap\n%!" name;
         assert false
     | Instance a -> a
 end
@@ -204,7 +208,8 @@ module ConfigRegistry = struct
 
   let serialize_full f =
     try ConfigJsonRuntime.with_full f
-    with exn -> raise (Full_serialization_failed exn)
+    with exn when not (Timer.is_async exn) ->
+      raise (Full_serialization_failed exn)
 
   type entry = {
     name : string;
@@ -244,7 +249,8 @@ end = struct
         Or_error.map (X.instantiate x) ~f:(fun x -> ExtFile.Instance x)
     | ExtFile.Filename filename -> (
         let open Or_error in
-        try_with (fun () -> Yojson.Safe.from_file filename) >>= fun raw_json ->
+        or_error_try_with_sync (fun () -> Yojson.Safe.from_file filename)
+        >>= fun raw_json ->
         match X.of_yojson raw_json with
         | Ok x -> X.instantiate x >>= fun x -> Ok (ExtFile.Instance x)
         | Error msg ->
@@ -301,7 +307,9 @@ module Command : sig
   val async_command : string -> string list -> Core_unix.Process_channels.t
 
   val read_process :
-    string -> f:(In_channel.t -> 'a) -> 'a * Core_unix.Exit_or_signal.t
+    string ->
+    f:(Pid.t -> In_channel.t -> 'a) ->
+    'a * Core_unix.Exit_or_signal.t
 
   val sync_command : string -> string list -> string list -> string list
 end = struct
@@ -316,35 +324,96 @@ end = struct
 
   let async_command (name : string) (arguments : string list) :
       Core_unix.Process_channels.t =
-    Core_unix.open_process_full
-      (sprintf "bash -c '%s %s 2>&1'" name (String.concat ~sep:" " arguments))
-      ~env:(Core_unix.environment ())
-
-  (* close_process_in owns both channel closure and waiting for the shell.
-     Reading (including a raising signal handler) must stay inside its scope. *)
-  let read_process command ~f =
-    let status = ref None in
-    let channel = Core_unix.open_process_in command in
-    let value =
-      Exn.protect
-        ~f:(fun () -> f channel)
-        ~finally:(fun () -> status := Some (Core_unix.close_process_in channel))
+    (* Keep stderr merged into stdout, as the callers' error diagnostics
+       require, without interpolating the program or its arguments into shell
+       syntax.  The fixed script passes every variable value through ["$@"]. *)
+    let shell = "/bin/sh" in
+    let argv =
+      Array.of_list
+        ([ shell; "-c"; "\"$@\" 2>&1"; "sh"; name ] @ arguments)
     in
-    (value, Option.value_exn !status)
+    let stdout, stdin, stderr =
+      Caml_unix.open_process_args_full shell argv (Core_unix.environment ())
+    in
+    { Core_unix.Process_channels.stdin; stdout; stderr }
+
+  (* The stdout pipe and the process that writes it have one owner.  Use the
+     parent's stdin and stderr, as [open_process_in] did, but keep the pid so
+     an abandoned read or wait can stop the whole command tree before it is
+     reaped. *)
+  let read_process command ~f =
+    let open Core_unix in
+    let proc =
+      create_process_with_fds ~prog:"/bin/sh" ~args:[ "-c"; command ]
+        ~stdin:(Fd_spec.Use_this stdin) ~stdout:Fd_spec.Generate
+        ~stderr:(Fd_spec.Use_this stderr) ()
+    in
+    let channel = in_channel_of_descr proc.stdout in
+    let close_channel () =
+      try In_channel.close channel
+      with exn_ when not (Timer.is_async exn_) -> ()
+    in
+    let reaped = ref false in
+    let poll_wait () =
+      let old_mask =
+        Caml_threads.Thread.sigmask Caml_unix.SIG_BLOCK
+          [ Stdlib.Sys.sigalrm; Stdlib.Sys.sigvtalrm; Stdlib.Sys.sigint ]
+      in
+      Exn.protect
+        ~f:(fun () ->
+          match wait_nohang (`Pid proc.pid) with
+          | None -> None
+          | Some (_, status) ->
+              reaped := true;
+              Some status)
+        ~finally:(fun () ->
+          ignore
+            (Caml_threads.Thread.sigmask Caml_unix.SIG_SETMASK old_mask
+              : int list))
+    in
+    let rec wait_owned () =
+      match poll_wait () with
+      | Some status -> status
+      | None ->
+          Caml_threads.Thread.delay 0.01;
+          wait_owned ()
+    in
+    Timer.protect
+      ~finally:(fun () ->
+        if not !reaped then (
+          ForkGuard.kill_tree (Pid.to_int proc.pid);
+          close_channel ();
+          ignore (wait_owned () : Exit_or_signal.t));
+        close_channel ())
+      (fun () ->
+        let value = f proc.pid channel in
+        close_channel ();
+        let status = wait_owned () in
+        (value, status))
 
   let sync_command (name : string) (arguments : string list)
       (input : string list) : string list =
     let pcs = async_command name arguments in
+    let pid = Caml_unix.process_full_pid (pcs.stdout, pcs.stdin, pcs.stderr) in
     let status = ref None in
-    (* Failed buffered writes still need stdin closed before close/wait. *)
+    let async_exit = ref false in
+    (* A synchronous I/O failure still closes and waits as before.  An
+       asynchronous exit owns the whole child tree first: otherwise
+       [close_process_full] can wait forever for a solver (or a descendant
+       holding stdout) after the caller's deadline has already expired. *)
     let out =
-      Exn.protect
-        ~f:(fun () ->
-          output_lines pcs.stdin input;
-          map_channel_lines Fn.id pcs.stdout)
+      Timer.protect
         ~finally:(fun () ->
+          if !async_exit then ForkGuard.kill_tree pid;
           Out_channel.close_no_err pcs.stdin;
           status := Some (Core_unix.close_process_full pcs))
+        (fun () ->
+          try
+            output_lines pcs.stdin input;
+            map_channel_lines Fn.id pcs.stdout
+          with error ->
+            if Timer.is_async error then async_exit := true;
+            raise error)
     in
     match Option.value_exn !status with
     | Ok _ -> out
@@ -936,7 +1005,8 @@ end
 
 (* The [Failure] message the Z3 decoder raises when an answer holds a Z3
    built-in this tree has no term for (such as [seq.nth_u], Z3's
-   uninterpreted out-of-range part of [seq.nth]).  It lives here, below both
+   uninterpreted out-of-range part of [seq.nth], in a model or a Spacer
+   answer; quantifier elimination reads it back).  It lives here, below both
    the decoder and the callers that recover from it, so that the text raised
    and the text recognised are one definition. *)
 module UnreadableAnswer = struct

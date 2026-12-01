@@ -37,12 +37,18 @@ end
 let stats_on_stderr = Option.is_some (Sys.getenv "COAR_SPACER_STATS")
 
 (* With [COAR_SPACER_DUMP=<dir>] in the environment, every fixedpoint query
-   also writes the system exactly as Z3 receives it (Z3's fixedpoint syntax,
-   as [Z3.Fixedpoint.to_string_q] prints it) to [<dir>/spacer_<pid>_<n>.smt2],
+   also writes the system Z3 received, as [Z3.Fixedpoint.to_string_q]
+   prints it (Z3's fixedpoint syntax), to [<dir>/spacer_<pid>_<n>.smt2],
    [n] counting the queries of the process, so that the queries a caller
-   asks (MuCyc's interpolation) can be replayed by the z3 binary with other
-   options.  The solver's parameters are not written.  Observation only; off,
-   it is one test per query. *)
+   asks (MuCyc's interpolation) can be replayed alone.  The file is not a
+   z3 command-line input as written: [to_string_q] prints the query clause
+   as an [(assert ...)], which the command-line reader takes as a background
+   axiom and the Spacer engine then refuses, so a replay rewrites it as a
+   [(rule ...)] first; and the solver's parameters (set in [mk_solver]
+   below) are not written, so a replay passes them itself.  The printed
+   text has n-ary conjunctions where this module hands Z3 binary nests, so
+   a replay's time need not be the query's.  Observation only; off, it is
+   one test per query. *)
 let dump_dir = Sys.getenv "COAR_SPACER_DUMP"
 let dump_count = Atomic.make 0
 
@@ -148,14 +154,16 @@ end
    rule of the new query is subsumed by an old one, which the fresh query
    predicate Z3 makes per query never is, so carrying them is done by hand.
 
-   Contract: the caller turns capturing on ([capturing]), takes the last
+   Contract: the caller turns capturing on ([with_scope]), takes the last
    capture together with the problem it was made from ([take_for], by
    physical equality, so an intervening solve of anything else yields
-   nothing), and seeds the next solve with it ([seed_next]) only when that
+   nothing), and seeds the next solve with it ([with_seed]) only when that
    solve's problem is a strengthening of the captured one.  Every solve
    consumes the seed and drops the previous capture, so a capture never
-   outlives the next solve and a seed is never applied twice.  Process-global
-   and not domain-safe: it serves a caller that asks one solve at a time. *)
+   outlives the next solve and a seed is never applied twice.  The mutable
+   state belongs to one dynamically scoped operation in one domain.  A child
+   domain starts with an empty state: a carry contains native Z3 values owned
+   by its domain and must not be shared with or cloned into another one. *)
 module Carry = struct
   type t = {
     src : PCSP.Problem.t;
@@ -166,10 +174,8 @@ module Carry = struct
     ctx : Z3.context;
   }
 
-  let capturing = ref false
-
   (* Capture when the query ends undecided (Z3's budget ran out, or
-     [unknown]), independently of [capturing], which captures after a
+     [unknown]), independently of the scope's [capturing], which captures after a
      counterexample.  The lemmas of an interrupted query are each one Spacer
      had proved when it added it, so they over-approximate the system's
      derivable facts exactly as a finished query's do; the reader that seeds
@@ -177,25 +183,89 @@ module Carry = struct
      decided query is not touched: reading the covers before the answer is
      read can change which counterexample Z3 returns.  Off unless a caller
      turns it on for its own solves. *)
-  let capture_undecided =
-    ref false (* global-ok: a switch its one caller sets around its own solve and restores *)
-  let last : t option ref = ref None
-  let seed : t option ref = ref None
+  type state = {
+    mutable capturing : bool;
+    mutable capture_undecided : bool;
+    mutable last : t option;
+    mutable seed : t option;
+    mutable last_seeded : int;
+    mutable last_capture_secs : float;
+  }
+
+  let create_state ?(capturing = false) () =
+    {
+      capturing;
+      capture_undecided = false;
+      last = None;
+      seed = None;
+      last_seeded = 0;
+      last_capture_secs = 0.;
+    }
+
+  let state_key : state Domain.DLS.key =
+    Domain.DLS.new_key
+      ~split_from_parent:(fun _ -> create_state ())
+      create_state
+
+  let state () = Domain.DLS.get state_key
+
+  let with_scope ~capturing f =
+    let saved = state () in
+    Common.Timer.protect
+      ~finally:(fun () -> Domain.DLS.set state_key saved)
+      (fun () ->
+        Domain.DLS.set state_key (create_state ~capturing ());
+        f ())
+
+  let with_capture_undecided f =
+    let s = state () in
+    let saved = s.capture_undecided in
+    Common.Timer.protect
+      ~finally:(fun () -> s.capture_undecided <- saved)
+      (fun () ->
+        s.capture_undecided <- true;
+        f ())
+
+  let with_seed seed f =
+    let s = state () in
+    let saved = s.seed in
+    Common.Timer.protect
+      ~finally:(fun () -> s.seed <- saved)
+      (fun () ->
+        s.seed <- seed;
+        f ())
+
+  let capturing () = (state ()).capturing
+  let capture_undecided () = (state ()).capture_undecided
+
+  let take_seed () =
+    let s = state () in
+    let seed = s.seed in
+    s.seed <- None;
+    seed
+
+  let reset_solve () =
+    let s = state () in
+    s.last <- None;
+    s.last_seeded <- 0;
+    s.last_capture_secs <- 0.
 
   let take_for pcsp =
-    match !last with
+    let s = state () in
+    match s.last with
     | Some c when phys_equal c.src pcsp ->
-        last := None;
+        s.last <- None;
         Some c
     | _ -> None
 
-  let seed_next c = seed := c
+  let set_last c = (state ()).last <- c
   let size c = List.length c.covers
-
-  (* diagnostics of the last solve: lemmas added from a seed, and the
-     seconds the capture after it took (0 when none was made) *)
-  let last_seeded = ref 0
-  let last_capture_secs = ref 0.
+  let incr_last_seeded () =
+    let s = state () in
+    s.last_seeded <- s.last_seeded + 1
+  let last_seeded () = (state ()).last_seeded
+  let set_last_capture_secs secs = (state ()).last_capture_secs <- secs
+  let last_capture_secs () = (state ()).last_capture_secs
 end
 
 (* [read_answer phi]: the predicate definitions read off the conjuncts of
@@ -454,6 +524,12 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
         Z3.Params.add_int params
           (Z3.Symbol.mk_string ctx "spacer.blast_term_ite_inflation")
           n);
+    (* [None] sets nothing, so Spacer keeps Z3's default arithmetic solver
+       (2, the older one) exactly as before the field existed. *)
+    Option.iter config.arith_solver ~f:(fun n ->
+        Z3.Params.add_int params
+          (Z3.Symbol.mk_string ctx "spacer.arith.solver")
+          n);
     (* A non-empty [xform_options] says exactly which transformations run:
        the named ones on, the other known ones off (Z3's defaults turn all
        four on whenever nothing above turned them off).  [Config.check_xforms]
@@ -499,11 +575,8 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
     let census = Census.on () in
     (* [Carry]: this solve consumes the seed and drops the last capture *)
     let pcsp_in = pcsp in
-    let seed0 = !Carry.seed in
-    Carry.seed := None;
-    Carry.last := None;
-    Carry.last_seeded := 0;
-    Carry.last_capture_secs := 0.;
+    let seed0 = Carry.take_seed () in
+    Carry.reset_solve ();
     let t_start = Common.PhaseTime.now () in
     let _, pcsp =
       Preprocessor.preprocess ~purpose:Preprocessing.Preprocessor.Purpose.decide
@@ -551,8 +624,16 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
          0.2 GB.  So collect before making a context once the native part of
          the resident set (the OCaml heap excluded) has grown by the
          synthesizer's threshold since the last collection;
-         the queries are the same, only the collector's timing changes. *)
-      Z3Smt.Z3interface.full_major_if_resident_grew ();
+         the queries are the same, only the collector's timing changes.
+         [~trim:true]: the contexts such a collection frees go back to the C
+         heap in many small blocks, which glibc keeps resident; on the same
+         game the resident set stayed at 6.8-7.7 GB after collections that
+         had brought Z3's allocation to under 0.2 GB, and a probe returning
+         the free pages ([malloc_trim]) every few seconds held it near 0.9 GB
+         between checks.  The trim runs only when the collection does (one
+         walk of the C heap's free lists, small beside the full collection
+         before it), and changes no value the solver reads. *)
+      Z3Smt.Z3interface.full_major_if_resident_grew ~trim:true ();
       Z3.mk_context options
     in
     let solver =
@@ -713,6 +794,58 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
        for the fixedpoint object (a goal clause as [forall xs. body => false]),
        to be asserted to the HORN-logic solver instead of added as a rule. *)
     let horn_clauses = ref [] in
+    (* [t = C] and [t <> C], for [C] a constructor without arguments, written
+       back as the recognizer [is_C t] and its negation: the same formula,
+       since a datatype value equals [C] exactly when its constructor is [C].
+       Why: the simplifier turns every recognizer of such a constructor into
+       that equality, and Z3's Horn engine accepts a selector applied in a
+       rule only when the rule shows, by recognizers, that its argument has
+       the selector's constructor (a negated recognizer of every other
+       constructor does).  An equality with [[]] does not count there, so a
+       rule [not (x = []) /\ ... head x ...] was refused with "Uninterpreted
+       'head'" and the backend answered unknown at once on a problem Spacer
+       decides when the guard is written [not (is_[] x)].
+       Only a clause that applies a selector is rewritten: the recognizer is
+       of use only there, and elsewhere the equality is what Z3 can turn into
+       a substitution -- rewriting every clause made Spacer run past 30 s on
+       an append problem it refutes in 0.1 s when the base case keeps
+       [l1 = nil].
+       Assumes: nothing.  Guarantees: an equivalent formula. *)
+    let nullary_cons_eqs_as_recognizers phi =
+      let applies_selector =
+        let found = ref false in
+        Formula.iter_term phi ~f:(fun t ->
+            if T_dt.is_sel t then found := true);
+        !found
+      in
+      if not applies_selector then phi
+      else
+      let nullary = function
+        | Term.FunApp (T_dt.DTCons (name, _, dt), [], _)
+          when Datatype.is_base dt name ->
+            Some (name, dt)
+        | _ -> None
+      in
+      Formula.map_atom ~f:(fun atom ->
+          match atom with
+          | Atom.App (Predicate.Psym ((T_bool.Eq | T_bool.Neq) as op), [ t1; t2 ], _)
+            -> (
+              let rec_of =
+                match (nullary t2, nullary t1) with
+                | Some c, _ -> Some (c, t1)
+                | None, Some c -> Some (c, t2)
+                | None, None -> None
+              in
+              match rec_of with
+              | Some ((name, dt), t) ->
+                  Formula.mk_atom
+                  @@ (match op with
+                     | T_bool.Eq -> T_dt.mk_is_cons
+                     | _ -> T_dt.mk_is_not_cons)
+                       dt name t
+              | None -> Formula.mk_atom atom)
+          | _ -> Formula.mk_atom atom) phi
+    in
     let qs =
       convert_all @@ fun () ->
       PCSP.Problem.clauses_of pcsp
@@ -762,6 +895,7 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
              let quantified_senv, phi' =
                Formula.rm_quant ~forall:true @@ Formula.mk_imply body head
              in
+             let phi' = nullary_cons_eqs_as_recognizers phi' in
              (*print_endline @@ "d: " ^ Formula.str_of phi';*)
              let senv =
                Map.Poly.to_alist
@@ -848,7 +982,7 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
             then
               try
                 Z3.Fixedpoint.add_cover solver level decl lemma;
-                incr Carry.last_seeded
+                Carry.incr_last_seeded ()
               with Z3.Error _ -> ()));
     let capture () =
       let t0 = Common.PhaseTime.now () in
@@ -867,9 +1001,9 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
                         ~f:Fn.id)
                      ~f:at)
            in
-           Carry.last := Some { Carry.src = pcsp_in; covers; ctx }
-         with Z3.Error _ -> Carry.last := None);
-      Carry.last_capture_secs := Common.PhaseTime.now () -. t0
+           Carry.set_last (Some { Carry.src = pcsp_in; covers; ctx })
+         with Z3.Error _ -> Carry.set_last None);
+      Carry.set_last_capture_secs (Common.PhaseTime.now () -. t0)
     in
     let t_conv = Common.PhaseTime.now () in
     let report outcome =
@@ -1121,7 +1255,7 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
                   PCSP.Problem.Unknown)
           | Z3.Solver.SATISFIABLE -> (
               Debug.print @@ lazy "Satisfiable!";
-              if !Carry.capturing then capture ();
+              if Carry.capturing () then capture ();
               match Z3.Fixedpoint.get_answer solver with
               | Some expr ->
                   Debug.print @@ lazy ("Spacer model: " ^ Z3.Expr.to_string expr);
@@ -1160,7 +1294,7 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
                   end
               | None -> PCSP.Problem.Unsat None)
           | Z3.Solver.UNKNOWN ->
-              if !Carry.capture_undecided then capture ();
+              if Carry.capture_undecided () then capture ();
               PCSP.Problem.Unknown
         in
         loop ()
@@ -1180,7 +1314,7 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
         (* The caller's budget: its alarm is taken in OCaml code, so only after
            Z3, whose own limit is the same budget, has returned from the
            query; the lemmas are read before the timeout goes on unchanged. *)
-        if !Carry.capture_undecided then capture ();
+        if Carry.capture_undecided () then capture ();
         raise e
     | Z3.Error reason ->
       report ("z3error:" ^ reason);
@@ -1192,7 +1326,7 @@ module Make (Cfg : Config.ConfigType) : SolverType = struct
          success path does. *)
       let solution =
         if String.(reason = "spacer canceled" || reason = "canceled") then (
-          if !Carry.capture_undecided then capture ();
+          if Carry.capture_undecided () then capture ();
           PCSP.Problem.Timeout)
         else (
           Debug.print @@ lazy (sprintf "Z3 Error: %s" reason);

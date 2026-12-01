@@ -220,9 +220,21 @@ module Make (Cfg : Config.ConfigType) = struct
      [erased_constants], the argument positions the optimizer removed as
      constant are added to it (see [MuCLP.Optimizer.OptimizerType]) *)
   let preprocess ?(id = None) ?(elim_forall = true) ?(elim_exists = true)
-      ?(elim_pvar_args = true) ?erased_constants muclp =
+      ?(elim_pvar_args = true) ?(no_passthrough = false) ?erased_constants
+      muclp =
     let open Or_error in
     optimizer_cfg >>= fun optimizer_cfg ->
+    (* [no_passthrough]: the configured optimizer with only the predicates
+       called once inlined (an inlining withheld never changes a fixpoint) *)
+    let optimizer_cfg =
+      if no_passthrough then
+        {
+          optimizer_cfg with
+          MuCLP.Optimizer.Config.inline_cycle_passthrough =
+            MuCLP.Optimizer.Config.No_passthrough;
+        }
+      else optimizer_cfg
+    in
     Ok (MuCLP.Optimizer.make optimizer_cfg)
     >>= fun (module Optimizer : MuCLP.Optimizer.OptimizerType) ->
     (* always: a predicate applied without a definition would otherwise reach
@@ -380,6 +392,135 @@ module Make (Cfg : Config.ConfigType) = struct
     (* the tier table read as positions of the problem the reduction receives,
        before [aconv_tvar] renames its parameters (it keeps their positions) *)
     let tier_positions = TemplateTiers.positions tiers muclp in
+    (* the declared candidate atoms, likewise read by parameter name before
+       the renaming, and only for the primal: the dual's unknowns stand for
+       complements, for which a declared invariant is no candidate *)
+    (* the generated split disjunctions are kept apart from the declared
+       atoms ([late]), so that the Houdini pre-pass can try the declared
+       atoms alone first ([PCSP.Params.late_candidate_atoms]) *)
+    let (declared, declared_lost), (late, late_lost), later =
+      if String.equal side "dual" then
+        ((Map.Poly.empty, []), (Map.Poly.empty, []), [])
+      else
+        let split, later_problems, generated =
+          DeclaredCandidates.split_disjunction_problem
+            ~access_paths:config.access_path_clauses
+            ~limit:config.split_disjunction_candidates
+            ~clause_limit:config.universal_clause_candidates muclp
+        in
+        List.iter generated ~f:(fun (p, n, m, a1, a2) ->
+            if a1 > 0 || a2 > 0 then
+              Debug.print ~id
+              @@ lazy
+                   (sprintf "declared candidates (%s): %d access-path \
+                             clause(s) of tier 1 and %d of tier 2 generated \
+                             for %s"
+                      side a1 a2 (Ident.name_of_pvar p));
+            if n > 0 then
+              Debug.print ~id
+              @@ lazy
+                   (sprintf "declared candidates (%s): %d split disjunction(s) \
+                             generated for %s"
+                      side n (Ident.name_of_pvar p));
+            if m > 0 then
+              Debug.print ~id
+              @@ lazy
+                   (sprintf "declared candidates (%s): %d universal clause(s) \
+                             generated for %s"
+                      side m (Ident.name_of_pvar p)));
+        let late = DeclaredCandidates.of_muclp split in
+        let later = List.map later_problems ~f:DeclaredCandidates.of_muclp in
+        (* the generated atoms themselves, one line each: what a reader asks
+           when an expected invariant is or is not among them *)
+        Map.Poly.iteri (fst late) ~f:(fun ~key ~data:(_, atoms) ->
+            List.iteri atoms ~f:(fun i phi ->
+                Debug.print ~id
+                @@ lazy
+                     (sprintf "generated candidate (%s) %s #%d: %s" side
+                        (Ident.name_of_tvar key) i (Formula.str_of phi))));
+        List.iteri later ~f:(fun t (m, _) ->
+            Map.Poly.iteri m ~f:(fun ~key ~data:(_, atoms) ->
+                List.iteri atoms ~f:(fun i phi ->
+                    Debug.print ~id
+                    @@ lazy
+                         (sprintf "generated candidate (%s) %s tier %d #%d: %s"
+                            side (Ident.name_of_tvar key) (t + 2) i
+                            (Formula.str_of phi)))));
+        (* [quorum_clause_candidates]: the generated quorum clauses, which
+           arrive among the declared candidates, become a generated tier of
+           their own placed first, so that the Houdini pre-pass tries the
+           declared atoms alone, then with the quorum clauses, then with
+           each earlier tier in turn.  Exact as a search order (a fixed
+           point of fewer atoms is still inductive and passes the same final
+           check), and the last run, and every reader of all the atoms,
+           reads the atoms in the order they had before.  Why: a quorum
+           clause nests [exists n] under [forall Q] and Z3 decides its
+           checks slowly (about 45 s for six members), which the problems
+           the declared atoms solve alone paid in their only run.  Without
+           a quorum clause nothing moves. *)
+        let own, tiers =
+          if not config.quorum_clause_candidates then (muclp, [])
+          else
+            let own, quorum = DeclaredCandidates.quorum_clauses_apart muclp in
+            let quorum = DeclaredCandidates.of_muclp quorum in
+            if Map.Poly.is_empty (fst quorum) then (muclp, [])
+            else (
+              Map.Poly.iteri (fst quorum) ~f:(fun ~key ~data:(_, atoms) ->
+                  Out_channel.eprintf
+                    "[quorum-clauses] tier (%s): %d member(s) of %s read after \
+                     the declared atoms\n%!"
+                    side (List.length atoms) (Ident.name_of_tvar key));
+              (own, [ quorum ]))
+        in
+        (* [two_index_clauses]: the generated two-index clauses, likewise a
+           generated tier of their own, placed after the quorum clauses' tier
+           (first when there is none), for the same reason and exact in the
+           same way.  Without a two-index clause nothing moves. *)
+        let own, tiers =
+          if not config.two_index_clauses then (own, tiers)
+          else
+            let own', two = DeclaredCandidates.two_index_clauses_apart own in
+            let two = DeclaredCandidates.of_muclp two in
+            if Map.Poly.is_empty (fst two) then (own, tiers)
+            else (
+              Map.Poly.iteri (fst two) ~f:(fun ~key ~data:(_, atoms) ->
+                  Out_channel.eprintf
+                    "[two-index-clauses] tier (%s): %d member(s) of %s read \
+                     after the %s\n%!"
+                    side (List.length atoms) (Ident.name_of_tvar key)
+                    (if List.is_empty tiers then "declared atoms"
+                     else "quorum clauses' tier"));
+              (own', tiers @ [ two ]))
+        in
+        let late, later =
+          match tiers with
+          | [] -> (late, later)
+          | first :: rest ->
+              let none_generated =
+                Map.Poly.is_empty (fst late)
+                && List.for_all later ~f:(fun (m, _) -> Map.Poly.is_empty m)
+              in
+              (* with no other generated atom these tiers are the only ones
+                 (an empty tier after them would repeat the last run); the
+                 atoms the others could not carry are still reported, with
+                 the first tier's *)
+              if none_generated then
+                ( (fst first, snd first @ snd late @ List.concat_map later ~f:snd),
+                  rest )
+              else (first, rest @ (late :: later))
+        in
+        (DeclaredCandidates.of_muclp own, late, later)
+    in
+    let later_lost = List.concat_map later ~f:snd in
+    let later = List.map later ~f:fst in
+    let declared_lost = declared_lost @ late_lost @ later_lost in
+    List.iter declared_lost ~f:(fun (p, atoms) ->
+        Debug.print ~id
+        @@ lazy
+             (sprintf "declared candidates (%s): %d atom(s) of %s not over its \
+                       parameters, not carried: %s"
+                side (List.length atoms) (Ident.name_of_pvar p)
+                (String.concat_map_list ~sep:" | " atoms ~f:Formula.str_of)));
     let muclp =
       let muclp =
         Common.PhaseTime.with_phase "muval-aconv" @@ fun () ->
@@ -458,6 +599,66 @@ module Make (Cfg : Config.ConfigType) = struct
             PCSP.Problem.update_params pfwcsp
             @@ PCSP.Problem.
                  { (params_of pfwcsp) with partial_sol_targets; dep_graph }
+      in
+      (* the declared atoms go to the unknowns that kept their predicate's
+         parameters as they were (same sorts, in order); any other is said
+         and left out, as a least fixpoint's extended unknown is.  The
+         generated ones ([late]) likewise, into their own map *)
+      let pfwcsp =
+        if
+          Map.Poly.is_empty declared && Map.Poly.is_empty late
+          && List.for_all later ~f:Map.Poly.is_empty
+        then pfwcsp
+        else
+          let senv = PCSP.Problem.senv_of pfwcsp in
+          let fits key (xs, _) =
+            match Map.Poly.find senv key with
+            | Some sort ->
+                let sorts = Logic.Sort.args_of sort in
+                List.length sorts = List.length xs
+                && List.for_all2_exn sorts xs ~f:(fun s (_, s') ->
+                       Stdlib.(Logic.ExtTerm.to_old_sort s = s'))
+            | None -> false
+          in
+          let carried what map =
+            let kept, unfit =
+              Map.Poly.partitioni_tf map ~f:(fun ~key ~data -> fits key data)
+            in
+            if not (Map.Poly.is_empty map) then
+              Debug.print ~id
+              @@ lazy
+                   (sprintf "%s (%s): %s%s" what side
+                      (String.concat_map_list ~sep:"; " (Map.Poly.to_alist kept)
+                         ~f:(fun (x, (_, atoms)) ->
+                           sprintf "%s %d atom(s)" (Ident.name_of_tvar x)
+                             (List.length atoms)))
+                      (if Map.Poly.is_empty unfit then ""
+                       else
+                         sprintf "; not carried (no unknown of these sorts): %s"
+                           (String.concat_map_list ~sep:", " (Map.Poly.keys unfit)
+                              ~f:Ident.name_of_tvar)));
+            kept
+          in
+          let kept = carried "declared candidates" declared in
+          let late_kept = carried "generated candidates" late in
+          let later_kept =
+            List.map later ~f:(carried "generated candidates (later tier)")
+          in
+          let params = PCSP.Problem.params_of pfwcsp in
+          PCSP.Problem.update_params pfwcsp
+            {
+              params with
+              candidate_atoms =
+                Map.Poly.merge_skewed params.PCSP.Params.candidate_atoms kept
+                  ~combine:(fun ~key:_ _ declared -> declared);
+              late_candidate_atoms =
+                Map.Poly.merge_skewed params.PCSP.Params.late_candidate_atoms
+                  late_kept ~combine:(fun ~key:_ _ late -> late);
+              later_candidate_atoms =
+                (match later_kept with
+                | [] -> params.PCSP.Params.later_candidate_atoms
+                | _ -> later_kept);
+            }
       in
       if Map.Poly.is_empty tier_positions then pfwcsp
       else
@@ -682,6 +883,37 @@ module Make (Cfg : Config.ConfigType) = struct
               Out_channel.close file;
               Ok (Verdict.Valid, info, evidence (PCSP.Problem.Sat sol) certs)
           | None -> Ok (Verdict.Valid, info, evidence (PCSP.Problem.Sat sol) certs))
+      | (Unsat _, info), _
+        when (not primal) && PCSP.Problem.reads_open_term ~definitions:true pcsp
+        ->
+          (* The dual's [Invalid] is flipped into the query's [valid] by every
+             caller, and the query is valid only if it holds in every model of
+             the background theory, so that reading needs the dual's problem
+             refuted in EVERY model.  A constraint solver's [Unsat] gives less
+             once the problem reads a value the theory leaves open: a refutation
+             realised in one model (a conflict between examples whose joint
+             guard is satisfiable in some model only), which shows the query
+             true in that model alone.  With
+             [P l n =mu (n = 0 /\ hd l = 1) \/ (n > 0 /\ P l (n - 1))] and the
+             query [P nil 2], the dual was refuted where [hd nil = 1] and the
+             run printed [valid], although the query is false wherever
+             [hd nil] is not 1.  The primal's [Unsat] needs one model only (the
+             query fails there, so it is not valid in every model) and is not
+             guarded.
+             Contract: this arm adds no answer; it turns the dual's [Invalid]
+             into [Unknown] when [reads_open_term] holds, which
+             over-approximates "the refutation used an open value", so it may
+             also cost a dual refutation that never read one.  Every caller
+             reads the dual's [Unknown] as undecided: the race waits for the
+             other tasks, the sequential driver tries the primal. *)
+          Out_channel.eprintf
+            "muval-open-term-refutation: declined (dual, answering unknown)\n%!";
+          Debug.print ~id
+          @@ lazy
+               "The dual problem is unsatisfiable, but it reads a value the \
+                theory leaves open: the refutation may hold in some models \
+                only, so the query is not shown valid (answering unknown)";
+          Ok (Unknown, info, None)
       | (Unsat r, info), _ -> Ok (Invalid, info, evidence (PCSP.Problem.Unsat r) Map.Poly.empty)
       | (Unknown, info), _ -> Ok (Unknown, info, None)
       | (OutSpace _, _), _ -> failwith "out of space" (* TODO *)
@@ -1457,7 +1689,7 @@ module Make (Cfg : Config.ConfigType) = struct
      [muclp]'s; [havoc_answered] is set when the run's answer is the havocked
      primal's, whose evidence is then about [havoc_input], not [muclp] *)
   let solve_primal_dual_exc ?tiers ?erased_constants ?havoc_input ?havoc_erased
-      ?havoc_answered muclp =
+      ?havoc_answered ?lasso_input muclp =
     let open Or_error.Monad_infix in
     SendRecords.set id_primal 0;
     SendRecords.set id_dual 0;
@@ -1596,19 +1828,69 @@ module Make (Cfg : Config.ConfigType) = struct
       | Config.Lasso_path_first { max_depth }
         when Violation.is_nontermination_shape muclp ->
           Common.PhaseTime.with_phase "lasso-path-first" @@ fun () ->
-          (match
-             LassoPath.search ~budget_s:Float.infinity ~max_depth ~id:id_mean
-               ~print:(Debug.print ~id:id_mean) muclp
-           with
-          | Ok _ ->
-              Common.PhaseTime.event "lasso-path-answered";
-              true
-          | Error why ->
-              Debug.print @@ lazy ("the bounded lasso search found none: " ^ why);
-              false
-          | exception exn_ when not (Common.Timer.is_async exn_) -> false)
+          let search m =
+            let too_large = ref false in
+            match
+              LassoPath.search ~budget_s:Float.infinity ~max_depth
+                ~relax_ranges:config.lasso_ranges_at_reads ~too_large
+                ~id:id_mean ~print:(Debug.print ~id:id_mean) m
+            with
+            | Ok _ ->
+                Common.PhaseTime.event "lasso-path-answered";
+                `Found
+            | Error why ->
+                Debug.print
+                @@ lazy ("the bounded lasso search found none: " ^ why);
+                if !too_large then `Too_large else `None
+            | exception exn_ when not (Common.Timer.is_async exn_) -> `None
+          in
+          (match search muclp with
+          | `Found -> true
+          | `None -> false
+          | `Too_large -> (
+              (* The search's question has one copy of the reachable bodies
+                 per step, so its size is that of the bodies; the
+                 pass-through inlining copies a predicate into each of its
+                 callers, and a loop whose body is two predicates, the second
+                 called from several places in the first, becomes one body
+                 several times their sum (a ring of state machines: 6 times,
+                 over the cap at depth 2).  The received problem optimized
+                 without that inlining is the same problem (withholding an
+                 inlining changes no fixpoint) with each body once; its round
+                 takes more steps, but each step is small.  Asked only when it
+                 is smaller, and a lasso found is replayed on it as always. *)
+              match lasso_input with
+              | None -> false
+              | Some input -> (
+                  match
+                    preprocess ~id:id_mean ~elim_forall:true ~elim_exists:true
+                      ~elim_pvar_args:true ~no_passthrough:true input
+                  with
+                  | Ok m
+                    when Violation.is_nontermination_shape m
+                         && MuCLP.Problem.ast_size_of m
+                            < MuCLP.Problem.ast_size_of muclp -> (
+                      Common.PhaseTime.event "lasso-path-unshared";
+                      Debug.print
+                      @@ lazy
+                           (sprintf
+                              "the bounded lasso search on the problem without \
+                               pass-through inlining (%d against %d nodes)"
+                              (MuCLP.Problem.ast_size_of m)
+                              (MuCLP.Problem.ast_size_of muclp));
+                      match search m with
+                      | `Found -> true
+                      | `None | `Too_large -> false)
+                  | Ok _ | Error _ -> false
+                  | exception exn_ when not (Common.Timer.is_async exn_) ->
+                      false)))
       | _ -> false
     in
+    (* with COAR_LASSO_FIRST_EXIT set, the run ends here (an instrument for a
+       census of where the search before the race acts: its phase events are
+       read from the phase report) *)
+    if Option.is_some (Sys.getenv "COAR_LASSO_FIRST_EXIT") then
+      Common.ProcessExit.exit (if lasso_first then 0 else 3);
     if lasso_first then
       Ok (Verdict.Invalid, 0, ground_evidence muclp)
     else
@@ -1673,7 +1955,8 @@ module Make (Cfg : Config.ConfigType) = struct
         Some
           (Util.Task.async pool (fun () ->
                Common.PhaseTime.with_phase "lasso-path" @@ fun () ->
-               LassoPath.search ~budget_s:Float.infinity ~id:id_lasso
+               LassoPath.search ~budget_s:Float.infinity
+                 ~relax_ranges:config.lasso_ranges_at_reads ~id:id_lasso
                  ~print:(Debug.print ~id:id_lasso)
                  muclp))
     in
@@ -1959,7 +2242,7 @@ module Make (Cfg : Config.ConfigType) = struct
           preprocess ~id:id_mean ~elim_forall:true ~elim_exists:true
             ~elim_pvar_args:true muclp
           >>= solve_primal_dual_exc ?tiers ?erased_constants ?havoc_input
-                ?havoc_erased ~havoc_answered)
+                ?havoc_erased ~havoc_answered ~lasso_input:muclp)
     >>= function
     | sol, info, ev ->
         Debug.print @@ lazy "=========================";
@@ -2169,6 +2452,55 @@ module Make (Cfg : Config.ConfigType) = struct
         in
         Out_channel.eprintf "[definitional-subst] rewritten=%d binders_left=%d\n%!"
           rewritten kept;
+        muclp
+    in
+    (* [quorum_clause_candidates]: the generated quorum clauses join the
+       declared candidates here, on the problem as received, before the
+       preprocessing Skolemises the bodies' existentials (a quorum premise
+       [forall m. Q[m] => G] under a negation is such an existential); the
+       body may already be in negation normal form, which the generator
+       reads.  The preprocessing then carries them by parameter name like
+       declared ones, and [pfwcsp_of] takes them apart again into a
+       generated tier of their own, read after the declared atoms alone.
+       Hints only. *)
+    let muclp =
+      if not config.quorum_clause_candidates then muclp
+      else
+        let muclp, counts = DeclaredCandidates.quorum_clause_problem muclp in
+        List.iter counts ~f:(fun (p, guards, n) ->
+            Out_channel.eprintf
+              "[quorum-clauses] %s: %d guard(s), %d candidate(s) added\n%!"
+              (Ident.name_of_pvar p) guards n);
+        Out_channel.eprintf "[quorum-clauses] total=%d\n%!"
+          (List.sum (module Int) counts ~f:(fun (_, _, n) -> n));
+        List.iter muclp.MuCLP.Problem.preds ~f:(fun (q : MuCLP.Pred.t) ->
+            List.iter q.candidates ~f:(fun phi ->
+                Debug.print
+                @@ lazy
+                     (sprintf "candidate of %s: %s" (Ident.name_of_pvar q.name)
+                        (Formula.str_of phi))));
+        muclp
+    in
+    (* [two_index_clauses]: the generated two-index clauses join the declared
+       candidates here, as the quorum clauses do and for the same reason (the
+       body as received, before the preprocessing rewrites it), and
+       [pfwcsp_of] takes them apart into a tier of their own after the
+       quorum clauses' tier.  Hints only. *)
+    let muclp =
+      if not config.two_index_clauses then muclp
+      else
+        let muclp, counts = DeclaredCandidates.two_index_clause_problem muclp in
+        List.iter counts ~f:(fun (p, n) ->
+            Out_channel.eprintf "[two-index-clauses] %s: %d candidate(s) added\n%!"
+              (Ident.name_of_pvar p) n);
+        Out_channel.eprintf "[two-index-clauses] total=%d\n%!"
+          (List.sum (module Int) counts ~f:snd);
+        List.iter muclp.MuCLP.Problem.preds ~f:(fun (q : MuCLP.Pred.t) ->
+            List.iter q.candidates ~f:(fun phi ->
+                Debug.print
+                @@ lazy
+                     (sprintf "candidate of %s: %s" (Ident.name_of_pvar q.name)
+                        (Formula.str_of phi))));
         muclp
     in
     let tiers =

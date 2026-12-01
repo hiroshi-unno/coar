@@ -43,6 +43,18 @@ let check what cond =
     incr bad;
     printf "VIOLATION: %s\n%!" what)
 
+let focused_shape_choices () =
+  Ast.Evaluator.isolate_through_ite_enabled ()
+  && Ast.Evaluator.keep_single_cons_binders_enabled ()
+  && Ast.Evaluator.split_single_cons_equations_enabled ()
+  && Ast.Evaluator.constructor_point_testers_enabled ()
+  && Ast.Evaluator.merge_guarded_definitions_enabled ()
+
+let wait_until flag =
+  while not (Atomic.get flag) do
+    Domain.cpu_relax ()
+  done
+
 let se = T_int.SInt
 let si = T_seq.SSeq se
 let st = T_int.SInt
@@ -132,6 +144,7 @@ let candidate_policy_matches (p : Inst.candidate_policy) =
           | Coordination.ZeroUnknownConfig.In_place -> false))
   && policy_field "instantiate_element_binders" (Bool.equal p.cfg_instantiate_element_binders (ladder.zero_unknown.seq_instantiation.element_binders))
   && policy_field "instantiate_index_map_binders" (Bool.equal p.cfg_instantiate_index_map_binders (ladder.zero_unknown.seq_instantiation.index_map_binders))
+  && policy_field "window_element_instances" (Bool.equal p.cfg_window_element_instances (ladder.zero_unknown.seq_instantiation.window_element_instances))
   && policy_field "seq_array_view_candidates" (Bool.equal p.cfg_seq_array_view_candidates (ladder.zero_unknown.candidates.seq_array_view))
   && policy_field "pointwise_array_witnesses" (Bool.equal p.cfg_pointwise_array_witnesses (ladder.zero_unknown.candidates.pointwise_array))
   && policy_field "pointwise_seq_literals" (Bool.equal p.cfg_pointwise_seq_literals (ladder.zero_unknown.candidates.pointwise_seq_literal))
@@ -186,6 +199,11 @@ let onepoint_policy_matches (p : Ast.Evaluator.onepoint_policy) =
           ladder.zero_unknown)
   && Bool.equal p.lift_spine_blocks
        ladder.zero_unknown.rewrites.lift_spine_blocks
+  && not p.isolate_through_ite
+  && not p.keep_single_cons_binders
+  && not p.split_single_cons_equations
+  && not p.constructor_point_testers
+  && not p.merge_guarded_definitions
 
 let proof_route_signature = function
   | None -> None
@@ -442,12 +460,62 @@ let () =
                 ~f:(fun p ->
                   p.surjective_pairing
                   && p.surjective_pairing_nested
-                  && p.lift_spine_blocks))
+                  && p.lift_spine_blocks)
+              && focused_shape_choices ())
         in
         inside
         && Poly.equal
              (Ast.Evaluator.configured_onepoint_policy ())
              parent_onepoint);
+  let a_inside = Atomic.make false in
+  let b_inside = Atomic.make false in
+  let a_outside = Atomic.make false in
+  let a =
+    Domain.spawn (fun () ->
+        Ast.Evaluator.with_shape_rewrites (fun () ->
+            Atomic.set a_inside true;
+            wait_until b_inside);
+        Atomic.set a_outside true)
+  in
+  let b =
+    Domain.spawn (fun () ->
+        wait_until a_inside;
+        Ast.Evaluator.with_shape_rewrites (fun () ->
+            Atomic.set b_inside true;
+            wait_until a_outside;
+            focused_shape_choices ()))
+  in
+  let b_kept_its_policy = Domain.join b in
+  Domain.join a;
+  check "overlapping shape-rewrite scopes do not restore each other's choices"
+    (b_kept_its_policy && not (focused_shape_choices ()));
+  let outer_restored = ref false in
+  let raised =
+    try
+      Ast.Evaluator.with_keep_single_cons_binders true (fun () ->
+          (try
+             Ast.Evaluator.with_keep_single_cons_binders false (fun () ->
+                 raise Exit)
+           with Exit ->
+             outer_restored :=
+               Ast.Evaluator.keep_single_cons_binders_enabled ());
+          failwith "outer")
+    with Failure _ -> true
+  in
+  check "nested keep-single-constructor scopes restore after exceptions"
+    (raised && !outer_restored
+    && not (Ast.Evaluator.keep_single_cons_binders_enabled ()));
+  let timeout_raised =
+    match
+      Ast.Evaluator.with_keep_single_cons_binders true (fun () ->
+          raise Common.Timer.Timeout)
+    with
+    | exception Common.Timer.Timeout -> true
+    | _ -> false
+  in
+  check "one-point policy scope preserves a timeout and restores its choice"
+    (timeout_raised
+    && not (Ast.Evaluator.keep_single_cons_binders_enabled ()));
   let parent_chain_bound = ScalarPin.configured_binder_free_chain_bound () in
   check "a child domain inherits the scalar-pin chain-bound policy"
     (Poly.equal

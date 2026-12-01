@@ -109,11 +109,10 @@ let start ~bin ~args ?wall_s ~prefix script =
   { proc; file; lock = Stdlib.Mutex.create (); reaped = false }
 
 let stop p =
-  Stdlib.Mutex.lock p.lock;
-  (if not p.reaped then
-     try Signal_unix.send_i Signal.term (`Pid p.proc.pid)
-     with Core_unix.Unix_error _ -> ());
-  Stdlib.Mutex.unlock p.lock
+  Stdlib.Mutex.protect p.lock (fun () ->
+      if not p.reaped then
+        try Signal_unix.send_i Signal.term (`Pid p.proc.pid)
+        with Core_unix.Unix_error _ -> ())
 
 let finish p =
   let text =
@@ -122,11 +121,35 @@ let finish p =
       In_channel.input_all ic
     with exn_ when not (Common.Timer.is_async exn_) -> ""
   in
-  Stdlib.Mutex.lock p.lock;
-  (try ignore (Core_unix.waitpid p.proc.pid : Core_unix.Exit_or_signal.t)
-   with Core_unix.Unix_error _ -> ());
-  p.reaped <- true;
-  Stdlib.Mutex.unlock p.lock;
+  let rec reap () =
+    let old_mask =
+      Caml_threads.Thread.sigmask Caml_unix.SIG_BLOCK
+        [ Stdlib.Sys.sigalrm; Stdlib.Sys.sigvtalrm; Stdlib.Sys.sigint ]
+    in
+    let done_ =
+      Exn.protect
+        ~f:(fun () ->
+          Stdlib.Mutex.protect p.lock (fun () ->
+              if p.reaped then true
+              else
+                match Core_unix.wait_nohang (`Pid p.proc.pid) with
+                | Some _ ->
+                    p.reaped <- true;
+                    true
+                | None -> false
+                | exception Core_unix.Unix_error (Caml_unix.ECHILD, _, _) ->
+                    p.reaped <- true;
+                    true))
+        ~finally:(fun () ->
+          ignore
+            (Caml_threads.Thread.sigmask Caml_unix.SIG_SETMASK old_mask
+              : int list))
+    in
+    if not done_ then (
+      Caml_threads.Thread.delay 0.01;
+      reap ())
+  in
+  reap ();
   (try Core_unix.close p.proc.stdout with Core_unix.Unix_error _ -> ());
   (try Core_unix.close p.proc.stderr with Core_unix.Unix_error _ -> ());
   (try Core_unix.unlink p.file with Core_unix.Unix_error _ -> ());

@@ -98,7 +98,7 @@ let let_bind = function
    inside terms; callers intersect these dependencies with their bound names. *)
 (* [get_ftv]'s results by physical identity of the node, in a table of the
    domain that asks, whose entries go with their nodes (ephemerons).  A result
-   is a function of the node and of [defined_fvars] (a term's free variables
+   is a function of the node and of [is_defined_fvar] (a term's free variables
    leave out the defined function heads), which only grows, so the table is
    emptied whenever its size differs from the size the entries were computed
    under.  Why: the quantifier erasure asks [get_ftv] of a subformula at every
@@ -117,7 +117,7 @@ let ftv_memo : (int ref * Ident.tvar Set.Poly.t PhysEph.t) Stdlib.Domain.DLS.key
 let get_ftv =
   let memo node f =
     let version, tbl = Stdlib.Domain.DLS.get ftv_memo in
-    let n = Hash_set.length defined_fvars in
+    let n = defined_fvars_generation () in
     if !version <> n then (
       PhysEph.reset tbl;
       version := n);
@@ -332,7 +332,7 @@ let phys_memo tbl node f =
       r
 
 let of_formula_shared phi =
-  let t_rep = PhysTbl.create 1024 and t_simp = PhysTbl.create 1024 in
+  let t_rep = PhysTbl.create 16 and t_simp = PhysTbl.create 1024 in
   let rec rep phi = phys_memo t_rep phi (fun () -> rep_node phi)
   and rep_node = function
     | Formula.BinaryOp (op, phi1, phi2, _) ->
@@ -377,7 +377,7 @@ let of_formula_shared phi =
   simp (rep phi)
 
 let formula_of_shared fml =
-  let tbl = PhysTbl.create 1024 in
+  let tbl = PhysTbl.create 16 in
   let rec go fml = phys_memo tbl fml (fun () -> go_node fml)
   and go_node = function
     | AndNode fmls -> Formula.and_of (List.map ~f:go fmls)

@@ -1,5 +1,0 @@
-X 0.0 0.0 0.0 1.0 >= 1.9
-s.t.
-X (steps:real) (stop:real) (tmp:real) (x:real): real =mu if (stop = 0.0) then 1.0 / 2.0 * Z steps 1.0 tmp x + (1.0 - 1.0 / 2.0) * Z steps 0.0 tmp x else steps;
-Y (steps:real) (stop:real) (tmp:real) (x:real): real =mu if (tmp > 0.0) then Y steps stop (tmp - 1.0) (x + 2.0) else X (steps + 1.0) stop tmp x;
-Z (steps:real) (stop:real) (tmp:real) (x:real): real =mu if (x > 0.0) then Z steps stop (tmp + 1.0) (x - 1.0) else Y steps stop tmp x;

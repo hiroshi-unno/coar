@@ -56,7 +56,9 @@
    Contract.  Assumes: no name of the form [__exn_*] or [Exn_no_operation]
    occurs in the program.  Guarantees: a structure that declares a type
    named [exn] itself (the declared form) or contains none of the constructs
-   above is returned physically unchanged; otherwise the result declares
+   above is returned physically unchanged (an external with [[@@raises]]
+   counts as such a construct, and is refused in the declared form, only
+   under [~declared_exceptions:true]); otherwise the result declares
    [exn] exactly once, contains no [exception] item, no [try], no exception
    pattern and no use of [raise_notrace], [failwith] or [invalid_arg] that
    the program did not define, and type-checks in OCaml whenever the input
@@ -98,7 +100,23 @@
    exception means.
 
    An exception escaping a top-level item is a failure, as before, by the
-   handler the top-level reading puts around such an item. *)
+   handler the top-level reading puts around such an item.
+
+   Externals that raise ([desugar ~declared_exceptions:true]): a top-level
+   external carrying [[@@raises E1, ..., En]] (constructors the program
+   declares or built-in ones) has every call [f a1 ... an], [n] its written
+   unlabelled arity, read as [let r = f a1 ... an in if c () then raise (E1
+   p) else ... else r], where each [c ()] is a fresh oracle choice and [p] a
+   payload chosen by an oracle of the payload's type; any other use of [f]
+   is its eta-expansion, so a partial application raises when it is
+   completed, as OCaml's would.  A program whose only use of exceptions is
+   such an external is rewritten too, and the listed built-in exceptions
+   enter the signature.  Refused: [[@@raises]] on an external whose written
+   type is not an arrow or has a labelled argument, whose name the program
+   binds again, or in a program that declares its own [exn]; a listed name
+   that is not an exception of the program or a built-in one.  Without
+   [~declared_exceptions:true] the attribute is not read, and it never
+   counts as a use of the constructors it names. *)
 
 open Parsetree
 
@@ -151,6 +169,26 @@ let refused_builtins =
   ]
 
 let raise_family = [ "raise"; "raise_notrace"; "failwith"; "invalid_arg" ]
+
+(* An external's [[@@raises E1, ..., En]] names constructors without using
+   them: the scans below read the program without it, and the rewrite
+   leaves it as written. *)
+let is_raises_attribute a = a.attr_name.txt = "raises"
+
+let without_raises_attribute si =
+  match si.pstr_desc with
+  | Pstr_primitive vd when List.exists is_raises_attribute vd.pval_attributes ->
+      {
+        si with
+        pstr_desc =
+          Pstr_primitive
+            {
+              vd with
+              pval_attributes =
+                List.filter (fun a -> not (is_raises_attribute a)) vd.pval_attributes;
+            };
+      }
+  | _ -> si
 
 (* --- what the program declares -------------------------------------- *)
 
@@ -238,6 +276,7 @@ let refused_builtin info lid =
 (* --- does the structure use OCaml's exceptions? ---------------------- *)
 
 let uses_native_exn (str : structure) =
+  let str = List.map without_raises_attribute str in
   let info = info_of str in
   if info.declares_exn then false
   else
@@ -550,6 +589,195 @@ let effc_text ops =
   "fun (type __exn_a) (__exn_op : __exn_a eff) -> match __exn_op with "
   ^ String.concat " | " clauses
 
+(* --- externals that declare the exceptions they raise ---------------- *)
+
+(* An external of unknown meaning may carry [[@@raises E1, ..., En]]: under
+   the reading [Declared_exceptions] each of its calls, after the external's
+   own step, may raise any listed exception with any payload of its type,
+   independently at each call.  The rewrite makes that choice visible to
+   the translation with two kinds of internal externals, which the
+   translation reads as oracles that always return and never as externals of
+   unknown meaning (no assumption, no determinism reading, no refusal):
+   [__exn_choice_raise : unit -> bool], whether this call raises this
+   exception, and [__exn_choice_payload_<C>_<i> : unit -> t], the [i]-th
+   payload of constructor [C], of its declared type [t]. *)
+
+let choice_prefix = "__exn_choice_"
+
+(* whether [name] is one of the internal choice externals above *)
+let is_choice_external name = String.starts_with ~prefix:choice_prefix name
+
+let raise_choice_name = choice_prefix ^ "raise"
+let payload_choice_name c i = Printf.sprintf "%spayload_%s_%d" choice_prefix c i
+
+(* an external whose calls may raise: its name, the number of arguments of a
+   call (its unlabelled arrows), and the signature constructors it lists *)
+type raising = { ext : string; arity : int; raised : string list }
+
+(* the constructors named by an attribute [[@@raises E1, ..., En]] among
+   [attrs], each with where it is named, or [None] without the attribute;
+   refuses any other payload *)
+let raises_of_attributes attrs =
+  match List.filter (fun a -> a.attr_name.txt = "raises") attrs with
+  | [] -> None
+  | _ :: a :: _ -> refuse a.attr_loc "an external carries [@@raises] twice"
+  | [ a ] -> (
+      let name (l, e) =
+        match (l, e.pexp_desc) with
+        | None, Pexp_construct ({ txt; loc }, None) ->
+            (String.concat "." (path_of txt), loc)
+        | _ ->
+            refuse e.pexp_loc
+              "[@@raises] lists exception constructors, without payloads, \
+               separated by commas"
+      in
+      match a.attr_payload with
+      | PStr [ { pstr_desc = Pstr_eval ({ pexp_desc = Pexp_tuple items; _ }, _); _ } ]
+        ->
+          Some (List.map name items)
+      | PStr [ { pstr_desc = Pstr_eval (e, _); _ } ] -> Some [ name (None, e) ]
+      | _ ->
+          refuse a.attr_loc
+            "[@@raises] lists exception constructors, separated by commas")
+
+(* the number of arguments of the arrow type [t], all unlabelled; [None]
+   when an arrow is labelled *)
+let rec unlabelled_arity t =
+  match t.ptyp_desc with
+  | Ptyp_arrow (Asttypes.Nolabel, _, r) ->
+      Option.map (fun n -> n + 1) (unlabelled_arity r)
+  | Ptyp_arrow _ -> None
+  | Ptyp_poly (_, t) -> unlabelled_arity t
+  | _ -> Some 0
+
+(* the top-level externals of [str] that carry [[@@raises ...]], each with
+   the constructors it names, after the checks that make every call of it
+   a syntactic application of its name: refuses an external whose written
+   type is not an arrow or has a labelled argument, and one whose name the
+   program binds elsewhere (another top-level definition or any variable
+   pattern), which the rewrite could not tell apart from it *)
+let raising_externals (str : structure) =
+  let raisers =
+    List.filter_map
+      (fun si ->
+        match si.pstr_desc with
+        | Pstr_primitive vd -> (
+            match raises_of_attributes vd.pval_attributes with
+            | None -> None
+            | Some names -> Some (vd, names))
+        | _ -> None)
+      str
+  in
+  if raisers = [] then []
+  else (
+    let bound = Hashtbl.create 16 in
+    let open Ast_iterator in
+    let it =
+      {
+        default_iterator with
+        pat =
+          (fun it p ->
+            (match p.ppat_desc with
+            | Ppat_var { txt; _ } | Ppat_alias (_, { txt; _ }) ->
+                Hashtbl.replace bound txt ()
+            | _ -> ());
+            default_iterator.pat it p);
+      }
+    in
+    it.structure it str;
+    List.map
+      (fun (vd, names) ->
+        let name = vd.pval_name.txt in
+        (match unlabelled_arity vd.pval_type with
+        | Some n when n > 0 -> ()
+        | Some _ ->
+            refuse vd.pval_loc
+              "the external %s carries [@@raises] but its written type is not \
+               a function type"
+              name
+        | None ->
+            refuse vd.pval_loc
+              "the external %s carries [@@raises] and has a labelled argument, \
+               which is not supported"
+              name);
+        let top_level_bindings =
+          List.length
+            (List.filter
+               (fun si ->
+                 match si.pstr_desc with
+                 | Pstr_primitive vd' -> vd'.pval_name.txt = name
+                 | Pstr_value (_, vbs) ->
+                     List.exists
+                       (fun vb ->
+                         match vb.pvb_pat.ppat_desc with
+                         | Ppat_var { txt; _ } -> txt = name
+                         | _ -> false)
+                       vbs
+                 | _ -> false)
+               str)
+        in
+        if Hashtbl.mem bound name || top_level_bindings > 1 then
+          refuse vd.pval_loc
+            "the external %s carries [@@raises] and its name is bound again \
+             in the program, which this rewrite cannot tell apart"
+            name;
+        (vd, names))
+      raisers)
+
+(* [let r = call in if raise_choice () then raise (E1 ...) else if ... else
+   r]: a call of [r]'s external that may then raise each listed exception *)
+let raising_call ~loc ~find r call =
+  let v = fresh "r" in
+  let raise_one name =
+    let c = find name in
+    let payload =
+      if c.args == lifted_args then "()"
+      else
+        match
+          List.mapi
+            (fun i _ -> payload_choice_name c.name (i + 1) ^ " ()")
+            c.args
+        with
+        | [ x ] -> x
+        | xs -> "(" ^ String.concat ", " xs ^ ")"
+    in
+    parse_expression (Printf.sprintf "raise (%s (%s))" c.name payload)
+  in
+  let body =
+    List.fold_right
+      (fun name acc ->
+        Ast_helper.Exp.ifthenelse ~loc
+          (parse_expression (raise_choice_name ^ " ()"))
+          (raise_one name) (Some acc))
+      r.raised
+      (Ast_helper.Exp.ident ~loc (lid ~loc v))
+  in
+  Ast_helper.Exp.let_ ~loc Asttypes.Nonrecursive
+    [ Ast_helper.Vb.mk (Ast_helper.Pat.var (Location.mkloc v loc)) call ]
+    body
+
+(* the declarations of the choice externals for [raising] over [sigma] *)
+let choice_declarations_text ~find raising =
+  if raising = [] then ""
+  else
+    let ctors =
+      List.sort_uniq compare (List.concat_map (fun r -> r.raised) raising)
+    in
+    Printf.sprintf "external %s : unit -> bool = \"unknown\"\n" raise_choice_name
+    ^ String.concat ""
+        (List.concat_map
+           (fun name ->
+             let c = find name in
+             if c.args == lifted_args then []
+             else
+               List.mapi
+                 (fun i t ->
+                   Format.asprintf "external %s : unit -> (%a) = \"unknown\"\n"
+                     (payload_choice_name c.name (i + 1))
+                     Pprintast.core_type t)
+                 c.args)
+           ctors)
+
 (* --- the rewrite ------------------------------------------------------ *)
 
 type env = {
@@ -565,6 +793,8 @@ type env = {
           mentions, compared physically *)
   match_raises : bool;
       (** a match that falls through raises [Match_failure] *)
+  raising : raising list;
+      (** the externals whose calls may raise the exceptions they list *)
 }
 
 (* the largest bound OCaml's [Random.int] accepts, [0x3FFFFFFF]: it raises
@@ -695,11 +925,56 @@ let mapper env =
   in
   {
     default_mapper with
+    attribute =
+      (fun m a -> if is_raises_attribute a then a else default_mapper.attribute m a);
     expr =
       (fun m e ->
         in_region m e @@ fun () ->
         let loc = e.pexp_loc in
+        let raising_of = function
+          | Longident.Lident f -> List.find_opt (fun r -> r.ext = f) env.raising
+          | _ -> None
+        in
         match e.pexp_desc with
+        | Pexp_apply (({ pexp_desc = Pexp_ident { txt; _ }; _ } as head), args)
+          when (match raising_of txt with
+                | Some r -> List.length args >= r.arity
+                | None -> false) ->
+            (* a call of an external that may raise: the call with its own
+               arguments, then the choice to raise; arguments beyond them
+               apply the result *)
+            let r = Option.get (raising_of txt) in
+            let args = List.map (fun (l, a) -> (l, m.expr m a)) args in
+            let now = List.filteri (fun i _ -> i < r.arity) args
+            and later = List.filteri (fun i _ -> i >= r.arity) args in
+            let call =
+              raising_call ~loc ~find:(find_ctor env) r
+                { e with pexp_desc = Pexp_apply (head, now) }
+            in
+            if later = [] then call else Ast_helper.Exp.apply ~loc call later
+        | Pexp_ident { txt; _ } when raising_of txt <> None ->
+            (* a use of the external other than a full call: its
+               eta-expansion, whose body is such a call *)
+            let r = Option.get (raising_of txt) in
+            let xs = List.init r.arity (fun _ -> fresh "x") in
+            let call =
+              Ast_helper.Exp.apply ~loc e
+                (List.map
+                   (fun x -> (Asttypes.Nolabel, Ast_helper.Exp.ident ~loc (lid ~loc x)))
+                   xs)
+            in
+            Ast_helper.Exp.function_ ~loc
+              (List.map
+                 (fun x ->
+                   {
+                     pparam_loc = loc;
+                     pparam_desc =
+                       Pparam_val
+                         (Asttypes.Nolabel, None, Ast_helper.Pat.var ~loc (Location.mkloc x loc));
+                   })
+                 xs)
+              None
+              (Pfunction_body (raising_call ~loc ~find:(find_ctor env) r call))
         | Pexp_record (fields, base) ->
             let fields =
               List.map
@@ -1024,8 +1299,9 @@ let uncaught_bodies (str : structure) =
     str
 
 let desugar ?(print = fun (_ : string Lazy.t) -> ()) ?(native_effects = false)
-    (str : structure) =
-  if not (uses_native_exn str) then str
+    ?(declared_exceptions = false) (str : structure) =
+  let raisers = if declared_exceptions then raising_externals str else [] in
+  if raisers = [] && not (uses_native_exn str) then str
   else (
     if native_effects then
       refuse
@@ -1034,6 +1310,13 @@ let desugar ?(print = fun (_ : string Lazy.t) -> ()) ?(native_effects = false)
          interface, which is not supported";
     refuse_local_exceptions str;
     let info = info_of str in
+    (match raisers with
+    | (vd, _) :: _ when info.declares_exn ->
+        refuse vd.pval_loc
+          "the external %s carries [@@raises] in a program that declares its \
+           own exn type, which is not supported"
+          vd.pval_name.txt
+    | _ -> ());
     let prog, aliases = program_exceptions str in
     (* the built-in constructors the program names *)
     let named = ref [] in
@@ -1063,8 +1346,36 @@ let desugar ?(print = fun (_ : string Lazy.t) -> ()) ?(native_effects = false)
             default_iterator.pat it p);
       }
     in
-    it.structure it str;
+    it.structure it (List.map without_raises_attribute str);
     List.iter (fun (_, target) -> if List.mem_assoc target builtins then note target) aliases;
+    (* the exceptions each raising external lists, aliases resolved: the
+       program's own or built-in ones, which then enter the signature *)
+    let raisers =
+      List.map
+        (fun (vd, names) ->
+          let raised =
+            List.fold_left
+              (fun acc (n, loc) ->
+                let n = match List.assoc_opt n aliases with Some y -> y | None -> n in
+                if List.exists (fun c -> c.name = n) prog then ()
+                else if List.mem_assoc n builtins && not (List.mem n info.ctors) then
+                  note n
+                else
+                  refuse loc
+                    "the external %s lists %s in [@@raises], which is neither an \
+                     exception the program declares nor a built-in one this \
+                     rewrite knows"
+                    vd.pval_name.txt n;
+                if List.mem n acc then acc else acc @ [ n ])
+              [] names
+          in
+          {
+            ext = vd.pval_name.txt;
+            arity = Option.value ~default:0 (unlabelled_arity vd.pval_type);
+            raised;
+          })
+        raisers
+    in
     (* The library raises read as OCaml raises them, where a handler can
        catch them: integer [/] and [mod] raise [Division_by_zero] on a zero
        divisor, and [Random.int] raises [Invalid_argument] on a non-positive
@@ -1209,6 +1520,7 @@ let desugar ?(print = fun (_ : string Lazy.t) -> ()) ?(native_effects = false)
         assert_raises;
         match_raises;
         uncaught_bodies = uncaught_bodies str;
+        raising = raisers;
       }
     in
     (* the items without the exception items, rewritten *)
@@ -1290,7 +1602,7 @@ let desugar ?(print = fun (_ : string Lazy.t) -> ()) ?(native_effects = false)
               default_iterator.pat it p);
         }
       in
-      it.structure_item it si;
+      it.structure_item it (without_raises_attribute si);
       !found
     in
     let upper =
@@ -1342,7 +1654,8 @@ let desugar ?(print = fun (_ : string Lazy.t) -> ()) ?(native_effects = false)
              "external match_with : ('a -> 'b) -> 'a -> ('b, 'c) handler -> 'c \
               = \"unknown\"\n"
            else "")
-        ^ "external raise : exn -> 'a = \"unknown\"\n")
+        ^ "external raise : exn -> 'a = \"unknown\"\n"
+        ^ choice_declarations_text ~find:(find_ctor env) raisers)
     in
     let rec place i = function
       | rest when i = lower -> before_exn @ (exn_decl :: after_exn) @ rest

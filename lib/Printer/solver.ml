@@ -20,8 +20,10 @@ module type SolverType = sig
       configured [hfl_format] *)
 
   val print_qfl : ?header:string -> QFL.Problem.t list -> unit Or_error.t
-  (** QFL problems in the concrete syntax of [-p qfl] ([.qhes]), each readable
-      back on its own; [header] is printed first as a comment *)
+  (** QFL problems in the concrete syntax of [-p qfl] ([.qhes]), as one text
+      that reads back as the same problems in the same order (several queries
+      of one system of equations, [QFL.Qhes.str_of_list]); [header] is printed
+      first as a comment *)
 end
 
 (* A muCLP equation of kind [MuOrNu] has no concrete syntax: printed as it is
@@ -46,6 +48,13 @@ let with_concrete_fixpoints (muclp : MuCLP.Problem.t) =
       List.map muclp.preds ~f:(fun (p : MuCLP.Pred.t) ->
           if Poly.(p.kind = Predicate.MuOrNu) then { p with kind } else p);
   }
+
+(* The problem as the [.hes] format prints it so that its reader reads it
+   back: concrete fixpoint keywords, and every name the reader would take for
+   other tokens (a transition system's [x.0], [bb1.i], [x!1]) renamed to one
+   it reads, injectively and deterministically ([MuCLP.Util.readable_names]). *)
+let printable_muclp muclp =
+  MuCLP.Util.readable_names @@ with_concrete_fixpoints muclp
 
 module Make (Config : Config.ConfigType) : SolverType = struct
   let config = Config.config
@@ -113,7 +122,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
           "/* muCLP form of a universally quantified Horn system: valid iff \
            the system is satisfiable */\n\
            %s\n"
-          (MuCLP.Problem.str_of @@ with_concrete_fixpoints muclp)
+          (MuCLP.Problem.str_of @@ printable_muclp muclp)
 
   let print_pcsp pcsp =
     let open Or_error in
@@ -167,7 +176,10 @@ module Make (Config : Config.ConfigType) : SolverType = struct
   let print_muclp muclp =
     match config.muclp_format with
     | MuCLP ->
-        print_endline @@ MuCLP.Problem.str_of @@ with_concrete_fixpoints muclp
+        print_endline @@ MuCLP.Problem.str_of @@ printable_muclp muclp
+    | Fix_smt2 ->
+        print_string @@ Smtlib2.of_muclp_fix ~id:None
+        @@ with_concrete_fixpoints muclp
     | (ECHC | UCHC) as f -> (
         let target, name =
           match f with
@@ -262,9 +274,12 @@ module Make (Config : Config.ConfigType) : SolverType = struct
     | HflPrinter.Unprintable msg | HflToMuCLP.Not_order1 msg ->
         Or_error.error_string ("refused: " ^ msg)
 
-  (* A problem whose functions are tuple-valued is read as one problem per
-     component, and each is printed as a file of its own, after a comment
-     line that says which. *)
+  (* Several problems (the queries of one file, or the components of a
+     problem with vectors) are printed as one text that [-p qfl] reads back as
+     them, in order ([QFL.Qhes.str_of_list]): one query with vectors when
+     they differ only in equation bodies and the bound (a pGCL query with a
+     vector of post-expectations), several queries of one system of equations,
+     each after a comment line that says which, otherwise. *)
   let print_qfl ?header qfls =
     Option.iter header ~f:(fun h ->
         (* a block comment cannot contain its own terminator *)
@@ -272,10 +287,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
           String.split_lines h
           |> List.iter ~f:(fun l -> print_endline ("// " ^ l))
         else printf "/*\n%s\n*/\n" h);
-    let many = List.length qfls > 1 in
-    List.iteri qfls ~f:(fun i qfl ->
-        if many then printf "// component %d of %d\n" (i + 1) (List.length qfls);
-        print_string (QFL.Qhes.str_of qfl));
+    if not (List.is_empty qfls) then print_string (QFL.Qhes.str_of_list qfls);
     Out_channel.flush stdout;
     Ok ()
 

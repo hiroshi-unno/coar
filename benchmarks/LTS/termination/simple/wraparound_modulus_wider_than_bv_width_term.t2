@@ -1,0 +1,19 @@
+// A countdown whose 32-bit wrap-around is written over the integers, as C-to-T2 converters write it for an
+// integer reading: the modulus 4294967296 needs 33 bits.  Read over the integers the loop terminates:
+// -p ltsterm with config/solver/muval.json YES.  Read over 32-bit bit-vectors (t2_integers Bit_vector, as
+// config/solver/muval_bv.json) the literal has no bit-vector value, and the file is refused with one
+// "error:" line naming the literal and the width, exit status 1 (it raised an uncaught exception).
+START: 0;
+
+FROM: 0;
+x := nondet();
+TO: 1;
+
+FROM: 1;
+assume(x > 0);
+x := (x - 1) % 4294967296;
+TO: 1;
+
+FROM: 1;
+assume(x <= 0);
+TO: 2;

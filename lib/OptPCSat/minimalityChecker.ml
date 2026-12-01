@@ -382,6 +382,7 @@ module Make (Config : Config.ConfigType) :
       let params =
         PCSP.Params.make ~kind_map
           ~fenv:(PCSP.Problem.fenv_of pcsp)
+          ~declared_measures:(PCSP.Problem.params_of pcsp).declared_measures
           ~dtenv:(PCSP.Problem.dtenv_of pcsp)
           ~id ~messenger exi_senv
       in

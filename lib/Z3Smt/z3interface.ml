@@ -75,7 +75,8 @@ end
    phase-time account ([Common.PhaseTime], off by default) can say how much of
    each phase was spent inside Z3. *)
 (* With [COAR_Z3_LAST=path] in the environment, every check first writes its
-   solver's assertions to [path], replacing what was there; when a run is
+   solver's assertions to [path] ([path.d<N>] from domain N, [.p<pid>] from
+   a forked copy: [diag_path]), replacing what was there; when a run is
    stopped inside a Z3 call that does not return, [path] holds that call's
    question, whichever entry point asked it ([COAR_Z3_LAST_STACK] set too
    appends the OCaml call stack that asked, as comments).  [COAR_DUMP_Z3] prints every
@@ -93,8 +94,9 @@ end
    [dir/q_k.smt2] (k counting from 0 over the whole run; the directory must
    exist), with [COAR_Z3_LAST_STACK] adding the asking call stack as comments.
    It is for collecting a run's questions to replay them under another solver,
-   so the files spell recursive applications as SMT-LIB does ([dump_text])
-   and assert the labels of tracked constraints ([tracked_labels_text]), which
+   so the files spell recursive applications as SMT-LIB does ([dump_text]),
+   declare each name once, renaming a constant that shares its name with
+   another symbol of the question ([dump_question]), and assert the labels of tracked constraints ([tracked_labels_text]), which
    the check assumes; a replay meets a fresh solver, not the pushed, pooled one
    that asked, and the file holds assertions, not the tactic or parameters the
    solver had.  A
@@ -123,6 +125,54 @@ let query_dump_dir_count = Stdlib.Atomic.make 0
 
 (* the process the run started in, read at start-up (before any fork) *)
 let query_dump_dir_pid = Pid.to_int (Core_unix.getpid ())
+
+(* With [COAR_Z3_APILOG=path] in the environment, Z3's own API log
+   ([Z3_open_log]) is opened on [path] when this module is initialised, so the
+   file records every Z3 API call the process makes from then on, and Z3's
+   replayer ([z3 path], the file named [*.log]) re-runs them on any build of
+   Z3 without CoAR: the way to hand a crash inside Z3 to another Z3.  Unlike
+   [COAR_Z3_DUMP_DIR] and [COAR_Z3_LAST], which print each solver's assertions
+   before its check and so make terms of their own inside Z3 -- which moves the
+   identifiers later terms get, and with them the order Z3's search visits
+   terms in, enough to make a crash disappear -- the log writes only each
+   call's arguments and makes nothing inside Z3.  Z3 flushes the log after
+   every line, so the call a crash happens in is in the file.  Off unless set:
+   every call then costs a write, and a long run's log is large.  The log is
+   of this process only: a forked copy writes one message line naming its pid
+   to [path] (to show where it forked; the parent may have written a few more
+   calls by then) and closes the log, since two processes appending to one
+   file interleave their calls and neither replays; a copy's own calls are not
+   logged.  Z3 serialises the log only when built with [Z3_LOG_SYNC], so the
+   log of a run whose domains call Z3 at the same time is interleaved too. *)
+let () =
+  match Sys.getenv "COAR_Z3_APILOG" with
+  | None -> ()
+  | Some path ->
+      if not (Z3.Log.open_ path) then
+        failwith (sprintf "COAR_Z3_APILOG: Z3 cannot open %s" path);
+      Common.ForkGuard.in_child_hooks :=
+        (fun () ->
+          Z3.Log.append
+            (sprintf "coar: forked copy pid=%d stops logging here"
+               (Pid.to_int (Core_unix.getpid ())));
+          Z3.Log.close ())
+        :: !Common.ForkGuard.in_child_hooks
+
+(* [diag_path path]: the file a per-question diagnostic named by [path] in
+   the environment ([COAR_Z3_LAST], [COAR_TT_ASK_LOG]) writes from the
+   calling domain and process: [path] itself for the main domain of the
+   process the run started in, [path.d<N>] for domain N, and [.p<pid>] added
+   for any other process.  A run solves with several domains at once (the
+   primal and dual tasks of a fixpoint solve) and forks question copies, and
+   one shared file then holds whichever of them wrote last, not the question
+   still open.  Diagnostics only: nothing is written, and no name is
+   computed, unless such a variable is set. *)
+let diag_path path =
+  let dom = (Stdlib.Domain.self () :> int) in
+  let pid = Pid.to_int (Core_unix.getpid ()) in
+  path
+  ^ (if dom = 0 then "" else sprintf ".d%d" dom)
+  ^ if pid = query_dump_dir_pid then "" else sprintf ".p%d" pid
 
 let query_dump_min_secs =
   Option.bind (Sys.getenv "COAR_Z3_DUMP_MIN_SECS") ~f:Float.of_string_opt
@@ -203,10 +253,9 @@ module LambdaEqCensus = struct
       (Z3native.context_of_solver (Obj.magic solver : Z3native.solver))
 
   let emit line =
-    Stdlib.Mutex.lock lock;
-    Out_channel.output_string stderr (line ^ "\n");
-    Out_channel.flush stderr;
-    Stdlib.Mutex.unlock lock
+    Stdlib.Mutex.protect lock (fun () ->
+        Out_channel.output_string stderr (line ^ "\n");
+        Out_channel.flush stderr)
 
   let () =
     if on then
@@ -225,6 +274,12 @@ module LambdaEqCensus = struct
     | Z3.Solver.UNKNOWN ->
         "unknown(" ^ String.tr ~target:' ' ~replacement:'_'
           (Z3.Solver.get_reason_unknown solver) ^ ")"
+
+  let replay_failure_text e =
+    if Common.Timer.is_async e then raise e;
+    " plain=error("
+    ^ String.tr ~target:' ' ~replacement:'_' (Exn.to_string e)
+    ^ ")"
 
   (* the first two stack frames in this tree's sources outside the solver
      interface and the common library, to say who asked *)
@@ -310,10 +365,7 @@ module LambdaEqCensus = struct
                     Atomic.incr replay_decided
                 | _ -> ());
                 sprintf " plain=%s plain_secs=%.3f" (status_str s st) rs
-              with e ->
-                " plain=error("
-                ^ String.tr ~target:' ' ~replacement:'_' (Exn.to_string e)
-                ^ ")")
+              with e -> replay_failure_text e)
         in
         emit
           (sprintf "LAMBDA_EQ_Q pid=%d answer=%s secs=%.3f eqs=%d site=%s%s"
@@ -363,9 +415,720 @@ let tracked_labels_text solver =
     "; the labels of the tracked constraints, which every check assumes\n"
     ^ String.concat_map_list labels ~f:(fun l -> "(assert " ^ l ^ ")\n")
 
+(* [dump_question solver exprs]: the text of [solver]'s assertions (Z3's
+   printing followed by [tracked_labels_text]) and the assumptions to print
+   after it, for a dump or a log only; no question asked of a solver is built
+   from it.
+
+   Why.  Z3 tells two uninterpreted symbols apart by name and signature
+   together, so one question can hold two distinct constants with one name,
+   [x13 : Int] and [x13 : (Seq Int)] (a stage that conjoins clauses whose
+   variables were named independently asks such questions).  Z3 prints both
+   as [(declare-fun x13 ...)], which SMT-LIB forbids: Z3 reading the text back
+   reports an ambiguous constant reference and skips each assertion that uses
+   the name, so it answers a question that was not asked (a [sat] in no time
+   where the asked question was undecided), and cvc5 refuses the file.  Then
+   every such constant but the first met is renamed, [x13__1] and so on (a
+   name no symbol of the question has), in a copy of the question asserted
+   in a fresh solver of [solver]'s context, under a comment naming each
+   renaming.  The copy is also made when an assumption mentions a symbol
+   whose declaration [solver]'s printing lacks (an assumption that is not one
+   of [solver]'s tracking labels would otherwise be printed undeclared); the
+   copy then asserts the assumptions itself, and the list returned is empty.
+
+   Guarantees: the text asks what a check of [solver] under [exprs] asks
+   (renaming one constant consistently at every occurrence changes no
+   satisfiability); [solver] is not changed and nothing is checked.  When no
+   name is shared and no internal half of [seq.nth] (below) is printed, the
+   text is Z3's printing of [solver], unchanged, and no term is made.  Otherwise the copy is made of new terms in [solver]'s
+   context, which (like the printing itself) moves the identifiers Z3 gives
+   later terms.  Not handled: two distinct functions of positive arity with
+   one name (the bindings substitute constants only); they are named in a
+   comment and printed as they are.  The cheap test reads Z3's declaration
+   lines, [(declare-fun NAME ...)] each on a line of its own, as Z3 prints
+   them.
+
+   Datatype members are the other source of a clash: Z3 tells a constructor
+   or selector apart by its datatype, and a synthesis question that copies a
+   datatype per example under a new sort name keeps the members' names, so
+   Z3 prints two [declare-datatypes] blocks declaring [tuple<Int>] (Z3 then
+   refuses the file, cvc5 too).  Each such member of every datatype printed
+   after the first that declares the name is renamed in that datatype only
+   ([shared_datatype_members]): its applications in the copy are replaced by
+   applications of an uninterpreted function of the new name, the printed
+   declaration of that function is dropped and the datatype's block declares
+   the new name instead, and a tester of a renamed constructor becomes a
+   [define-fun] of the new name equal to [(_ is C__1)].  The question is the
+   same up to the names.  Not handled: two datatypes of one mutually
+   recursive block sharing a member name, a field update [(_ update-field s)]
+   of a renamed selector, and a quantifier pattern mentioning a renamed member
+   (printed with the old name).
+
+   Z3's internal halves of [seq.nth] are the third: Z3's rewriter turns
+   [(seq.nth s i)] into [(ite (and (>= i 0) (< i (seq.len s))) (seq.nth_i s i)
+   (seq.nth_u s i))], a question built from simplified terms carries them,
+   and Z3 prints them as they are, which cvc5 (and any reader of the SMT-LIB
+   sequence extension) refuses as undeclared.  Their meaning in Z3: [nth_i s
+   i] is the [i]-th element of [s] for [0 <= i < len s] and constrained by no
+   axiom elsewhere; [nth_u] is an uninterpreted function of the sequence's
+   value and the index everywhere, and Z3's own [seq.nth] is [nth_u] out of
+   range.  The [seq.nth] of the extension (cvc5's) is the element in range
+   and an unspecified function of [s] and [i] out of range.  Printing both
+   halves as a plain [seq.nth] would identify [nth_i]'s out-of-range values
+   with [nth_u]'s and [nth_u]'s in-range values with the elements, which a
+   question can tell apart (a disequality of [nth_u s 0] and the first
+   element of a non-empty [s] is satisfiable in Z3 and not after such a
+   printing).  So each half, per sequence sort, is replaced in the copy by an
+   uninterpreted function of a fresh name ([nth_i__1], [nth_u__1]) whose
+   printed declaration becomes a [define-fun]: for [nth_i], [seq.nth] in
+   range and a fresh uninterpreted [nth_i_out__1] out of range; for [nth_u],
+   a fresh uninterpreted [nth_u_in__1] in range and [seq.nth] out of range.
+   A model of either text gives one of the other with the same values, so
+   the question is the same up to the names; the terms keep Z3's shape, and
+   a reader expanding the definitions asks Z3's terms, under quantifiers and
+   in their patterns too (a lambda is left as it is). *)
+let declared_name line =
+  match String.chop_prefix line ~prefix:"(declare-fun " with
+  | None -> None
+  | Some rest -> (
+      if String.is_prefix rest ~prefix:"|" then
+        match String.index_from rest 1 '|' with
+        | Some i -> Some (String.prefix rest (i + 1))
+        | None -> Some rest
+      else
+        Some
+          (String.take_while rest ~f:(fun c ->
+               (not (Char.is_whitespace c)) && Char.(c <> '('))))
+
+let dump_names_clash text exprs =
+  let lines = String.split_lines text in
+  let names = Hash_set.create (module String) in
+  List.exists lines ~f:(fun l ->
+      match declared_name l with
+      | None -> false
+      | Some n -> Hash_set.strict_add names n |> Result.is_error)
+  ||
+  (not (List.is_empty exprs))
+  &&
+  let printed = Hash_set.of_list (module String) lines in
+  let seen = Hash_set.create (module Int) in
+  let rec missing e =
+    let ast = Z3.Expr.ast_of_expr e in
+    (not (Hash_set.strict_add seen (Z3.AST.get_id ast) |> Result.is_error))
+    &&
+    if Z3.AST.is_var ast then false
+    else if Z3.AST.is_quantifier ast then
+      missing (Z3.Quantifier.get_body (Z3.Quantifier.quantifier_of_expr e))
+    else
+      let d = Z3.Expr.get_func_decl e in
+      (match Z3.FuncDecl.get_decl_kind d with
+      | Z3enums.OP_UNINTERPRETED ->
+          not (Hash_set.mem printed (Z3.FuncDecl.to_string d))
+      | _ -> false
+      | exception exn when not (Common.Timer.is_async exn) -> false)
+      || List.exists (Z3.Expr.get_args e) ~f:missing
+  in
+  List.exists exprs ~f:missing
+
+(* Z3's internal halves of [seq.nth] (see [dump_question]): [`In_range] for
+   [seq.nth_i], [`Out_of_range] for [seq.nth_u]; [None] for any other symbol.
+   Called only on a symbol that is not uninterpreted, so a user function of
+   either name is not taken for one. *)
+let internal_nth d =
+  if Z3.FuncDecl.get_arity d <> 2 then None
+  else
+    match Z3.Symbol.to_string (Z3.FuncDecl.get_name d) with
+    | "seq.nth_i" -> Some `In_range
+    | "seq.nth_u" -> Some `Out_of_range
+    | _ -> None
+
+(* the cheap test on Z3's printing for those halves *)
+let internal_nth_printed text =
+  String.is_substring text ~substring:"(seq.nth_i "
+  || String.is_substring text ~substring:"(seq.nth_u "
+
+(* The top-level s-expressions of SMT-LIB text, as substrings in order (the
+   blanks and comments between them are dropped), and one s-expression parsed
+   into atoms and lists: enough to read the [declare-datatypes] commands Z3
+   prints, for [dump_question].  A quoted symbol [|...|], a string literal
+   (with [""] inside it) and a comment are skipped as units, so a parenthesis
+   inside one is not counted; an atom keeps its text as written. *)
+type dump_sexp = Atom of string | List of dump_sexp list
+
+let toplevel_sexps s =
+  let n = String.length s in
+  let after_bar j =
+    match String.index_from s j '|' with Some k -> k + 1 | None -> n
+  in
+  let after_line j =
+    match String.index_from s j '\n' with Some k -> k + 1 | None -> n
+  in
+  let rec after_string j =
+    if j >= n then n
+    else if Char.(s.[j] = '"') then
+      if j + 1 < n && Char.(s.[j + 1] = '"') then after_string (j + 2) else j + 1
+    else after_string (j + 1)
+  in
+  (* the index of the parenthesis closing a list open to depth [d] *)
+  let rec close j d =
+    if j >= n then n - 1
+    else
+      match s.[j] with
+      | '|' -> close (after_bar (j + 1)) d
+      | '"' -> close (after_string (j + 1)) d
+      | ';' -> close (after_line j) d
+      | '(' -> close (j + 1) (d + 1)
+      | ')' -> if d = 1 then j else close (j + 1) (d - 1)
+      | _ -> close (j + 1) d
+  in
+  let rec go i acc =
+    if i >= n then List.rev acc
+    else
+      match s.[i] with
+      | ';' -> go (after_line i) acc
+      | '(' ->
+          let j = close (i + 1) 1 in
+          go (j + 1) (String.sub s ~pos:i ~len:(j - i + 1) :: acc)
+      | _ -> go (i + 1) acc
+  in
+  go 0 []
+
+let parse_dump_sexp s =
+  let n = String.length s in
+  let pos = ref 0 in
+  let rec blanks () =
+    if !pos < n then
+      if Char.is_whitespace s.[!pos] then (
+        incr pos;
+        blanks ())
+      else if Char.(s.[!pos] = ';') then (
+        (pos :=
+           match String.index_from s !pos '\n' with Some k -> k + 1 | None -> n);
+        blanks ())
+  in
+  let rec item () =
+    blanks ();
+    if !pos < n && Char.(s.[!pos] = '(') then (
+      incr pos;
+      let rec elems acc =
+        blanks ();
+        if !pos >= n then List.rev acc
+        else if Char.(s.[!pos] = ')') then (
+          incr pos;
+          List.rev acc)
+        else elems (item () :: acc)
+      in
+      List (elems []))
+    else
+      let start = !pos in
+      (if start < n then
+         match s.[start] with
+         | '|' -> (
+             pos :=
+               match String.index_from s (start + 1) '|' with
+               | Some k -> k + 1
+               | None -> n)
+         | '"' ->
+             let rec str j =
+               if j >= n then n
+               else if Char.(s.[j] = '"') then
+                 if j + 1 < n && Char.(s.[j + 1] = '"') then str (j + 2)
+                 else j + 1
+               else str (j + 1)
+             in
+             pos := str (start + 1)
+         | _ ->
+             while
+               !pos < n
+               && (not (Char.is_whitespace s.[!pos]))
+               && Char.(s.[!pos] <> '(')
+               && Char.(s.[!pos] <> ')')
+             do
+               incr pos
+             done);
+      Atom (String.sub s ~pos:start ~len:(!pos - start))
+  in
+  item ()
+
+let rec dump_sexp_to_string = function
+  | Atom a -> a
+  | List l -> "(" ^ String.concat ~sep:" " (List.map l ~f:dump_sexp_to_string) ^ ")"
+
+(* a symbol as written, with the bars of a quoted one removed: [|a|] and [a]
+   are one symbol in SMT-LIB *)
+let unbar a =
+  if String.length a >= 2 && String.is_prefix a ~prefix:"|"
+     && String.is_suffix a ~suffix:"|"
+  then String.sub a ~pos:1 ~len:(String.length a - 2)
+  else a
+
+(* [map_datatype_decls cmd ~f]: for a [declare-datatypes] or [declare-datatype]
+   command [cmd], each datatype's name and its constructor declarations (a
+   constructor [(C (s1 S1) ...)] or a bare [C]; under [par], those inside it)
+   given to [f], which returns them, possibly changed; [None] for any other
+   command.  The command is rebuilt from the parts [f] returns. *)
+let map_datatype_decls cmd ~f =
+  let ctors_of dd ~k =
+    match dd with
+    | List [ Atom "par"; ps; List cs ] -> List [ Atom "par"; ps; List (k cs) ]
+    | List cs -> List (k cs)
+    | x -> x
+  in
+  match parse_dump_sexp cmd with
+  | List [ Atom "declare-datatypes"; List sorts; List decls ]
+    when List.length sorts = List.length decls ->
+      let decls =
+        List.map2_exn sorts decls ~f:(fun sd dd ->
+            match sd with
+            | List (Atom d :: _) | Atom d -> ctors_of dd ~k:(f (unbar d))
+            | _ -> dd)
+      in
+      Some (List [ Atom "declare-datatypes"; List sorts; List decls ])
+  | List [ Atom "declare-datatype"; Atom d; dd ] ->
+      Some (List [ Atom "declare-datatype"; Atom d; ctors_of dd ~k:(f (unbar d)) ])
+  | _ -> None
+
+(* the member names a constructor declaration declares: the constructor's,
+   then its selectors' *)
+let ctor_decl_members = function
+  | List (Atom c :: sels) ->
+      unbar c
+      :: List.filter_map sels ~f:(function
+           | List (Atom s :: _) -> Some (unbar s)
+           | _ -> None)
+  | Atom c -> [ unbar c ]
+  | _ -> []
+
+(* [shared_datatype_members text]: for each datatype of [text] (in the order
+   printed) that declares a constructor or selector name some datatype printed
+   before it also declares, that datatype's name and those names.  Empty when
+   every member name is declared once.  Why: Z3 tells datatype members apart by
+   the sort they belong to, so two datatypes of one question can have a
+   constructor or selector of one name (the per-example copies of a datatype
+   in a synthesis question keep their members' names under a renamed sort),
+   and Z3 prints both blocks as they are; SMT-LIB gives a name one
+   declaration, so Z3 and cvc5 refuse such a file. *)
+let shared_datatype_members text =
+  let seen = Hash_set.create (module String) in
+  List.concat_map (toplevel_sexps text) ~f:(fun cmd ->
+      if not (String.is_prefix cmd ~prefix:"(declare-datatype") then []
+      else
+        let found = ref [] in
+        ignore
+          (map_datatype_decls cmd ~f:(fun d cs ->
+               let ms = List.concat_map cs ~f:ctor_decl_members in
+               let shared = List.filter ms ~f:(Hash_set.mem seen) in
+               if not (List.is_empty shared) then
+                 found := (d, List.dedup_and_sort shared ~compare:String.compare)
+                          :: !found;
+               cs)
+            : dump_sexp option);
+        (* the members of a block are declared together, so a name shared
+           inside one block counts only against the blocks before it *)
+        ignore
+          (map_datatype_decls cmd ~f:(fun _ cs ->
+               List.iter cs ~f:(fun c ->
+                   List.iter (ctor_decl_members c) ~f:(Hash_set.add seen));
+               cs)
+            : dump_sexp option);
+        List.rev !found)
+
+let dump_question solver exprs =
+  (* each step timed in a phase of its own (inside a dump's
+     [z3-dump-print]), so that a phase report says which costs a dumped run
+     its time *)
+  let text =
+    Common.PhaseTime.with_phase "to-string" (fun () ->
+        Z3.Solver.to_string solver)
+  in
+  let shared_members =
+    Common.PhaseTime.with_phase "member-check" (fun () ->
+        if String.is_substring text ~substring:"(declare-datatype" then
+          shared_datatype_members text
+        else [])
+  in
+  if
+    List.is_empty shared_members
+    && not
+         (Common.PhaseTime.with_phase "name-check" (fun () ->
+              internal_nth_printed text || dump_names_clash text exprs))
+  then
+    ( text
+      ^ Common.PhaseTime.with_phase "labels" (fun () ->
+            tracked_labels_text solver),
+      exprs )
+  else
+    let ctx : Z3.context =
+      Obj.magic (Z3native.context_of_solver (Obj.magic solver : Z3native.solver))
+    in
+    let asked = Z3.Solver.get_assertions solver @ exprs in
+    (* the uninterpreted symbols of [asked], distinct, in the order met *)
+    let seen = Hash_set.create (module Int) in
+    let seen_decls = Hash_set.create (module Int) in
+    let decls = ref [] in
+    (* the datatype constructors, selectors and testers applied in [asked] *)
+    let dt_decls = ref [] in
+    (* Z3's internal halves of [seq.nth] applied in [asked] *)
+    let nth_decls = ref [] in
+    let note_nth d =
+      if Option.is_some (internal_nth d)
+         && Hash_set.strict_add seen_decls (Z3.FuncDecl.get_id d) |> Result.is_ok
+      then nth_decls := d :: !nth_decls
+    in
+    let rec walk e =
+      let ast = Z3.Expr.ast_of_expr e in
+      if Hash_set.strict_add seen (Z3.AST.get_id ast) |> Result.is_ok then
+        if Z3.AST.is_var ast then ()
+        else if Z3.AST.is_quantifier ast then
+          walk (Z3.Quantifier.get_body (Z3.Quantifier.quantifier_of_expr e))
+        else (
+          (let d = Z3.Expr.get_func_decl e in
+           match Z3.FuncDecl.get_decl_kind d with
+           | Z3enums.OP_UNINTERPRETED ->
+               if Hash_set.strict_add seen_decls (Z3.FuncDecl.get_id d)
+                  |> Result.is_ok
+               then decls := d :: !decls
+           | Z3enums.OP_DT_CONSTRUCTOR | Z3enums.OP_DT_ACCESSOR
+           | Z3enums.OP_DT_RECOGNISER | Z3enums.OP_DT_IS ->
+               if Hash_set.strict_add seen_decls (Z3.FuncDecl.get_id d)
+                  |> Result.is_ok
+               then dt_decls := d :: !dt_decls
+           | _ -> note_nth d
+           | exception exn when not (Common.Timer.is_async exn) -> note_nth d);
+          List.iter (Z3.Expr.get_args e) ~f:walk)
+    in
+    List.iter asked ~f:walk;
+    let name d = Z3.Symbol.to_string (Z3.FuncDecl.get_name d) in
+    let taken = Hash_set.create (module String) in
+    List.iter !decls ~f:(fun d -> Hash_set.add taken (name d));
+    List.iter (String.split_lines text) ~f:(fun l ->
+        Option.iter (declared_name l) ~f:(Hash_set.add taken));
+    List.iter (toplevel_sexps text) ~f:(fun cmd ->
+        if String.is_prefix cmd ~prefix:"(declare-datatype" then
+          ignore
+            (map_datatype_decls cmd ~f:(fun _ cs ->
+                 List.iter cs ~f:(fun c ->
+                     List.iter (ctor_decl_members c) ~f:(Hash_set.add taken));
+                 cs)
+              : dump_sexp option));
+    let rec fresh base i =
+      let n = sprintf "%s__%d" base i in
+      if Hash_set.mem taken n then fresh base (i + 1)
+      else (
+        Hash_set.add taken n;
+        n)
+    in
+    let groups =
+      List.fold (List.rev !decls)
+        ~init:(Map.empty (module String))
+        ~f:(fun m d -> Map.add_multi m ~key:(name d) ~data:d)
+    in
+    (* [add_multi] keeps the latest first: the first met is the last *)
+    let renames, kept_functions =
+      Map.fold groups ~init:([], []) ~f:(fun ~key ~data (rs, fs) ->
+          match List.rev data with
+          | [] | [ _ ] -> (rs, fs)
+          | _ :: others ->
+              List.fold others ~init:(rs, fs) ~f:(fun (rs, fs) d ->
+                  if Z3.FuncDecl.get_arity d = 0 then
+                    ( ( Z3.Expr.mk_const_f ctx d,
+                        Z3.Expr.mk_const_s ctx (fresh key 1)
+                          (Z3.FuncDecl.get_range d) )
+                      :: rs,
+                      fs )
+                  else (rs, Z3.FuncDecl.to_string d :: fs)))
+    in
+    let olds, news = List.unzip (List.rev renames) in
+    (* each shared member of a datatype printed after the first that declares
+       its name gets a fresh name, [C__1] and so on, in that datatype only *)
+    let member_renames =
+      List.map shared_members ~f:(fun (d, ms) ->
+          (d, List.map ms ~f:(fun m -> (m, fresh m 1))))
+    in
+    let member_rename d m =
+      Option.bind (List.Assoc.find member_renames ~equal:String.equal d)
+        ~f:(fun rn -> List.Assoc.find rn ~equal:String.equal m)
+    in
+    let sort_name s = unbar (Z3.Symbol.to_string (Z3.Sort.get_name s)) in
+    (* An application of a renamed member is replaced by one of an
+       uninterpreted function of the new name and the same signature, so that
+       Z3's printing of the copy names it unambiguously; the text is then
+       mended below: the declaration of such a constructor or selector is
+       dropped (the renamed datatype block declares it), and a tester
+       [(_ is C)] becomes a function [is-C__1] defined as the tester of the
+       renamed constructor. *)
+    let member_subst =
+      List.filter_map (List.rev !dt_decls) ~f:(fun d ->
+          let renamed sort m =
+            Option.map (member_rename (sort_name sort) m) ~f:(fun n ->
+                (d, Z3.FuncDecl.mk_func_decl_s ctx n
+                      (Z3.FuncDecl.get_domain d) (Z3.FuncDecl.get_range d),
+                 `Member))
+          in
+          match Z3.FuncDecl.get_decl_kind d with
+          | Z3enums.OP_DT_CONSTRUCTOR -> renamed (Z3.FuncDecl.get_range d) (name d)
+          | Z3enums.OP_DT_ACCESSOR -> (
+              match Z3.FuncDecl.get_domain d with
+              | [ s ] -> renamed s (name d)
+              | _ -> None)
+          | _ -> (
+              (* a tester: its constructor is at its own position among the
+                 sort's testers, or is the tester's parameter *)
+              match Z3.FuncDecl.get_domain d with
+              | [ s ] -> (
+                  let ctors = Z3.Datatype.get_constructors s in
+                  let by_position =
+                    List.find_mapi (Z3.Datatype.get_recognizers s)
+                      ~f:(fun i r ->
+                        if Z3.FuncDecl.get_id r = Z3.FuncDecl.get_id d then
+                          List.nth ctors i
+                        else None)
+                  in
+                  let ctor =
+                    match by_position with
+                    | Some c -> Some c
+                    | None ->
+                        List.find_map (Z3.FuncDecl.get_parameters d)
+                          ~f:(function
+                            | Z3.FuncDecl.Parameter.P_Fdl c -> Some c
+                            | _ -> None)
+                  in
+                  match
+                    Option.bind ctor ~f:(fun c ->
+                        member_rename (sort_name s) (name c))
+                  with
+                  | None -> None
+                  | Some c' ->
+                      let r = fresh ("is-" ^ c') 1 in
+                      Some
+                        ( d,
+                          Z3.FuncDecl.mk_func_decl_s ctx r [ s ]
+                            (Z3.Boolean.mk_sort ctx),
+                          `Tester (s, c') ))
+              | _ -> None)
+          | exception exn when not (Common.Timer.is_async exn) -> None)
+    in
+    (* Z3 breaks a long printed sort or term over several lines, and a
+       comment ends at its line *)
+    let one_line t =
+      String.concat ~sep:" "
+        (List.filter_map (String.split_lines t) ~f:(fun l ->
+             let l = String.strip l in
+             if String.is_empty l then None else Some l))
+    in
+    (* Each internal half of [seq.nth] over a sequence sort is replaced by
+       an uninterpreted function of a fresh name, whose printed declaration
+       is replaced below by its definition: [seq.nth] on the side the half is
+       defined by Z3, a fresh uninterpreted function of the sequence and the
+       index on the other (see the comment above [declared_name]).  The
+       parameters are named [|s|] and [|i|]; a definition's parameters hide
+       any symbol of those names inside its body only. *)
+    let nth_subst =
+      List.filter_map (List.rev !nth_decls) ~f:(fun d ->
+          match (internal_nth d, Z3.FuncDecl.get_domain d) with
+          | Some half, ([ q; _ ] as domain) ->
+              let elt = Z3.FuncDecl.get_range d in
+              let base, other =
+                match half with
+                | `In_range -> ("nth_i", "nth_i_out")
+                | `Out_of_range -> ("nth_u", "nth_u_in")
+              in
+              let f = fresh base 1 in
+              let g = fresh other 1 in
+              let qs = one_line (Z3.Sort.to_string q)
+              and es = one_line (Z3.Sort.to_string elt) in
+              let nth = "(seq.nth |s| |i|)" and free = sprintf "(%s |s| |i|)" g in
+              let inside, outside =
+                match half with
+                | `In_range -> (nth, free)
+                | `Out_of_range -> (free, nth)
+              in
+              let definition =
+                sprintf
+                  "(declare-fun %s (%s Int) %s)\n\
+                   (define-fun %s ((|s| %s) (|i| Int)) %s (ite (and (<= 0 |i|) \
+                   (< |i| (seq.len |s|))) %s %s))"
+                  g qs es f qs es inside outside
+              in
+              Some
+                ( d,
+                  Z3.FuncDecl.mk_func_decl_s ctx f domain elt,
+                  (Z3.Symbol.to_string (Z3.FuncDecl.get_name d), qs, f, g),
+                  definition )
+          | _ -> None)
+    in
+    (* [Z3.Expr.substitute_funs]: the bound variable of index [i] in a
+       replacement stands for the [i]-th argument of the replaced
+       application *)
+    let froms, tos =
+      List.unzip
+        (List.map
+           (List.map member_subst ~f:(fun (d, d', _) -> (d, d')))
+           ~f:(fun (d, d') ->
+             ( d,
+               Z3.Expr.mk_app ctx d'
+                 (List.mapi (Z3.FuncDecl.get_domain d) ~f:(fun i s ->
+                      Z3.Quantifier.mk_bound ctx i s)) )))
+    in
+    (* The halves are replaced by a walk of its own rather than by
+       [Z3.Expr.substitute_funs], which (Z3 5.1.0, measured) left an
+       application under a quantifier unreplaced.  A quantifier is rebuilt
+       with its bound variables, weight and patterns (the patterns' terms
+       replaced too); a lambda is kept as it is. *)
+    let nth_map =
+      List.map nth_subst ~f:(fun (d, d', _, _) -> (Z3.FuncDecl.get_id d, d'))
+    in
+    let memo = Hashtbl.create (module Int) in
+    let rec replace_halves e =
+      let ast = Z3.Expr.ast_of_expr e in
+      let id = Z3.AST.get_id ast in
+      match Hashtbl.find memo id with
+      | Some r -> r
+      | None ->
+          let r =
+            if Z3.AST.is_var ast then e
+            else if Z3.AST.is_quantifier ast then
+              let q = Z3.Quantifier.quantifier_of_expr e in
+              let universal = Z3.Quantifier.is_universal q in
+              if not (universal || Z3.Quantifier.is_existential q) then e
+              else
+                let patterns =
+                  List.map (Z3.Quantifier.get_patterns q) ~f:(fun p ->
+                      Z3.Quantifier.mk_pattern ctx
+                        (List.map (Z3.Quantifier.Pattern.get_terms p)
+                           ~f:replace_halves))
+                in
+                Z3.Quantifier.expr_of_quantifier
+                  ((if universal then Z3.Quantifier.mk_forall
+                    else Z3.Quantifier.mk_exists)
+                     ctx
+                     (Z3.Quantifier.get_bound_variable_sorts q)
+                     (Z3.Quantifier.get_bound_variable_names q)
+                     (replace_halves (Z3.Quantifier.get_body q))
+                     (Some (Z3.Quantifier.get_weight q))
+                     patterns [] None None)
+            else
+              let args = List.map (Z3.Expr.get_args e) ~f:replace_halves in
+              match
+                List.Assoc.find nth_map ~equal:Int.equal
+                  (Z3.FuncDecl.get_id (Z3.Expr.get_func_decl e))
+              with
+              | Some d' -> Z3.Expr.mk_app ctx d' args
+              | None -> if List.is_empty args then e else Z3.Expr.update e args
+          in
+          Hashtbl.set memo ~key:id ~data:r;
+          r
+    in
+    let copy = Z3.Solver.mk_simple_solver ctx in
+    Z3.Solver.add copy
+      (List.map asked ~f:(fun e ->
+           let e = if List.is_empty olds then e else Z3.Expr.substitute e olds news in
+           let e = if List.is_empty froms then e else Z3.Expr.substitute_funs e froms tos in
+           if List.is_empty nth_map then e else replace_halves e));
+    let note =
+      "; this dump renames constants that share a name with another symbol of \
+       the question (SMT-LIB allows one declaration per name), replaces Z3's \
+       internal seq.nth_i and seq.nth_u by defined functions, and asserts \
+       the check's assumptions, if any, as assertions\n"
+      ^ String.concat_map_list (List.zip_exn olds news) ~f:(fun (o, n) ->
+            sprintf "; renamed: %s %s -> %s\n"
+              (one_line (Z3.Expr.to_string o))
+              (one_line (Z3.Sort.to_string (Z3.Expr.get_sort o)))
+              (one_line (Z3.Expr.to_string n)))
+      ^ String.concat_map_list (List.rev kept_functions) ~f:(fun f ->
+            "; not renamed (a function shares its name): " ^ one_line f ^ "\n")
+      ^ String.concat_map_list member_renames ~f:(fun (d, rn) ->
+            String.concat_map_list rn ~f:(fun (m, n) ->
+                sprintf "; renamed datatype member: %s of %s -> %s\n" m d n))
+      ^ String.concat_map_list nth_subst ~f:(fun (_, _, (z, qs, f, g), _) ->
+            sprintf
+              "; Z3-internal %s over %s -> %s (defined below; %s is the \
+               uninterpreted part)\n"
+              z qs f g)
+    in
+    let printed = Z3.Solver.to_string copy in
+    let printed =
+      if List.is_empty member_renames && List.is_empty nth_subst then printed
+      else
+        let dropped =
+          Hash_set.of_list (module String)
+            (List.filter_map member_subst ~f:(fun (_, d', k) ->
+                 match k with `Member -> Some (name d') | `Tester _ -> None)
+            @ List.map nth_subst ~f:(fun (_, d', _, _) -> name d'))
+        in
+        let nth_definitions = List.map nth_subst ~f:(fun (_, _, _, t) -> t) in
+        let testers =
+          List.filter_map member_subst ~f:(fun (_, d', k) ->
+              match k with
+              | `Tester (s, c') -> Some (name d', s, c')
+              | `Member -> None)
+        in
+        let tester_names =
+          Hash_set.of_list (module String)
+            (List.map testers ~f:(fun (r, _, _) -> r))
+        in
+        let definitions =
+          List.map testers ~f:(fun (r, s, c') ->
+              sprintf "(define-fun |%s| ((|x| %s)) Bool ((_ is |%s|) |x|))" r
+                (one_line (Z3.Sort.to_string s))
+                c')
+        in
+        let rename_ctor d c =
+          let ren a =
+            match member_rename d (unbar a) with
+            | Some n -> "|" ^ n ^ "|"
+            | None -> a
+          in
+          match c with
+          | List (Atom c :: sels) ->
+              List
+                (Atom (ren c)
+                :: List.map sels ~f:(function
+                     | List (Atom s :: rest) -> List (Atom (ren s) :: rest)
+                     | x -> x))
+          | Atom c -> Atom (ren c)
+          | x -> x
+        in
+        let cmds = toplevel_sexps printed in
+        let is_dt cmd = String.is_prefix cmd ~prefix:"(declare-datatype" in
+        let last_dt =
+          List.foldi cmds ~init:(-1) ~f:(fun i acc c -> if is_dt c then i else acc)
+        in
+        (* the definitions of the halves of [seq.nth] go before the first
+           assertion, after every sort and datatype they may mention *)
+        let first_assert =
+          Option.value ~default:(List.length cmds)
+            (List.find_mapi cmds ~f:(fun i c ->
+                 if String.is_prefix c ~prefix:"(assert" then Some i else None))
+        in
+        String.concat ~sep:"\n"
+          (List.concat_mapi (cmds @ [ "" ]) ~f:(fun i cmd ->
+               (if i = first_assert then nth_definitions else [])
+               @ (if i = List.length cmds then []
+                  else
+               let kept =
+                 match declared_name cmd with
+                 | Some n
+                   when Hash_set.mem dropped (unbar n)
+                        || Hash_set.mem tester_names (unbar n) ->
+                     []
+                 | _ -> (
+                     match
+                       if is_dt cmd then
+                         map_datatype_decls cmd ~f:(fun d cs ->
+                             List.map cs ~f:(rename_ctor d))
+                       else None
+                     with
+                     | Some sx -> [ dump_sexp_to_string sx ]
+                     | None -> [ cmd ])
+               in
+               if i = last_dt then kept @ definitions else kept)))
+        ^ "\n"
+    in
+    (note ^ printed ^ tracked_labels_text copy, [])
+
 let dump_text solver =
-  Common.SmtlibRecursive.standard_text
-    (Z3.Solver.to_string solver ^ tracked_labels_text solver)
+  Common.SmtlibRecursive.standard_text (fst (dump_question solver []))
 
 (* Under [hold_objects] (below; off by default, and then this does nothing),
    the terms the program no longer refers to are released at every
@@ -389,6 +1152,12 @@ let z3_flush_every =
   | Some n when n >= 0 -> n
   | _ -> 0
 
+(* the label of the question being asked, set by [with_rlimit ~label] while
+   [COAR_Z3_RLIMIT_LOG] is set (see there); also written into a dumped check
+   ([COAR_Z3_DUMP_DIR]), so that a dump names the stage that asked it *)
+let rlimit_label_key : string option Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> None)
+
 let z3_checks_since_flush : int ref Stdlib.Domain.DLS.key =
   Stdlib.Domain.DLS.new_key (fun () -> ref 0)
 
@@ -404,14 +1173,145 @@ let flush_held_terms_on_count () =
         (Common.PhaseTime.with_phase "z3-flush" Z3Released.Z3Lifetime.flush
           : int)))
 
-let z3_check solver exprs =
-  flush_held_terms_on_count ();
+(* Killed questions not asked again, inside one scope.
+
+   [with_lost_question_memo ~on f] runs [f] with a table, kept in the calling
+   domain for [f]'s extent, of the checks that ran to the kill of a copy
+   [check_sat] made for its question ([runaway_fork_plan]), or of any other
+   copy made through [lost_question_fork].  A check is named
+   by a digest of what Z3 is given: the solver's assertions and the check's
+   assumptions in Z3's printing, with the context kind and the resource
+   limit, random seed, E-matching and arithmetic-solver settings in force.
+   In such a copy each check, before it is asked, writes its digest and the
+   time left to the copy's kill to a side file ([lost_question_copy_check]);
+   when the copy runs to its kill, the parent records the digest of the
+   check that was running with that time.  A later copy in the scope that is
+   about to ask a recorded check with no more time left than the recorded
+   one stops at once instead, reported as the phase event
+   [runaway-fork/lost-again] and answered [`Timeout], as the kill would have.
+   With [on = false], or outside the scope, nothing is written or recorded
+   and every question is asked as before.
+
+   Contract: an answer differs from the one without the table only where Z3,
+   given assertions and settings identical to those of a check that ran to
+   a kill with at least as much time, would decide the repeat within its
+   own kill -- which Z3, deterministic on an identical input, does only where
+   the outcome depends on the clock or on what a shared context held before;
+   the repeat is answered [`Timeout], which every caller reads as undecided,
+   never a different answer.  Why: on Rust-derived inputs whose clause
+   carries a recursive definition under a binder, the stages of the
+   zero-unknown verdict re-encode one clause in ways that reach Z3 as the
+   same assertions, and each copy runs to its kill: on two such inputs 22 and
+   26 copies, 11 s each, asked 5 and 8 distinct checks (one 13 times), each
+   distinct one undecided by the z3 binary alone at 30 s as well. *)
+let lost_question_memo : (string, float) Hashtbl.t option Stdlib.Domain.DLS.key
+    =
+  Stdlib.Domain.DLS.new_key (fun () -> None)
+
+let with_lost_question_memo ~on f =
+  if not on then f ()
+  else
+    let saved = Stdlib.Domain.DLS.get lost_question_memo in
+    Stdlib.Domain.DLS.set lost_question_memo (Some (Hashtbl.create (module String)));
+    Common.Timer.protect
+      ~finally:(fun () -> Stdlib.Domain.DLS.set lost_question_memo saved)
+      f
+
+(* set in a copy only: its side file, the absolute time of its kill
+   ([Common.Clock.now_s]) and the settings line of its question *)
+let lost_question_copy : (string * float * string) option Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> None)
+
+let lost_question_side_count = Atomic.make 0 (* global-ok: names side files uniquely within a process *)
+
+(* in a copy: the check named last is a recorded one asked again *)
+let lost_question_repeat = Atomic.make false (* global-ok: read and written only in a forked copy, one question per process *)
+
+let lost_question_side_file () =
+  Stdlib.Filename.concat
+    (Stdlib.Filename.get_temp_dir_name ())
+    (sprintf "coar_lostq_%d_%d" (Common.ForkGuard.self_pid ())
+       (Atomic.fetch_and_add lost_question_side_count 1))
+
+(* the side file's last line, read and removed: [`Again d] when the copy
+   stopped before a recorded check [d], [`Asking (d, left, repeat)] for the
+   check it was asking last, with [left] seconds to its kill ([repeat]: a
+   recorded check asked again because more time was left than recorded),
+   [`Returned_repeat] when such a repeat returned; [None] when the copy asked
+   nothing (or never ran) or its last check returned *)
+let lost_question_read path =
+  let r =
+    try
+      match String.split ~on:' ' (String.strip (In_channel.read_all path)) with
+      | [ "again"; d ] -> Some (`Again d)
+      | [ "asking"; d; left ] ->
+          Option.map (Float.of_string_opt left) ~f:(fun l ->
+              `Asking (d, l, false))
+      | [ "asking"; d; left; "repeat" ] ->
+          Option.map (Float.of_string_opt left) ~f:(fun l ->
+              `Asking (d, l, true))
+      | [ "returned"; "repeat" ] -> Some `Returned_repeat
+      | _ -> None
+    with exn when not (Common.Timer.is_async exn) -> None
+  in
+  (try Stdlib.Sys.remove path
+   with exn when not (Common.Timer.is_async exn) -> ());
+  r
+
+(* in a copy of [check_sat] inside the scope: the check about to be asked is
+   named in the side file, or, when it was recorded with at least the time
+   left now, the copy stops here *)
+let lost_question_copy_check solver exprs =
+  match Stdlib.Domain.DLS.get lost_question_copy with
+  | None -> ()
+  | Some (path, kill_at, settings) -> (
+      let digest =
+        Stdlib.Digest.to_hex
+          (Stdlib.Digest.string
+             (settings ^ Z3.Solver.to_string solver ^ "\n;; assumptions\n"
+             ^ String.concat ~sep:"\n" (List.map exprs ~f:Z3.Expr.to_string)))
+      in
+      let left = kill_at -. Common.Clock.now_s () in
+      let write line =
+        try Out_channel.write_all path ~data:line
+        with exn when not (Common.Timer.is_async exn) -> ()
+      in
+      match
+        Option.bind (Stdlib.Domain.DLS.get lost_question_memo) ~f:(fun t ->
+            Hashtbl.find t digest)
+      with
+      | Some recorded when Float.(left <= recorded) ->
+          write ("again " ^ digest);
+          Common.ProcessExit.immediately 0
+      | Some _ ->
+          Atomic.set lost_question_repeat true;
+          write (sprintf "asking %s %.3f repeat" digest left)
+      | None ->
+          Atomic.set lost_question_repeat false;
+          write (sprintf "asking %s %.3f" digest left))
+
+(* in a copy of [check_sat] inside the scope: the check named last has
+   returned *)
+let lost_question_copy_returned () =
+  match Stdlib.Domain.DLS.get lost_question_copy with
+  | None -> ()
+  | Some (path, _, _) -> (
+      try
+        Out_channel.write_all path
+          ~data:
+            (if Atomic.get lost_question_repeat then "returned repeat"
+             else "returned")
+      with exn when not (Common.Timer.is_async exn) -> ())
+
+
+let z3_check_body solver exprs =
   (match Sys.getenv "COAR_Z3_LAST" with
    | Some path ->
-       Out_channel.write_all path
+       let text, exprs = dump_question solver exprs in
+       Out_channel.write_all (diag_path path)
          ~data:
            (Common.SmtlibRecursive.standard_text
-              (Z3.Solver.to_string solver ^ tracked_labels_text solver
+              (text
               ^ "\n;; assumptions\n"
               ^ String.concat ~sep:"\n" (List.map exprs ~f:Z3.Expr.to_string))
            ^ "\n(check-sat)\n"
@@ -451,16 +1351,30 @@ let z3_check solver exprs =
   match dump_path with
   | None -> Common.PhaseTime.z3 (fun () -> Z3.Solver.check solver exprs)
   | Some path ->
-      Out_channel.write_all path
-        ~data:
-          (Common.SmtlibRecursive.standard_text
-             ("(set-logic ALL)\n" ^ Z3.Solver.to_string solver
-             ^ tracked_labels_text solver
-             ^ String.concat
-                 (List.map exprs ~f:(fun e ->
-                      "(assert " ^ Z3.Expr.to_string e ^ ")\n")))
-          ^ "(check-sat)\n"
-          ^ if with_stack then stack_comment () else "");
+      (* the dump's own work is timed in phases of its own, so that a phase
+         report of a dumped run says what the dump cost and where *)
+      let text, printed_exprs =
+        Common.PhaseTime.with_phase "z3-dump-print" (fun () ->
+            dump_question solver exprs)
+      in
+      let data =
+        Common.PhaseTime.with_phase "z3-dump-standard" (fun () ->
+            Common.SmtlibRecursive.standard_text
+              ("(set-logic ALL)\n" ^ text
+              ^ String.concat
+                  (List.map printed_exprs ~f:(fun e ->
+                       "(assert " ^ Z3.Expr.to_string e ^ ")\n"))))
+        ^ "(check-sat)\n"
+        ^ (match Stdlib.Domain.DLS.get rlimit_label_key with
+          | Some l -> "; label: " ^ l ^ "\n"
+          | None -> "")
+        ^
+        if with_stack then
+          Common.PhaseTime.with_phase "z3-dump-stack" stack_comment
+        else ""
+      in
+      Common.PhaseTime.with_phase "z3-dump-write" (fun () ->
+          Out_channel.write_all path ~data);
       let started = Common.Clock.now_float () in
       let status =
         Common.PhaseTime.z3 (fun () -> Z3.Solver.check solver exprs)
@@ -468,7 +1382,8 @@ let z3_check solver exprs =
       let secs =
         Time_float.Span.to_sec (Time_float.diff (Common.Clock.now_float ()) started)
       in
-      (match min_secs with
+      Common.PhaseTime.with_phase "z3-dump-answer" (fun () ->
+      match min_secs with
       | Some m when Float.(secs < m) -> Stdlib.Sys.remove path
       | _ ->
       Out_channel.with_file path ~append:true ~f:(fun oc ->
@@ -499,6 +1414,18 @@ let z3_check solver exprs =
                | _ -> "")
                secs)));
       status
+
+(* [z3_check solver exprs]: Z3's check of [exprs] against [solver]'s
+   assertions, dumped as the environment asks ([z3_check_body]); in a copy of
+   [check_sat] inside [with_lost_question_memo] the check is first named in
+   the copy's side file, and the file says when it has returned, so that a
+   kill that falls outside every check records nothing *)
+let z3_check solver exprs =
+  flush_held_terms_on_count ();
+  lost_question_copy_check solver exprs;
+  let r = z3_check_body solver exprs in
+  lost_question_copy_returned ();
+  r
 
 (* with the runtime lock released, as [Z3.Solver.check] is: one optimisation
    check can run for tens of seconds *)
@@ -819,14 +1746,16 @@ let dump_z3_queries = Stdlib.(Sys.getenv_opt "COAR_DUMP_Z3" <> None)
    more than one sort. *)
 let dump_query_sorts = Stdlib.(Sys.getenv_opt "COAR_DUMP_QUERY_SORTS" <> None)
 
+let report_query_sort ~id x srt =
+  Out_channel.eprintf "[query-sort] id=%s %s : %s\n%!"
+    (match id with None -> "-" | Some i -> string_of_int i)
+    (Ident.name_of_tvar x) (Term.str_of_sort srt)
+
 let print_query_sorts ~id phis =
   if dump_query_sorts then
     List.iter phis ~f:(fun phi ->
         Set.iter (Formula.term_sort_env_of phi) ~f:(fun (x, srt) ->
-            print_endline
-            @@ sprintf "[query-sort] id=%s %s : %s"
-                 (match id with None -> "-" | Some i -> string_of_int i)
-                 (Ident.name_of_tvar x) (Term.str_of_sort srt)))
+            report_query_sort ~id x srt))
 
 let debug_print_z3_input phis =
   Debug.print @@ lazy "Z3 input formulas:";
@@ -891,6 +1820,10 @@ type instance = {
   mutable params_memo : ((int * int option * int option) * Z3.Params.params) list;
       (** the parameter sets [check_sat_base] has made for this solver, by
           (timeout, resource limit, arithmetic solver) *)
+  mutable clean_defs : FunEnv.t;
+      (** under [with_clean_reset_pool_keyed], the definitions (as the
+          question's [fenv] gave them) whose declarations this clean-pool
+          context holds; empty elsewhere *)
 }
 
 (* the pool is one Hashtbl shared by every solver domain (the table itself is
@@ -898,15 +1831,7 @@ type instance = {
    work — with their own mutex *)
 let pool_mutex = Caml_threads.Mutex.create ()
 
-let with_pool_lock f =
-  Caml_threads.Mutex.lock pool_mutex;
-  match f () with
-  | v ->
-      Caml_threads.Mutex.unlock pool_mutex;
-      v
-  | exception e ->
-      Caml_threads.Mutex.unlock pool_mutex;
-      raise e
+let with_pool_lock f = Stdlib.Mutex.protect pool_mutex f
 
 (* A Z3 context's memory is released only when the OCaml value holding it is
    finalised, and the collector does not see that memory, so contexts dropped
@@ -1222,9 +2147,7 @@ let full_major_due_by_resident ~threshold_mb ~low_mb ~now_mb =
    used by pooled contexts, so an external context cannot bypass a byte or Z3
    memory rule. *)
 let before_external_context () =
-  Caml_threads.Mutex.lock mutex;
-  Common.Timer.protect ~finally:(fun () -> Caml_threads.Mutex.unlock mutex)
-  @@ fun () ->
+  Stdlib.Mutex.protect mutex @@ fun () ->
   let k = Atomic.fetch_and_add new_contexts 1 in
   let first = k = 0 in
   let override = Stdlib.Domain.DLS.get full_major_every_override in
@@ -1393,8 +2316,7 @@ let with_own_context_per_question_when_held f =
 
 let get_instance =
   let new_instance cfg =
-    Caml_threads.Mutex.lock mutex;
-    Common.Timer.protect ~finally:(fun () -> Caml_threads.Mutex.unlock mutex) @@ fun () ->
+    Stdlib.Mutex.protect mutex @@ fun () ->
     (let k = Atomic.fetch_and_add new_contexts 1 in
      let override = Stdlib.Domain.DLS.get full_major_every_override in
      (* No collection before the first context this function makes in the
@@ -1489,7 +2411,17 @@ let get_instance =
     in
     let dtenv = Set.Poly.empty in
     let fenv = Map.Poly.empty in
-    { ctx; solver; goal; dtenv; fenv; cfg; uses = 0; params_memo = [] }
+    {
+      ctx;
+      solver;
+      goal;
+      dtenv;
+      fenv;
+      cfg;
+      uses = 0;
+      params_memo = [];
+      clean_defs = Map.Poly.empty;
+    }
   in
   fun (id : int option) cfg instance_pool ->
     if (not enable_solver_pool) || own_context_per_question () then
@@ -1600,6 +2532,45 @@ let with_clean_reset_pool f =
   Common.Timer.protect
     ~finally:(fun () -> Stdlib.Domain.DLS.set clean_reset_pool_override saved)
     f
+
+(* [with_clean_reset_pool_keyed f] is [with_clean_reset_pool f] that also
+   returns to the pool a context in which recursive functions were declared,
+   keyed by those definitions: a later lease is served such a context only
+   when the definitions its own question reaches are exactly the ones the
+   context declares (the same names, each bound to the physically same
+   definition), and otherwise a context that declares none, or a new one.
+
+   Why that keeps what the plain pool keeps: a context is unfit for reuse
+   when it holds something the question's own fresh context would not, and
+   a recursive definition is such a thing, because one anywhere in a context
+   stops Z3 5.1.0 from eliminating unconstrained terms (see [check_sat_base]).
+   A fresh context for a question declares exactly the definitions the
+   question reaches ([fenv_for_query], then [z3_fenv_of]); a pooled one
+   leased under an equal key already declares exactly those, and nothing is
+   declared again ([z3_fenv_of]'s [init]).  The reset solver holds no
+   assertion, as in the plain pool.  What can differ is what the plain pool
+   already lets differ: the context's term identifiers, and the datatypes
+   earlier questions declared.
+
+   Why it exists: a truth-table row asks hundreds to thousands of quantified
+   cell questions in contexts of their own, each of which reaches the same
+   few recursive definitions through the example's guard; every new context
+   costs a share of a forced full major collection, and on Rust-derived
+   inputs over a heap of a few hundred megabytes those collections took
+   about half of the row's time.  The questions asked are the same. *)
+let clean_pool_keyed_override : bool Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> false)
+
+let clean_pool_keyed () = Stdlib.Domain.DLS.get clean_pool_keyed_override
+
+let with_clean_reset_pool_keyed f =
+  let saved = Stdlib.Domain.DLS.get clean_pool_keyed_override in
+  Stdlib.Domain.DLS.set clean_pool_keyed_override true;
+  Common.Timer.protect
+    ~finally:(fun () ->
+      Stdlib.Domain.DLS.set clean_pool_keyed_override saved)
+    (fun () -> with_clean_reset_pool f)
+
 let clean_pool_max_uses = Atomic.make 64
 let set_clean_pool_max_uses n = Atomic.set clean_pool_max_uses (Int.max 1 n)
 
@@ -1611,6 +2582,33 @@ let effective_clean_pool_max_uses () =
       | Some { pool = Clean { max_uses }; _ } -> max_uses
       | Some { pool = Fresh; _ } -> 64
       | None -> Atomic.get clean_pool_max_uses)
+
+(* [with_new_context_full_major_z3_mb mb f] runs [f] under the Z3 memory rule
+   of [mb] megabytes ([set_new_context_full_major_z3_mb]'s rule, scoped to
+   [f] in this domain) and the context pool in effect when it is called,
+   restoring the previous policy on return and on raise.  The rule's memory
+   bound holds inside [f]: at every new context the native memory of dropped
+   contexts waiting for the collector, plus Z3's live growth since the last
+   forced collection, is under [mb] megabytes, whatever the heap or the count
+   of contexts.  The questions asked, and the contexts they are asked in, are
+   those of the count rule; only when the collector runs changes.  An outer
+   [with_new_context_full_major_every max_int] (no collection) still wins.
+   For a stage that asks hundreds of small fresh-context questions over a
+   large heap, where a count rule collects about every n-th question however
+   little memory those questions held. *)
+let with_new_context_full_major_z3_mb mb f =
+  let pool =
+    match Stdlib.Domain.DLS.get clean_reset_pool_override with
+    | Some max_uses -> Clean { max_uses }
+    | None -> (
+        match Stdlib.Domain.DLS.get context_policy_key with
+        | Some p -> p.pool
+        | None ->
+            if Atomic.get clean_reset_pool then
+              Clean { max_uses = Atomic.get clean_pool_max_uses }
+            else Fresh)
+  in
+  with_context_policy { collection = Z3_memory mb; pool } f
 
 let clean_pool_per_key = 4
 
@@ -1628,17 +2626,30 @@ let clean_pool_dropped_uses = Atomic.make 0
 let clean_pool_dropped_full = Atomic.make 0
 
 (* domain ([pool_domain]), instance id, context configuration, arithmetic
-   solver *)
-type clean_key = int * int option * (string * string) list * int option
+   solver, and the names of the recursive functions the context declares
+   (always empty outside [with_clean_reset_pool_keyed]) *)
+type clean_key =
+  int * int option * (string * string) list * int option * Ident.tvar list
+
+(* the definitions of [defs] and [defs'] are the same values: one name set,
+   and under each name the physically same definition, which is how one
+   function environment's entries compare (a definition is never rebuilt
+   while a solve runs) *)
+let same_clean_defs (defs : FunEnv.t) (defs' : FunEnv.t) =
+  Map.Poly.equal (fun a b -> phys_equal a b) defs defs'
 
 let clean_pool : (clean_key, instance list) Hashtbl.Poly.t =
   Hashtbl.Poly.create ()
 
-let lease_clean_instance ~arith id cfg =
+(* [defs]: the definitions the question reaches ([fenv_for_query]'s choice);
+   read only under [with_clean_reset_pool_keyed], where it selects the
+   waiting contexts that declare exactly these *)
+let lease_clean_instance ?(defs = Map.Poly.empty) ~arith id cfg =
   if not (clean_reset_pool_on ()) then
     get_instance id cfg (Hashtbl.Poly.create ())
   else
-    let key = (pool_domain (), id, cfg, arith) in
+    let defs = if clean_pool_keyed () then defs else Map.Poly.empty in
+    let key = (pool_domain (), id, cfg, arith, Map.Poly.keys defs) in
     let taken =
       (* marked for the phase report, whose count is then the leases made
          with the pool on; the leases it could not serve are the contexts
@@ -1646,35 +2657,56 @@ let lease_clean_instance ~arith id cfg =
       Common.PhaseTime.with_phase "clean-pool-lease" @@ fun () ->
       with_pool_lock (fun () ->
           match Hashtbl.Poly.find clean_pool key with
-          | Some (inst :: rest) ->
-              Hashtbl.Poly.set clean_pool ~key ~data:rest;
-              Some inst
-          | _ -> None)
+          | Some waiting -> (
+              match
+                List.partition_tf waiting ~f:(fun inst ->
+                    same_clean_defs inst.clean_defs defs)
+              with
+              | inst :: same, other ->
+                  Hashtbl.Poly.set clean_pool ~key ~data:(same @ other);
+                  Some inst
+              | [], _ -> None)
+          | None -> None)
     in
     match taken with
     | Some inst ->
         Atomic.incr clean_pool_hits;
+        if not (Map.Poly.is_empty defs) then
+          Common.PhaseTime.event "clean-pool-hit-defs";
         inst
     | None ->
         Atomic.incr clean_pool_misses;
         get_instance id cfg (Hashtbl.Poly.create ())
 
 (* [reusable]: the question neither raised nor declared a recursive function
-   in the context.  The caller must not use [inst] afterwards. *)
-let release_clean_instance ~arith ~reusable id inst =
+   in the context, or, under [with_clean_reset_pool_keyed], declared exactly
+   the recursive functions of [defs] (the definitions passed to the lease).
+   The caller must not use [inst] afterwards. *)
+let release_clean_instance ?(defs = Map.Poly.empty) ~arith ~reusable id inst =
   if clean_reset_pool_on () then (
     inst.uses <- inst.uses + 1;
     let uses = inst.uses in
-    let rec_declared = not (Map.Poly.is_empty inst.fenv) in
+    let keyed = clean_pool_keyed () in
+    let defs = if keyed then defs else Map.Poly.empty in
+    (* the context declares exactly [defs]: under the keyed pool, a context
+       whose declarations are not those of the key it would be filed under
+       is dropped as before *)
+    let rec_declared =
+      not
+        (List.equal Stdlib.( = )
+           (List.map ~f:Ident.name_of_tvar (Map.Poly.keys inst.fenv))
+           (List.map ~f:Ident.name_of_tvar (Map.Poly.keys defs)))
+    in
     if rec_declared then Atomic.incr clean_pool_dropped_rec
     else if not reusable then Atomic.incr clean_pool_dropped_raised
     else if uses >= effective_clean_pool_max_uses () then
       Atomic.incr clean_pool_dropped_uses
     else (
       Z3.Solver.reset inst.solver;
+      inst.clean_defs <- defs;
       let kept =
         with_pool_lock (fun () ->
-            let key = (pool_domain (), id, inst.cfg, arith) in
+            let key = (pool_domain (), id, inst.cfg, arith, Map.Poly.keys defs) in
             let waiting =
               Option.value ~default:[] (Hashtbl.Poly.find clean_pool key)
             in
@@ -2353,9 +3385,7 @@ let trace_regexps : (string, string Grammar.RegWordExp.t list) Hashtbl.Poly.t =
 let trace_regexps_mutex = Caml_threads.Mutex.create ()
 
 let with_trace_regexps f =
-  Caml_threads.Mutex.lock trace_regexps_mutex;
-  Exn.protect ~f ~finally:(fun () ->
-      Caml_threads.Mutex.unlock trace_regexps_mutex)
+  Stdlib.Mutex.protect trace_regexps_mutex f
 
 let record_trace_regexp name regexp =
   with_trace_regexps (fun () ->
@@ -2457,6 +3487,57 @@ let with_shared_decoding f =
   let saved = Stdlib.Domain.DLS.get decode_memo in
   Stdlib.Domain.DLS.set decode_memo (Some (Stdlib.Hashtbl.create 4096));
   Common.Timer.protect ~finally:(fun () -> Stdlib.Domain.DLS.set decode_memo saved) f
+
+(* [with_nth_halves_as_nth f]: [f] with the term decoder reading Z3's internal
+   halves of [seq.nth] -- [seq.nth_i] (Z3's read at an in-range index) and
+   [seq.nth_u] (Z3's uninterpreted function whose out-of-range values are
+   [seq.nth]'s there) -- as [seq.nth]; outside the scope they are refused as
+   operators this tree has no term for.
+
+   Precondition (the caller's, and the reason the scope exists): every
+   expression decoded inside [f] is an answer that Z3 guarantees EQUIVALENT,
+   in every interpretation of the two halves its theory admits, to a question
+   that applies neither half by name (this tree's encoder writes [seq.nth]
+   only, and never [seq.map], the one operator whose rewriting constrains
+   [nth_i] out of range).  Then the reading is exact.  Z3's rewriter
+   introduces [nth_u] only at points it has shown out of range
+   ([seq_rewriter::mk_seq_nth]), constrains [nth_i] only in range and [nth_u]
+   only as a function of the sequence's value, so the question depends on the
+   halves only through [nth_u]'s out-of-range values.  Being equivalent to it
+   under every admissible interpretation, the answer depends on nothing else
+   either; so its value is unchanged under the interpretation that sets both
+   halves to [seq.nth] (the element in range, [nth_u] out of range), which is
+   what the reading writes.  A model is not such an answer: its interpretation
+   of [seq.nth_u] at an in-range index is a value of its own, not the
+   element, so a model's function value mentioning a half must not be read in
+   this scope.
+
+   A fresh table of shared decodings is opened for [f], so a value decoded
+   in the scope is never handed to a decoding outside it. *)
+let nth_halves_as_nth_key : bool Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> false)
+
+let with_nth_halves_as_nth f =
+  let saved = Stdlib.Domain.DLS.get nth_halves_as_nth_key in
+  Stdlib.Domain.DLS.set nth_halves_as_nth_key true;
+  Common.Timer.protect
+    ~finally:(fun () -> Stdlib.Domain.DLS.set nth_halves_as_nth_key saved)
+    (fun () -> with_shared_decoding f)
+
+(* Is [expr] an application of one of Z3's halves of [seq.nth] that the
+   current scope reads as [seq.nth]?  A user's uninterpreted function of either
+   name is never one ([internal_nth] is asked only of a built-in symbol). *)
+let reads_nth_half_as_nth expr =
+  Stdlib.Domain.DLS.get nth_halves_as_nth_key
+  && Stdlib.(
+       Z3.AST.get_ast_kind (Z3.Expr.ast_of_expr expr) = Z3enums.APP_AST)
+  &&
+  let d = Z3.Expr.get_func_decl expr in
+  (match Z3.FuncDecl.get_decl_kind d with
+  | Z3enums.OP_UNINTERPRETED -> false
+  | _ -> true
+  | exception exn when not (Common.Timer.is_async exn) -> true)
+  && Option.is_some (internal_nth d)
 
 (* [decode_shared ~tag senv expr ~get ~put decode]: [decode ()] when no table
    is in scope; otherwise the kept value of [expr] under [senv] for the
@@ -2896,9 +3977,14 @@ and term_of_unshared ~as_atom ctx (senv : sort_env_list)
         failwith
         @@ sprintf "[z3:term_of] unsupported sequence operator in %s"
         @@ Z3.Expr.to_string expr
-  else if is_decl_kind expr Z3enums.[ OP_SEQ_LENGTH; OP_SEQ_NTH ] then
+  else if
+    is_decl_kind expr Z3enums.[ OP_SEQ_LENGTH; OP_SEQ_NTH ]
+    || reads_nth_half_as_nth expr
+  then
     (* the length and the read the encoder emits for [T_seq.SqLen] and
-       [T_seq.SqNth]; the element sort is the sequence argument's *)
+       [T_seq.SqNth]; the element sort is the sequence argument's.  Z3's
+       halves of the read arrive here only inside [with_nth_halves_as_nth],
+       whose contract says why reading them as [seq.nth] is exact there. *)
     let args = Z3.Expr.get_args expr in
     let se =
       match args with
@@ -2915,6 +4001,9 @@ and term_of_unshared ~as_atom ctx (senv : sort_env_list)
     match (decl_kind_opt expr, List.map ~f:(term_of ctx senv penv dtenv) args) with
     | Some Z3enums.OP_SEQ_LENGTH, [ t ] -> T_seq.mk_len se t
     | Some Z3enums.OP_SEQ_NTH, [ t; i ] -> T_seq.mk_nth se t i
+    | _, [ t; i ] when reads_nth_half_as_nth expr ->
+        Common.PhaseTime.event_here "z3-nth-half-read-as-nth";
+        T_seq.mk_nth se t i
     | _ ->
         failwith @@ "[z3:term_of] ill-formed sequence operator in "
         ^ Z3.Expr.to_string expr
@@ -3947,7 +5036,7 @@ let iter_term_sort_env ~keep ~add phis =
         in
         (match fsym with
         | FVar (x, sargs, sret)
-          when (not @@ Hash_set.Poly.mem defined_fvars x) && keep x ->
+          when (not @@ is_defined_fvar x) && keep x ->
             emit removed x (Sort.mk_fun (sargs @ [ sret ]))
         | T_bool.Formula phi -> formula bvs removed phi
         | _ -> ());
@@ -4109,9 +5198,44 @@ let model_of ~query ctx dtenv m =
 
     Guarantees: every returned value meets [FunValue]'s contract -- as many
     parameters as the declaration's arity at its domain sorts, entries of that
-    width, and no free variable in the default but the parameters (checked;
-    a value violating it is dropped).  Names are decoded as [model_of] decodes
-    them, so a value is found under the name the problem gave the function. *)
+    width, and no free variable in the default but the parameters and the
+    model's elements of uninterpreted sorts ([<sort>!val!<k>], named as
+    [model_of] names them) (checked; a value violating it is dropped).  Names are decoded as [model_of] decodes
+    them, so a value is found under the name the problem gave the function.
+    Under [with_drop_universe_fun_values true] a value mentioning such an
+    element is dropped as well (see there). *)
+
+(* [with_drop_universe_fun_values b f]: [f] with [fun_values_of] dropping
+   (b = true) or keeping (b = false, the default outside any scope) every
+   function value whose table or default mentions an element of an
+   uninterpreted sort.  Dropping is the older decoding, which counted such an
+   element a free variable.
+
+   Contract.  Dropping only removes values from [fun_values_of]'s result; it
+   adds none and changes none it keeps, and [fun_decl_names_of] still names
+   the dropped function, so every reader takes it for a declared function
+   whose value could not be read and gives up on reading the model back (the
+   arrays-as-functions and sequence-as-array routes ask their untranslated
+   question instead; the finite defining expansion returns no value for it).
+   No answer can become wrong under either choice: a kept value is the
+   model's own interpretation with each element named as [model_of] names it,
+   and a dropped one is never used.  What changes is which questions are
+   decided by the translated form, hence which countermodel a caller gets.
+   Scoped per domain (inherited by a domain spawned inside the scope), as the
+   solver's other Z3 policies. *)
+let drop_universe_fun_values_key : bool option Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> None)
+
+let with_drop_universe_fun_values b f =
+  let saved = Domain.DLS.get drop_universe_fun_values_key in
+  Domain.DLS.set drop_universe_fun_values_key (Some b);
+  Common.Timer.protect
+    ~finally:(fun () -> Domain.DLS.set drop_universe_fun_values_key saved)
+    f
+
+let drop_universe_fun_values_on () =
+  Option.value (Domain.DLS.get drop_universe_fun_values_key) ~default:false
+
 let fun_values_of ctx dtenv model =
   let decls =
     try Z3.Model.get_decls model
@@ -4185,12 +5309,43 @@ let fun_values_of ctx dtenv model =
               match (Option.all entries, default) with
               | Some entries, Some default ->
                   let allowed = Set.Poly.of_list @@ List.map ~f:fst params in
-                  let stray =
-                    Set.diff (Term.fvs_of default) allowed
+                  (* An element of an uninterpreted sort is written by Z3 as a
+                     constant [<sort>!val!<k>] of the model's finite universe,
+                     and decoded as a variable of that name -- exactly as the
+                     values of [model_of] write it, where distinct names
+                     denote distinct elements.  It is a closed value of the
+                     model, not a free variable, so a value mentioning one is
+                     kept: dropping it lost every function over a sort
+                     variable whose table maps to or from such an element
+                     (all the sequence-as-array functions of a query over
+                     [declare-forall-sort] element sorts). *)
+                  let universe_element (x, s) =
+                    (match s with
+                    | Sort.SVar _ | T_dt.SUS _ -> true
+                    | _ -> false)
+                    && String.is_substring (Ident.name_of_tvar x)
+                         ~substring:"!val!"
+                  in
+                  let fvs_of t =
+                    Set.diff (Term.fvs_of t)
+                      (Term.term_sort_env_of t
+                      |> Set.filter ~f:universe_element
+                      |> Set.Poly.map ~f:fst)
+                  in
+                  let stray_of fvs_of =
+                    Set.diff (fvs_of default) allowed
                     |> Set.union
                          (Set.Poly.union_list
                          @@ List.concat_map entries ~f:(fun (args, v) ->
-                             List.map ~f:Term.fvs_of (v :: args)))
+                             List.map ~f:fvs_of (v :: args)))
+                  in
+                  let stray = stray_of fvs_of in
+                  (* a value whose only stray names are universe elements:
+                     kept by default, dropped under
+                     [with_drop_universe_fun_values true] *)
+                  let universe_only =
+                    Set.is_empty stray
+                    && not (Set.is_empty (stray_of Term.fvs_of))
                   in
                   if
                     List.exists entries ~f:(fun (args, _) ->
@@ -4198,16 +5353,25 @@ let fun_values_of ctx dtenv model =
                   then (
                     warn name "an entry of the wrong width";
                     None)
+                  else if universe_only && drop_universe_fun_values_on ()
+                  then (
+                    Common.PhaseTime.event "z3/fun-values/universe-dropped";
+                    warn name
+                      "it mentions an element of an uninterpreted sort \
+                       (dropped by the drop_universe_fun_values policy)";
+                    None)
                   else if not (Set.is_empty stray) then (
                     warn name
                       ("free variables other than the parameters: "
                       ^ String.concat_map_set ~sep:", " stray
                           ~f:Ident.name_of_tvar);
                     None)
-                  else
+                  else (
+                    if universe_only then
+                      Common.PhaseTime.event "z3/fun-values/universe-kept";
                     Some
                       ( (Ident.Tvar name, Sort.mk_fun (sargs @ [ sret ])),
-                        { FunValue.params; entries; default } )
+                        { FunValue.params; entries; default } ))
               | _ ->
                   warn name
                     "a value still applies a function the model interprets";
@@ -4215,6 +5379,69 @@ let fun_values_of ctx dtenv model =
             with e when not (Common.Timer.is_async e) ->
               warn (Z3.FuncDecl.to_string decl) (Exn.to_string e);
               None))
+
+(** [fun_decl_names_of dtenv model]: the names of every declaration of arity
+    greater than zero that [model] interprets, whether or not [fun_values_of]
+    could decode its value.  A function the question mentions and the model
+    does not declare is one Z3 left without an interpretation because every
+    value of it satisfies the assertions -- Z3's API (z3_api.h of Z3 5.1.0,
+    the version linked) documents [Z3_model_eval]'s model completion as
+    assigning "an interpretation for any constant or function that does not
+    have an interpretation in m", and says "these constants and functions
+    were essentially don't cares" -- so a
+    reader of the model may give it any value.  A declared function absent
+    from [fun_values_of]'s result is different: its value was dropped by the
+    decoder and still constrains the model.
+
+    Guarantees: over-approximates the names [fun_values_of] would give the
+    model's declarations -- each declaration contributes its raw name, the
+    name with its last instance suffix cut off, and the name decoded at its
+    range sort when that sort can be read -- so a declared function is never
+    taken for an undeclared one (a superfluous name only means one function
+    fewer is read as a don't care). *)
+let fun_decl_names_of dtenv model : Ident.tvar Set.Poly.t =
+  let decls =
+    try Z3.Model.get_decls model
+    with exn_ when not (Common.Timer.is_async exn_) ->
+      Z3.Model.get_func_decls model
+  in
+  Set.Poly.of_list
+  @@ List.concat_map decls ~f:(fun decl ->
+      if Z3.FuncDecl.get_arity decl = 0 then []
+      else
+        let raw = Z3.Symbol.get_string @@ Z3.FuncDecl.get_name decl in
+        let cut =
+          match
+            List.rev
+            @@ Str.split_delim (Str.regexp_string InstanceName.separator) raw
+          with
+          | _ :: (_ :: _ as rest) ->
+              [ String.concat ~sep:InstanceName.separator @@ List.rev rest ]
+          | _ -> []
+        in
+        let decoded =
+          try
+            [
+              InstanceName.decode
+                ~sort:(sort_of dtenv @@ Z3.FuncDecl.get_range decl)
+                raw;
+            ]
+          with exn_ when not (Common.Timer.is_async exn_) -> []
+        in
+        List.map ~f:(fun n -> Ident.Tvar n) ((raw :: cut) @ decoded))
+
+(** A model's functions as [check_sat_z3] hands them to a caller that asks:
+    [fm_values], the decoded interpretations ([fun_values_of]), and [fm_declared],
+    the names of every function the model interprets ([fun_decl_names_of]),
+    or [None] when not known (no model was read).  A function of the question
+    that is in neither may take any value; one in [fm_declared] but not in
+    [fm_values] has no readable value. *)
+type fun_model = {
+  fm_values : (sort_bind * FunValue.t) list;
+  fm_declared : Ident.tvar Set.Poly.t option;
+}
+
+let no_fun_model = { fm_values = []; fm_declared = None }
 
 (** encoding *)
 
@@ -4294,7 +5521,23 @@ let check_found_datatype declared dt =
    [Set.find] returns), and remembers, per key, the datatype values
    (physically) that have passed the checks, so that those are not repeated
    on a value already checked against the same member.  The answer, and
-   whether it raises, are the scan's. *)
+   whether it raises, are the scan's.
+
+   The index is held weakly, in an ephemeron keyed on the environment: it
+   lives exactly as long as that environment is reachable from elsewhere, and
+   a lookup hits only with that very environment (physically), so a hit the
+   index could answer is never lost.  A strong hold was a leak of a native
+   context: the members' Z3 sorts keep their context alive (the binding
+   deletes a context only once every object made in it has been finalised),
+   so an index left behind by a query whose context had been dropped kept
+   that context's whole native state -- a fixedpoint engine's, after a
+   Spacer solve -- until the next lookup with another environment.  On a
+   MuStrat run of an integer transition system, whose checks each solve in a
+   new context, Z3's allocation after a forced collection stood at 2.8-6.1 GB
+   with the strong hold and at 0.15-0.18 GB with the index dropped.
+   Assumes: [dtenv] is an immutable set (a value never changes under its
+   index).  Guarantees: the index returned is the one built from [dtenv];
+   at most one index per domain, and none past its environment's life. *)
 type dt_index_entry = {
   member : Datatype.t * Z3.Sort.sort;
   mutable checked : Datatype.t list;  (* at most [dt_index_checked_max] *)
@@ -4303,23 +5546,29 @@ type dt_index_entry = {
 let dt_index_checked_max = 16
 
 let dt_index_key :
-    ((Datatype.t * Z3.Sort.sort) Set.Poly.t
-    * (string, dt_index_entry option) Stdlib.Hashtbl.t)
+    ( (Datatype.t * Z3.Sort.sort) Set.Poly.t,
+      (string, dt_index_entry option) Stdlib.Hashtbl.t )
+    Stdlib.Ephemeron.K1.t
     option
     Stdlib.Domain.DLS.key =
   Stdlib.Domain.DLS.new_key (fun () -> None)
 
 let dt_index_of dtenv =
-  match Stdlib.Domain.DLS.get dt_index_key with
-  | Some (env, index) when phys_equal env dtenv -> index
-  | _ ->
+  match
+    Option.bind (Stdlib.Domain.DLS.get dt_index_key) ~f:(fun eph ->
+        (* [query] answers only for the physically equal key *)
+        Stdlib.Ephemeron.K1.query eph dtenv)
+  with
+  | Some index -> index
+  | None ->
       let index = Stdlib.Hashtbl.create (2 * Set.length dtenv + 1) in
       Set.iter dtenv ~f:(fun ((declared, _) as member) ->
           let key = Datatype.instance_key declared in
           match Stdlib.Hashtbl.find_opt index key with
           | None -> Stdlib.Hashtbl.replace index key (Some { member; checked = [] })
           | Some _ -> Stdlib.Hashtbl.replace index key None);
-      Stdlib.Domain.DLS.set dt_index_key (Some (dtenv, index));
+      Stdlib.Domain.DLS.set dt_index_key
+        (Some (Stdlib.Ephemeron.K1.make dtenv index));
       index
 
 let find_z3_datatype_by_scan dtenv dt =
@@ -4504,23 +5753,126 @@ and update_z3env ?(qualify = fun _dt_name name -> name) ?(pending = []) ctx
       Common.Refusal.refuse
         "native Z3 SMT backend does not support codatatype %s"
         (Datatype.full_name_of t)
-  | Alias _ -> failwith "not supported"
+  | Alias _ ->
+      (* an abbreviation declares no sort of its own: the front ends expand
+         every use of it to the sort it abbreviates *)
+      dtenv
   | FDt ->
-      let dts =
-        List.filter_map (Datatype.full_dts_of t) ~f:(fun dt ->
-            if List.is_empty @@ Datatype.conses_of_dt dt then None else Some dt)
+      (* Every datatype instance this one needs and Z3 does not yet hold is a
+         node; a field whose sort is an instance is an edge to it, "direct"
+         when the field's sort is that instance itself and "deep" when it sits
+         under another sort ([Array Int T]).  Z3 declares a strongly connected
+         set of nodes in one call, a direct edge inside it becoming a local
+         index, and the sets in dependency order, so a field outside its set
+         names a sort Z3 already holds.  A nested datatype ([Tree] with a
+         field [(Lst Tree)]) is such a set: [Tree] and the instance [Lst Tree]
+         reach each other, and are declared together as two mutually
+         recursive monomorphic datatypes, which is the standard reading of a
+         nested datatype.  A deep edge inside a set would need a sort Z3 has
+         not built yet and is refused by name; deep and direct edges to
+         earlier sets are ordinary sorts.  [InSel] references to the members
+         of one group are direct edges by name, so a group whose members do
+         not all reach each other splits into several sets too. *)
+      let key u = Sexp.to_string (sus_sort_key (T_dt.SDT u)) in
+      let members_of u =
+        let dts =
+          List.filter (Datatype.full_dts_of u) ~f:(fun dt ->
+              not (List.is_empty (Datatype.conses_of_dt dt)))
+        in
+        let g = Datatype.update_dts u dts in
+        List.map dts ~f:(fun dt -> Datatype.update_name g (Datatype.name_of_dt dt))
       in
-      (* Field encoding can create another datatype, but [of_sort] returns
-         only a sort. Register those dependencies first and keep the resulting
-         environment for both the fields and the eventual model decoder.
-         [InSel] references within this group stay in [mk_sorts_s]'s reference
-         array; following them as external dependencies would recurse forever. *)
-      let pending =
-        List.map dts ~f:(fun dt ->
-            sus_sort_key
-              (T_dt.SDT (Datatype.update_name t (Datatype.name_of_dt dt))))
-        @ pending
+      let held env u = Option.is_some (find_z3_datatype env u) in
+      (* a field's datatype as its group's member, the form registered *)
+      let canon v =
+        Option.value ~default:v
+        @@ List.find (members_of v)
+             ~f:(Datatype.name_of >> String.( = ) (Datatype.name_of v))
       in
+      (* the instance an [InSel] of [u] names: a held one, or [u]'s member *)
+      let insel_target env u ret_name args =
+        let target = Datatype.make ret_name [ Datatype.mk_dt ret_name args ] FDt in
+        match find_z3_datatype env target with
+        | Some (_, sort) -> `Held sort
+        | None -> (
+            match
+              List.find (members_of u) ~f:(Datatype.name_of >> String.( = ) ret_name)
+            with
+            | Some member ->
+                (* A local index names exactly this instance.  Pending
+                   inference must not turn a different recursive target into
+                   that index. *)
+                check_datatype_instance
+                  (Datatype.make ret_name [ Datatype.dt_of member ] FDt)
+                  target;
+                `Member member
+            | None -> assert false)
+      in
+      let rec deep_instances acc = function
+        | T_dt.SDT u when Datatype.is_dt u -> u :: acc
+        | T_dt.SDT u when Datatype.is_undef u ->
+            List.fold (Datatype.params_of u) ~init:acc ~f:deep_instances
+        | T_array.SArray (s1, s2) -> deep_instances (deep_instances acc s1) s2
+        | T_seq.SSeq s | T_ref.SRef s -> deep_instances acc s
+        | T_tuple.STuple ss | T_dt.SUS (_, ss) ->
+            List.fold ss ~init:acc ~f:deep_instances
+        | _ -> acc
+      in
+      let fields u =
+        List.concat_map (Datatype.conses_of u) ~f:Datatype.sels_of_cons
+      in
+      (* successors with their kind; [`Deep] for one under another sort *)
+      let succs env u =
+        List.concat_map (fields u) ~f:(function
+          | Datatype.InSel (_, ret_name, args) -> (
+              match insel_target env u ret_name args with
+              | `Held _ -> []
+              | `Member m -> [ (m, `Direct) ])
+          | Datatype.Sel _ as sel -> (
+              match Datatype.sort_of_sel u sel with
+              | T_dt.SDT v when Datatype.is_dt v ->
+                  if held env v then [] else [ (canon v, `Direct) ]
+              | s ->
+                  List.filter_map (deep_instances [] s) ~f:(fun v ->
+                      if held env v then None else Some (canon v, `Deep))))
+      in
+      (* Tarjan's algorithm; a set is emitted after every set it reaches *)
+      let index = Hashtbl.create (module String) in
+      let low = Hashtbl.create (module String) in
+      let on_stack = Hash_set.create (module String) in
+      let stack = ref [] in
+      let sccs = ref [] in
+      let counter = ref 0 in
+      let rec visit u =
+        let k = key u in
+        Hashtbl.set index ~key:k ~data:!counter;
+        Hashtbl.set low ~key:k ~data:!counter;
+        incr counter;
+        stack := u :: !stack;
+        Hash_set.add on_stack k;
+        List.iter (succs dtenv u) ~f:(fun (v, _) ->
+            let kv = key v in
+            if not (Hashtbl.mem index kv) then (
+              visit v;
+              Hashtbl.set low ~key:k
+                ~data:(min (Hashtbl.find_exn low k) (Hashtbl.find_exn low kv)))
+            else if Hash_set.mem on_stack kv then
+              Hashtbl.set low ~key:k
+                ~data:(min (Hashtbl.find_exn low k) (Hashtbl.find_exn index kv)));
+        if Hashtbl.find_exn low k = Hashtbl.find_exn index k then (
+          let rec pop acc =
+            match !stack with
+            | w :: rest ->
+                stack := rest;
+                Hash_set.remove on_stack (key w);
+                if String.equal (key w) k then w :: acc else pop (w :: acc)
+            | [] -> assert false
+          in
+          sccs := pop [] :: !sccs)
+      in
+      List.iter (members_of t) ~f:(fun u ->
+          if (not (held dtenv u)) && not (Hashtbl.mem index (key u)) then visit u);
+      let pending = List.map (members_of t) ~f:(fun u -> sus_sort_key (T_dt.SDT u)) @ pending in
       let rec register_sort env = function
         | T_dt.SDT dt when Datatype.is_undef dt ->
             register_sorts env (Datatype.params_of dt)
@@ -4535,105 +5887,83 @@ and update_z3env ?(qualify = fun _dt_name name -> name) ?(pending = []) ctx
       and register_sorts env sorts =
         List.fold sorts ~init:env ~f:register_sort
       in
-      let dtenv =
-        List.fold dts ~init:dtenv ~f:(fun env dt ->
-            List.fold (Datatype.conses_of_dt dt) ~init:env ~f:(fun env cons ->
-                List.fold (Datatype.sels_of_cons cons) ~init:env
-                  ~f:(fun env -> function
-                  | Datatype.Sel (_, sort) -> register_sort env sort
-                  | Datatype.InSel _ -> env)))
-      in
-      let sorts =
-        Tuple2.uncurry (Z3.Datatype.mk_sorts_s ctx)
-        @@ List.unzip
-        @@ List.map dts ~f:(fun dt ->
-            let dt_name = Datatype.instance_name (Datatype.update_name t (Datatype.name_of_dt dt)) in
-            ( dt_name,
-              List.map (Datatype.conses_of_dt dt) ~f:(fun cons ->
-                  let name = qualify dt_name (Datatype.name_of_cons cons) in
-                  Debug.print
-                  @@ lazy
-                       (sprintf "[update_z3env] %s constructor: %s" dt_name name);
-                  let is_cons_name =
-                    Z3.Symbol.mk_string ctx @@ unint_is_cons_prefix ^ name
-                  in
-                  Debug.print
-                  @@ lazy
-                       (sprintf "[update_z3env] %s tester: %s" dt_name
-                       @@ Z3.Symbol.get_string is_cons_name);
-                  let sels_names, ret_sorts, ref_sorts =
-                    List.fold_left (Datatype.sels_of_cons cons)
-                      ~init:([], [], [])
-                      ~f:(fun (sels_names, ret_sorts, ref_sorts) -> function
-                      | Datatype.Sel (name, ret_sort) ->
-                          let name = qualify dt_name name in
-                          Debug.print
-                          @@ lazy
-                               (sprintf "[update_z3env] %s accessor: %s" dt_name
-                                  name);
-                          ( Z3.Symbol.mk_string ctx name :: sels_names,
-                            Some (of_sort ctx dtenv ret_sort) :: ret_sorts,
-                            0 :: ref_sorts )
-                      | Datatype.InSel (name, ret_name, args) -> (
-                          Debug.print
-                          @@ lazy
-                               (sprintf "[update_z3env] %s rec. accessor: %s"
-                                  dt_name name);
-                          let target =
-                            Datatype.make ret_name
-                              [ Datatype.mk_dt ret_name args ]
-                              FDt
-                          in
-                          match find_z3_datatype dtenv target with
-                          | Some (_, sort) ->
-                              ( Z3.Symbol.mk_string ctx (qualify dt_name name)
-                                :: sels_names,
-                                Some sort :: ret_sorts,
-                                0 :: ref_sorts )
-                          | None -> (
-                              match
-                                List.findi dts ~f:(fun _ ->
-                                    Datatype.name_of_dt >> String.( = ) ret_name)
-                              with
-                              | Some (i, member) ->
-                                  (* A local index names exactly this instance.
-                                     Pending inference must not turn a different
-                                     recursive target into that index. *)
-                                  check_datatype_instance
-                                    (Datatype.make ret_name [ member ] FDt)
-                                    target;
-                                  if false then
-                                    Debug.print @@ lazy (sprintf "ref id:%d" i);
-                                  ( Z3.Symbol.mk_string ctx
-                                      (qualify dt_name name)
-                                    :: sels_names,
-                                    None :: ret_sorts,
-                                    i :: ref_sorts )
-                              | _ -> assert false)))
-                  in
-                  let z3cons =
-                    Z3.Datatype.mk_constructor ctx
-                      (Z3.Symbol.mk_string ctx name)
-                      is_cons_name (List.rev sels_names) (List.rev ret_sorts)
-                      (List.rev ref_sorts)
-                  in
-                  if false then (
+      let declare dtenv scc =
+        let keys = List.map scc ~f:key in
+        let position v = List.findi keys ~f:(fun _ -> String.equal (key v)) in
+        List.iter scc ~f:(fun u ->
+            List.iter (succs dtenv u) ~f:(function
+              | v, `Deep when Option.is_some (position v) ->
+                  Common.Refusal.refuse
+                    "[z3] unsupported nested datatype: %s holds %s under a \
+                     sort that is not a datatype"
+                    (Datatype.full_name_of u) (Datatype.full_name_of v)
+              | _ -> ()));
+        (* Field encoding can create another datatype, but [of_sort] returns
+           only a sort; register every dependency outside this set first. *)
+        let dtenv =
+          List.fold scc ~init:dtenv ~f:(fun env u ->
+              List.fold (fields u) ~init:env ~f:(fun env -> function
+                | Datatype.Sel _ as sel -> (
+                    match Datatype.sort_of_sel u sel with
+                    | T_dt.SDT v when Option.is_some (position v) -> env
+                    | sort -> register_sort env sort)
+                | Datatype.InSel _ -> env))
+        in
+        let sorts =
+          Tuple2.uncurry (Z3.Datatype.mk_sorts_s ctx)
+          @@ List.unzip
+          @@ List.map scc ~f:(fun u ->
+              let dt_name = Datatype.instance_name u in
+              ( dt_name,
+                List.map (Datatype.conses_of u) ~f:(fun cons ->
+                    let name = qualify dt_name (Datatype.name_of_cons cons) in
                     Debug.print
                     @@ lazy
-                         ("z3 tester: " ^ Z3.FuncDecl.to_string
-                         @@ Z3.Datatype.Constructor.get_tester_decl z3cons);
-                    List.iter
-                      (Z3.Datatype.Constructor.get_accessor_decls z3cons)
-                      ~f:(fun sel ->
-                        Debug.print
-                        @@ lazy ("z3 sel:" ^ Z3.FuncDecl.to_string sel)));
-                  z3cons) ))
+                         (sprintf "[update_z3env] %s constructor: %s" dt_name name);
+                    let is_cons_name =
+                      Z3.Symbol.mk_string ctx @@ unint_is_cons_prefix ^ name
+                    in
+                    let field sel_name ret =
+                      ( Z3.Symbol.mk_string ctx (qualify dt_name sel_name),
+                        ret )
+                    in
+                    let sels_names, ret_sorts, ref_sorts =
+                      List.unzip3
+                      @@ List.map (Datatype.sels_of_cons cons) ~f:(fun sel ->
+                          let sel_name = Datatype.name_of_sel sel in
+                          let local v =
+                            match position v with
+                            | Some (i, _) -> Some i
+                            | None -> None
+                          in
+                          let sym, (sort, i) =
+                            field sel_name
+                              (match sel with
+                              | Datatype.InSel (_, ret_name, args) -> (
+                                  match insel_target dtenv u ret_name args with
+                                  | `Held sort -> (Some sort, 0)
+                                  | `Member m -> (
+                                      match local m with
+                                      | Some i -> (None, i)
+                                      | None ->
+                                          (Some (of_sort ctx dtenv (T_dt.SDT m)), 0)))
+                              | Datatype.Sel _ -> (
+                                  let ret = Datatype.sort_of_sel u sel in
+                                  match ret with
+                                  | T_dt.SDT v when Option.is_some (local v) ->
+                                      (None, Option.value_exn (local v))
+                                  | _ -> (Some (of_sort ctx dtenv ret), 0)))
+                          in
+                          (sym, sort, i))
+                    in
+                    Z3.Datatype.mk_constructor ctx
+                      (Z3.Symbol.mk_string ctx name)
+                      is_cons_name sels_names ret_sorts ref_sorts) ))
+        in
+        List.fold2_exn scc sorts ~init:dtenv ~f:(fun dtenv u sort ->
+            Set.add dtenv (u, sort))
       in
-      List.fold2_exn dts sorts ~init:dtenv ~f:(fun dtenv dt sort ->
-          Set.add dtenv
-            ( Datatype.update_name (Datatype.update_dts t dts)
-              @@ Datatype.name_of_dt dt,
-              sort )))
+      List.fold (List.rev !sccs) ~init:dtenv ~f:declare)
 
 (* [z3_dtenv_of_dtenv ~init ctx dtenv]: [init] with every datatype of
    [dtenv] whose instance key it does not yet hold declared to [ctx] (with the
@@ -5161,15 +6491,17 @@ let lambda_array_eq_rewrite =
      verdicts with and without it; with it set, an [unsat] may be wrong *)
   Atomic.make (Option.is_none (Sys.getenv "COAR_LAMBDA_EQ_OFF"))
 
-let is_lambda_array_eq t1 t2 =
+let is_lambda_array_eq ?cache t1 t2 =
   Atomic.get lambda_array_eq_rewrite
   && (match Term.sort_of t1 with T_array.SArray _ -> true | _ -> false)
-  && (ArrayLiteralEq.term_contains_lambda t1 || ArrayLiteralEq.term_contains_lambda t2)
+  && (ArrayLiteralEq.term_contains_lambda ?cache t1
+      || ArrayLiteralEq.term_contains_lambda ?cache t2)
 
-let is_lambda_sequence_eq t1 t2 =
+let is_lambda_sequence_eq ?cache t1 t2 =
   Atomic.get lambda_array_eq_rewrite
   && (match Term.sort_of t1 with T_seq.SSeq _ -> true | _ -> false)
-  && (ArrayLiteralEq.term_contains_lambda t1 || ArrayLiteralEq.term_contains_lambda t2)
+  && (ArrayLiteralEq.term_contains_lambda ?cache t1
+      || ArrayLiteralEq.term_contains_lambda ?cache t2)
 
 (* Whether a datatype or tuple equality is taken apart into its components
    before it is asked ([ArrayLiteralEq.component_lambda_eq]).  Z3 5.1.0
@@ -5182,12 +6514,13 @@ let is_lambda_sequence_eq t1 t2 =
    which this one is not, so the datatype equality has to be taken apart
    first.  A satisfiable Horn problem whose goal clause said the open term
    [hd nil] cannot equal both records answered [unsat]. *)
-let is_component_lambda_eq t1 t2 =
+let is_component_lambda_eq ?cache t1 t2 =
   Atomic.get lambda_array_eq_rewrite
   && (match Term.sort_of t1 with
      | T_dt.SDT _ | T_tuple.STuple _ -> true
      | _ -> false)
-  && (ArrayLiteralEq.term_contains_lambda t1 || ArrayLiteralEq.term_contains_lambda t2)
+  && (ArrayLiteralEq.term_contains_lambda ?cache t1
+      || ArrayLiteralEq.term_contains_lambda ?cache t2)
 
 type flat_connective_policy = {
   flat_and_or : bool;
@@ -5381,6 +6714,21 @@ type conv_memo = {
     (sort_env_list * (Ident.tvar, int * Sort.t) Stdlib.Hashtbl.t) option;
       (** a binder list [env] and, for each variable it binds, the position
           of its first (innermost) occurrence and that occurrence's sort *)
+  mutable cm_term_nodes : int;
+      (** the compound terms converted so far under this memo *)
+  cm_terms : Z3.Expr.expr TermShare.Tbl.t;
+      (* keyed by physical identity, as [TermShare] keys: an occurrence of
+         a shared value is found in constant time; a structurally equal copy
+         is converted again (creating nothing, as Z3 hash-conses) *)
+      (** the shared-subterm memo: a compound term converted with no binder
+          and no predicate declaration in scope, and its Z3 term *)
+  mutable cm_terms_key : (fenv * dtenv * int option) option;
+      (** the function and datatype environments and the instance id the
+          entries of [cm_terms] were converted under *)
+  cm_lambda : bool TermShare.t;
+      (** whether a term contains an array [lambda], for the equalities the
+          conversion inspects ([ArrayLiteralEq.term_contains_lambda]); a
+          function of the term alone *)
 }
 
 let conv_memo_key : conv_memo option Stdlib.Domain.DLS.key =
@@ -5391,6 +6739,12 @@ let conv_memo_for ctx =
   match Stdlib.Domain.DLS.get conv_memo_key with
   | Some m when phys_equal m.cm_ctx ctx -> Some m
   | _ -> None
+
+(* the lambda-containment answers of the conversion memo open in this
+   domain, if any: they are a function of the term alone, whatever the
+   context *)
+let conv_lambda_cache () =
+  Option.map (Stdlib.Domain.DLS.get conv_memo_key) ~f:(fun m -> m.cm_lambda)
 
 (* [f ()] with a conversion memo open for [ctx] (the open one when it is
    for [ctx] already), the previous one restored after; [f ()] alone when
@@ -5409,6 +6763,10 @@ let with_conv_memo ctx f =
                cm_ints = ZTbl.create 16;
                cm_reals = QTbl.create 16;
                cm_binders = None;
+               cm_term_nodes = 0;
+               cm_terms = TermShare.Tbl.create 0;
+               cm_terms_key = None;
+               cm_lambda = TermShare.create ();
              });
         Common.Timer.protect
           ~finally:(fun () -> Stdlib.Domain.DLS.set conv_memo_key saved)
@@ -5479,6 +6837,20 @@ let conv_memo_hits = Atomic.make 0
    its name alone; [conjunct_memo_mutant_by_position] reuses the previous
    question's terms by position, without the physical-identity test. *)
 let conv_memo_mutant_ignore_sort = Atomic.make false
+
+(* The shared-subterm memo ([of_term]).  [conversion_share_memo] is its
+   switch (process-wide; it acts only inside an open conversion memo, so
+   [set_conversion_memo false] turns it off too); [conversion_share_after]
+   is the number of compound terms a conversion converts before it starts
+   consulting the memo (a test sets 0); [conv_share_hits] counts the terms
+   found.  [conv_share_mutant_under_binders], a test's only, consults the
+   memo under binders too, where a term's conversion depends on the
+   binders' de Bruijn positions. *)
+let conversion_share_memo = Atomic.make true (* global-ok: a per-process switch, as [conversion_memo]; it changes no term *)
+let set_conversion_share_memo b = Atomic.set conversion_share_memo b
+let conversion_share_after = Atomic.make 2048 (* global-ok: a per-process constant a test lowers; it changes no term *)
+let conv_share_hits = Atomic.make 0 (* global-ok: a process-wide counter read by tests only *)
+let conv_share_mutant_under_binders = Atomic.make false (* global-ok: a test's mutant switch *)
 let conjunct_memo_mutant_by_position = Atomic.make false
 let conjunct_memo_hits = Atomic.make 0
 let conjunct_memo_misses = Atomic.make 0
@@ -5727,6 +7099,38 @@ let formula_memo_for ~id ctx env penv fenv dtenv phi =
                 m.fm_key <- Some (ctx, fenv, dtenv, id));
             Some m.fm_table)
 
+(* the shared-subterm memo to consult for a compound term converted at
+   [env] and [penv] into [ctx], if any (see [of_term]); counts the term *)
+let conv_share_table ~id ctx env penv fenv dtenv =
+  if not (Atomic.get conversion_share_memo) then None
+  else
+    match conv_memo_for ctx with
+    | None -> None
+    | Some m ->
+        if
+          not
+            ((List.is_empty env && List.is_empty penv)
+            || Atomic.get conv_share_mutant_under_binders)
+        then None
+        else (
+          m.cm_term_nodes <- m.cm_term_nodes + 1;
+          let after = Atomic.get conversion_share_after in
+          if m.cm_term_nodes <= after then None
+          else (
+            (* counted once per conversion that reaches the memo: where it
+               acts at all, hit or not; observation only *)
+            if m.cm_term_nodes = after + 1 then
+              Common.PhaseTime.event "z3/share-memo-on";
+            (match m.cm_terms_key with
+            | Some (f, d, i)
+              when phys_equal f fenv && phys_equal d dtenv
+                   && Option.equal Int.equal i id ->
+                ()
+            | _ ->
+                TermShare.Tbl.reset m.cm_terms;
+                m.cm_terms_key <- Some (fenv, dtenv, id));
+            Some m.cm_terms))
+
 (* Conversion from formulas to Z3 expressions *)
 let rec of_formula_aux ~id ctx (env : sort_env_list)
     (penv : (Ident.pvar, Z3.FuncDecl.func_decl) List.Assoc.t) (fenv : fenv)
@@ -5890,8 +7294,60 @@ and of_var_term ~id ctx env dtenv t =
               Stdlib.Hashtbl.add m.cm_consts key e;
               e)
 
-(* Conversion from terms to Z3 expressions *)
+(* Conversion from terms to Z3 expressions.
+
+   [of_term] is [of_term_node] with the shared-subterm memo: in an open
+   conversion memo for [ctx], a compound term (an application with
+   arguments, or an embedded formula) converted with no binder and no
+   predicate declaration in scope ([env] and [penv] empty) is converted once
+   and its Z3 term reused wherever the same value (physically: a shared
+   subterm) occurs again in the conversion.
+
+   Contract: the expression returned is the very Z3 term [of_term_node]
+   returns, with its identifier, and the terms the conversion creates are
+   created in the same order.  Why exact: with [env] and [penv] empty, the
+   conversion of a term is a function of the term, the context, the function
+   and datatype environments and the instance id (the table is emptied when
+   either environment or the id changes), and of process switches no
+   conversion changes; the same term converts to a structurally equal Z3
+   term, and Z3 hash-conses its terms, so while the first one is
+   alive -- the memo keeps it so, and without the memo it is a subterm of
+   what the conversion holds -- converting the second occurrence again
+   creates nothing new and returns that same term.  The memo skips only that
+   repeated walk; the first occurrence is converted as before.  Under a
+   binder a term's conversion depends on the binders' positions
+   ([mk_bound]), and under an extended [penv] on which Boolean variables
+   name declared predicates, so neither is memoised.
+   Why: a question built by substituting terms for variables (an unfolding
+   that passes each instance's arguments into its body, a [let] definition
+   substituted at each use) is a small graph of shared values but a tree
+   exponentially larger; the conversion walked the tree, and on one SV-COMP
+   termination task one candidate's 561 questions spent 663 s in it against
+   0.7 s of Z3's solving.
+   Small conversions are left alone: the memo is consulted only after a
+   conversion has converted [conversion_share_after] compound terms, so a
+   question of ordinary size pays one counter per compound term. *)
 and of_term ~id ctx (env : sort_env_list)
+    (penv : (Ident.pvar, Z3.FuncDecl.func_decl) List.Assoc.t) (fenv : fenv)
+    (dtenv : (Datatype.t * Z3.Sort.sort) Set.Poly.t) t =
+  match t with
+  | Term.FunApp (_, _ :: _, _) | Term.FunApp (T_bool.Formula _, [], _) -> (
+      match conv_share_table ~id ctx env penv fenv dtenv with
+      | None -> of_term_node ~id ctx env penv fenv dtenv t
+      | Some table -> (
+          match TermShare.Tbl.find_opt table t with
+          | Some e ->
+              Atomic.incr conv_share_hits;
+              if !Common.PhaseTime.on then
+                Common.PhaseTime.event "z3/share-memo-hit";
+              e
+          | None ->
+              let e = of_term_node ~id ctx env penv fenv dtenv t in
+              TermShare.Tbl.replace table t e;
+              e))
+  | _ -> of_term_node ~id ctx env penv fenv dtenv t
+
+and of_term_node ~id ctx (env : sort_env_list)
     (penv : (Ident.pvar, Z3.FuncDecl.func_decl) List.Assoc.t) (fenv : fenv)
     (dtenv : (Datatype.t * Z3.Sort.sort) Set.Poly.t) t =
   if false then Debug.print @@ lazy (sprintf "[z3:of_term] %s" @@ Term.str_of t);
@@ -6255,7 +7711,7 @@ and
      extensionally ([lambda_array_eq_rewrite]); the element equality it leaves
      has a smaller sort, so the recursion ends *)
   | App (Predicate.Psym ((T_bool.Eq | T_bool.Neq) as sym), [ t1; t2 ], _)
-    when is_lambda_array_eq t1 t2 ->
+    when is_lambda_array_eq ?cache:(conv_lambda_cache ()) t1 t2 ->
       let phi = ArrayLiteralEq.extensional_array_eq t1 t2 in
       if not LambdaEqCensus.on then
         of_formula_aux ~id ctx env penv fenv dtenv
@@ -6274,8 +7730,13 @@ and
         in
         LambdaEqCensus.note ctx ext plain;
         (match sym with T_bool.Neq -> Z3.Boolean.mk_not ctx ext | _ -> ext)
+  | App (Predicate.Psym (T_bool.Eq | T_bool.Neq), [ t1; t2 ], _)
+    when Atomic.get finite_array_literal_eq_rewrite
+         && ArrayLiteralEq.is_oversized_finite_array_literal_eq t1 t2 ->
+      Common.Refusal.refuse
+        "native Z3 SMT backend cannot safely compare an array literal over a finite index sort with more than 64 elements"
   | App (Predicate.Psym ((T_bool.Eq | T_bool.Neq) as sym), [ t1; t2 ], _)
-    when is_lambda_sequence_eq t1 t2 ->
+    when is_lambda_sequence_eq ?cache:(conv_lambda_cache ()) t1 t2 ->
       let phi = ArrayLiteralEq.extensional_sequence_eq t1 t2 in
       of_formula_aux ~id ctx env penv fenv dtenv
         (match sym with T_bool.Neq -> Formula.mk_neg phi | _ -> phi)
@@ -6283,7 +7744,7 @@ and
      ([ArrayLiteralEq.component_lambda_eq]): the equalities it leaves are between proper
      subterms of the side it took apart, so the recursion ends *)
   | App (Predicate.Psym ((T_bool.Eq | T_bool.Neq) as sym), [ t1; t2 ], _)
-    when is_component_lambda_eq t1 t2
+    when is_component_lambda_eq ?cache:(conv_lambda_cache ()) t1 t2
          && Option.is_some (ArrayLiteralEq.component_lambda_eq t1 t2) ->
       let phi = Option.value_exn (ArrayLiteralEq.component_lambda_eq t1 t2) in
       of_formula_aux ~id ctx env penv fenv dtenv
@@ -6428,6 +7889,76 @@ let fenv_reached_by (fenv : FunEnv.t) phi =
   let used = close Set.Poly.empty (called (Formula.funsyms_of phi)) in
   Map.Poly.filter_keys fenv ~f:(Set.mem used)
 
+(* [on_cycle fenv var def]: whether [var], defined by [def], is on a cycle of
+   [fenv]'s call graph through bodies and properties *)
+let on_cycle (fenv : FunEnv.t) var def =
+  let called syms =
+    Set.Poly.filter_map syms ~f:(function
+      | FVar (v, _, _) when Map.Poly.mem fenv v -> Some v
+      | _ -> None)
+  in
+  let rec close seen frontier =
+    if Set.mem frontier var then true
+    else if Set.is_empty frontier then false
+    else
+      let seen = Set.union seen frontier in
+      let next =
+        Set.Poly.union_list
+        @@ List.map (Set.to_list frontier) ~f:(fun v ->
+            let _, _, d, _, prop = Map.Poly.find_exn fenv v in
+            called (Set.union (Term.funsyms_of d) (Formula.funsyms_of prop)))
+      in
+      close seen (Set.diff next seen)
+  in
+  close Set.Poly.empty (called (Term.funsyms_of def))
+
+(* [closed_drop fenv cands]: the largest part of [cands] that no entry of
+   [fenv] outside it calls, in a body or a property.  An entry the question
+   does not reach can still be called by another unreached entry that is
+   kept (one on a cycle, or with a property), and dropping the callee would
+   leave the kept body applying a function the context no longer defines;
+   such callees are kept, and so on until no kept entry calls a dropped one. *)
+let closed_drop (fenv : FunEnv.t) cands =
+  let called syms =
+    Set.Poly.filter_map syms ~f:(function
+      | FVar (v, _, _) when Map.Poly.mem fenv v -> Some v
+      | _ -> None)
+  in
+  let rec shrink cands =
+    let called_by_kept =
+      Map.Poly.fold fenv ~init:Set.Poly.empty
+        ~f:(fun ~key ~data:(_, _, def, _, prop) acc ->
+          if Map.Poly.mem cands key then acc
+          else
+            Set.union acc
+              (called (Set.union (Term.funsyms_of def) (Formula.funsyms_of prop))))
+    in
+    let cands' =
+      Map.Poly.filter_keys cands ~f:(fun v -> not (Set.mem called_by_kept v))
+    in
+    if Map.Poly.length cands' = Map.Poly.length cands then cands
+    else shrink cands'
+  in
+  shrink cands
+
+(* [unreached_explicit ?with_property fenv reached]: the entries of [fenv]
+   outside [reached] that are EXPLICIT -- on no cycle of the call graph
+   through bodies and properties, and with a true property, or with any
+   property when [with_property] (default [false]) -- and called by no entry
+   kept ([closed_drop]); what [without_unreached_explicit] (below, with the
+   contract that rests on it) drops, and with [with_property] what
+   [unreached_drop] drops.  [reached] is [fenv_reached_by fenv phi] for the
+   question [phi]. *)
+let unreached_explicit ?(with_property = false) (fenv : FunEnv.t) reached =
+  let reaches_itself = on_cycle fenv in
+  let explicit var (_, _, def, _, property) =
+    (with_property || Formula.is_true property)
+    && not (reaches_itself var def)
+  in
+  closed_drop fenv
+  @@ Map.Poly.filteri fenv ~f:(fun ~key ~data ->
+      (not (Map.Poly.mem reached key)) && explicit key data)
+
 (* Off unless a configuration sets it (PCSat's
    [declare_reached_functions_only]).  When on, every entry point below that
    is handed a function environment together with the formulas of one query
@@ -6454,10 +7985,16 @@ let fenv_reached_by (fenv : FunEnv.t) phi =
    declaration obligation is separate from omitted-equation consistency. *)
 let declare_reached_functions_only = Atomic.make false (* global-ok: direct-caller compatibility default *)
 let reached_first_validity = Atomic.make false (* global-ok: direct-caller compatibility default *)
+let kill_unreturning_under_binder = Atomic.make false (* global-ok: direct-caller compatibility default *)
+let drop_unreached_with_property = Atomic.make false (* global-ok: direct-caller compatibility default *)
+let lambda_unsat_ignores_unreached_definitions = Atomic.make false (* global-ok: direct-caller compatibility default *)
 
 type definition_query_policy = {
   declare_reached_only : bool;
   reached_first_validity : bool;
+  kill_unreturning_under_binder : bool;
+  drop_unreached_with_property : bool;
+  lambda_unsat_ignores_unreached_definitions : bool;
 }
 
 let definition_query_policy_key : definition_query_policy option Domain.DLS.key =
@@ -6476,6 +8013,12 @@ let current_definition_query_policy () =
       {
         declare_reached_only = Atomic.get declare_reached_functions_only;
         reached_first_validity = Atomic.get reached_first_validity;
+        kill_unreturning_under_binder =
+          Atomic.get kill_unreturning_under_binder;
+        drop_unreached_with_property =
+          Atomic.get drop_unreached_with_property;
+        lambda_unsat_ignores_unreached_definitions =
+          Atomic.get lambda_unsat_ignores_unreached_definitions;
       }
 
 let reached_functions_only () =
@@ -6514,6 +8057,62 @@ let fenv_for_query (fenv : FunEnv.t) phis =
     else (
       Common.PhaseTime.event_here "reached-only/uncertified-kept-all";
       fenv)
+
+(* [unreached_drop fenv phis]: [fenv] without [unreached_explicit
+   ~with_property:true fenv reached] for the reach [reached] of [phis] --
+   every entry [phis] do not reach that is on no cycle and that no kept entry
+   calls, whatever its property -- when the scoped switch
+   [drop_unreached_with_property] is on; [fenv] itself (physically) when it is
+   off or nothing is dropped.  Each drop is one phase-report event:
+   [unreached-drop/with-property] when some dropped entry has a property that
+   is not [true], [unreached-drop/true-only] otherwise.
+
+   Claim (from a reading of the code, not a formal proof): the question
+   [check_sat_base] puts to Z3 with the result has a model iff the one it
+   would put with [fenv] has, and a model of the former extends to one of the
+   latter.  Premises, each with where it holds:
+   (1) a recorded property reaches Z3 only for an entry the question applies:
+       [FunEnv.defined_formula_of] conjoins the property of [f] to an atom
+       only when that atom applies [f] ([FunEnv.property_of] collects the
+       applications in the atom); [z3_fenv_of] declares and defines each body
+       and never the property; [defining_equations_of] states bodies only;
+       the instance routes admit only entries with a true property
+       ([supports_defining_equation_instances],
+       [first_order_instance_entry]); the sequence-axiom route asserts the
+       properties of the reached entries only.  So the only part of an
+       unreached entry Z3 is ever told is its body, as a recursive definition;
+   (2) [fenv_reached_by] closes over bodies and properties, so an entry a
+       reached entry calls, or whose property a reached property mentions, is
+       reached itself and kept;
+   (3) no kept entry calls a dropped one ([closed_drop]);
+   (4) the dropped entries call one another acyclically ([on_cycle]), so a
+       model of the kept context extends to them by evaluating their bodies
+       in a topological order, from values the model fixes; the definitions
+       left out are axioms fewer, so a refutation with the result is one with
+       [fenv].
+   The claim is about the question Z3 receives.  It does not say that a
+   dropped entry's property holds of its body: a certificate that asks for a
+   property to be proved is computed on the caller's environment before this
+   drop, never on the result. *)
+let unreached_drop (fenv : FunEnv.t) phis =
+  if
+    (not (current_definition_query_policy ()).drop_unreached_with_property)
+    || Map.Poly.is_empty fenv
+  then fenv
+  else
+    let reached = fenv_reached_by fenv (Formula.and_of phis) in
+    if Map.Poly.length reached = Map.Poly.length fenv then fenv
+    else
+      let dropped = unreached_explicit ~with_property:true fenv reached in
+      if Map.Poly.is_empty dropped then fenv
+      else (
+        Common.PhaseTime.event_here
+          (if
+             Map.Poly.exists dropped ~f:(fun (_, _, _, _, property) ->
+                 not (Formula.is_true property))
+           then "unreached-drop/with-property"
+           else "unreached-drop/true-only");
+        Map.Poly.filter_keys fenv ~f:(fun v -> not (Map.Poly.mem dropped v)))
 
 (* Off unless a configuration sets it (PCSat's
    [recursive_functions.definitions.reached_first_validity]); process-wide
@@ -6722,6 +8321,36 @@ module ConvertCensus = struct
       r)
 end
 
+(* [Formula.is_let_free phi], with a compound term met again answered once
+   ([TermShare]): the answer is a function of the term alone, so it is the
+   same; a formula built by substitution is a tree exponentially larger than
+   its graph of values, and [Formula.is_let_free] walks the tree.  Mirrors
+   [Formula.is_let_free] case by case: a [let] term, a [let] formula and a
+   [let rec] (with or without definitions) are not let-free; a random binder
+   is let-free when its body and its distribution's terms are; an embedded
+   formula is read through. *)
+let formula_is_let_free_shared phi =
+  let c = TermShare.create () in
+  let rec term (t : Term.t) =
+    match t with
+    | Term.Var _ -> true
+    | Term.LetTerm _ -> false
+    | Term.FunApp (T_bool.Formula phi, [], _) -> formula phi
+    | Term.FunApp (_, [], _) -> true
+    | Term.FunApp (_, args, _) ->
+        TermShare.cached c t (fun () -> List.for_all args ~f:term)
+  and formula = function
+    | Formula.Atom (Atom.App (_, args, _), _) -> List.for_all args ~f:term
+    | Formula.Atom (_, _) -> true
+    | Formula.UnaryOp (_, p, _) -> formula p
+    | Formula.BinaryOp (_, p, q, _) -> formula p && formula q
+    | Formula.Bind (Formula.Random rand, _, p, _) ->
+        formula p && List.for_all (Rand.terms_of rand) ~f:term
+    | Formula.Bind (_, _, p, _) -> formula p
+    | Formula.LetRec _ | Formula.LetFormula _ -> false
+  in
+  formula phi
+
 let of_formula_with_z3fenv ~id ctx (uni_senv : sort_env_list)
     (penv : (Ident.pvar, Z3.FuncDecl.func_decl) List.Assoc.t) (fenv : fenv)
     (dtenv : (Datatype.t * Z3.Sort.sort) Set.Poly.t) phi =
@@ -6744,7 +8373,7 @@ let of_formula_with_z3fenv ~id ctx (uni_senv : sort_env_list)
        renames nothing and so moves no later name.  [is_let_free] answers
        [false] for a [let rec], which is the safe direction -- such a formula
        takes the original path. *)
-    if Formula.is_let_free phi then phi
+    if formula_is_let_free_shared phi then phi
     else
       Formula.elim_let_equi false
       (*ToDo*) @@ Normalizer.normalize_let ~rename:true phi
@@ -6856,6 +8485,8 @@ let of_formula_conjunct_memo ~id memo ctx (fenv : fenv) (dtenv : dtenv) phi =
 let z3_solver_reset solver =
   (* lock (); (fun ret -> unlock (); ret) @@ *)
   Z3.Solver.reset solver
+
+let recoverable_scope_pop_failure e = not (Common.Timer.is_async e)
 
 let z3_solver_add solver exprs =
   (* lock (); (fun ret -> unlock (); ret) @@ *)
@@ -7011,54 +8642,208 @@ let unanswerable_sort_occurs phi =
    others are not, a copy may test thousands of shapes. *)
 let count_may_not_return = Stdlib.(Sys.getenv_opt "COAR_COUNT_MAY_NOT_RETURN" <> None)
 
+(* [Formula.exists_quantified_sort ~f phi], with a compound term met again
+   answered once ([TermShare]; the answer is a function of the term and [f],
+   fixed for the walk), so a formula built by substitution is walked in the
+   size of its graph of values rather than of its tree.  Mirrors the original
+   case by case; an atom of a fixpoint predicate is handed to it. *)
+let exists_quantified_sort_shared ~f phi =
+  let c = TermShare.create () in
+  let rec term (t : Term.t) =
+    match t with
+    | Term.Var _ -> false
+    | Term.FunApp (_, _ :: _, _) -> TermShare.cached c t (fun () -> node t)
+    | _ -> node t
+  and node (t : Term.t) =
+    match t with
+    | Term.Var _ -> false
+    | Term.FunApp (T_bool.Formula phi, args, _) ->
+        formula phi || List.exists args ~f:term
+    | Term.FunApp (T_array.ALambda ((_, sort), _), args, _) ->
+        f sort || List.exists args ~f:term
+    | Term.FunApp (_, args, _) -> List.exists args ~f:term
+    | Term.LetTerm (_, sort, def, body, _) -> f sort || term def || term body
+  and formula (phi : Formula.t) =
+    match phi with
+    | Formula.Atom (Atom.App (Predicate.(Var _ | Psym _), args, _), _) ->
+        List.exists args ~f:term
+    | Formula.Atom (_, _) -> Formula.exists_quantified_sort ~f phi
+    | Formula.UnaryOp (_, phi, _) -> formula phi
+    | Formula.BinaryOp (_, phi1, phi2, _) -> formula phi1 || formula phi2
+    | Formula.Bind (_, senv, phi, _) ->
+        List.exists senv ~f:(snd >> f) || formula phi
+    | Formula.LetRec (_, phi, _) -> formula phi
+    | Formula.LetFormula (_, sort, def, phi, _) ->
+        f sort || term def || formula phi
+  in
+  formula phi
+
+(* [self_feeding_universal phi]: whether [phi] has, at any depth, a universal
+   in positive position (an existential in negative position) [forall xs. B]
+   one of whose binders [x : s] occurs in an argument of a term [u] of [B]
+   whose sort is [s] and whose head builds a value of that sort -- an array
+   [store], a datatype or tuple constructor, a sequence concatenation or unit.
+
+   Why: every instance [x := t] of such a universal puts the new ground term
+   [u[t/x]] of the binder's own sort into the body, where it can match the
+   universal's trigger again, so Z3's E-matching need never run out of
+   instances (a matching loop).  The shape that made it a refusal is the
+   upward-closure law a TLA+ majority-quorum constant carries,
+     [forall s. Q[s] => forall j. S[j] => Q[store s j true]],
+   on which Z3 5.1.0 grew to 8 GB in about 35 s, and a solving run to a 12 GB
+   cap in 80-108 s, without answering -- its own timer did not stop it before
+   the memory did -- while the same question without the law was answered in
+   0.01 s.
+
+   A [store] counts only when the binder also has an EXPOSED occurrence in
+   [B]: one that is not itself a direct argument of a [store] of the
+   binder's sort (in the law above, [s] in [Q[s]]).  Why: a trigger can bind
+   [x] to the new term [u[t/x]] only at a position where [x] stands outside
+   such a [store]; a pattern that holds [x] only as a [store]'s argument,
+   matched against [u[t/x]], gives back [x := t], an old binding, and the
+   array decision procedure adds [select] terms over a [store] but never a
+   new [store].  So a universal whose binder occurs only inside its own
+   writes, [forall s j. S[j] \/ not Q[store s j true]] (a validator
+   counterexample question of a TLA+ voting specification), does not loop;
+   refused, it went to a forked copy that a process with domains cannot
+   make, was read as a timeout without being asked, and CEGIS lost the
+   [invalid] that the same question asked in process (as functions, through
+   the arrays-as-functions translation) gives.  The other builders keep the
+   plain test: the datatype procedure itself builds constructor terms over
+   new arguments ([t = cons(head t, tail t)]), so a binder that occurs only
+   as a constructor's argument can still be bound to a new term.
+
+   Syntactic, decided before any call: one walk of [phi], and of each
+   binder's body.  Polarity is read through [not] and the premise of [=>];
+   both sides of [<=>] and [xor], and a formula inside a term (an [ite]
+   condition), are read in both polarities.  The test over-approximates "may
+   loop" (a binder shadowed by an inner one of the same name, or a universal
+   whose instances another guard cuts off, is reported too); a [true] only
+   selects a route, never an answer. *)
+let self_feeding_universal phi =
+  let builds = function
+    | T_array.AStore _ | T_dt.DTCons _ | T_tuple.TupleCons _
+    | T_seq.SqConcat _ | T_seq.SqUnit _ ->
+        true
+    | _ -> false
+  in
+  let sort_of_opt t =
+    match Term.sort_of t with
+    | sort -> Some sort
+    | exception exn when not (Common.Timer.is_async exn) -> None
+  in
+  (* [exposed x s body]: whether [x] occurs in [body] other than as a direct
+     argument of a [store] of sort [s].  Over-approximates: an inner binder
+     that shadows [x] is not tracked, so an occurrence of the inner variable
+     counts too (a [true] keeps the refusal) *)
+  let exposed x s body =
+    let rec term t =
+      match t with
+      | Term.Var (y, _, _) -> Ident.tvar_equal x y
+      | Term.FunApp (T_array.AStore _, args, _)
+        when match sort_of_opt t with
+             | Some sort -> Stdlib.( = ) s sort
+             | None -> false ->
+          List.exists args ~f:(function
+            | Term.Var (y, _, _) when Ident.tvar_equal x y -> false
+            | a -> term a)
+      | Term.FunApp (T_bool.Formula p, args, _) ->
+          fml p || List.exists args ~f:term
+      | Term.FunApp (_, args, _) -> List.exists args ~f:term
+      | Term.LetTerm (_, _, def, body, _) -> term def || term body
+    and fml p =
+      match p with
+      | Formula.Atom (Atom.App (_, args, _), _) -> List.exists args ~f:term
+      | Formula.Atom _ -> false
+      | Formula.UnaryOp (_, p, _) -> fml p
+      | Formula.BinaryOp (_, p, q, _) -> fml p || fml q
+      | Formula.Bind (_, _, p, _) -> fml p
+      | Formula.LetRec (_, p, _) -> fml p
+      | Formula.LetFormula (_, _, def, p, _) -> term def || fml p
+    in
+    fml body
+  in
+  (* whether some term of [body] is a built value of a binder's own sort with
+     that binder in one of its arguments -- for a [store], only of a binder
+     that is also [exposed] in [body] *)
+  let feeds senv body =
+    let rec term t =
+      match t with
+      | Term.Var _ -> false
+      | Term.FunApp (sym, args, _) ->
+          (builds sym
+          &&
+          match sort_of_opt t with
+          | Some sort ->
+              List.exists senv ~f:(fun (x, s) ->
+                  Stdlib.( = ) s sort
+                  && List.exists args ~f:(fun a -> Set.mem (Term.tvs_of a) x)
+                  &&
+                  match sym with
+                  | T_array.AStore _ -> exposed x s body
+                  | _ -> true)
+          | None -> false)
+          || (match sym with T_bool.Formula p -> fml p | _ -> false)
+          || List.exists args ~f:term
+      | Term.LetTerm (_, _, def, body, _) -> term def || term body
+    and fml p =
+      match p with
+      | Formula.Atom (Atom.App (_, args, _), _) -> List.exists args ~f:term
+      | Formula.Atom _ -> false
+      | Formula.UnaryOp (_, p, _) -> fml p
+      | Formula.BinaryOp (_, p, q, _) -> fml p || fml q
+      | Formula.Bind (_, _, p, _) -> fml p
+      | Formula.LetRec (_, p, _) -> fml p
+      | Formula.LetFormula (_, _, def, p, _) -> term def || fml p
+    in
+    fml body
+  in
+  let rec walk pos p =
+    match p with
+    | Formula.Bind (Formula.Forall, senv, body, _) ->
+        (pos && feeds senv body) || walk pos body
+    | Formula.Bind (Formula.Exists, senv, body, _) ->
+        ((not pos) && feeds senv body) || walk pos body
+    | Formula.Bind (_, _, body, _) -> walk pos body
+    | Formula.UnaryOp (Formula.Not, p, _) -> walk (not pos) p
+    | Formula.BinaryOp (Formula.Imply, p, q, _) ->
+        walk (not pos) p || walk pos q
+    | Formula.BinaryOp ((Formula.Iff | Formula.Xor), p, q, _) ->
+        walk true p || walk false p || walk true q || walk false q
+    | Formula.BinaryOp (_, p, q, _) -> walk pos p || walk pos q
+    | Formula.LetRec (_, p, _) -> walk pos p
+    | Formula.LetFormula (_, _, def, p, _) -> in_term def || walk pos p
+    | Formula.Atom (Atom.App (_, args, _), _) -> List.exists args ~f:in_term
+    | Formula.Atom _ -> false
+  and in_term t =
+    match t with
+    | Term.Var _ -> false
+    | Term.FunApp (T_bool.Formula p, args, _) ->
+        walk true p || walk false p || List.exists args ~f:in_term
+    | Term.FunApp (_, args, _) -> List.exists args ~f:in_term
+    | Term.LetTerm (_, _, def, body, _) -> in_term def || in_term body
+  in
+  (* only a formula with a binder can hold one: the shared walk answers that
+     in the size of [phi]'s graph of values, before the tree walk *)
+  exists_quantified_sort_shared ~f:(fun _ -> true) phi && walk true phi
+
+(* [self_feeding_refusal]: whether [may_not_return] also refuses a formula with
+   a self-feeding universal ([self_feeding_universal]).  Process-wide, set when
+   a PCSat configuration with [z3.self_feeding_refusal] is loaded and never
+   cleared, so a configuration that leaves it off does not switch off what
+   another turned on.  Off by default. *)
+let self_feeding_refusal = Atomic.make false (* global-ok: process-wide, written when a configuration is loaded; a refusal only selects a route *)
+
 let may_not_return phi =
   let r =
-    Formula.exists_quantified_sort ~f:unsupported_binder_sort phi
+    exists_quantified_sort_shared ~f:unsupported_binder_sort phi
     || unanswerable_sort_occurs phi
+    || (Atomic.get self_feeding_refusal && self_feeding_universal phi)
   in
   if count_may_not_return then
     Common.PhaseTime.event_here ~in_copy:r
       (if r then "may-not-return:refused" else "may-not-return:asked");
   r
-
-(* [may_ignore_timeout phi]: [may_not_return phi], or [phi] has a quantifier
-   (of any binder sort) and reads a sequence anywhere.  The second arm is wider
-   than "a sequence under the quantifier" and is meant to be: cheap, and a
-   question it selects for no reason only costs a forked copy.
-   Why: Z3 5.1.0, in a context that has been in a scope (a push, a reset), can
-   ignore its own [timeout] on such a question and grow without bound -- a
-   predicate-elimination validity question quantifying over three integers
-   and reading a free sequence by [seq.nth]/[seq.len], which Z3 left undecided
-   at its 5 s budget in every other run, ran past 75 s to a 6 GB memory cap in
-   one run in fifteen, while the z3 binary given it alone kept the budget.
-   [may_not_return] (a sequence-sorted binder) does not cover it, and a shape
-   that is otherwise asked must not be refused for it, so the callers that
-   select by this test ask the question in a killed copy instead
-   ([PCSatCommon.ForkedQuery.first_in_copy]).  A test for a WORKAROUND of
-   Z3 5.1.0; remove it with its callers when the reproducer row for
-   [benchmarks/SMT/simple/z3_seq_pin_scoped_timeout_unsat.smt2] in
-   [script/rerun_external_reproducers.sh] reports GONE for the z3 that opam
-   installs. *)
-let may_ignore_timeout phi =
-  may_not_return phi
-  || ((not (Formula.is_quantifier_free phi)) && SeqAxiomEncoding.mentions_seq phi)
-
-(* [may_ignore_timeout_quantifier_free phi]: [may_ignore_timeout phi], or
-   [phi] reads a sequence anywhere, with or without a quantifier.  Wider than
-   [may_ignore_timeout], which a quantifier-free question never meets.
-   Why: Z3 5.1.0 ignored its 5 s [timeout] on a quantifier-free question --
-   a conjunction over sequences of a datatype with [seq.len] and [seq.nth],
-   and one recursive count over such a sequence -- and grew past a 6 GB
-   memory cap in process; the z3 5.1.0 binary given the same formula with
-   [-t:5000] ran out of memory after 66 s, and with the recursive function
-   made uninterpreted still ran past 60 s at 4 GB, so the sequence theory is
-   what does not stop.  A caller that selects by this test asks the question
-   in a killed copy ([PCSatCommon.ForkedQuery.first_in_copy]); a question it
-   selects for no reason costs one forked copy.  A test for a WORKAROUND of
-   Z3 5.1.0, removed with its callers once the Z3 that opam installs keeps its
-   timeout on such a question. *)
-let may_ignore_timeout_quantifier_free phi =
-  may_ignore_timeout phi || SeqAxiomEncoding.mentions_seq phi
 
 (* [recursive_function_under_binder fenv phi]: whether [phi] applies, inside
    the body of a quantifier or of an array lambda, a function of [fenv] that is
@@ -7144,6 +8929,70 @@ let recursive_function_applied ~anywhere (fenv : FunEnv.t) phi =
 let recursive_function_under_binder fenv phi =
   recursive_function_applied ~anywhere:false fenv phi
 
+(* [may_ignore_timeout phi]: [may_not_return phi], or [phi] has a quantifier
+   (of any binder sort) and reads a sequence anywhere.  The second arm is wider
+   than "a sequence under the quantifier" and is meant to be: cheap, and a
+   question it selects for no reason only costs a forked copy.
+   Why: Z3 5.1.0, in a context that has been in a scope (a push, a reset), can
+   ignore its own [timeout] on such a question and grow without bound -- a
+   predicate-elimination validity question quantifying over three integers
+   and reading a free sequence by [seq.nth]/[seq.len], which Z3 left undecided
+   at its 5 s budget in every other run, ran past 75 s to a 6 GB memory cap in
+   one run in fifteen, while the z3 binary given it alone kept the budget.
+   [may_not_return] (a sequence-sorted binder) does not cover it, and a shape
+   that is otherwise asked must not be refused for it, so the callers that
+   select by this test ask the question in a killed copy instead
+   ([PCSatCommon.ForkedQuery.first_in_copy]).  A test for a WORKAROUND of
+   Z3 5.1.0; remove it with its callers when the reproducer row for
+   [benchmarks/SMT/simple/z3_seq_pin_scoped_timeout_unsat.smt2] in
+   [script/rerun_external_reproducers.sh] reports GONE for the z3 that opam
+   installs.
+   With [kill_unreturning_under_binder] in the scoped definition policy, also
+   a question that applies, inside a quantifier or array-lambda body, a
+   function of the environment that is recursive or reaches one
+   ([recursive_function_under_binder]).  Why: Z3 5.1.0 does not keep its
+   [timeout] there either -- a satisfiability check of a universal over a
+   list datatype whose body applies a recursive guard to the tail, 3.4 KB,
+   given alone to the z3 5.1.0 binary with [-t:5000] did not answer within
+   60 s, and its mutually recursive variant ran out of memory at 7.6 GB after
+   54 s, while [-T:20] (a process clock) returned [timeout] at 20 s.  A
+   question this arm selects is only asked in a killed copy with the same
+   budget, so no caller concludes anything it would not conclude when Z3
+   keeps its timeout. *)
+(* [unreturning_under_binder fenv phi]: [kill_unreturning_under_binder] is on
+   in the scoped definition policy and [phi] applies a recursive function of
+   [fenv] under a binder ([recursive_function_under_binder]): a question Z3
+   5.1.0 may run past its own [timeout] on (see [may_ignore_timeout] below).
+   The one test of that shape for every caller that asks such a question in a
+   killed copy or declines it unasked. *)
+let unreturning_under_binder fenv phi =
+  (current_definition_query_policy ()).kill_unreturning_under_binder
+  && recursive_function_under_binder fenv phi
+
+let may_ignore_timeout phi =
+  may_not_return phi
+  || ((not (Formula.is_quantifier_free phi)) && SeqAxiomEncoding.mentions_seq phi)
+  || unreturning_under_binder (get_fenv ()) phi
+     && (Common.PhaseTime.event_here "may-ignore-timeout:recursive-under-binder";
+         true)
+
+(* [may_ignore_timeout_quantifier_free phi]: [may_ignore_timeout phi], or
+   [phi] reads a sequence anywhere, with or without a quantifier.  Wider than
+   [may_ignore_timeout], which a quantifier-free question never meets.
+   Why: Z3 5.1.0 ignored its 5 s [timeout] on a quantifier-free question --
+   a conjunction over sequences of a datatype with [seq.len] and [seq.nth],
+   and one recursive count over such a sequence -- and grew past a 6 GB
+   memory cap in process; the z3 5.1.0 binary given the same formula with
+   [-t:5000] ran out of memory after 66 s, and with the recursive function
+   made uninterpreted still ran past 60 s at 4 GB, so the sequence theory is
+   what does not stop.  A caller that selects by this test asks the question
+   in a killed copy ([PCSatCommon.ForkedQuery.first_in_copy]); a question it
+   selects for no reason costs one forked copy.  A test for a WORKAROUND of
+   Z3 5.1.0, removed with its callers once the Z3 that opam installs keeps its
+   timeout on such a question. *)
+let may_ignore_timeout_quantifier_free phi =
+  may_ignore_timeout phi || SeqAxiomEncoding.mentions_seq phi
+
 (* [applies_recursive_function fenv phi]: whether [phi] applies, anywhere, a
    function of [fenv] that is recursive or reaches one.  A recursive
    definition is a universally quantified axiom to the solver, which unfolds
@@ -7213,7 +9062,8 @@ let restrict_skip_key : bool Stdlib.Domain.DLS.key =
 let with_model_unrestricted f = with_dls model_unrestricted_key true f
 
 (* [fun_values_out], when given, receives the interpretations of the model's
-   declarations of arity greater than zero ([fun_values_of]) on [SATISFIABLE];
+   declarations of arity greater than zero ([fun_values_of]) and the names of
+   all those declarations ([fun_decl_names_of]) on [SATISFIABLE];
    it is left untouched otherwise.  [model] itself carries no value for such a
    declaration (see [model_of]), so this is the only way a caller that asked
    about an uninterpreted function learns what the solver chose for it. *)
@@ -7291,7 +9141,12 @@ let check_sat_z3 ?fun_values_out ~query ctx solver dtenv phis =
       | Some model ->
           if false then print_endline @@ Z3.Model.to_string model;
           (match fun_values_out with
-          | Some out -> out := fun_values_of ctx dtenv model
+          | Some out ->
+              out :=
+                {
+                  fm_values = fun_values_of ctx dtenv model;
+                  fm_declared = Some (fun_decl_names_of dtenv model);
+                }
           | None -> ());
           let model =
             Common.PhaseTime.with_phase "model" (fun () ->
@@ -7355,9 +9210,6 @@ let rlimit_key : int option Stdlib.Domain.DLS.key =
 (* evaluated now: a [lazy] forced by two domains at once raises [Lazy.Undefined] *)
 let rlimit_log_file = Lazy.from_val (Sys.getenv "COAR_Z3_RLIMIT_LOG")
 
-let rlimit_label_key : string option Stdlib.Domain.DLS.key =
-  Stdlib.Domain.DLS.new_key (fun () -> None)
-
 let rlimit_log_line line =
   match Lazy.force rlimit_log_file with
   | None -> ()
@@ -7420,6 +9272,29 @@ let with_random_seed seed f =
       Exn.protect ~f ~finally:(fun () ->
           Stdlib.Domain.DLS.set random_seed_key saved)
 
+(* Z3's [smt.ematching] for the queries asked while [with_ematching] runs, kept
+   per domain like [random_seed_key].  [None] (the default everywhere) leaves
+   the parameter unset, that is on.  [Some false] turns pattern-based
+   instantiation off, so the [smt] core instantiates quantifiers only by
+   model-based instantiation (MBQI).  It changes the instantiation strategy,
+   never the question or the theory: an [unsat] is a refutation of the same
+   assertions, and a [sat] is a model MBQI has checked against every
+   quantifier, so either answer is read as without it.  Why: on validation
+   questions that carry many universals over uninterpreted sorts, integers and
+   nested arrays (ownership carriers, sequences of a sort variable), Z3 5.1.0
+   with E-matching on ran out of a 30 s budget in a fresh process while the same
+   file with [smt.ematching=false] answered [sat] in 0.12 s: the matching rules
+   kept producing instances and MBQI never got to build its model.  A query
+   asked under it sets the parameter back to [true] when it ends, so a pooled
+   or reusable solver does not keep it for the next caller. *)
+let ematching_key : bool option Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> None)
+
+let with_ematching b f =
+  let saved = Stdlib.Domain.DLS.get ematching_key in
+  Stdlib.Domain.DLS.set ematching_key (Some b);
+  Exn.protect ~f ~finally:(fun () -> Stdlib.Domain.DLS.set ematching_key saved)
+
 (* The arithmetic solver Z3's [smt] core uses for the queries asked while
    [with_arith_solver] runs: Z3's [smt.arith.solver] parameter, whose default
    (6) is the [lp]-based [theory_lra] and whose 2 is the older simplex-based
@@ -7477,7 +9352,7 @@ let arith_solver_pools :
 let with_isolated_pools f =
   let d = pool_domain () in
   let mine3 (k, _, _) = k = d in
-  let mine4 (k, _, _, _) = k = d in
+  let mine5 (k, _, _, _, _) = k = d in
   let take tbl ~mine =
     let kept = Hashtbl.Poly.copy tbl in
     Hashtbl.Poly.filter_keys_inplace kept ~f:mine;
@@ -7492,7 +9367,7 @@ let with_isolated_pools f =
   let saved =
     with_pool_lock (fun () ->
         ( take instance_pool ~mine:mine3,
-          take clean_pool ~mine:mine4,
+          take clean_pool ~mine:mine5,
           List.map (Hashtbl.Poly.to_alist arith_solver_pools) ~f:(fun (n, t) ->
               (n, take t ~mine:mine3)) ))
   in
@@ -7500,7 +9375,7 @@ let with_isolated_pools f =
       let inst, clean, ariths = saved in
       with_pool_lock (fun () ->
           put instance_pool inst ~mine:mine3;
-          put clean_pool clean ~mine:mine4;
+          put clean_pool clean ~mine:mine5;
           Hashtbl.Poly.iter arith_solver_pools ~f:(fun t ->
               Hashtbl.Poly.filter_keys_inplace t ~f:(Fn.non mine3));
           List.iter ariths ~f:(fun (n, kept) ->
@@ -9179,7 +11054,9 @@ let max_subterm_id es =
    environment, each of the first MAX_COUNT such questions of at least
    MIN_SIZE nodes appends a line to FILE for its own check (outcome, wall
    seconds, the asking thread's CPU seconds, Z3's resource units spent, the
-   load average, the OCaml major heap in MB), and is then asked twice more
+   load average, the OCaml major heap in MB, the budget, the number of
+   definitions the question is asked with, and the asking code's stack
+   frames), and is then asked twice more
    under BUDGET_MS, each in a new context made with the same configuration
    and parameters: once with the asserted expressions translated into it
    ([translate], the same term DAG), once with the solver's printed text
@@ -9208,7 +11085,12 @@ let inproc_replay =
           | _ -> None))
 
 (* which replays to make, by letter: S same context, R reconverted,
-   T translated, P parsed ([COAR_Z3_INPROC_REPLAY_VARIANTS], default SRP);
+   T translated, P parsed, U reconverted with only the reached definitions,
+   X reconverted without the unreached explicit definitions
+   ([unreached_explicit]), with a COUNTS line, Y reconverted without every
+   unreached definition on no cycle, whatever its property,
+   E whether the parsed text and the conversion make equal terms
+   ([COAR_Z3_INPROC_REPLAY_VARIANTS], default SRP);
    a BUDGET_MS of 0 replays under the question's own budget.
 
    T is asked for by name only, because it can corrupt the heap: the OCaml
@@ -9224,6 +11106,25 @@ let inproc_replay_variants =
   Option.value (Sys.getenv "COAR_Z3_INPROC_REPLAY_VARIANTS") ~default:"SRP"
 
 let inproc_replay_wants c = String.mem inproc_replay_variants c
+
+(* which questions are replayed: by default those asked in a context of their
+   own; with [COAR_Z3_INPROC_REPLAY_LABEL=L] those asked under the
+   [with_rlimit] label [L] (set only while [COAR_Z3_RLIMIT_LOG] is), on a
+   pooled solver too, so that a question a pooled solver leaves undecided can
+   be compared with the same question in a new solver of the same context
+   (S) and in a new context (P) *)
+let inproc_replay_label = Sys.getenv "COAR_Z3_INPROC_REPLAY_LABEL"
+
+(* how many printed texts [COAR_Z3_INPROC_REPLAY_TEXT] has written *)
+let inproc_replay_texts = Atomic.make 0 (* global-ok: a diagnostic counter *)
+
+let inproc_replay_admits ~fresh_solver =
+  match inproc_replay_label with
+  | None -> fresh_solver
+  | Some l -> (
+      match Stdlib.Domain.DLS.get rlimit_label_key with
+      | Some l' -> String.equal l l'
+      | None -> false)
 
 let inproc_replay_thread_cpu =
   match Core_unix.Clock.gettime with
@@ -9385,11 +11286,33 @@ let defining_equations_of (fenv : FunEnv.t) =
    1 says so).  At most [max_defining_instances] argument vectors are taken per
    function, 0 first; dropping vectors only weakens the condition.  Inner
    binders and definition-site globals retain their scopes. These are
-   necessary defining equalities, not a total function-model certificate. *)
+   necessary defining equalities, not a total function-model certificate.
+
+   [region_points]: each integer (real) formal is in addition instantiated at
+   representatives of the regions into which its cut points divide the line.
+   A cut point of a formal is the root of a comparison atom of the body whose
+   only variable is that formal and whose two sides differ by an affine
+   function of it ([x > 5], [-5 + x >= 0]: 5); the cut points of two formal
+   positions are shared when some body passes the one formal unchanged to the
+   other position ([f x] calling [g x]), since the cell [g x] read by [f]'s
+   equation at a point is fixed by [g]'s equation at that same point.  The
+   representatives are c-1, c and c+1 around each integer cut point (the
+   floor and the ceiling and one beyond for a fractional one), and for a real
+   formal the cut points, the midpoints between neighbours and one beyond each
+   end.  Why: a definition read only at 0 and at the literals some call
+   passes is never instantiated where its guards change, so [g x = ite (x >
+   5) 1.0 0.0] with [f x = ite (g x > 0.5) (f x + 1) (f x)] -- inconsistent,
+   since [f 6 = f 6 + 1] -- had no instance above 5.  Completeness on one
+   class: when every known call passes the caller's formal unchanged and each
+   formal occurs only in such atoms and as such an argument, the constraints
+   at a point on the cells at that point depend only on the region of the
+   point, so the context is inconsistent exactly when it is so at some
+   representative (within [max_defining_instances]).  Elsewhere the points
+   are a choice, and soundness never depends on which points are chosen. *)
 let max_defining_instances = 16
 
-let defining_equation_instances_of ?(first_order = false) ?(phis = [])
-    (fenv : FunEnv.t) =
+let defining_equation_instances_of ?(first_order = false) ?(region_points = false)
+    ?(phis = []) (fenv : FunEnv.t) =
   let eligible (var, entry) =
     if first_order then first_order_instance_entry entry
     else supports_defining_equation_instances (Map.Poly.singleton var entry)
@@ -9463,6 +11386,131 @@ let defining_equation_instances_of ?(first_order = false) ?(phis = [])
            let c = Int.compare (Term.ast_size a) (Term.ast_size b) in
            if c <> 0 then c else Stdlib.compare a b)
   in
+  let region_cuts =
+    if not region_points then Map.Poly.empty
+    else
+      let numeric s = Term.is_int_sort s || Term.is_real_sort s in
+      let formal_index params x s =
+        List.findi params ~f:(fun _ (y, s') ->
+            Ident.tvar_equal x y && numeric s' && Stdlib.(s = s'))
+        |> Option.map ~f:fst
+      in
+      let value_at t x s k =
+        let lit =
+          if Term.is_int_sort s then T_int.mk_int (Z.of_int k)
+          else T_real.mk_real (Q.of_int k)
+        in
+        match Evaluator.simplify_term (Term.subst (Map.Poly.singleton x lit) t) with
+        | Term.FunApp (T_int.Int n, [], _) -> Some (Q.of_bigint n)
+        | Term.FunApp (T_real.Real q, [], _) -> Some q
+        | _ -> None
+        | exception exn_ when not (Common.Timer.is_async exn_) -> None
+      in
+      (* the root of [t1 - t2] when its values at 0, 1 and 2 lie on a line
+         that is not flat; any other atom gives no cut point *)
+      let cut_of t1 t2 x s =
+        let diff k =
+          match (value_at t1 x s k, value_at t2 x s k) with
+          | Some a, Some b -> Some Q.(a - b)
+          | _ -> None
+        in
+        match (diff 0, diff 1, diff 2) with
+        | Some d0, Some d1, Some d2 ->
+            let a = Q.(d1 - d0) in
+            if Q.equal a Q.zero || not (Q.equal Q.(d2 - d1) a) then None
+            else Some Q.(neg d0 / a)
+        | _ -> None
+      in
+      let own =
+        List.concat_map (Map.Poly.to_alist fenv)
+          ~f:(fun (var, (params, _, body, _, _)) ->
+            let pos, neg = Term.atoms_of (let_free body) in
+            Set.to_list (Set.union pos neg)
+            |> List.filter_map ~f:(function
+                 | Atom.App (Predicate.Psym _, [ t1; t2 ], _) -> (
+                     match
+                       Set.to_list (Set.union (Term.tvs_of t1) (Term.tvs_of t2))
+                     with
+                     | [ x ] -> (
+                         match
+                           List.find params ~f:(fun (y, _) -> Ident.tvar_equal x y)
+                         with
+                         | Some (_, s) -> (
+                             match formal_index params x s with
+                             | Some i ->
+                                 Option.map (cut_of t1 t2 x s) ~f:(fun c ->
+                                     ((var, i), c))
+                             | None -> None)
+                         | None -> None)
+                     | _ -> None)
+                 | _ -> None))
+      in
+      let links =
+        List.concat_map (Map.Poly.to_alist fenv)
+          ~f:(fun (caller, (params, _, body, _, _)) ->
+            Set.to_list (Term.fvar_apps_of (let_free body))
+            |> List.concat_map ~f:(function
+                 | Term.FunApp (FVar (callee, sorts, _), args, _)
+                   when Map.Poly.mem fenv callee ->
+                     List.filter_mapi args ~f:(fun j arg ->
+                         match arg with
+                         | Term.Var (y, s, _)
+                           when (match List.nth sorts j with
+                                 | Some s' -> Stdlib.(s' = s)
+                                 | None -> false) ->
+                             Option.map (formal_index params y s) ~f:(fun i ->
+                                 ((caller, i), (callee, j)))
+                         | _ -> None)
+                 | _ -> []))
+      in
+      let add m key cs =
+        Map.Poly.update m key ~f:(fun old ->
+            List.dedup_and_sort ~compare:Q.compare
+              (cs @ Option.value old ~default:[]))
+      in
+      let init =
+        List.fold own ~init:Map.Poly.empty ~f:(fun m (key, c) -> add m key [ c ])
+      in
+      (* share along the links to a fixed point: the sets only grow, and
+         within the finitely many cut points of the bodies *)
+      let rec close m =
+        let m' =
+          List.fold links ~init:m ~f:(fun m (a, b) ->
+              let cs =
+                Option.value (Map.Poly.find m a) ~default:[]
+                @ Option.value (Map.Poly.find m b) ~default:[]
+              in
+              if List.is_empty cs then m else add (add m a cs) b cs)
+        in
+        if
+          Map.Poly.equal (List.equal Q.equal) m m'
+        then m
+        else close m'
+      in
+      close init
+  in
+  let region_ints var i =
+    Option.value (Map.Poly.find region_cuts (var, i)) ~default:[]
+    |> List.concat_map ~f:(fun c ->
+           let lo = Z.fdiv (Q.num c) (Q.den c) and hi = Z.cdiv (Q.num c) (Q.den c) in
+           Z.[ lo - one; lo; hi; hi + one ])
+    |> List.dedup_and_sort ~compare:Z.compare
+  in
+  let region_reals var i =
+    match Option.value (Map.Poly.find region_cuts (var, i)) ~default:[] with
+    | [] -> []
+    | first :: _ as cuts ->
+        let last = List.last_exn cuts in
+        let rec mids = function
+          | a :: (b :: _ as rest) -> Q.((a + b) / of_int 2) :: mids rest
+          | _ -> []
+        in
+        List.dedup_and_sort ~compare:Q.compare
+          ((Q.(first - one) :: cuts) @ mids cuts @ [ Q.(last + one) ])
+  in
+  let with_extra ~equal base extra =
+    base @ List.filter extra ~f:(fun v -> not (List.mem base v ~equal))
+  in
   Map.Poly.to_alist fenv
   |> List.filter ~f:eligible
   |> List.concat_map ~f:(fun (var, (params, sret, body, _, _)) ->
@@ -9470,10 +11518,14 @@ let defining_equation_instances_of ?(first_order = false) ?(phis = [])
         List.mapi params ~f:(fun i (formal, sort) ->
             if Term.is_int_sort sort then
               List.map ~f:(fun n -> Some (formal, T_int.mk_int n))
-                (Z.zero :: int_literals var i)
+                (with_extra ~equal:Z.equal
+                   (Z.zero :: int_literals var i)
+                   (region_ints var i))
             else if Term.is_real_sort sort then
               List.map ~f:(fun q -> Some (formal, T_real.mk_real q))
-                (Q.zero :: real_literals var i)
+                (with_extra ~equal:Q.equal
+                   (Q.zero :: real_literals var i)
+                   (region_reals var i))
             else if first_order && not (Term.is_bool_sort sort) then
               None
               :: List.map (ground_args_at var i sort) ~f:(fun t ->
@@ -9654,6 +11706,7 @@ let check_sat_base =
     ?(defining_equations = false)
     ?(defining_equation_instances = false)
     ?(first_order_instances = false)
+    ?(region_points = false)
     ?(reduce_pure = false)
     ?fun_values_out
     ?pre
@@ -9675,7 +11728,8 @@ let check_sat_base =
         "Defining equations require supported definitions and a fresh solver";
     let full_equations = boolean_equations || defining_equations in
     if
-      (first_order_instances && not defining_equation_instances)
+      ((first_order_instances || region_points)
+       && not defining_equation_instances)
       || defining_equation_instances
          && (full_equations || not fresh_solver
             || not
@@ -9702,17 +11756,19 @@ let check_sat_base =
       | None -> (phis, [])
     in
     (* Defining equations constrain even symbols that no assertion calls.
-       Retain the full environment before any optional reachability slicing. *)
+       Retain the full environment before any optional reachability slicing.
+       The unreached drop comes after [fenv_for_query], so that the omission
+       certificate it may consult is computed on the caller's environment *)
     let fenv =
       if ordinary_definitions then fenv
       else
         Common.PhaseTime.with_phase "fenv-query" (fun () ->
-            fenv_for_query fenv phis)
+            unreached_drop (fenv_for_query fenv phis) phis)
     in
     let phis =
       if defining_equation_instances then
-        defining_equation_instances_of ~first_order:first_order_instances ~phis
-          fenv
+        defining_equation_instances_of ~first_order:first_order_instances
+          ~region_points ~phis fenv
         @ phis
       else if full_equations then defining_equations_of fenv @ phis
       else phis
@@ -9771,7 +11827,8 @@ let check_sat_base =
        load, and which is not part of the solver's check *)
     let instance =
       Common.PhaseTime.with_phase "instance" @@ fun () ->
-      if fresh_solver then lease_clean_instance ~arith:arith_solver id cfg
+      if fresh_solver then
+        lease_clean_instance ~defs:fenv ~arith:arith_solver id cfg
       else get_instance id cfg (pool_of_arith_solver arith_solver)
     in
     print_query_sorts ~id phis;
@@ -9870,7 +11927,8 @@ let check_sat_base =
        name) is skipped.  At most a handful of keys occur per instance
        (the caller's budgets, and 0 to clear). *)
     let random_seed = Stdlib.Domain.DLS.get random_seed_key in
-    let set_timeout ?rlimit ?seed milliseconds =
+    let ematching = Stdlib.Domain.DLS.get ematching_key in
+    let set_timeout ?rlimit ?seed ?ematching milliseconds =
       let make () =
         let params = Z3.Params.mk_params ctx in
         Z3.Params.add_int params (Z3.Symbol.mk_string ctx "timeout") milliseconds;
@@ -9880,13 +11938,18 @@ let check_sat_base =
            core and the SAT solver under this unprefixed name *)
         Option.iter seed ~f:(fun s ->
             Z3.Params.add_int params (Z3.Symbol.mk_string ctx "random_seed") s);
+        (* [smt.ematching] (see [ematching_key]) *)
+        Option.iter ematching ~f:(fun b ->
+            Z3.Params.add_bool params (Z3.Symbol.mk_string ctx "smt.ematching") b);
         add_arith_solver_param ctx params arith_solver;
         params
       in
       let params =
         (* a seeded set is not memoised: the memo's key has no seed, and
-           seeded questions are rare *)
-        if (not (Atomic.get params_memo_on)) || Option.is_some seed then make ()
+           seeded questions are rare; nor is a set with [smt.ematching] *)
+        if (not (Atomic.get params_memo_on)) || Option.is_some seed
+           || Option.is_some ematching
+        then make ()
         else
           let key = (milliseconds, rlimit, arith_solver) in
           match
@@ -9903,7 +11966,8 @@ let check_sat_base =
       Z3.Solver.set_parameters solver params
     in
     Common.PhaseTime.with_phase "params" (fun () ->
-        set_timeout ?rlimit ?seed:random_seed (Option.value timeout ~default:0));
+        set_timeout ?rlimit ?seed:random_seed ?ematching
+          (Option.value timeout ~default:0));
     (* One query per scope.  The pooled solver used to be [reset] after every
        query, and the reset was a quarter of the wrapper's time (2.7 s of 28 s
        over 10,561 calls; the wrapper being everything but the conversion and
@@ -9952,15 +12016,18 @@ let check_sat_base =
     let finally ~raised =
       (if fresh_solver then ()
        else if unscoped then z3_solver_reset solver
-       else try Z3.Solver.pop solver 1 with _ -> z3_solver_reset solver);
+       else
+         try Z3.Solver.pop solver 1
+         with e when recoverable_scope_pop_failure e -> z3_solver_reset solver);
       set_timeout ?rlimit:(Option.map rlimit ~f:(fun _ -> 0))
-        ?seed:(Option.map random_seed ~f:(fun _ -> 0)) 0;
+        ?seed:(Option.map random_seed ~f:(fun _ -> 0))
+        ?ematching:(Option.map ematching ~f:(fun _ -> true)) 0;
       if fresh_solver then
         (* a context of this question's own: returned to the clean pool only
            when it is on, the question did not raise and declared no
            recursive function (see [lease_clean_instance]) *)
-        release_clean_instance ~arith:arith_solver ~reusable:(not raised) id
-          instance
+        release_clean_instance ~defs:fenv ~arith:arith_solver
+          ~reusable:(not raised) id instance
       else
         back_instance ~reset:ignore
           (pool_of_arith_solver arith_solver)
@@ -10038,12 +12105,30 @@ let check_sat_base =
       let t_pool = Common.Clock.now_s () in
       let replay =
         match inproc_replay with
-        | Some (min_size, left, budget, file) when fresh_solver ->
+        | Some (min_size, left, budget, file)
+          when inproc_replay_admits ~fresh_solver ->
             let budget =
               if budget > 0 then budget else Option.value timeout ~default:0
             in
             let size = List.sum (module Int) phis ~f:Formula.ast_size in
             if size >= min_size && Atomic.fetch_and_add left (-1) > 0 then (
+              (* the asking code, as up to 16 frames [file:line] of the call
+                 stack, innermost first; empty without debug information *)
+              let caller =
+                match
+                  Stdlib.Printexc.backtrace_slots
+                    (Stdlib.Printexc.get_callstack 16)
+                with
+                | None -> ""
+                | Some slots ->
+                    String.concat ~sep:";"
+                    @@ List.filter_map (Array.to_list slots) ~f:(fun slot ->
+                           Option.map (Stdlib.Printexc.Slot.location slot)
+                             ~f:(fun l ->
+                               sprintf "%s:%d"
+                                 (Stdlib.Filename.basename l.Stdlib.Printexc.filename)
+                                 l.line_number))
+              in
               let r0 = inproc_replay_rlimit solver in
               let c0 = inproc_replay_thread_cpu () and w0 = Common.Clock.now_s () in
               let load0 = inproc_replay_load () and heap0 = inproc_replay_heap_mb () in
@@ -10061,7 +12146,8 @@ let check_sat_base =
                 inproc_replay_line file
                   [ "ASKED"; tag; string_of_int size; outcome; sprintf "%.3f" w;
                     sprintf "%.3f" c; units; load0; string_of_int heap0;
-                    string_of_int (Option.value timeout ~default:0) ];
+                    string_of_int (Option.value timeout ~default:0);
+                    string_of_int (Map.Poly.length fenv); caller ];
                 let again how build =
                   try
                     let ctx2 = Z3.mk_context instance.cfg in
@@ -10074,11 +12160,20 @@ let check_sat_base =
                     Z3.Solver.add s2 (build ctx2);
                     let load = inproc_replay_load () in
                     let st, w, c, units = inproc_replay_measured s2 in
+                    (* Z3's own reason for an undecided answer, last, so
+                       that the earlier columns keep their positions *)
+                    let reason =
+                      if String.equal st "sat" || String.equal st "unsat" then ""
+                      else
+                        String.map (Z3.Solver.get_reason_unknown s2) ~f:(function
+                          | '\t' | '\n' -> ' '
+                          | ch -> ch)
+                    in
                     inproc_replay_line file
                       [ how; tag; string_of_int size; st; sprintf "%.3f" w;
                         sprintf "%.3f" c; units; load;
                         string_of_int (inproc_replay_heap_mb ());
-                        string_of_int budget ]
+                        string_of_int budget; reason ]
                   with exn_ when not (Common.Timer.is_async exn_) ->
                     inproc_replay_line file [ how; tag; "error"; Exn.to_string exn_ ]
                 in
@@ -10117,9 +12212,202 @@ let check_sat_base =
                     in
                     List.map phis
                       ~f:(of_formula_with_z3fenv ~id ctx2 [] [] fenv2 dtenv2));
+                (* U: the same conversion in a new context told only the
+                   defined functions the question reaches, which is what
+                   the printed text declares (Z3 prints the declarations its
+                   assertions use, a recursive definition among them only
+                   when applied) *)
+                let reached = fenv_reached_by fenv (Formula.and_of phis) in
+                again "UREACHED" (fun ctx2 ->
+                    let dtenv2 =
+                      z3_dtenv_of_formula ~init:Set.Poly.empty ctx2
+                      @@ Formula.and_of phis
+                    in
+                    let fenv2 =
+                      if ordinary_definitions then Map.Poly.empty
+                      else
+                        z3_fenv_of ~id ~init:Map.Poly.empty ctx2 [] [] reached
+                          dtenv2
+                    in
+                    List.map phis
+                      ~f:(of_formula_with_z3fenv ~id ctx2 [] [] fenv2 dtenv2));
+                (* X: the same conversion told the definitions
+                   [without_unreached_explicit] keeps, the exact drop the
+                   question's own ask applies on [check_sat]'s route; with a
+                   line of counts: defined, reached, dropped (unreached and
+                   explicit), and the unreached ones kept, split into those
+                   with a property that is not [true] and the rest (true
+                   property, so on a cycle), whether the context's
+                   definitions are ordinary declarations, and how many of
+                   those with a property are on a cycle *)
+                if inproc_replay_wants 'X' then (
+                  let dropped = unreached_explicit fenv reached in
+                  let kept_unreached =
+                    Map.Poly.filter_keys fenv ~f:(fun v ->
+                        not (Map.Poly.mem reached v || Map.Poly.mem dropped v))
+                  in
+                  let with_property =
+                    Map.Poly.count kept_unreached ~f:(fun (_, _, _, _, prop) ->
+                        not (Formula.is_true prop))
+                  in
+                  let with_property_on_cycle =
+                    Map.Poly.counti kept_unreached
+                      ~f:(fun ~key ~data:(_, _, def, _, prop) ->
+                        (not (Formula.is_true prop)) && on_cycle fenv key def)
+                  in
+                  inproc_replay_line file
+                    [ "COUNTS"; tag; string_of_int size;
+                      string_of_int (Map.Poly.length fenv);
+                      string_of_int (Map.Poly.length reached);
+                      string_of_int (Map.Poly.length dropped);
+                      string_of_int with_property;
+                      string_of_int
+                        (Map.Poly.length kept_unreached - with_property);
+                      string_of_bool ordinary_definitions;
+                      string_of_int with_property_on_cycle ];
+                  let kept =
+                    Map.Poly.filter_keys fenv ~f:(fun v ->
+                        not (Map.Poly.mem dropped v))
+                  in
+                  again "XDROPPED" (fun ctx2 ->
+                      let dtenv2 =
+                        z3_dtenv_of_formula ~init:Set.Poly.empty ctx2
+                        @@ Formula.and_of phis
+                      in
+                      let fenv2 =
+                        if ordinary_definitions then Map.Poly.empty
+                        else
+                          z3_fenv_of ~id ~init:Map.Poly.empty ctx2 [] [] kept
+                            dtenv2
+                      in
+                      List.map phis
+                        ~f:(of_formula_with_z3fenv ~id ctx2 [] [] fenv2 dtenv2)));
+                (* Y: as X, but an unreached entry on no cycle is dropped
+                   whatever its property: the native route states no property
+                   to Z3 ([z3_fenv_of] declares each body only), so on it a
+                   property constrains nothing unless an atom applies the
+                   function *)
+                if inproc_replay_wants 'Y' then (
+                  let dropped =
+                    closed_drop fenv
+                    @@ Map.Poly.filteri fenv
+                         ~f:(fun ~key ~data:(_, _, def, _, _) ->
+                           not (Map.Poly.mem reached key || on_cycle fenv key def))
+                  in
+                  let kept =
+                    Map.Poly.filter_keys fenv ~f:(fun v ->
+                        not (Map.Poly.mem dropped v))
+                  in
+                  again "YACYCLIC" (fun ctx2 ->
+                      let dtenv2 =
+                        z3_dtenv_of_formula ~init:Set.Poly.empty ctx2
+                        @@ Formula.and_of phis
+                      in
+                      let fenv2 =
+                        if ordinary_definitions then Map.Poly.empty
+                        else
+                          z3_fenv_of ~id ~init:Map.Poly.empty ctx2 [] [] kept
+                            dtenv2
+                      in
+                      List.map phis
+                        ~f:(of_formula_with_z3fenv ~id ctx2 [] [] fenv2 dtenv2)));
                 again "TRANSLATED" (fun ctx2 ->
                     List.map phis' ~f:(fun e -> Z3.Expr.translate e ctx2));
                 let text = Z3.Solver.to_string solver in
+                (* E: whether the printed text denotes the very terms the
+                   conversion makes.  In one new context the question is
+                   converted (with no definitions, so only for a question
+                   that reaches none) and the text is then parsed; Z3 shares
+                   structurally equal terms of a context, so an assertion the
+                   reader builds equal to a converted one is the same term.
+                   Logged: converted count, parsed count, converted ones met
+                   among the parsed, and the parsed ones met among the
+                   converted, the asked expressions, the solver's assertions. *)
+                let want_text =
+                  match
+                    Option.bind (Sys.getenv "COAR_Z3_INPROC_REPLAY_TEXT")
+                      ~f:Int.of_string_opt
+                  with
+                  | Some n ->
+                      (not (String.equal outcome "sat"))
+                      && (not (String.equal outcome "unsat"))
+                      && Atomic.fetch_and_add inproc_replay_texts 1 < n
+                  | None -> false
+                in
+                (if inproc_replay_wants 'E' then
+                   try
+                     if not (Map.Poly.is_empty reached) then
+                       inproc_replay_line file [ "EQUAL"; tag; "reached-nonempty" ]
+                     else
+                       let ctx2 = Z3.mk_context instance.cfg in
+                       let dtenv2 =
+                         z3_dtenv_of_formula ~init:Set.Poly.empty ctx2
+                         @@ Formula.and_of phis
+                       in
+                       let conv =
+                         List.map phis
+                           ~f:
+                             (of_formula_with_z3fenv ~id ctx2 [] [] Map.Poly.empty
+                                dtenv2)
+                       in
+                       let parsed =
+                         Z3.AST.ASTVector.to_expr_list
+                         @@ Z3.SMT.parse_smtlib2_string ctx2 text [] [] [] []
+                       in
+                       let met xs ys =
+                         List.count xs ~f:(fun x ->
+                             List.exists ys ~f:(fun y ->
+                                 Z3.AST.equal (Z3.Expr.ast_of_expr x)
+                                   (Z3.Expr.ast_of_expr y)))
+                       in
+                       let in_solver =
+                         Z3.Solver.get_assertions solver
+                       in
+                       inproc_replay_line file
+                         [ "EQUAL"; tag; string_of_int (List.length conv);
+                           string_of_int (List.length parsed);
+                           string_of_int (met conv parsed);
+                           string_of_int (met parsed conv);
+                           string_of_int (List.length phis');
+                           string_of_int (List.length in_solver) ];
+                       if want_text then
+                         Out_channel.write_all
+                           (sprintf "%s.%s.conv.smt2" file tag)
+                           ~data:
+                             (String.concat
+                                ((";; asked (" ^ string_of_int (List.length phis')
+                                 ^ ")\n")
+                                 :: List.map phis' ~f:(fun e ->
+                                        Z3.Expr.to_string e ^ "\n")
+                                @ [ ";; in the asking solver ("
+                                    ^ string_of_int (List.length in_solver)
+                                    ^ ")\n" ]
+                                @ List.map in_solver ~f:(fun e ->
+                                      Z3.Expr.to_string e ^ "\n")
+                                @ [ ";; converted in a new context\n" ]
+                                @ List.map conv ~f:(fun e ->
+                                      Z3.Expr.to_string e ^ "\n")
+                                @ [ ";; parsed in that context\n" ]
+                                @ List.map parsed ~f:(fun e ->
+                                      Z3.Expr.to_string e ^ "\n")))
+                   with exn_ when not (Common.Timer.is_async exn_) ->
+                     inproc_replay_line file [ "EQUAL"; tag; "error"; Exn.to_string exn_ ]);
+                (* the printed text of an undecided question, with the
+                   functions the asking context defines and those the
+                   question reaches as comments, for an offline comparison
+                   ([COAR_Z3_INPROC_REPLAY_TEXT=N]: the first N) *)
+                (if want_text then
+                     let names m =
+                       String.concat ~sep:" "
+                         (List.map (Map.Poly.keys m) ~f:Ident.name_of_tvar)
+                     in
+                     Out_channel.write_all
+                       (sprintf "%s.%s.smt2" file tag)
+                       ~data:
+                         (sprintf
+                            ";; context defines: %s\n;; query fenv: %s\n;; reached: %s\n;; ordinary_definitions: %b\n;; asked: %s\n%s"
+                            (names instance.fenv) (names fenv) (names reached)
+                            ordinary_definitions outcome text));
                 again "PARSED" (fun ctx2 ->
                     Z3.AST.ASTVector.to_expr_list
                     @@ Z3.SMT.parse_smtlib2_string ctx2 text [] [] [] []))
@@ -10210,18 +12498,32 @@ let check_sat_base =
    Unsat of instances together with original constraints refutes the full
    defining context and those constraints. Sat/unknown/timeout or
    a synchronous encoding refusal supply no certificate and leave the caller
-   on its existing route. Never register native recursive definitions here. *)
+   on its existing route. Never register native recursive definitions here.
+   The instances at 0 and the passed literals are asked first, exactly as
+   before; only when they refute nothing and the region representatives add
+   an instance (see [defining_equation_instances_of]) is the larger set asked,
+   so no refutation of the smaller question is lost to the larger one. *)
 let refutes_defining_context_by_instances ?(timeout = Some 1000) ?(phis = []) ~id fenv =
   if not (supports_defining_equation_instances fenv) then false
   else
-    try
-      match
-        check_sat_base ~timeout ~fresh_solver:true ~reduce_pure:true
-          ~defining_equation_instances:true ~id fenv phis
-      with
-      | `Unsat -> true
-      | `Sat _ | `Unknown _ | `Timeout -> false
-    with exn when not (Common.Timer.is_async exn) -> false
+    let ask region_points =
+      try
+        match
+          check_sat_base ~timeout ~fresh_solver:true ~reduce_pure:true
+            ~defining_equation_instances:true ~region_points ~id fenv phis
+        with
+        | `Unsat -> true
+        | `Sat _ | `Unknown _ | `Timeout -> false
+      with exn when not (Common.Timer.is_async exn) -> false
+    in
+    let adds_instances () =
+      try
+        List.length
+          (defining_equation_instances_of ~region_points:true ~phis fenv)
+        > List.length (defining_equation_instances_of ~phis fenv)
+      with exn when not (Common.Timer.is_async exn) -> false
+    in
+    ask false || (adds_instances () && ask true)
 
 (* The same necessary-context refutation over every first-order signature
    (datatypes, bit-vectors, arrays, sequences, declared sorts beside Bool,
@@ -10951,14 +13253,32 @@ and has_total_defining_context_uncached ?(dtenv = get_dtenv ())
          nothing for it; its instances are separate monomorphic entries.
          Recognition is still by the complete factory entry below, never by
          name, so a user definition spelled like a size function is judged as
-         a user definition. *)
+         a user definition.  The instances the members' fields reach and the
+         environment does not hold ([Lst Tree] for [Tree]'s field) are added
+         exactly as the problem builder adds them. *)
+      |> List.filter ~f:(fun dt ->
+             not (Datatype.is_alias dt || Datatype.is_poly dt))
+      |> Datatype.with_reached_instances
       |> List.filter ~f:(fun dt ->
              (not (Datatype.is_poly dt))
              && ((Datatype.is_dt dt
                   && Set.for_all (fst (Datatype.used_dt_and_sorts_of dt))
                        ~f:Datatype.is_dt)
                 || Datatype.is_undef dt))
-      |> List.map ~f:Datatype.size_fun_of
+      (* Beside each size function, the comparison function [Cmp_<dt>] that
+         RCaml registers for OCaml's polymorphic comparison, for the datatypes
+         where it is defined ([Datatype.is_structurally_comparable_sort]):
+         every recursive call in it is on selectors of both arguments under
+         their constructors' testers, so on inductive datatypes its equation
+         has exactly one solution in every model, by induction on the first
+         argument -- the size function's argument.  It is recognised by its
+         complete entry as the size functions are. *)
+      |> List.concat_map ~f:(fun dt ->
+             Datatype.size_fun_of dt
+             ::
+             (if Datatype.is_structurally_comparable_sort (T_dt.SDT dt) then
+                [ Datatype.cmp_fun_of dt ]
+              else []))
       (* The environment holds one datatype under several keys (its
          declaration name and its structural instance key), so the same size
          function is generated more than once.  Identical copies are one
@@ -10967,10 +13287,12 @@ and has_total_defining_context_uncached ?(dtenv = get_dtenv ())
          Raising on the duplicate made every positive answer over a datatype
          input uncertified, so validation never accepted a candidate. *)
       |> Map.Poly.of_alist_multi
-      |> Map.Poly.filter_map ~f:(function
-             | def :: defs when List.for_all defs ~f:(Poly.equal def) -> Some def
-             | _ -> None)
-
+    in
+    let generated_copies = generated in
+    let generated =
+      Map.Poly.filter_map generated ~f:(function
+        | def :: defs when List.for_all defs ~f:(Poly.equal def) -> Some def
+        | _ -> None)
     in
     let recognised = Map.Poly.filteri fenv ~f:(fun ~key ~data ->
         match Map.Poly.find generated key with
@@ -10988,6 +13310,51 @@ and has_total_defining_context_uncached ?(dtenv = get_dtenv ())
     in
     let trusted = Map.Poly.filter_keys recognised ~f:(closed_sizes Set.Poly.empty) in
     let user = Map.Poly.filter_keys fenv ~f:(fun key -> not (Map.Poly.mem trusted key)) in
+    (* why a definition shaped like a generated one is judged as a user
+       definition: no generated entry of its name, several different ones,
+       an entry that differs from it, or a call outside the trusted set *)
+    if Lazy.force totality_trace then
+      Map.Poly.iteri user ~f:(fun ~key ~data:(_, _, body, _, _) ->
+          let name = Ident.name_of_tvar key in
+          match Map.Poly.find generated_copies key with
+          | None -> ()
+          | Some copies ->
+              let distinct =
+                List.fold copies ~init:[] ~f:(fun acc def ->
+                    if List.mem acc def ~equal:Poly.equal then acc else def :: acc)
+              in
+              if List.length distinct > 1 then
+                trace (fun () ->
+                    sprintf "%s: generated with %d different definitions: %s" name
+                      (List.length distinct)
+                      (String.concat ~sep:" | "
+                         (List.map distinct ~f:(fun (_, _, b, _, _) -> Term.str_of b))))
+              else if Map.Poly.mem recognised key then
+                trace (fun () ->
+                    sprintf "%s: recognised, calls an unrecognised function: %s [datatypes: %s]" name
+                      (String.concat ~sep:", "
+                         (List.filter_map (Set.to_list (Term.fvar_apps_of body)) ~f:(function
+                            | FunApp (FVar (callee, _, _), _, _)
+                              when not (Map.Poly.mem recognised callee) ->
+                                Some (sprintf "%s (defined %b, generated %b)"
+                                        (Ident.name_of_tvar callee)
+                                        (Map.Poly.mem fenv callee)
+                                        (Map.Poly.mem generated_copies callee))
+                            | _ -> None)))
+                      (String.concat ~sep:"; "
+                         (List.map (Map.Poly.to_alist dtenv) ~f:(fun (k, dt) ->
+                              sprintf "%s -> %s poly %b: %s" k (Datatype.full_name_of dt)
+                                (Datatype.is_poly dt) (Datatype.str_of dt)))))
+              else
+                trace (fun () ->
+                    sprintf "%s: differs from the generated definition: given %s; generated %s [datatypes: %s]"
+                      name (Term.str_of body)
+                      (match distinct with
+                       | (_, _, b, _, _) :: _ -> Term.str_of b
+                       | [] -> "")
+                      (String.concat ~sep:"; "
+                         (List.map (Map.Poly.to_alist dtenv) ~f:(fun (k, dt) ->
+                              sprintf "%s -> %s" k (Datatype.str_of dt))))));
     if not (Map.Poly.for_alli user ~f:(fun ~key ~data:(_, _, body, _, prop) ->
                   let prop_ok =
                     Formula.is_true prop
@@ -11090,7 +13457,8 @@ and has_total_defining_context_uncached ?(dtenv = get_dtenv ())
            ([:decreases]) alone, since it is what the definition's author
            proved, otherwise each integer formal, the last first.  Then each
            inductive-datatype formal (the last first), then ordered pairs of
-           them. *)
+           them, then the shared search's orders with an integer component
+           ([shared_orders] below). *)
         let component_total component =
           let members = Set.to_list component in
           (* The integer fields of a formal of a record sort, an inductive
@@ -11319,12 +13687,50 @@ and has_total_defining_context_uncached ?(dtenv = get_dtenv ())
                              label (Formula.str_of failed));
                     false)
           in
+          (* Last, the measures of the shared totality search
+             ([TotalityMeasure.orders]) that have an integer component:
+             [max(e, 0)] for an integer formal, its negation, the difference
+             of two integer formals or a sequence's length, alone or in a
+             lexicographic pair with another such component or a structural
+             one.  This is the search the definition reconstruction proves
+             its functions total with, so a function it introduces is
+             certified here too: without it, a function proved total by a
+             pair such as [(max(n, 0), max(-n, 0))] (one branch counting [n]
+             down to 0, another counting it up to 0) failed every candidate
+             above, and every [sat] over its definition was withheld.  A
+             component [max(e, 0)] is the integer measure [nat e] above:
+             its strict step [0 <= nat e /\ nat e' < nat e] is
+             [nat e' < nat e], since [nat e >= 0] always, and its non-strict
+             step is [nat e' <= nat e], exactly the shared search's steps.
+             These candidates run only where every candidate above has
+             failed, so they can only turn a refusal into a proof; each is
+             a well-founded measure checked by its own obligations, so a
+             proof it gives is a totality proof.  The orders made of
+             structural components alone are skipped: they are the
+             structural candidates above. *)
+          let shared_orders var =
+            let (params, _, _, _, _) = Map.Poly.find_exn user var in
+            List.filter_map (TotalityMeasure.orders params) ~f:(fun order ->
+                if
+                  List.exists order ~f:(function
+                    | TotalityMeasure.Nat _ -> true
+                    | TotalityMeasure.Struct _ -> false)
+                then
+                  Some
+                    ( params,
+                      List.map order ~f:(function
+                        | TotalityMeasure.Struct i -> `Sub i
+                        | TotalityMeasure.Nat e -> `Int (TotalityMeasure.nat e)) )
+                else None)
+          in
           let total =
             proved "integer" int_candidates
             || (List.exists members ~f:(fun var -> not (List.is_empty (record_fields var)))
                 && proved "integer or record field" int_field_candidates)
             || proved "structural" structural_singletons
             || proved "structural pair" structural_pairs
+            || (List.exists members ~f:(fun var -> not (List.is_empty (shared_orders var)))
+                && proved "shared lexicographic" shared_orders)
           in
           if not total then
             trace (fun () -> sprintf "{%s}: no measure proves the component"
@@ -11349,9 +13755,12 @@ and has_total_defining_context_uncached ?(dtenv = get_dtenv ())
    the reachability walk does not follow, and a countermodel would then give
    it any value.  [false] (an uncertified definition, a refusal, a question
    asked while this one is being answered) claims nothing; the callers then
-   keep every definition.  Memoised on the environment's physical identity
-   and the proof registry's version, the two things the answer depends on. *)
-let omission_certified_memo : (FunEnv.t * int * bool) option Atomic.t =
+   keep every definition.  Memoised on the physical identities of all three
+   immutable environments and the proof registry's version: these are the
+   inputs of the totality certificate. *)
+let omission_certified_memo :
+    (FunEnv.t * (Ident.tvar, Term.t) Map.Poly.t * DTEnv.t * int * bool) option
+    Atomic.t =
   Atomic.make None (* global-ok: memo of a pure answer, keyed by its inputs *)
 
 let omission_certifying : bool Domain.DLS.key =
@@ -11361,8 +13770,13 @@ let () =
   omission_certified :=
     fun fenv ->
       let version = Atomic.get proved_properties_version in
+      let declared = get_declared_measures () in
+      let dtenv = get_dtenv () in
       match Atomic.get omission_certified_memo with
-      | Some (f, v, answer) when phys_equal f fenv && v = version -> answer
+      | Some (f, m, d, v, answer)
+        when phys_equal f fenv && phys_equal m declared && phys_equal d dtenv
+             && v = version ->
+          answer
       | _ ->
           if Domain.DLS.get omission_certifying then false
           else (
@@ -11373,10 +13787,13 @@ let () =
                 ~f:(fun () ->
                   List.for_all (Map.Poly.data fenv)
                     ~f:(fun (params, _, _, _, _) -> not (List.is_empty params))
-                  && (try has_total_defining_context ~id:None fenv
+                  && (try
+                        has_total_defining_context_uncached ~dtenv ~declared
+                          ~id:None fenv
                       with exn when not (Common.Timer.is_async exn) -> false))
             in
-            Atomic.set omission_certified_memo (Some (fenv, version, answer));
+            Atomic.set omission_certified_memo
+              (Some (fenv, declared, dtenv, version, answer));
             answer)
 
 (* [omission_extends_models ~id ~kept fenv]: every model of [kept] (a part of
@@ -11468,7 +13885,9 @@ let check_sat_unguarded =
       ?(defining_equations = false) ?fun_values_out ~id fenv phis ->
     let fresh_solver =
       fresh_solver || defining_equations
-      || (fp_fresh_context_on () && has_fp_variable phis)
+      || fp_fresh_context_on () && has_fp_variable phis
+         && (Common.PhaseTime.event "fp-fresh-context/promoted";
+             true)
     in
     (* The query-only range rewrite cannot split a global also used in a
        defining body: the equality added afterwards would still read the
@@ -11972,15 +14391,32 @@ let open_residual_is_satisfiable ~id ~elements ~distinct_elements residual =
    terms are checked by the caller). *)
 let expand_over_elements ?(max_instances = 4096) ?(split_datatypes = false)
     ?(splits = ref 0) ?(why = ref "") ~elements phi =
+  let exception Decline in
+  let sort_key s =
+    try Datatype.structural_sort_key s
+    with exn_ when not (Common.Timer.is_async exn_) ->
+      why := "unsupported element sort";
+      raise Decline
+  in
+  let same_sort a b = Sexp.equal (sort_key a) (sort_key b) in
+  (* Model elements enumerate only a declared sort's carrier.  A polymorphic,
+     arrow or other internal sort is not a finite carrier supplied by an SMT
+     model and must not become one merely because its value has [!val!] in its
+     name. *)
+  let elements_are_carriers =
+    List.for_all elements ~f:(fun (_, s) ->
+        match s with
+        | T_dt.SUS _ -> first_order_instance_sort s
+        | _ -> false)
+  in
   let elements_of s =
     List.filter_map elements ~f:(fun (x, s') ->
-        if Stdlib.(s = s') then Some (Term.mk_var x s) else None)
+        if same_sort s s' then Some (Term.mk_var x s) else None)
   in
   let base = function
     | T_int.SInt | T_bool.SBool | T_real.SReal -> true
     | _ -> false
   in
-  let exception Decline in
   (* a datatype sort every value of which is a finite tree of constructors
      over leaves of an expanded or a base sort; [seen] breaks recursion *)
   let rec splittable seen s =
@@ -11988,7 +14424,7 @@ let expand_over_elements ?(max_instances = 4096) ?(split_datatypes = false)
     &&
     match s with
     | T_dt.SDT dt
-      when T_dt.is_dt s && not (List.exists seen ~f:(fun s' -> Stdlib.(s = s')))
+      when T_dt.is_dt s && not (List.exists seen ~f:(same_sort s))
       ->
         let conses = Datatype.conses_of dt in
         (not (List.is_empty conses))
@@ -12080,7 +14516,12 @@ let expand_over_elements ?(max_instances = 4096) ?(split_datatypes = false)
         else Formula.mk_bind binder kept combined
     | _ -> (why := "not a forall/exists formula binder"; raise Decline)
   in
-  try Some (go phi) with Decline -> None
+  try
+    if not elements_are_carriers then (
+      why := "element of a non-carrier sort";
+      raise Decline);
+    Some (go phi)
+  with Decline -> None
 
 (* [domain_closed_residual_is_satisfiable ~id ~elements ~distinct_elements
    residual]: whether a known-function [sat] whose residual (the whole
@@ -12146,15 +14587,18 @@ let domain_closed_residual_is_satisfiable ~id ~elements ~distinct_elements
             Stdlib.prerr_endline ("[dc] declined: expansion: " ^ !why);
           false
       | Some expanded ->
+          let sort_key = Datatype.structural_sort_key in
+          let compare_sort a b = Sexp.compare (sort_key a) (sort_key b) in
+          let same_sort a b = Sexp.equal (sort_key a) (sort_key b) in
           let sorts =
-            List.dedup_and_sort ~compare:Stdlib.compare
+            List.dedup_and_sort ~compare:compare_sort
               (List.map elements ~f:snd)
           in
           (* no binder over an expanded sort left anywhere, terms included *)
           note (not
              (Set.exists (Formula.quantified_sort_env_of expanded)
                 ~f:(fun (_, s) ->
-                  List.exists sorts ~f:(fun s' -> Stdlib.(s = s')))))
+                  List.exists sorts ~f:(same_sort s))))
             (lazy "a term-level binder over an expanded sort")
           &&
           let closure =
@@ -12163,7 +14607,7 @@ let domain_closed_residual_is_satisfiable ~id ~elements ~distinct_elements
                 Formula.mk_forall [ (x, s) ]
                   (Formula.or_of
                      (List.filter_map elements ~f:(fun (e, s') ->
-                          if Stdlib.(s = s') then
+                          if same_sort s s' then
                             Some (Formula.eq (Term.mk_var x s) (Term.mk_var e s))
                           else None))))
           in
@@ -12226,7 +14670,8 @@ let known_function_sat_is_certified ~id fenv phis model =
         | _ -> false))
     with exn when not (Common.Timer.is_async exn) -> false
   in
-  kfn_declined (lazy "a definition body is not closed")
+  try
+    kfn_declined (lazy "a definition body is not closed")
     (Map.Poly.for_all fenv ~f:(fun (params, _, body, _, _) ->
        known_function_body_is_closed params body))
   && kfn_declined (lazy "context not first-order")
@@ -12237,7 +14682,12 @@ let known_function_sat_is_certified ~id fenv phis model =
   && kfn_declined (lazy "context not certified total")
        (has_total_defining_context ~id fenv)
   &&
-  let background = without_known_interpretations fenv model in
+  let query = Formula.and_of phis in
+  let query_fvs = Formula.fvs_of query in
+  let background =
+    without_known_interpretations fenv model
+    |> List.filter ~f:(fun ((var, _), _) -> Set.mem query_fvs var)
+  in
   kfn_declined
     (lazy
       (sprintf "a background value uses a known function: %s"
@@ -12256,19 +14706,29 @@ let known_function_sat_is_certified ~id fenv phis model =
            Option.map value ~f:(fun value -> (var, value))))
   in
   let elements =
-    let query_vars = Formula.tvs_of (Formula.and_of phis) in
+    let query_vars = Formula.tvs_of query in
     Map.Poly.data sub
     |> List.concat_map ~f:(fun value ->
            Set.to_list (Term.term_sort_env_of value))
     |> List.filter ~f:(fun (Ident.Tvar name, _) ->
            String.is_substring name ~substring:"!val!"
            && not (Set.mem query_vars (Ident.Tvar name)))
-    |> List.dedup_and_sort ~compare:Stdlib.compare
+    |> List.filter ~f:(fun (_, s) ->
+           match s with
+           | T_dt.SUS _ -> first_order_instance_sort s
+           | _ -> false)
+    |> List.dedup_and_sort ~compare:(fun (x, sx) (y, sy) ->
+           match Ident.tvar_compare x y with
+           | 0 ->
+               Sexp.compare (Datatype.structural_sort_key sx)
+                 (Datatype.structural_sort_key sy)
+           | n -> n)
   in
   let distinct_elements =
     elements
     |> List.sort_and_group ~compare:(fun (_, s1) (_, s2) ->
-           Stdlib.compare s1 s2)
+           Sexp.compare (Datatype.structural_sort_key s1)
+             (Datatype.structural_sort_key s2))
     |> List.concat_map ~f:(fun group ->
            let rec pairs = function
              | [] -> []
@@ -12279,7 +14739,6 @@ let known_function_sat_is_certified ~id fenv phis model =
            in
            pairs group)
   in
-  try
     match
       (* [unfold_rec_apps_why] decides exactly as [unfold_rec_apps]; the
          reason it gives up is read only by the trace below *)
@@ -12289,7 +14748,7 @@ let known_function_sat_is_certified ~id fenv phis model =
              (current_known_function_residual_policy ()).unfold_over_elements
            then Some elements
            else None)
-        (Formula.subst sub (Formula.and_of phis))
+        (Formula.subst sub query)
     with
     | Error stop ->
         kfn_declined
@@ -12306,7 +14765,7 @@ let known_function_sat_is_certified ~id fenv phis model =
                      array lambda over an application, or the fuel")
                (String.concat ~sep:", "
                   (List.filter_map
-                     (Set.to_list (Formula.fvs_of (Formula.and_of phis)))
+                     (Set.to_list query_fvs)
                      ~f:(fun x ->
                        if Map.Poly.mem sub x then None
                        else Some (Ident.name_of_tvar x))))))
@@ -12369,7 +14828,15 @@ let known_function_sat_is_certified ~id fenv phis model =
    question with no sequence at all. *)
 let may_mention_sequence phi =
   let sq = function T_seq.SSeq _ -> true | _ -> false in
-  let rec term = function
+  (* a compound term met again is answered once: the answer is a function of
+     the term alone, and a formula built by substitution is a tree
+     exponentially larger than its graph of values *)
+  let c = TermShare.create () in
+  let rec term t =
+    match t with
+    | Term.FunApp (_, _ :: _, _) -> TermShare.cached c t (fun () -> node t)
+    | _ -> node t
+  and node = function
     | Term.Var (_, s, _) -> sq s
     | Term.FunApp (fsym, args, _) ->
         (match fsym with
@@ -12428,6 +14895,46 @@ let nested_sequence_refutation_confirmer :
     (id:int option -> FunEnv.t -> Formula.t list -> bool) option Atomic.t =
   Atomic.make None
 
+(* [lambda_refutation_reaches_no_definition fenv phis]: with the scoped switch
+   [lambda_unsat_ignores_unreached_definitions] on, whether [phis] reach no
+   entry of [fenv] and every entry is one [unreached_drop] may leave out of a
+   question (on no cycle of the call graph through bodies and properties,
+   whatever its property; [unreached_explicit ~with_property:true] with
+   nothing reached).  [false] with the switch off.
+
+   Contract.  Assumes nothing of its arguments; total, raises nothing.  When
+   it answers [true]: no formula of [phis] mentions a symbol [fenv] defines,
+   inside array [lambda] bodies included ([query_uses_known_functions] is
+   [false] and [fenv_reached_by] is empty), and the entries call one another
+   acyclically.  Then every model of [phis] alone extends to a model of
+   [phis] with every defining equation of [fenv], by giving the entries the
+   values of their bodies in a topological order (a body reads only the
+   theory, its parameters and entries earlier in the order); a recorded
+   property is stated to Z3 only beside an atom that applies its function, so
+   none is stated here.  So [phis] with [fenv] is unsatisfiable iff [phis]
+   alone is: the question is the one the array-lambda arm below accepts when
+   [fenv] is empty.  Its reason -- native recursive unfolding refuting a true
+   count applied to a serialized lambda -- needs an application of a defined
+   function, which such a question does not hold; a definition the question
+   reaches, recursive or not, leaves the arm as it was.
+
+   Why: a size function generated for every datatype has a recorded
+   property, so the drop of unreached definitions with a true property kept
+   it, and a preservation question of an inductive invariant over a
+   datatype and an array lambda, applying no defined function at all, was
+   answered [unsat] by Z3 and read as undecided; the invariant was dropped
+   and the solve ran to its time limit. *)
+let lambda_refutation_reaches_no_definition (fenv : FunEnv.t) phis =
+  (current_definition_query_policy ()).lambda_unsat_ignores_unreached_definitions
+  && (not (Map.Poly.is_empty fenv))
+  && (not (query_uses_known_functions fenv phis))
+  && Map.Poly.is_empty (fenv_reached_by fenv (Formula.and_of phis))
+  && Map.Poly.length
+       (unreached_explicit ~with_property:true fenv Map.Poly.empty)
+     = Map.Poly.length fenv
+  && (Common.PhaseTime.event_here "lambda-unsat/no-reached-definition";
+      true)
+
 (* [asked_sequence_free] says that the solver call which answered [ret] was
    given a question with no sequence sort and no sequence operation at all
    (the axiomatised copy of [phis] that [prove_valid_by_seq_axioms] asks:
@@ -12477,7 +14984,9 @@ let certify_shared_native_result_body ~asked_sequence_free ~id fenv phis ret =
   | `Unsat when not (Map.Poly.is_empty fenv)
                 && not (supports_defining_equations fenv)
                 && (query_contains_array_lambda phis
-                    || defining_context_contains_array_lambda fenv) ->
+                    || defining_context_contains_array_lambda fenv)
+                && not (lambda_refutation_reaches_no_definition fenv phis) ->
+      Common.PhaseTime.event_here "lambda-unsat/declined";
       `Unknown "native recursive array-lambda refutation has no verified certificate"
   | `Sat _ when Common.PhaseTime.with_phase "c-recbind" (fun () -> recursive_function_under_binder fenv (Formula.and_of phis)) ->
       `Unknown "a recursive function under a quantifier: sat is not a model"
@@ -12656,7 +15165,7 @@ and check_sat_by_finite_defining_expansion_full ~timeout ?fun_values_out ~id fen
     in
     List.find_map candidates ~f:(fun expanded ->
       if query_uses_known_functions fenv expanded then None else
-      let staged = Option.map fun_values_out ~f:(fun _ -> ref []) in
+      let staged = Option.map fun_values_out ~f:(fun _ -> ref no_fun_model) in
       (* Asked in a pooled context: the expanded query mentions no known
          function, so it is an ordinary query, and the pool is what every
          query without definitions uses.  Only a [sat] is read here and
@@ -12671,7 +15180,7 @@ and check_sat_by_finite_defining_expansion_full ~timeout ?fun_values_out ~id fen
       | `Sat model ->
           let model = without_known_interpretations fenv model in
           let values = Option.value_map staged ~default:[] ~f:(fun out ->
-            without_known_interpretations fenv !out) in
+            without_known_interpretations fenv !out.fm_values) in
           let independent term = finite_model_value_is_independent fenv term in
           if List.for_all model ~f:(fun (_, value) ->
                Option.for_all value ~f:independent)
@@ -12680,7 +15189,11 @@ and check_sat_by_finite_defining_expansion_full ~timeout ?fun_values_out ~id fen
                  List.concat_map value.FunValue.entries
                    ~f:(fun (args, result) -> result :: args)) ~f:independent)
           then (
-            Option.iter fun_values_out ~f:(fun out -> out := values);
+            (* the expanded question's undeclared functions are don't cares
+               of the question too: only known functions were expanded *)
+            Option.iter fun_values_out ~f:(fun out ->
+              out := { fm_values = values;
+                       fm_declared = Option.bind staged ~f:(fun s -> !s.fm_declared) });
             Some (`Sat model))
           else None
       | _ -> None)
@@ -12688,7 +15201,8 @@ and check_sat_by_finite_defining_expansion_full ~timeout ?fun_values_out ~id fen
 (* [without_unreached_explicit fenv phis]: [fenv] without every entry that
    [phis] do not reach ([fenv_reached_by]) and that is EXPLICIT -- on no
    cycle of the call graph through bodies and properties, and with a true
-   property.  The recursion flag is not read: an entry made by
+   property -- and that no kept entry calls ([unreached_explicit]).  The
+   recursion flag is not read: an entry made by
    [define-fun-rec], or by reconstructing a function from a predicate, is
    flagged recursive whether or not its body calls itself, and only a cycle
    makes an equation constrain anything.  A variable spelled like a dropped nullary
@@ -12700,8 +15214,9 @@ and check_sat_by_finite_defining_expansion_full ~timeout ?fun_values_out ~id fen
    (or the native definitions) of the result has a model iff it has one
    together with those of [fenv], and a model of the former extends to one of
    the latter by giving each dropped function the value of its body.  Why
-   that holds: a dropped entry is applied by no formula of [phis] and, being
-   unreached, by no kept entry either; the dropped entries call one another
+   that holds: a dropped entry is applied by no formula of [phis] (it is
+   unreached) and by no kept entry (an unreached entry kept for a cycle or
+   a property can call one, and its callees are then kept too); the dropped entries call one another
    only acyclically, so they can be evaluated in a topological order from
    values the model already fixes (the theory's symbols, the kept
    functions, and the parameters), and a true property adds nothing to
@@ -12718,43 +15233,18 @@ and check_sat_by_finite_defining_expansion_full ~timeout ?fun_values_out ~id fen
    three quantifier-free validity checks over Booleans and linear integer
    terms -- ran to the time limit beside it, on inputs answered in under a
    second when it is absent.  The returned value is [fenv] itself (physically)
-   when nothing is dropped. *)
+   when nothing is dropped.  An unreached entry with a property is kept here
+   even under [drop_unreached_with_property]: the certificates [check_sat]
+   computes on this result read properties, and that switch leaves such an
+   entry out only of the question [check_sat_base] puts to Z3
+   ([unreached_drop]). *)
 let without_unreached_explicit (fenv : FunEnv.t) phis =
   if Map.Poly.is_empty fenv then fenv
   else
     let reached = fenv_reached_by fenv (Formula.and_of phis) in
     if Map.Poly.length reached = Map.Poly.length fenv then fenv
     else
-      (* the entries [var]'s body reaches, transitively, [var] excluded
-         unless it is on a cycle *)
-      let reaches_itself var def =
-        let called syms =
-          Set.Poly.filter_map syms ~f:(function
-            | FVar (v, _, _) when Map.Poly.mem fenv v -> Some v
-            | _ -> None)
-        in
-        let rec close seen frontier =
-          if Set.mem frontier var then true
-          else if Set.is_empty frontier then false
-          else
-            let seen = Set.union seen frontier in
-            let next =
-              Set.Poly.union_list
-              @@ List.map (Set.to_list frontier) ~f:(fun v ->
-                  let _, _, d, _, prop = Map.Poly.find_exn fenv v in
-                  called (Set.union (Term.funsyms_of d) (Formula.funsyms_of prop)))
-            in
-            close seen (Set.diff next seen)
-        in
-        close Set.Poly.empty (called (Term.funsyms_of def))
-      in
-      let explicit var (_, _, def, _, property) =
-        Formula.is_true property && not (reaches_itself var def)
-      in
-      let dropped =
-        Map.Poly.filteri fenv ~f:(fun ~key ~data ->
-            (not (Map.Poly.mem reached key)) && explicit key data)
-      in
+      let dropped = unreached_explicit fenv reached in
       if Map.Poly.is_empty dropped then fenv
       else Map.Poly.filter_keys fenv ~f:(fun v -> not (Map.Poly.mem dropped v))
 
@@ -12949,9 +15439,109 @@ let with_runaway_scope name f =
           Stdlib.Domain.DLS.set runaway_quantified_only_key saved)
         (fun () -> with_runaway_fork_margin (Some m) f)
 
+(* The margin past a question's own budget after which the copy of a question
+   selected by [unreturning_under_binder] alone is killed, when no margin is
+   in force: one second, as for the other killed copies of questions Z3 may
+   run past its budget on (the elimination's and the lemma route's). *)
+let unreturning_under_binder_margin_ms = 1000
+
+(* the settings line of a copy's checks ([lost_question_copy_check]): [tag]
+   names the asking path, so that two paths whose copies differ in what is
+   not printed with the assertions (a Z3 timer, a context reused or fresh)
+   never share a record *)
+let lost_question_settings ~tag =
+  let o f = function None -> "-" | Some v -> f v in
+  sprintf "%s rlimit=%s seed=%s ematching=%s arith=%s\n" tag
+    (o Int.to_string (Stdlib.Domain.DLS.get rlimit_key))
+    (o Int.to_string (Stdlib.Domain.DLS.get random_seed_key))
+    (o Bool.to_string (Stdlib.Domain.DLS.get ematching_key))
+    (o Int.to_string (Stdlib.Domain.DLS.get arith_solver_key))
+
+(* [lost_question_fork ~ms ~settings ~run f]: [run g] forks a copy that runs
+   [g] and is killed after [ms] milliseconds, answering [`Value] (the copy
+   returned), [`Lost] (killed, died or raised) or [`Not_forked].  Inside a
+   [with_lost_question_memo] scope, the copy runs [f] with its checks named
+   ([lost_question_copy_check]); a copy that stopped before a recorded check
+   is [`Lost_again], and a copy that lived to its kill records the check it
+   was asking with the time it had left.  Outside a scope it is [run f].
+   Each repeat of a recorded check asked because more time was left is a
+   phase event [lost-question/repeat-killed] or [lost-question/repeat-returned]
+   (the second is a decision the strict comparison kept).  Contract: as
+   [with_lost_question_memo]'s; the answer is [run f]'s except that a
+   [`Lost] may come back as [`Lost_again] sooner, never a [`Value]. *)
+let lost_question_fork ~ms ~settings ~run f =
+  let side =
+    Option.map (Stdlib.Domain.DLS.get lost_question_memo) ~f:(fun tbl ->
+        (tbl, lost_question_side_file ()))
+  in
+  let started = Common.Clock.now_s () in
+  let outcome =
+    run (fun () ->
+        Option.iter side ~f:(fun (_, path) ->
+            Stdlib.Domain.DLS.set lost_question_copy
+              (Some
+                 ( path,
+                   Common.Clock.now_s () +. (Float.of_int ms /. 1000.),
+                   settings )));
+        f ())
+  in
+  let reported = Option.bind side ~f:(fun (_, path) -> lost_question_read path) in
+  (match reported with
+  | Some `Returned_repeat ->
+      Common.PhaseTime.event_here "lost-question/repeat-returned"
+  | Some (`Asking (_, _, true)) ->
+      Common.PhaseTime.event_here
+        (match outcome with
+        | `Lost -> "lost-question/repeat-killed"
+        | _ -> "lost-question/repeat-other")
+  | _ -> ());
+  match outcome with
+  | `Lost -> (
+      match (side, reported) with
+      | _, Some (`Again _) -> `Lost_again
+      | Some (tbl, _), Some (`Asking (digest, left, _))
+        when Float.((Common.Clock.now_s () -. started) *. 1000. >= of_int ms)
+        ->
+          (* recorded only for a copy that lived to its kill: one that died
+             or raised sooner says nothing about the time *)
+          Hashtbl.update tbl digest ~f:(function
+            | Some l -> Float.max l left
+            | None -> left);
+          `Lost
+      | _ -> `Lost)
+  | `Value v -> `Value v
+  | `Not_forked -> `Not_forked
+
 (* [Some (runner, kill_ms)] when [check_sat] is to ask [phis] under [timeout]
-   in a killed copy (see above) *)
-let runaway_fork_plan ~timeout phis =
+   in a killed copy (see above).  Also, whatever stage asks and whether or
+   not a margin is in force, a question one of whose formulas applies a
+   recursive function of [fenv] (the environment the question is asked with)
+   under a binder, with [kill_unreturning_under_binder] on
+   ([unreturning_under_binder]): Z3 5.1.0 ran past its own [timeout] on such
+   questions in every stage that asked one (the zero-unknown ladder's quick
+   sweep and its pins, a validation clause question, the elimination), to
+   the run's time limit or its memory cap, so no configured stage margin is
+   needed for them.  The contract is the one above, with the margin in force
+   or else [unreturning_under_binder_margin_ms]. *)
+let runaway_fork_plan ~fenv ~timeout phis =
+  let plan runner margin =
+    let trace why =
+      if runaway_fork_trace then
+        Stdlib.Printf.eprintf "runaway-fork: %s pid=%d\n%!" why
+          (Common.ForkGuard.self_pid ())
+    in
+    if Atomic.get Common.ForkGuard.in_question_copy then (
+      trace "in-question-copy";
+      None)
+    else
+      match timeout with
+      | Some t when t > 0 -> Some (runner, t + Int.max margin 0)
+      | _ ->
+          (* a question of the shape asked with no budget is left as it
+             is: there is no budget to kill it after *)
+          trace "unbudgeted";
+          None
+  in
   match (current_runaway_fork_margin (), Atomic.get runaway_fork_runner) with
   | Some margin, Some runner
     when Stdlib.Domain.DLS.get runaway_selected_key
@@ -12959,23 +15549,13 @@ let runaway_fork_plan ~timeout phis =
               ~f:
                 (if Stdlib.Domain.DLS.get runaway_quantified_only_key then
                    may_ignore_timeout
-                 else may_ignore_timeout_quantifier_free) -> (
-      let trace why =
-        if runaway_fork_trace then
-          Stdlib.Printf.eprintf "runaway-fork: %s pid=%d\n%!" why
-            (Common.ForkGuard.self_pid ())
-      in
-      if Atomic.get Common.ForkGuard.in_question_copy then (
-        trace "in-question-copy";
-        None)
-      else
-        match timeout with
-        | Some t when t > 0 -> Some (runner, t + Int.max margin 0)
-        | _ ->
-            (* a question of the shape asked with no budget is left as it
-               is: there is no budget to kill it after *)
-            trace "unbudgeted";
-            None)
+                 else may_ignore_timeout_quantifier_free) ->
+      plan runner margin
+  | margin, Some runner when List.exists phis ~f:(unreturning_under_binder fenv)
+    ->
+      Common.PhaseTime.event_here "runaway-fork/recursive-under-binder";
+      plan runner
+        (Option.value margin ~default:unreturning_under_binder_margin_ms)
   | _ -> None
 
 let check_sat =
@@ -12988,8 +15568,8 @@ let check_sat =
     (* Native model values must not escape a declined positive answer. Clear
        the caller's previous values even if the query raises, and publish only
        the values belonging to an accepted Sat. *)
-    Option.iter fun_values_out ~f:(fun out -> out := []);
-    let staged_values = Option.map fun_values_out ~f:(fun _ -> ref []) in
+    Option.iter fun_values_out ~f:(fun out -> out := no_fun_model);
+    let staged_values = Option.map fun_values_out ~f:(fun _ -> ref no_fun_model) in
     let finite =
       if defining_equations then None
       else
@@ -13024,7 +15604,7 @@ let check_sat =
                   ~defining_equations ?fun_values_out:staged_values ~id fenv
                   phis)
           in
-          match runaway_fork_plan ~timeout phis with
+          match runaway_fork_plan ~fenv ~timeout phis with
           | None -> ask ()
           | Some (_, ms) when not (runaway_copy_fits ms) ->
               Common.PhaseTime.event_here "runaway-fork/skipped-memory";
@@ -13039,8 +15619,15 @@ let check_sat =
                   Stdlib.Printf.eprintf "runaway-fork: %s ms=%d pid=%d\n%!" s
                     ms (Common.ForkGuard.self_pid ())
               in
-              match
-                runner ~ms (fun () ->
+              (* [with_lost_question_memo]: with a scope open, the copy
+                 names each check it makes ([lost_question_fork]) *)
+              let settings =
+                lost_question_settings
+                  ~tag:(sprintf "check_sat fresh=%b scoped=%b" fresh_solver scoped)
+              in
+              let outcome =
+                lost_question_fork ~ms ~settings ~run:(fun g -> runner ~ms g)
+                  (fun () ->
                     (* the copy lives for one question: no collection forced
                        before a context it makes, and the collector's pacing
                        relaxed, so that it writes few of the heap pages it
@@ -13054,12 +15641,31 @@ let check_sat =
                     | `Unsat -> Runaway_unsat
                     | `Unknown r -> Runaway_unknown r
                     | `Timeout -> Runaway_timeout)
-              with
+              in
+              match outcome with
+              | `Lost_again ->
+                  note "lost-again";
+                  `Timeout
               | `Value Runaway_unsat -> note "unsat"; `Unsat
               | `Value (Runaway_unknown r) -> note "unknown"; `Unknown r
               | `Value Runaway_timeout -> note "timeout"; `Timeout
+              | `Value Runaway_sat
+                when (not defining_equations)
+                     && recursive_function_under_binder fenv
+                          (Formula.and_of phis) ->
+                  (* the certificate below declines every [sat] of such a
+                     question ([certify_shared_native_result_body]), so the
+                     model is not asked for here, in this process, where Z3
+                     may run past the budget the copy kept *)
+                  note "sat-declined";
+                  note_declined
+                    (`Unknown
+                       "a recursive function under a quantifier: sat is not a \
+                        model")
               | `Value Runaway_sat -> note "sat-here"; ask ()
-              | `Lost -> note "lost"; `Timeout
+              | `Lost ->
+                  note "lost";
+                  `Timeout
               | `Not_forked ->
                   note "not-forked";
                   let cap =
@@ -13077,15 +15683,19 @@ let check_sat =
       match ret, staged_values with
       | `Sat _, Some staged
         when (not defining_equations) && Option.is_none finite
-             && not (shared_native_function_values_are_independent fenv !staged) ->
+             && not (shared_native_function_values_are_independent fenv
+                       !staged.fm_values) ->
           note_declined
           (`Unknown "shared function model retains an uncertified known-function value")
       | _ -> ret
     in
     (match ret, fun_values_out, staged_values with
      | `Sat _, Some out, Some staged ->
-         out := if defining_equations || Option.is_some finite then !staged
-                else without_known_interpretations fenv !staged
+         out :=
+           if defining_equations || Option.is_some finite then !staged
+           else
+             { !staged with
+               fm_values = without_known_interpretations fenv !staged.fm_values }
      | _ -> ());
     ret
 
@@ -13148,6 +15758,14 @@ type base_session = {
   mutable bs_memo_envs : (fenv * dtenv) option;
   mutable bs_base : Formula.t list;
       (* the base last set, which a model of an extension also answers *)
+  mutable bs_base_fenv : FunEnv.t;
+      (* the defining environment the base was last set with, to set it
+         again in a new solver core ([bs_renew]) *)
+  mutable bs_renew : bool;
+      (* the last check of an extension ended undecided (an [unknown], an
+         exception, or a timeout), so the solver core that held it is not
+         asked again: the next check first sets the base again
+         ([base_session_renew]) *)
 }
 
 (* [~memo:true]: the extensions' conjuncts are converted through a table
@@ -13173,6 +15791,8 @@ let base_session_create ?(memo = false) ?(definitions = false) ~id () =
       (if memo then Some (Common.Ext.Hashtbl.PolyDeep.create ()) else None);
     bs_memo_envs = None;
     bs_base = [];
+    bs_base_fenv = Map.Poly.empty;
+    bs_renew = false;
   }
 
 (* [phis] converted in [s]'s context; [None] when a known-function context
@@ -13227,6 +15847,8 @@ let base_session_convert ?(memo = false) ~id s fenv phis =
 let base_session_set ~id s fenv base =
   s.bs_ok <- false;
   s.bs_base <- base;
+  s.bs_base_fenv <- fenv;
+  s.bs_renew <- false;
   try
     z3_solver_reset s.bs.solver;
     match base_session_convert ~id s fenv base with
@@ -13241,6 +15863,40 @@ let base_session_set ~id s fenv base =
           Common.PhaseTime.event_here "session-definitions-set";
         true
   with exn when not (Common.Timer.is_async exn) -> false
+
+(* A session whose last check ended undecided gets a new solver core before
+   it is asked again: [base_session_set] with the base and environment it
+   holds, which resets the solver (Z3 then builds a new [smt] core) and
+   asserts the base afresh; a base it now refuses leaves the session unset,
+   so the check answers [`Unknown].  Counted as [session-renewed] under
+   [COAR_PHASE_TIME].
+   Why: Z3 5.1.0's [smt] core can be left inconsistent by a check that is
+   interrupted (a timeout or a resource limit) in the middle of merging two
+   congruence classes: the marks on the merged class's parents and the
+   scratch vector of their generations are not on the undo trail and stay
+   behind, and a later check in the same core reads them, corrupts the
+   congruence table and faults wherever that state is next touched -- most
+   often in [smt::context::cache_generation] under [pop_scope_core] in
+   conflict resolution, a null-pointer read at offset 0xc (Z3 issue #10385,
+   fixed upstream by keying the cached generations by node and clearing the
+   marks when the merge is interrupted, after 5.1.0).  A session asks one
+   extension after another in one core, each under a timeout, so an
+   interrupted check was followed by more checks in the damaged core, and
+   the process died with SIGSEGV inside a later [Z3_solver_check].  Every
+   interrupted check answers [unknown] (or raises), never [sat] or [unsat],
+   so renewing after every undecided check discards every core such a merge
+   may have damaged, and keeps the core of every decided one, which is what
+   makes a session cheaper than a question of its own.
+   The undecided check's scope is not popped: the solver is reset at once,
+   since popping a damaged core runs the same backtracking.
+   Guarantees: the session holds the same base as before; answers to later
+   checks are Z3's answers in an undamaged core over the same assertions (a
+   new core may decide differently from the old one only where Z3's search
+   is not deterministic across its learned state, never wrongly). *)
+let base_session_renew ~id s =
+  if s.bs_ok && s.bs_renew then (
+    Common.PhaseTime.event_here "session-renewed";
+    ignore (base_session_set ~id s s.bs_base_fenv s.bs_base : bool))
 
 (* Whether a session's [unsat] of the question [phis] (the base and the
    extension together) may be read as one.  The session's solver is pushed,
@@ -13338,6 +15994,7 @@ let session_certified ~id fenv phis ret =
 let base_session_check ?(read_model = true) ~id s ~timeout fenv phi =
   let certifies = session_certifies s fenv in
   let read_model = read_model || certifies in
+  base_session_renew ~id s;
   if not s.bs_ok then `Unknown
   else
     (fun ret ->
@@ -13360,15 +16017,23 @@ let base_session_check ?(read_model = true) ~id s ~timeout fenv phi =
             Z3.Solver.set_parameters solver params
           in
           Z3.Solver.push solver;
+          (* whether Z3 decided the extension; an undecided check may have
+             damaged the core ([base_session_renew]) *)
+          let decided = ref false in
           Common.Timer.protect
             (fun () ->
               set_timeout (Option.value timeout ~default:0);
               Common.PhaseTime.with_phase "assert" (fun () ->
                   z3_solver_add solver exprs);
               match z3_check solver [] with
-              | UNSATISFIABLE -> `Unsat
-              | SATISFIABLE when not read_model -> `Sat []
+              | UNSATISFIABLE ->
+                  decided := true;
+                  `Unsat
+              | SATISFIABLE when not read_model ->
+                  decided := true;
+                  `Sat []
               | SATISFIABLE -> (
+                  decided := true;
                   match z3_solver_get_model solver with
                   | Some model ->
                       `Sat
@@ -13379,7 +16044,13 @@ let base_session_check ?(read_model = true) ~id s ~timeout fenv phi =
               | UNKNOWN -> `Unknown)
             ~finally:(fun () ->
               set_timeout 0;
-              try Z3.Solver.pop solver 1
+              try
+                if !decided then Z3.Solver.pop solver 1
+                else (
+                  (* the core is dropped rather than popped: popping runs
+                     the backtracking that faults on a damaged core *)
+                  s.bs_renew <- true;
+                  z3_solver_reset solver)
               with e when not (Common.Timer.is_async e) ->
                 (* a solver whose scope cannot be closed holds the extension:
                    the base is no longer the only thing asserted *)
@@ -13408,6 +16079,7 @@ let base_session_core_counter =
   Atomic.make 0
 
 let base_session_core ~id s ~timeout fenv lits =
+  base_session_renew ~id s;
   if not s.bs_ok then `Unknown
   else
     (fun ret ->
@@ -13454,6 +16126,8 @@ let base_session_core ~id s ~timeout fenv lits =
                   (sprintf "__coar_core_%d_%d" round i))
           in
           Z3.Solver.push solver;
+          (* as in [base_session_check] *)
+          let decided = ref false in
           Common.Timer.protect
             (fun () ->
               set_timeout (Option.value timeout ~default:0);
@@ -13463,17 +16137,26 @@ let base_session_core ~id s ~timeout fenv lits =
                          Z3.Boolean.mk_implies ctx a e)));
               match z3_check solver inds with
               | UNSATISFIABLE ->
+                  decided := true;
                   let core = Z3.Solver.get_unsat_core solver in
                   `Unsat
                     (List.filter_mapi inds ~f:(fun i a ->
                          if List.exists core ~f:(fun c -> Z3.Expr.equal c a)
                          then Some i
                          else None))
-              | SATISFIABLE -> `Sat
+              | SATISFIABLE ->
+                  decided := true;
+                  `Sat
               | UNKNOWN -> `Unknown)
             ~finally:(fun () ->
               set_timeout 0;
-              try Z3.Solver.pop solver 1
+              try
+                if !decided then Z3.Solver.pop solver 1
+                else (
+                  (* the core is dropped rather than popped: popping runs
+                     the backtracking that faults on a damaged core *)
+                  s.bs_renew <- true;
+                  z3_solver_reset solver)
               with e when not (Common.Timer.is_async e) ->
                 (* a solver whose scope cannot be closed holds the extension:
                    the base is no longer the only thing asserted *)
@@ -13598,7 +16281,7 @@ let check_sat_without_retry = check_sat
 (* Ask [phis] in a fresh context, or say why not.  [None] when the shape is
    one the solver may not return on. *)
 let check_sat_fresh ?fun_values_out ~timeout ~id fenv phis =
-  Option.iter fun_values_out ~f:(fun out -> out := []);
+  Option.iter fun_values_out ~f:(fun out -> out := no_fun_model);
   if List.exists phis ~f:may_not_return then (
     Atomic.incr fresh_retry_refused;
     None)
@@ -13625,11 +16308,14 @@ let check_sat_fresh ?fun_values_out ~timeout ~id fenv phis =
    is selected. Diagnostics of a decided/expired primary are observations,
    not policy retries, and must not replace the primary's outputs. The
    callbacks keep this result/output association testable without depending
-   on a particular Z3 identifier draw returning Unknown. *)
-let check_sat_diagnostic_comparison ?fun_values_out ~primary ~comparison
+   on a particular Z3 identifier draw returning Unknown.  [empty] is the
+   comparison's output before it writes one (the policy's [no_fun_model]): the
+   values and the declared names travel together, so a selected comparison
+   hands over its own model's declarations along with its values. *)
+let check_sat_diagnostic_comparison ?fun_values_out ~empty ~primary ~comparison
     ~record () =
   let ret = primary fun_values_out in
-  let alt_values = ref [] in
+  let alt_values = ref empty in
   let is_retry = match ret with `Unknown _ -> true | _ -> false in
   let alt = comparison ~is_retry alt_values in
   record ret alt;
@@ -13662,6 +16348,7 @@ let check_sat_policy ?(timeout = None) ?(fresh_solver = false)
       let pooled_s = ref 0. in
       let alt_start = ref 0. in
       let result = check_sat_diagnostic_comparison ?fun_values_out
+        ~empty:no_fun_model
         ~primary:(fun out ->
           let t0 = Common.Clock.now_s () in
           let ret =
@@ -15230,23 +17917,25 @@ let check_valid_by_words ?(timeout = None) ~id fenv phi =
    decides [phi]'s validity, [`Undecided reason] otherwise -- the question
    [is_valid] asks, with the undecided case kept apart from [`Invalid].  No
    model is read. *)
-let decide_valid ?timeout ~id fenv phi =
+let decide_valid ?timeout ?fresh_solver ~id fenv phi =
   let saved = Stdlib.Domain.DLS.get only_validity_read_key in
   Stdlib.Domain.DLS.set only_validity_read_key true;
   Exn.protect
     ~finally:(fun () -> Stdlib.Domain.DLS.set only_validity_read_key saved)
     ~f:(fun () ->
       with_model_unread @@ fun () ->
-      match check_valid ?timeout ~id fenv phi with
+      match check_valid ?timeout ?fresh_solver ~id fenv phi with
       | `Valid -> `Valid
       | `Invalid _ -> `Invalid
       | `Timeout -> `Undecided "timeout"
       | `Unknown reason -> `Undecided reason
       | `Sat _ | `Unsat -> `Undecided "not a validity answer")
 
-let is_valid ?timeout ~id fenv phi =
+let is_valid ?timeout ?fresh_solver ~id fenv phi =
   Debug.print @@ lazy "[Z3interface.is_valid]";
-  match decide_valid ?timeout ~id fenv phi with `Valid -> true | _ -> false
+  match decide_valid ?timeout ?fresh_solver ~id fenv phi with
+  | `Valid -> true
+  | _ -> false
 
 (* ------------------------------------------------------------------
    A refutation-only retry under a stronger strategy.
@@ -15318,23 +18007,72 @@ let elimination_solver ~timeout ~id fenv phis =
 let elimination_text solver =
   "(set-logic ALL)\n" ^ Z3.Solver.to_string solver ^ "\n"
 
+(* With [kill_unreturning_under_binder] on, a runner set and a positive
+   budget, a question applying a recursive function of [fenv] under a binder
+   ([unreturning_under_binder]) is asked in a copy killed
+   [unreturning_under_binder_margin_ms] past its budget ([runaway_fork_plan]'s
+   contract): a killed or lost copy is [`Timeout]; a copy that does not fit
+   memory, or one that cannot be made, is [`Refused] (the caller's route for a
+   question not asked here, such as a separate solver process under a hard
+   limit); an [unsat] of the copy is certified here as in process.  Why: the
+   solution checker asked such a question of a sat answer's definitions here
+   (the negation of a clause instance, over a list datatype with a recursive
+   guard under a quantifier), with a budget of seconds, and Z3 5.1.0 held it
+   to the run's 300 s limit. *)
 let check_sat_by_elimination ~timeout ?smtlib2_out ~id fenv phis =
   let original = phis in
   let solver, phis = elimination_solver ~timeout ~id fenv phis in
   Option.iter smtlib2_out ~f:(fun out -> out := elimination_text solver);
+  let read_unsat () =
+    match certify_shared_native_result ~id fenv original `Unsat with
+    | `Unsat -> `Unsat
+    | `Unknown reason -> `Unknown reason
+    | _ -> `Unknown "native recursive refutation is uncertified"
+  in
   if List.exists phis ~f:may_not_return then `Refused
   else
-    match z3_check solver [] with
-    | UNSATISFIABLE ->
-        (match certify_shared_native_result ~id fenv original `Unsat with
-         | `Unsat -> `Unsat
-         | `Unknown reason -> `Unknown reason
-         | _ -> `Unknown "native recursive refutation is uncertified")
-    | SATISFIABLE -> `Sat
-    | UNKNOWN -> (
-        match Z3.Solver.get_reason_unknown solver with
-        | "timeout" | "canceled" -> `Timeout
-        | reason -> `Unknown reason)
+    match Atomic.get runaway_fork_runner with
+    | Some runner
+      when timeout > 0
+           && (not (Atomic.get Common.ForkGuard.in_question_copy))
+           && List.exists phis ~f:(unreturning_under_binder fenv) -> (
+        let ms = timeout + unreturning_under_binder_margin_ms in
+        let note s =
+          Common.PhaseTime.event_here ("runaway-fork/elim-" ^ s);
+          if runaway_fork_trace then
+            Stdlib.Printf.eprintf "runaway-fork: elim-%s ms=%d pid=%d\n%!" s
+              ms (Common.ForkGuard.self_pid ())
+        in
+        Common.PhaseTime.event_here "runaway-fork/recursive-under-binder";
+        if not (runaway_copy_fits ms) then (
+          note "skipped-memory";
+          `Refused)
+        else
+          match
+            runner ~ms (fun () ->
+                Gc.set { (Gc.get ()) with space_overhead = 100_000 };
+                match z3_check solver [] with
+                | UNSATISFIABLE -> Runaway_unsat
+                | SATISFIABLE -> Runaway_sat
+                | UNKNOWN -> (
+                    match Z3.Solver.get_reason_unknown solver with
+                    | "timeout" | "canceled" -> Runaway_timeout
+                    | reason -> Runaway_unknown reason))
+          with
+          | `Value Runaway_unsat -> note "unsat"; read_unsat ()
+          | `Value Runaway_sat -> note "sat"; `Sat
+          | `Value (Runaway_unknown r) -> note "unknown"; `Unknown r
+          | `Value Runaway_timeout -> note "timeout"; `Timeout
+          | `Lost -> note "lost"; `Timeout
+          | `Not_forked -> note "not-forked"; `Refused)
+    | _ -> (
+        match z3_check solver [] with
+        | UNSATISFIABLE -> read_unsat ()
+        | SATISFIABLE -> `Sat
+        | UNKNOWN -> (
+            match Z3.Solver.get_reason_unknown solver with
+            | "timeout" | "canceled" -> `Timeout
+            | reason -> `Unknown reason))
 
 (* The SMT-LIB2 text [check_sat_by_elimination ~smtlib2_out] would receive for
    [phis], without asking Z3 anything.  A caller that only wants the text must
@@ -15664,7 +18402,7 @@ and check_sat_seq_as_array_with ~timeout ~fresh_solver ~untranslated ~id fenv
             Common.PhaseTime.event "seq-as-array-functions";
             let split = IntBinderSplit.rewrite ftr.formula in
             let asked = if fresh_solver then Formula.nnf_of split else split in
-            let fun_values = ref [] in
+            let fun_values = ref no_fun_model in
             match
               check_sat_policy ~timeout ~fresh_solver
                 ~fun_values_out:fun_values ~id fenv [ asked ]
@@ -15675,7 +18413,9 @@ and check_sat_seq_as_array_with ~timeout ~fresh_solver ~untranslated ~id fenv
             | `Sat model -> (
                 match
                   Option.bind
-                    (Ast.ArrayAsFun.read_back ftr model !fun_values)
+                    (Ast.ArrayAsFun.read_back ?declared:!fun_values.fm_declared
+                       ~route:"seq-as-array-functions" ftr model
+                       !fun_values.fm_values)
                     ~f:read_seqs
                 with
                 | Some model ->
@@ -15695,12 +18435,14 @@ let check_valid_seq_as_array ?timeout ?fresh_solver ~id fenv phi =
   | res -> res
 
 (* ------------------------------------------------------------------
-   A select-only array query asked with each array an uninterpreted function.
+   An array query asked with each array it reads only through [select] an
+   uninterpreted function.
 
-   [Ast.ArrayAsFun.translate] rewrites a formula that reads its array
-   variables only through full [select] chains (after read over write) into
-   an EQUISATISFIABLE formula over one fresh function symbol per array; its
-   header states the fragment and the argument.  Measured on the
+   [Ast.ArrayAsFun.translate] rewrites each array variable that the formula
+   reads only through full [select] chains (after read over write) into a
+   fresh function symbol, leaving every other array as it is; the result is
+   EQUISATISFIABLE with the input, and its header states which variables are
+   translated and the argument.  Measured on the
    counterexample queries of a candidate that states a universal over the
    cells of two arrays: 8 of 8 reached a 10 s budget as arrays and were
    answered [sat] in at most 0.1 s as functions, and the 16 queries both
@@ -15721,6 +18463,11 @@ let check_valid_seq_as_array ?timeout ?fresh_solver ~id fenv phi =
      that the caller's switches about how a question is asked still hold for
      every question this function does not decide itself), by [check_sat]
      otherwise.
+   - with [length_restriction], a translation that [Ast.ArrayLengthRestrict]
+     rewrites is first asked in that form ([length_restricted]); a model read
+     back from it is returned as [`Sat] of the input (decided), and anything
+     else leaves the translation to be asked as without the switch, so an
+     attempt that does not decide costs the budget once more.
    The second component says which of those happened, for the caller's
    trace. *)
 let arrays_as_functions_translated = Atomic.make 0
@@ -15728,17 +18475,89 @@ let arrays_as_functions_outside = Atomic.make 0
 let arrays_as_functions_decided = Atomic.make 0
 let arrays_as_functions_fallback = Atomic.make 0
 
+(* translations that left some read array an array (counted in
+   [translated] too) *)
+let arrays_as_functions_partial =
+  Atomic.make 0 (* global-ok: a per-process diagnostic tally, like the four above; read only by the report *)
+
 let arrays_as_functions_report () =
   sprintf
-    "(z3-arrays-as-functions (translated %d) (outside %d) (decided %d) \
-     (fallback %d))"
+    "(z3-arrays-as-functions (translated %d) (partial %d) (outside %d) \
+     (decided %d) (fallback %d))"
     (Atomic.get arrays_as_functions_translated)
+    (Atomic.get arrays_as_functions_partial)
     (Atomic.get arrays_as_functions_outside)
     (Atomic.get arrays_as_functions_decided)
     (Atomic.get arrays_as_functions_fallback)
 
+(* The length-restricted attempt ([length_restriction]): counts of its asks
+   and their outcomes, a per-process diagnostic tally read only by the
+   report. *)
+let length_restriction_asked = Atomic.make 0 (* global-ok: a per-process diagnostic tally read only by the report *)
+let length_restriction_sat = Atomic.make 0 (* global-ok: a per-process diagnostic tally read only by the report *)
+let length_restriction_unsat = Atomic.make 0 (* global-ok: a per-process diagnostic tally read only by the report *)
+let length_restriction_undecided = Atomic.make 0 (* global-ok: a per-process diagnostic tally read only by the report *)
+let length_restriction_unread = Atomic.make 0 (* global-ok: a per-process diagnostic tally read only by the report *)
+
+let length_restriction_report () =
+  sprintf
+    "(z3-arrays-as-functions-length-restriction (asked %d) (sat %d) (unsat \
+     %d) (undecided %d) (unread %d))"
+    (Atomic.get length_restriction_asked)
+    (Atomic.get length_restriction_sat)
+    (Atomic.get length_restriction_unsat)
+    (Atomic.get length_restriction_undecided)
+    (Atomic.get length_restriction_unread)
+
+(* [length_restricted ~timeout ~fresh_solver ~id fenv tr]: the [sat]-only
+   attempt of [Ast.ArrayLengthRestrict] on the translation [tr]: [Some model]
+   (a model of [tr]'s input) when the restricted question is [sat] and its
+   model reads back, [None] otherwise -- the restricted question's [unsat]
+   says nothing about [tr]'s and is never returned.  Asked with the caller's
+   budget, so an undecided attempt costs it once more.  Each ask raises the
+   phase-time event [arrays-as-functions/length-restriction/<outcome>]. *)
+let length_restricted ~timeout ~fresh_solver ~id fenv tr =
+  match Ast.ArrayLengthRestrict.rewrite tr with
+  | Error _ -> None
+  | Ok lr -> (
+      Atomic.incr length_restriction_asked;
+      Common.PhaseTime.event "arrays-as-functions/length-restriction/asked";
+      if lr.left > 0 then
+        Common.PhaseTime.event
+          "arrays-as-functions/length-restriction/array-binder-left";
+      let outcome o =
+        Common.PhaseTime.event ("arrays-as-functions/length-restriction/" ^ o)
+      in
+      let asked = if fresh_solver then Formula.nnf_of lr.formula else lr.formula in
+      let fun_values = ref no_fun_model in
+      match
+        check_sat_policy ~timeout ~fresh_solver ~fun_values_out:fun_values ~id
+          fenv [ asked ]
+      with
+      | `Sat model -> (
+          match
+            Ast.ArrayLengthRestrict.read_back ?declared:!fun_values.fm_declared
+              lr tr model !fun_values.fm_values
+          with
+          | Some model ->
+              Atomic.incr length_restriction_sat;
+              outcome "sat";
+              Some model
+          | None ->
+              Atomic.incr length_restriction_unread;
+              outcome "sat-unread";
+              None)
+      | `Unsat ->
+          Atomic.incr length_restriction_unsat;
+          outcome "unsat";
+          None
+      | `Timeout | `Unknown _ ->
+          Atomic.incr length_restriction_undecided;
+          outcome "undecided";
+          None)
+
 let check_sat_arrays_as_functions ?(timeout = None) ?(fresh_solver = false)
-    ?untranslated ~id fenv phis =
+    ?(length_restriction = false) ?untranslated ~id fenv phis =
   let untranslated () =
     match untranslated with
     | Some ask -> ask ()
@@ -15751,31 +18570,48 @@ let check_sat_arrays_as_functions ?(timeout = None) ?(fresh_solver = false)
       (untranslated (), `Outside reason)
   | Ok tr -> (
       Atomic.incr arrays_as_functions_translated;
-      let asked =
-        if fresh_solver then Formula.nnf_of tr.formula else tr.formula
+      if tr.kept > 0 then (
+        Atomic.incr arrays_as_functions_partial;
+        Common.PhaseTime.event "arrays-as-functions/partial");
+      let as_functions () =
+        let asked =
+          if fresh_solver then Formula.nnf_of tr.formula else tr.formula
+        in
+        let fun_values = ref no_fun_model in
+        match
+          check_sat_policy ~timeout ~fresh_solver ~fun_values_out:fun_values ~id
+            fenv [ asked ]
+        with
+        | `Unsat ->
+            Atomic.incr arrays_as_functions_decided;
+            (`Unsat, `Decided)
+        | `Sat model -> (
+            match
+              Ast.ArrayAsFun.read_back ?declared:!fun_values.fm_declared tr
+                model !fun_values.fm_values
+            with
+            | Some model ->
+                Atomic.incr arrays_as_functions_decided;
+                (`Sat model, `Decided)
+            | None ->
+                Atomic.incr arrays_as_functions_fallback;
+                (untranslated (), `Fallback "a function value was not read back"))
+        | `Timeout ->
+            Atomic.incr arrays_as_functions_fallback;
+            (untranslated (), `Fallback "timeout")
+        | `Unknown reason ->
+            Atomic.incr arrays_as_functions_fallback;
+            (untranslated (), `Fallback reason)
       in
-      let fun_values = ref [] in
       match
-        check_sat_policy ~timeout ~fresh_solver ~fun_values_out:fun_values ~id
-          fenv [ asked ]
+        if length_restriction then
+          length_restricted ~timeout ~fresh_solver ~id fenv tr
+        else None
       with
-      | `Unsat ->
+      | Some model ->
           Atomic.incr arrays_as_functions_decided;
-          (`Unsat, `Decided)
-      | `Sat model -> (
-          match Ast.ArrayAsFun.read_back tr model !fun_values with
-          | Some model ->
-              Atomic.incr arrays_as_functions_decided;
-              (`Sat model, `Decided)
-          | None ->
-              Atomic.incr arrays_as_functions_fallback;
-              (untranslated (), `Fallback "a function value was not read back"))
-      | `Timeout ->
-          Atomic.incr arrays_as_functions_fallback;
-          (untranslated (), `Fallback "timeout")
-      | `Unknown reason ->
-          Atomic.incr arrays_as_functions_fallback;
-          (untranslated (), `Fallback reason))
+          (`Sat model, `Decided)
+      | None -> as_functions ())
 
 (* ------------------------------------------------------------------
    A query whose arrays are constrained cell by cell, asked with them
@@ -15962,6 +18798,200 @@ let original_core_tracking_names state literals =
   if List.exists names ~f:Option.is_none then None
   else Some (List.dedup_and_sort ~compare:String.compare (List.filter_opt names))
 
+(* [independent_components assertions]: the indices of [assertions] grouped
+   into classes such that no two classes share a symbol whose meaning a model
+   chooses, each class with its size (the number of AST nodes first met under
+   it, the measure the classes are asked in, smallest first); [None] when the
+   assertions hold a sort this grouping does not know to be closed.
+
+   Contract.  Two assertions are in one class when they mention, directly or
+   through a shared subterm, a common
+   - uninterpreted function or constant (a template parameter, a tracking
+     label, a hint literal), or recursive function;
+   - uninterpreted sort, in any sort of any subterm (two classes over one
+     uninterpreted sort could ask for different numbers of its elements);
+   - partial arithmetic operator (division, modulus, remainder, power) whose
+     divisor is not a non-zero numeral: Z3 reads [x div 0] as an
+     application of one uninterpreted function shared by the whole question;
+   - datatype selector (applied to the wrong constructor it is
+     unspecified, and Z3 interprets it per selector);
+   - function a parameter of an operator names ([as-array], [map]).
+   Every other symbol is interpreted by the theory, the same in every model.
+   So the conjunction of all the assertions is satisfiable iff each class's
+   conjunction is, and the union of models of the classes, which assign
+   disjoint symbols, is a model of the whole; a subset of the assertions
+   that is unsatisfiable makes the whole unsatisfiable, so an unsat core of
+   one class (over its tracking labels) is an unsat core of the whole.
+   [None] -- the caller then asks the whole question as before -- when a
+   sort is neither Boolean, integer, real, bit-vector, a one-dimensional
+   array or a datatype over such sorts, nor uninterpreted: a floating-point,
+   sequence, string, regular-expression or relation sort has operators
+   whose value at some arguments the standard leaves open, which this
+   grouping does not track.  Memoised on Z3's AST ids, so a subterm shared
+   by many assertions is read once; a shared subterm that mentions no such
+   symbol (a numeral, [x + 0] over no parameter) joins nothing. *)
+let independent_components (assertions : Z3.Expr.expr array) =
+  let n = Array.length assertions in
+  let parent = Array.init n ~f:Fn.id in
+  let rec find i =
+    let p = parent.(i) in
+    if p = i then i
+    else
+      let r = find p in
+      parent.(i) <- r;
+      r
+  in
+  let union i j =
+    let ri = find i and rj = find j in
+    if ri <> rj then parent.(ri) <- rj
+  in
+  (* the first assertion met mentioning each connecting symbol, keyed by its
+     AST id (sorts, declarations and expressions share Z3's id space); the
+     partial operators share the key [-1] *)
+  let owner = Hashtbl.create (module Int) in
+  let connect i key =
+    match Hashtbl.find owner key with
+    | None -> Hashtbl.set owner ~key ~data:i
+    | Some j -> union i j
+  in
+  let exception Unsplittable in
+  (* each sort's uninterpreted sorts (their ids), [Unsplittable] for a sort
+     outside the closed ones *)
+  let sort_memo = Hashtbl.create (module Int) in
+  let sort_keys s =
+    let sid = Z3.Sort.get_id s in
+    match Hashtbl.find sort_memo sid with
+    | Some ks -> ks
+    | None ->
+        (* every sort reachable from [s] through array index and element
+           sorts and datatype constructor fields, each read once (a datatype
+           may be recursive); only [s]'s own answer is memoised, since a
+           sort met inside a cycle has not seen the whole cycle yet *)
+        let visited = Hashtbl.create (module Int) in
+        let ks = ref [] in
+        let rec walk s =
+          let sid = Z3.Sort.get_id s in
+          if not (Hashtbl.mem visited sid) then (
+            Hashtbl.set visited ~key:sid ~data:();
+            match Z3.Sort.get_sort_kind s with
+            | Z3enums.BOOL_SORT | Z3enums.INT_SORT | Z3enums.REAL_SORT
+            | Z3enums.BV_SORT ->
+                ()
+            | Z3enums.UNINTERPRETED_SORT -> ks := sid :: !ks
+            | Z3enums.ARRAY_SORT ->
+                let d = Z3.Z3Array.get_domain s
+                and r = Z3.Z3Array.get_range s in
+                (* [get_domain] names the first index sort only: a
+                   multi-dimensional array is refused rather than half read *)
+                if
+                  not
+                    (String.equal (Z3.Sort.to_string s)
+                       (sprintf "(Array %s %s)" (Z3.Sort.to_string d)
+                          (Z3.Sort.to_string r)))
+                then raise Unsplittable;
+                walk d;
+                walk r
+            | Z3enums.DATATYPE_SORT ->
+                List.iter (Z3.Datatype.get_constructors s) ~f:(fun c ->
+                    List.iter (Z3.FuncDecl.get_domain c) ~f:walk)
+            | _ -> raise Unsplittable)
+        in
+        walk s;
+        Hashtbl.set sort_memo ~key:sid ~data:!ks;
+        !ks
+  in
+  (* each declaration's connecting keys *)
+  let decl_memo = Hashtbl.create (module Int) in
+  let decl_keys d =
+    let did = Z3.FuncDecl.get_id d in
+    match Hashtbl.find decl_memo did with
+    | Some ks -> ks
+    | None ->
+        let sorts =
+          List.concat_map
+            (Z3.FuncDecl.get_range d :: Z3.FuncDecl.get_domain d)
+            ~f:sort_keys
+        in
+        let own =
+          match Z3.FuncDecl.get_decl_kind d with
+          | Z3enums.OP_UNINTERPRETED | Z3enums.OP_RECURSIVE
+          | Z3enums.OP_DT_ACCESSOR ->
+              [ did ]
+          | _ -> []
+        in
+        let named =
+          if Z3.FuncDecl.get_num_parameters d = 0 then []
+          else
+            List.filter_map (Z3.FuncDecl.get_parameters d) ~f:(function
+              | Z3.FuncDecl.Parameter.P_Fdl f -> Some (Z3.FuncDecl.get_id f)
+              | _ -> None)
+        in
+        let ks = own @ named @ sorts in
+        Hashtbl.set decl_memo ~key:did ~data:ks;
+        ks
+  in
+  let nonzero_numeral e =
+    Z3.Expr.is_numeral e
+    && not (String.equal (Z3.Arithmetic.Integer.numeral_to_string e) "0")
+  in
+  (* an expression's id -> [Some i]: it mentions a connecting symbol, all of
+     which are joined to assertion [i]'s class; [None]: it mentions none *)
+  let seen = Hashtbl.create (module Int) in
+  let size = Array.create ~len:n 0 in
+  let rec visit i e =
+    let eid = Z3.AST.get_id (Z3.Expr.ast_of_expr e) in
+    match Hashtbl.find seen eid with
+    | Some (Some j) ->
+        union i j;
+        true
+    | Some None -> false
+    | None ->
+        size.(i) <- size.(i) + 1;
+        let has = ref false in
+        let key k =
+          has := true;
+          connect i k
+        in
+        let ast = Z3.Expr.ast_of_expr e in
+        (match Z3.AST.get_ast_kind ast with
+        | Z3enums.QUANTIFIER_AST ->
+            let q = Z3.Quantifier.quantifier_of_expr e in
+            List.iter (Z3.Quantifier.get_bound_variable_sorts q) ~f:(fun s ->
+                List.iter (sort_keys s) ~f:key);
+            if visit i (Z3.Quantifier.get_body q) then has := true
+        | Z3enums.VAR_AST -> List.iter (sort_keys (Z3.Expr.get_sort e)) ~f:key
+        | _ ->
+            let d = Z3.Expr.get_func_decl e in
+            List.iter (decl_keys d) ~f:key;
+            let args = Z3.Expr.get_args e in
+            (match (Z3.FuncDecl.get_decl_kind d, args) with
+            | ( ( Z3enums.OP_DIV | Z3enums.OP_IDIV | Z3enums.OP_MOD
+                | Z3enums.OP_REM ),
+                [ _; y ] )
+              when nonzero_numeral y ->
+                ()
+            | ( ( Z3enums.OP_DIV | Z3enums.OP_IDIV | Z3enums.OP_MOD
+                | Z3enums.OP_REM | Z3enums.OP_POWER ),
+                _ ) ->
+                key (-1)
+            | _ -> ());
+            List.iter args ~f:(fun a -> if visit i a then has := true));
+        Hashtbl.set seen ~key:eid ~data:(if !has then Some i else None);
+        !has
+  in
+  match
+    Array.iteri assertions ~f:(fun i e -> ignore (visit i e : bool))
+  with
+  | () ->
+      let classes = Hashtbl.create (module Int) in
+      for i = n - 1 downto 0 do
+        Hashtbl.add_multi classes ~key:(find i) ~data:i
+      done;
+      Some
+        (List.map (Hashtbl.data classes) ~f:(fun is ->
+             (is, List.sum (module Int) is ~f:(fun i -> size.(i)))))
+  | exception Unsplittable -> None
+
 let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = false)
     ?(timeout = None) ?(non_tracked = Set.Poly.empty)
     (* Per-unknown count of index variables whose quantifier the solver is to
@@ -16102,6 +19132,80 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
        only when [solver] leaves the question undecided ([unknown], a timeout,
        a Z3 error); [false] asks only the fresh one *)
     ?(fresh_after_undecided = false)
+    (* Whether the question is asked as independent parts
+       ([independent_components]): [`First] asks every question that falls
+       into two or more parts part by part instead of as configured;
+       [`After_undecided] asks so only a question the configured check left
+       undecided ([unknown], a timeout, a Z3 error), at the same budget;
+       [`Off] -- every caller that does not ask -- never.
+
+       Each part is asked of a fresh solver of [ctx] holding the part's
+       assertions (each tracked constraint as the implication [label => e]
+       Z3 keeps, the untracked ones as they are), under the part's labels and
+       hint literals as assumptions, smallest part first, all parts within
+       the one budget ([timeout]).  Contract (exact, see
+       [independent_components]): the parts share no symbol a model chooses,
+       so an [unsat] part answers [unsat] with its core, which is a core of
+       the whole question over the same labels; when every part is [sat], the
+       union of their models is a model of the question; otherwise the
+       question is undecided.  Made only when every tracked implication of
+       [solver] is found among its assertions (as many as [tracking_state] has
+       made labels), cores are on ([enable]), and not on the [QSAT] route;
+       otherwise the question is asked as configured.
+
+       Why: a synthesis question that is a conjunction of sub-problems over
+       disjoint template parameters (434 of them on one input, 3 large; 121
+       on another, 4 large) ran out of 32-128 s budgets in process and took
+       12-74 s fresh, while each large part alone was decided in 0.4-2.5 s
+       (Z3 5.1.0): the joint search interleaves the parts' case splits. *)
+    ?(split_components = `Off)
+    (* [Some (total_ms, each_ms, max_size, relaxable, first, on_unsat)]: when
+       the configured
+       check (and [split_components], if it asks) leaves the question
+       undecided ([unknown], a timeout, a Z3 error), look for an unsatisfiable
+       relaxation of it before answering.  The tracked labels whose original
+       name [relaxable] accepts are the droppable ones; every other tracked
+       label is kept.  Each relaxation keeps a set of at most [max_size]
+       droppable labels (and fewer than all of them), smallest sets first and,
+       within a size, in the order the labels were made -- except that the
+       droppable labels whose original names [first] lists, when there are
+       one to [max_size] of them and fewer than all, are asked as one set
+       before any other (and not again); each is asked of a
+       fresh solver of [ctx] holding every assertion of [solver] (the tracked
+       implications [label => e] and the untracked constraints of this call's
+       scope), checked under the kept labels and the set's labels as
+       assumptions, at most [each_ms] each and all within [total_ms] (or
+       [timeout], when that is smaller).  [on_unsat] is given the original
+       names of the droppable labels of the relaxation found [unsat], before
+       the answer is returned.  [None] -- every caller that does not ask --
+       never.  [first] and [on_unsat] change only the order the relaxations
+       are asked in, never which answer one of them means.
+
+       Contract (exact): a tracked constraint whose label is not assumed is
+       vacuous in that solver, so an [unsat] there says that a subset of the
+       question's tracked constraints, with all of its untracked ones, has no
+       model; the question itself then has none, and that solver's core, a set
+       of assumed labels, is a core of the whole question over the same
+       labels.  That [unsat] answers the question, its core read from that
+       solver.  A [sat] of a relaxation says nothing about the question and is
+       never read; when no relaxation is [unsat] the question stays undecided
+       as before.  Made only when cores are on ([enable]), with no hint
+       literal, and not on the [QSAT] route.
+
+       Why: a synthesis question over many example constraints is sometimes
+       contradictory in two of them alone, and the joint search does not find
+       it.  On one input, a template question of four example constraints and
+       four bound constraints was decided [unsat] by the Z3 5.1.0 CLI on 5 of
+       26 seeds (the others ran out of 60-130 s), while relaxations keeping
+       two of the examples and every bound constraint were [unsat] in 0.1-0.3 s
+       on each of five seeds (two of them with the labels asserted, three with
+       them assumed), the core being the two example labels.  [first] is
+       there because a search loop asks a sequence of such questions, each
+       with the previous one's examples among its own, and a pair found
+       contradictory once is contradictory in every later question that
+       holds it; asked first it saves the smaller sets' checks before it
+       (about six of them, nine seconds, per question on that input). *)
+    ?(relaxed_core = None)
     (* Formulas the check is to assume without asserting them: each is added
        inside this call's scope as [h => phi] for a fresh Boolean [h], and the
        [h]s are passed to the check as assumptions (SMT-LIB's
@@ -16113,6 +19217,8 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
        hints: it would ask the question without them. *)
     ?(hint_assumptions = []) solver ctx fenv dtenv
     labeled_constr_map =
+  (* [smt.ematching] of the caller's [with_ematching], [None] outside it *)
+  let ematching = Stdlib.Domain.DLS.get ematching_key in
   let oneshot_first_ms =
     if List.is_empty hint_assumptions then oneshot_first_ms else 0
   in
@@ -16291,6 +19397,11 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
       (Z3.Symbol.mk_string ctx (if z3str3 then "z3str3" else "seq"));
     add_arith_solver_param ctx params arith_solver;
     add_relevancy_param ctx params relevancy;
+    (* [smt.ematching] when a caller set it ([with_ematching]); put back to
+       [true] on [solver] when the query ends (below), so the instance's next
+       query is asked as before *)
+    Option.iter ematching ~f:(fun b ->
+        Z3.Params.add_bool params (Z3.Symbol.mk_string ctx "smt.ematching") b);
     (match timeout with
     | None -> ()
     | Some timeout ->
@@ -16458,6 +19569,312 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
             match undecided_then_fresh () with
             | Some r -> r
             | None -> raise (Z3.Error msg))
+    in
+    (* [split_components]'s answer, when it gave one: the parts' models
+       (read on [sat]), or the reason an undecided part gives (read on
+       [unknown]); on [unsat], [asked] is the unsat part's solver *)
+    let split_models = ref None and split_reason = ref None in
+    (* [None] when the question is not split (one part, or a condition of
+       [split_components] fails), else the answer as above *)
+    let split () =
+      if qsat_arity <> 0 || not enable then None
+      else
+        let is_tracking l =
+          Z3.Expr.is_const l && Z3.Boolean.is_bool l
+          && Z3.Symbol.is_int_symbol
+               (Z3.FuncDecl.get_name (Z3.Expr.get_func_decl l))
+        in
+        let assertions = Array.of_list (Z3.Solver.get_assertions solver) in
+        let tracked =
+          Array.filter_map assertions ~f:(fun e ->
+              if Z3.Boolean.is_implies e then
+                match Z3.Expr.get_args e with
+                | [ l; _ ] when is_tracking l -> Some l
+                | _ -> None
+              else None)
+        in
+        if Array.length tracked <> tracking_state.next_tracking_id then (
+          Common.PhaseTime.event "synthesis/split/untracked";
+          None)
+        else
+          match
+            Common.PhaseTime.with_phase "split-components" (fun () ->
+                independent_components assertions)
+          with
+          | None ->
+              Common.PhaseTime.event "synthesis/split/unsplittable";
+              None
+          | Some ([] | [ _ ]) ->
+              Common.PhaseTime.event "synthesis/split/one-part";
+              None
+          | Some parts ->
+              Common.PhaseTime.event "synthesis/split/asked";
+              let parts =
+                List.sort parts ~compare:(fun (_, a) (_, b) -> Int.compare a b)
+              in
+              (* each assumption (tracking label, hint literal) belongs to the
+                 one assertion it is the premise of *)
+              let assumed = Hashtbl.create (module Int) in
+              List.iter (Array.to_list tracked @ !hint_literals) ~f:(fun l ->
+                  Hashtbl.set assumed
+                    ~key:(Z3.AST.get_id (Z3.Expr.ast_of_expr l))
+                    ~data:l);
+              let assumption_of e =
+                if Z3.Boolean.is_implies e then
+                  match Z3.Expr.get_args e with
+                  | l :: _ ->
+                      Hashtbl.find assumed
+                        (Z3.AST.get_id (Z3.Expr.ast_of_expr l))
+                  | [] -> None
+                else None
+              in
+              let deadline =
+                Option.map timeout ~f:(fun t ->
+                    Common.Clock.now_s () +. (Float.of_int t /. 1000.))
+              in
+              let models = ref [] and undecided = ref None in
+              let rec ask = function
+                | [] -> (
+                    match !undecided with
+                    | None ->
+                        Common.PhaseTime.event "synthesis/split/sat";
+                        split_models := Some (List.rev !models);
+                        Some Z3.Solver.SATISFIABLE
+                    | Some reason ->
+                        Common.PhaseTime.event "synthesis/split/undecided";
+                        split_reason := Some reason;
+                        Some Z3.Solver.UNKNOWN)
+                | (is, _) :: rest -> (
+                    let left_ms =
+                      Option.map deadline ~f:(fun d ->
+                          Float.iround_down_exn
+                            ((d -. Common.Clock.now_s ()) *. 1000.))
+                    in
+                    match left_ms with
+                    | Some ms when ms <= 0 ->
+                        (* the budget is spent: the parts not asked are
+                           undecided, and no [unsat] can come from them *)
+                        if Option.is_none !undecided then
+                          undecided := Some "timeout";
+                        ask []
+                    | _ -> (
+                        let s = Z3.Solver.mk_solver ctx None in
+                        Z3.Solver.set_parameters s params;
+                        Option.iter left_ms ~f:(fun ms ->
+                            let p = Z3.Params.mk_params ctx in
+                            Z3.Params.add_int p
+                              (Z3.Symbol.mk_string ctx "timeout")
+                              ms;
+                            Z3.Solver.set_parameters s p);
+                        let es = List.map is ~f:(fun i -> assertions.(i)) in
+                        Z3.Solver.add s es;
+                        let ls = List.filter_map es ~f:assumption_of in
+                        (* a part's solver is emptied once its answer is read
+                           (a model outlives it), so that a question of
+                           hundreds of parts does not keep their copies alive
+                           until the collector finalises them; the unsat
+                           part's is kept, for its core *)
+                        let done_with () = Z3.Solver.reset s in
+                        match z3_check s ls with
+                        | Z3.Solver.UNSATISFIABLE ->
+                            Common.PhaseTime.event "synthesis/split/unsat";
+                            asked := `Fresh (s, ls);
+                            Some Z3.Solver.UNSATISFIABLE
+                        | SATISFIABLE -> (
+                            match z3_solver_get_model s with
+                            | Some m ->
+                                models := m :: !models;
+                                done_with ();
+                                ask rest
+                            | None ->
+                                if Option.is_none !undecided then
+                                  undecided :=
+                                    Some "model generation is not enabled?";
+                                done_with ();
+                                ask rest)
+                        | UNKNOWN ->
+                            if Option.is_none !undecided then
+                              undecided := Some (Z3.Solver.get_reason_unknown s);
+                            done_with ();
+                            ask rest
+                        | exception Z3.Error msg ->
+                            done_with ();
+                            if Option.is_none !undecided then
+                              undecided :=
+                                Some
+                                  (match msg with
+                                  | "canceled" | "timeout" -> msg
+                                  | _ -> "Z3 error: " ^ msg);
+                            ask rest))
+              in
+              ask parts
+    in
+    let check_asked () =
+      match split_components with
+      | `Off -> check_asked ()
+      | `First -> (
+          match split () with Some r -> r | None -> check_asked ())
+      | `After_undecided -> (
+          match check_asked () with
+          | Z3.Solver.UNKNOWN -> (
+              match split () with Some r -> r | None -> UNKNOWN)
+          | r -> r
+          | exception Z3.Error msg -> (
+              match split () with
+              | Some r -> r
+              | None -> raise (Z3.Error msg)))
+    in
+    (* [relaxed_core]'s search (its contract is at the parameter): [Some
+       UNSATISFIABLE], with [asked] the relaxation's solver, when a relaxation
+       is unsatisfiable; [None] otherwise *)
+    let relaxed () =
+      match relaxed_core with
+      | Some (total_ms, each_ms, max_size, relaxable, first, on_unsat)
+        when total_ms > 0 && each_ms > 0 && max_size > 0 && qsat_arity = 0
+             && enable
+             && List.is_empty !hint_literals -> (
+          let is_tracking l =
+            Z3.Expr.is_const l && Z3.Boolean.is_bool l
+            && Z3.Symbol.is_int_symbol
+                 (Z3.FuncDecl.get_name (Z3.Expr.get_func_decl l))
+          in
+          let assertions = Z3.Solver.get_assertions solver in
+          let labels =
+            List.filter_map assertions ~f:(fun e ->
+                if Z3.Boolean.is_implies e then
+                  match Z3.Expr.get_args e with
+                  | [ l; _ ] when is_tracking l -> Some l
+                  | _ -> None
+                else None)
+          in
+          let name_of l =
+            match original_core_tracking_names tracking_state [ l ] with
+            | Some [ name ] -> Some name
+            | _ -> None
+          in
+          let droppable, kept =
+            List.partition_tf labels ~f:(fun l ->
+                match name_of l with Some name -> relaxable name | None -> false)
+          in
+          let n = List.length droppable in
+          (* the droppable labels [first] names, in the labels' order *)
+          let remembered =
+            List.filter droppable ~f:(fun l ->
+                match name_of l with
+                | Some name -> List.mem first name ~equal:String.equal
+                | None -> false)
+          in
+          let remembered =
+            let k = List.length remembered in
+            if k >= 1 && k <= max_size && k < n then Some remembered else None
+          in
+          if n < 2 then (
+            Common.PhaseTime.event "synthesis/relaxed/too-few";
+            None)
+          else
+            Common.PhaseTime.with_phase "relaxed-core" @@ fun () ->
+            Common.PhaseTime.event "synthesis/relaxed/asked";
+            let budget =
+              match timeout with
+              | None -> total_ms
+              | Some t -> Int.min t total_ms
+            in
+            let deadline =
+              Common.Clock.now_s () +. (Float.of_int budget /. 1000.)
+            in
+            (* the sets of [k] droppable labels, in the labels' order *)
+            let rec sets k xs =
+              if k = 0 then [ [] ]
+              else
+                match xs with
+                | [] -> []
+                | x :: rest ->
+                    List.map (sets (k - 1) rest) ~f:(fun s -> x :: s)
+                    @ sets k rest
+            in
+            let is_remembered set =
+              match remembered with
+              | Some r -> List.equal Z3.Expr.equal r set
+              | None -> false
+            in
+            let rec by_size k =
+              if k > Int.min max_size (n - 1) then None
+              else
+                match
+                  try_sets
+                    (List.filter (sets k droppable) ~f:(Fn.non is_remembered))
+                with
+                | Some _ as r -> r
+                | None -> by_size (k + 1)
+            and try_sets = function
+              | [] -> None
+              | set :: rest -> (
+                  let left_ms =
+                    Float.iround_down_exn
+                      ((deadline -. Common.Clock.now_s ()) *. 1000.)
+                  in
+                  if left_ms <= 0 then None
+                  else
+                    let s = Z3.Solver.mk_solver ctx None in
+                    Z3.Solver.set_parameters s params;
+                    let p = Z3.Params.mk_params ctx in
+                    Z3.Params.add_int p
+                      (Z3.Symbol.mk_string ctx "timeout")
+                      (Int.min each_ms left_ms);
+                    Z3.Solver.set_parameters s p;
+                    Z3.Solver.add s assertions;
+                    let ls = kept @ set in
+                    match z3_check s ls with
+                    | Z3.Solver.UNSATISFIABLE ->
+                        Common.PhaseTime.event
+                          (sprintf "synthesis/relaxed/unsat-size-%d"
+                             (List.length set));
+                        if is_remembered set then
+                          Common.PhaseTime.event
+                            "synthesis/relaxed/remembered-unsat";
+                        asked := `Fresh (s, ls);
+                        on_unsat (List.filter_map set ~f:name_of);
+                        Some Z3.Solver.UNSATISFIABLE
+                    | SATISFIABLE | UNKNOWN ->
+                        Z3.Solver.reset s;
+                        try_sets rest
+                    | exception Z3.Error _ ->
+                        Z3.Solver.reset s;
+                        try_sets rest)
+            in
+            let first_try =
+              match remembered with
+              | None -> None
+              | Some set -> (
+                  match try_sets [ set ] with
+                  | Some _ as r -> r
+                  | None ->
+                      Common.PhaseTime.event
+                        "synthesis/relaxed/remembered-miss";
+                      None)
+            in
+            match first_try with
+            | Some _ as r -> r
+            | None -> (
+                match by_size 1 with
+                | Some _ as r -> r
+                | None ->
+                    Common.PhaseTime.event "synthesis/relaxed/undecided";
+                    None))
+      | _ -> None
+    in
+    let check_asked () =
+      match relaxed_core with
+      | None -> check_asked ()
+      | Some _ -> (
+          match check_asked () with
+          | Z3.Solver.UNKNOWN -> (
+              match relaxed () with Some r -> r | None -> UNKNOWN)
+          | r -> r
+          | exception Z3.Error msg -> (
+              match relaxed () with
+              | Some r -> r
+              | None -> raise (Z3.Error msg)))
     in
     (* Diagnostic, off unless [COAR_SYNTH_UNSAT_RECHECK=ms] is in the
        environment: when the check answers [unsat], the same question is asked
@@ -16665,7 +20082,7 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
                 else None)
           in
           let assumed = labels @ !hint_literals in
-          let budget_params c =
+          let budget_params ?(level = relevancy) c =
             let p = Z3.Params.mk_params c in
             Z3.Params.add_bool p (Z3.Symbol.mk_string c "model") true;
             Z3.Params.add_bool p (Z3.Symbol.mk_string c "unsat_core") true;
@@ -16673,6 +20090,7 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
               (Z3.Symbol.mk_string c "smt.string_solver")
               (Z3.Symbol.mk_string c (if z3str3 then "z3str3" else "seq"));
             add_arith_solver_param c p arith_solver;
+            add_relevancy_param c p level;
             Z3.Params.add_int p (Z3.Symbol.mk_string c "timeout") ms;
             p
           in
@@ -16683,19 +20101,30 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
               (Common.Clock.now_s () -. t0)
               (try stats_str (stat_vals s) with Z3.Error _ -> "-")
           in
-          let fresh_of ~assert_labels =
+          let fresh_of ?level ~assert_labels () =
             let s = Z3.Solver.mk_solver ctx None in
-            Z3.Solver.set_parameters s (budget_params ctx);
+            Z3.Solver.set_parameters s (budget_params ?level ctx);
             Z3.Solver.add s assertions;
             if assert_labels then Z3.Solver.add s assumed;
             s
           in
           let a =
-            let s = fresh_of ~assert_labels:false in
+            let s = fresh_of ~assert_labels:false () in
+            timed s (fun () -> Z3.Solver.check s assumed)
+          in
+          (* the same fresh, assumed check at the other level: Z3's default
+             when the asking solver has a level set, level 0 when it has none;
+             with [a] and the asking solver's re-check this tells the level's
+             own cost apart from the asking solver's accumulated state *)
+          let other_level =
+            match relevancy with None -> Some 0 | Some _ -> None
+          in
+          let a_other =
+            let s = fresh_of ~level:other_level ~assert_labels:false () in
             timed s (fun () -> Z3.Solver.check s assumed)
           in
           let b =
-            let s = fresh_of ~assert_labels:true in
+            let s = fresh_of ~assert_labels:true () in
             timed s (fun () -> Z3.Solver.check s [])
           in
           let text = Z3.Solver.to_string src in
@@ -16736,11 +20165,15 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
                  (List.map2_exn (stat_vals src) before ~f:(fun x y -> x - y)))
           in
           eprintf
-            "synth-sat-recheck: pid=%d scopes=%d labels=%d assertions=%d              text_bytes=%d asked=%.3fs/%s fresh_assumed=%s fresh_asserted=%s              newctx_assumed=%s newctx_asserted=%s same_again=%s\n%!"
+            "synth-sat-recheck: pid=%d scopes=%d labels=%d assertions=%d \
+             text_bytes=%d level=%s asked=%.3fs/%s fresh_assumed=%s \
+             fresh_assumed_other_level=%s fresh_asserted=%s newctx_assumed=%s \
+             newctx_asserted=%s same_again=%s\n%!"
             (Pid.to_int (Core_unix.getpid ()))
             (Z3.Solver.get_num_scopes src)
             (List.length labels) (List.length assertions) (String.length text)
-            !check_secs !check_stats a b c d e
+            (match relevancy with None -> "default" | Some n -> Int.to_string n)
+            !check_secs !check_stats a a_other b c d e
       | _ -> ()
     in
     let check_asked () =
@@ -16805,19 +20238,53 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
                      (* a check that asks for a core: its seconds by answer
                         (phase-time report only), so that the cost of
                         [core_minimize] shows against the same rows of a run
-                        without it *)
+                        without it.  Z3 answers [unknown] both when its own
+                        budget runs out and when it gives up on the question,
+                        and the two call for different remedies, so an
+                        [unknown] is labelled by Z3's reason: [timeout] for a
+                        budget stop (the reasons the result below reads as
+                        [`Timeout]), [rlimit] for a resource-limit stop, and
+                        [unknown] for anything else; a check that raises is
+                        labelled by its error the same way and then re-raised
+                        unchanged.  Reading the reason here only labels the
+                        row: the answer returned is decided below exactly as
+                        when the report is off. *)
                      let t0 = Common.Clock.now_float () in
-                     let r = check_asked () in
-                     Common.PhaseTime.row
-                       ((if core_minimize then "core-check-min/"
-                         else "core-check/")
-                       ^ match r with
-                         | Z3.Solver.UNSATISFIABLE -> "unsat"
-                         | SATISFIABLE -> "sat"
-                         | UNKNOWN -> "unknown")
-                       (Time_float.Span.to_sec
-                          (Time_float.diff (Common.Clock.now_float ()) t0));
-                     r))
+                     let row answer =
+                       Common.PhaseTime.row
+                         ((if core_minimize then "core-check-min/"
+                           else "core-check/")
+                         ^ answer)
+                         (Time_float.Span.to_sec
+                            (Time_float.diff (Common.Clock.now_float ()) t0))
+                     in
+                     let undecided_label = function
+                       | "timeout" | "canceled" -> "timeout"
+                       | reason
+                         when String.is_substring reason
+                                ~substring:"resource limit" ->
+                           "rlimit"
+                       | _ -> "unknown"
+                     in
+                     match check_asked () with
+                     | exception (Z3.Error msg as e) ->
+                         row ("error-" ^ undecided_label msg);
+                         raise e
+                     | r ->
+                         row
+                           (match r with
+                           | Z3.Solver.UNSATISFIABLE -> "unsat"
+                           | SATISFIABLE -> "sat"
+                           | UNKNOWN ->
+                               undecided_label
+                                 (match !split_reason with
+                                 | Some reason -> reason
+                                 | None -> (
+                                     try
+                                       Z3.Solver.get_reason_unknown
+                                         (asked_solver ())
+                                     with Z3.Error _ -> "")));
+                         r))
             with Z3.Error msg -> Error msg)
       with
       | Error ("canceled" | "timeout") -> `Timeout
@@ -16829,6 +20296,19 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
                  (`Query
                    (Map.Poly.data labeled_constr_map @ Set.to_list non_tracked))
                ctx dtenv model)
+      | Ok (`Checked Z3.Solver.SATISFIABLE) when Option.is_some !split_models
+        ->
+          (* the parts' models assign disjoint symbols: their union, read as
+             one model and restricted to the query as [model_of] does *)
+          let phis =
+            Map.Poly.data labeled_constr_map @ Set.to_list non_tracked
+          in
+          `Sat
+            (Common.PhaseTime.with_phase "restrict" (fun () ->
+                 restrict_model_to_query phis
+                 @@ List.concat_map
+                      (Option.value_exn !split_models)
+                      ~f:(decode_model ctx dtenv)))
       | Ok (`Checked Z3.Solver.SATISFIABLE) -> (
           match z3_solver_get_model (asked_solver ()) with
           | Some model ->
@@ -16862,7 +20342,11 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
                 `Unsat unsat_keys)
           else `Unsat [] (* ToDo: Dummy *)
       | Ok (`Checked UNKNOWN) -> (
-          match Z3.Solver.get_reason_unknown (asked_solver ()) with
+          match
+            match !split_reason with
+            | Some reason -> reason
+            | None -> Z3.Solver.get_reason_unknown (asked_solver ())
+          with
           | "timeout" | "canceled" -> `Timeout
           | reason ->
               if false then print_endline reason;
@@ -16870,7 +20354,14 @@ let incr_check_sat_unsat_core ~tracking_state ~id ?(enable = true) ?(z3str3 = fa
     in
     ret
   in
-  if true then f ()
+  if true then
+    match ematching with
+    | None -> f ()
+    | Some _ ->
+        Exn.protect ~f ~finally:(fun () ->
+            let p = Z3.Params.mk_params ctx in
+            Z3.Params.add_bool p (Z3.Symbol.mk_string ctx "smt.ematching") true;
+            Z3.Solver.set_parameters solver p)
   else
     match timeout with
     | None -> f ()
@@ -17112,6 +20603,51 @@ let check_opt ?(timeout = None) ~id fenv phis ~max obj =
   in
   check_opt_z3 ~timeout ~max ctx dtenv phis obj
 
+(* [check_opt_lex ?timeout ~id phis objs]: [Some model] with [model] a model of
+   [phis] that Z3's optimiser reports lexicographically minimal for [objs]
+   (the first objective minimal, then the second among the models where the
+   first is minimal, and so on), [None] when it reports none -- [phis]
+   unsatisfiable, an objective unbounded below, or the question left undecided
+   within [timeout] ms (bounded as [check_opt] is when none is given).  So
+   [None] is not a verdict about [phis].
+
+   Use: a question whose answer must not depend on which model a solver happens
+   to return.  When the models of [phis] form a closed set (non-strict linear
+   constraints over the reals, possibly under Boolean structure) and the
+   objectives are linear, bounded below on it, and pin every unknown the
+   caller reads once all are minimal (for instance a norm first and then each
+   read unknown in a fixed order), the values read are a function of [phis]
+   and [objs] alone: the same in every run, whatever earlier questions the
+   process asked, because the minimum of each stage is attained and unique.
+   The question is asked in a context of its own, made for it and dropped
+   after, and [phis] must mention no known function. *)
+let check_opt_lex ?(timeout = None) ~id phis objs =
+  let timeout = timeout_or_armed_budget timeout in
+  let ctx = Z3.mk_context [ ("model", "true") ] in
+  let dtenv =
+    z3_dtenv_of_formula ctx
+    @@ Formula.and_of (List.map objs ~f:(fun t -> Formula.eq t t) @ phis)
+  in
+  let fenv = Map.Poly.empty in
+  let phis = List.map phis ~f:(of_formula_with_z3fenv ~id ctx [] [] fenv dtenv) in
+  let objs = List.map objs ~f:(of_term ~id ctx [] [] fenv dtenv) in
+  let optimizer = Z3.Optimize.mk_opt ctx in
+  let params = Z3.Params.mk_params ctx in
+  Z3.Params.add_symbol params
+    (Z3.Symbol.mk_string ctx "priority")
+    (Z3.Symbol.mk_string ctx "lex");
+  Option.iter timeout ~f:(fun ms ->
+      Z3.Params.add_int params (Z3.Symbol.mk_string ctx "timeout") ms);
+  Z3.Optimize.set_parameters optimizer params;
+  Z3.Optimize.add optimizer phis;
+  List.iter objs ~f:(fun o -> ignore (Z3.Optimize.minimize optimizer o));
+  match z3_opt_check optimizer with
+  | SATISFIABLE ->
+      Option.map (Z3.Optimize.get_model optimizer) ~f:(fun model ->
+          (* [check_opt_lex] makes this context for the one question *)
+          model_of ~query:`Fresh_context ctx dtenv model)
+  | _ -> None
+
 let penv_of phi ctx dtenv =
   Formula.pred_sort_env_of phi
   |> Set.to_list
@@ -17121,7 +20657,62 @@ let penv_of phi ctx dtenv =
    functions (declared from [pred_sort_env_of]); used by the witness checker's
    consequence checks "original clauses /\ definitions => preprocessed
    clause" *)
-let check_sat_with_preds ?(timeout = None) ~id fenv phis =
+(* [check_sat_with_preds ~timeout ~id fenv phis]: [`Unsat] when Z3 refutes
+   [phis] in a private context defining [fenv] (certified as [check_sat]
+   certifies a native refutation), [`Sat] only when there is no defined
+   function or the definitions are given as complete equations, [`Unknown]
+   otherwise.  With [kill_unreturning_under_binder] on, a runner set and a
+   budget, a question applying a recursive function of [fenv] under a binder
+   ([unreturning_under_binder]) is asked in a copy killed a second past its
+   budget ([runaway_fork_plan]'s contract: a killed copy, or one that does not
+   fit memory, is [`Unknown]; where no copy can be made it is asked here
+   under the resource limit [runaway_not_forked_rlimit]).  The answer carries
+   no model, so the copy's answer is returned as it is.  Why: the solution
+   checker asked such a question of a sat answer's definitions here, with a
+   budget of seconds, and Z3 5.1.0 held it 288 s, to the run's time limit. *)
+let rec check_sat_with_preds ?(timeout = None) ~id fenv phis =
+  match (timeout, Atomic.get runaway_fork_runner) with
+  | Some t, Some runner
+    when t > 0
+         && (not (Atomic.get Common.ForkGuard.in_question_copy))
+         && List.exists phis ~f:(unreturning_under_binder fenv) -> (
+      let ms = t + unreturning_under_binder_margin_ms in
+      let note s =
+        Common.PhaseTime.event_here ("runaway-fork/preds-" ^ s);
+        if runaway_fork_trace then
+          Stdlib.Printf.eprintf "runaway-fork: preds-%s ms=%d pid=%d\n%!" s
+            ms (Common.ForkGuard.self_pid ())
+      in
+      Common.PhaseTime.event_here "runaway-fork/recursive-under-binder";
+      if not (runaway_copy_fits ms) then (
+        note "skipped-memory";
+        `Unknown)
+      else
+        match
+          runner ~ms (fun () ->
+              Gc.set { (Gc.get ()) with space_overhead = 100_000 };
+              match check_sat_with_preds_here ~timeout ~id fenv phis with
+              | `Sat -> Runaway_sat
+              | `Unsat -> Runaway_unsat
+              | `Unknown -> Runaway_unknown "")
+        with
+        | `Value Runaway_sat -> note "sat"; `Sat
+        | `Value Runaway_unsat -> note "unsat"; `Unsat
+        | `Value (Runaway_unknown _ | Runaway_timeout) -> note "unknown"; `Unknown
+        | `Lost -> note "lost"; `Unknown
+        | `Not_forked ->
+            note "not-forked";
+            let cap =
+              match Stdlib.Domain.DLS.get rlimit_key with
+              | Some r -> Int.min r runaway_not_forked_rlimit
+              | None -> runaway_not_forked_rlimit
+            in
+            check_sat_with_preds_here ~rlimit:cap ~timeout ~id fenv phis)
+  | _ -> check_sat_with_preds_here ~timeout ~id fenv phis
+
+(* [?rlimit]: a Z3 resource limit on the check, given only where a selected
+   question could not be asked in a copy *)
+and check_sat_with_preds_here ?rlimit ~timeout ~id fenv phis =
   let original_fenv = fenv in
   let full_equations = supports_defining_equations fenv in
   let fenv = if full_equations then fenv else fenv_for_query fenv phis in
@@ -17149,6 +20740,10 @@ let check_sat_with_preds ?(timeout = None) ~id fenv phis =
       Z3.Params.add_int params (Z3.Symbol.mk_string ctx "timeout") ms;
       Z3.Solver.set_parameters solver params
   | None -> ());
+  Option.iter rlimit ~f:(fun r ->
+      let params = Z3.Params.mk_params ctx in
+      Z3.Params.add_int params (Z3.Symbol.mk_string ctx "rlimit") r;
+      Z3.Solver.set_parameters solver params);
   let exprs =
     List.map phis
       ~f:(of_formula_with_z3fenv ~id ctx [] penv instance.fenv instance.dtenv)
@@ -17320,9 +20915,13 @@ let qelim ?(timeout = None) ~id ~fenv phi =
       in
       let expr = Z3.Expr.simplify g (Some symplify_params) in
       Debug.print @@ lazy ("[qelim] output: " ^ Z3.Expr.to_string expr);
+      (* The answer is equivalent to the goal, which this tree's encoder
+         wrote with [seq.nth] only, so Z3's internal halves of [seq.nth] in it
+         read back as [seq.nth] exactly ([with_nth_halves_as_nth]). *)
       let phi =
         Evaluator.simplify @@ Formula.nnf_of
-        @@ formula_of ctx [] penv instance.dtenv expr
+        @@ with_nth_halves_as_nth (fun () ->
+               formula_of ctx [] penv instance.dtenv expr)
       in
       back_instance
         ~reset:(fun ins -> Z3.Goal.reset ins.goal)

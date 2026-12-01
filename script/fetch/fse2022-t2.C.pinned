@@ -1,5 +1,6 @@
 # t2 outputs of script/gen_termcomp_t2.sh, pinned: source_path<TAB>sha256 of the output
-# from the run of 2026-11-23T08:07:16Z, CoAR 816fc318c2 (built from a snapshot with the same source trees, 2c88bab3eb), image sha256:d43e50b25578b8a4fdf1a4ff45eaba2408ebd7f3923af9ed330fc9a95823d112
+# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it
+# image sha256:da06f8fde8c92cfda1d023458a5f8c904d89f43d31906e1e8e177522f7436976, TIMEOUT=300
 # frama-c: 33.0 (Arsenic) (opam 33.0 ); clang: Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2); llvm: 19.1.1; OCaml bindings: llvm 19-shared 
 loop/Adding_Subtracting_Zero_1_NT.c	63cc4e8d741a23bf9758035d602dee5edafc1a532e4a904b0e8be6d9a28680a3
 loop/Adding_Subtracting_Zero_1_T.c	3646c2ba5bf71319ad79c9eaefc1aacad39844c33e87ee905cc0b00582ebad4b
@@ -30,6 +31,7 @@ loop/Incorrect_Update_for_Loop_Iterator_2_T.c	ce1563415053dda0c59d92a4b264825acb
 loop/Incorrect_Update_for_Loop_Iterator_3_NT.c	03554e098b79b225517b817de5184c2677dadfe4d2e1fc675f36e4ff26f65760
 loop/Missing_Corner-case_Handling_1_NT.c	0cf8cf272e50b73ac0b2af5a6860b4ad3080f929981eeb627ed6f90e352d6cf1
 loop/Missing_Corner-case_Handling_1_T.c	d85f295a1f1e1771bf6b5d7ca2b6252c4c301dbf84b11a68e4fba93611a11e55
+loop/Missing_Corner-case_Handling_3_T.c	85445e17f9fb6944341b31ca07e88955dc2dd1d6380c5dc6c2bd7609bfaf7756
 loop/Missing_Initialization_1_NT.c	333a19a6df57d797ce7534633e0adb3210d57fbf35c2ff34f5b62dec05dfbf2d
 loop/Missing_Initialization_1_T.c	5d25948fa0718862600dd1e6f039c3edc30d942a1f6b9bcdec2ea9ca8c95aead
 loop/Missing_Iterator_Update_1_NT.c	a83ce5fe5d0c94b553bdc2b82dd7b94eca2ac3d2c8073b537affb6236c26ea34

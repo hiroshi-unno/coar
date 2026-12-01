@@ -120,6 +120,30 @@ let arity_ok f n =
   | TFun (_, None, false) -> true
   | _ -> false
 
+(* Whether an indirect call made at the function type [phi] with [n]
+   arguments may go to [f]: [f]'s type is compatible with [phi] and takes [n]
+   parameters (C11 6.7.6.3p15, 6.5.2.2p6).  With [drop_excess]
+   (--drop-excess-arguments) also when [f] takes fewer parameters, k < n,
+   neither is variadic, and [f]'s type is compatible with [phi] cut to its
+   first k parameters: such a call is undefined in C, but the common calling
+   conventions pass the arguments in order and the callee reads the first k,
+   so it runs [f] on them.  Programs rely on it in a function written with
+   no parameters, [void *t()], that is started through a pointer of type
+   [void *( * )(void * )], as lazy-cseq's sequentialised programs start their
+   threads; Frama-C reads such a definition as [t(void)], so the old-style
+   form cannot be told apart from [t(void)] and both are taken. *)
+let candidate ~drop_excess f phi n =
+  (arity_ok f n && Cil.areCompatibleTypes f.vtype phi)
+  || drop_excess
+     &&
+     match (Ast_types.unroll_node f.vtype, Ast_types.unroll_node phi) with
+     | TFun (_, Some ps, false), TFun (rp, Some qs, false)
+       when List.length ps < n && List.length qs = n ->
+         let k = List.length ps in
+         let cut = List.filteri (fun i _ -> i < k) qs in
+         Cil.areCompatibleTypes f.vtype (Cil_const.mk_tfun rp (Some cut) false)
+     | _ -> false
+
 (* The indirect calls of [file]: the function type each is made at and the
    number of arguments it passes. *)
 let indirect_calls file =
@@ -143,8 +167,8 @@ let indirect_calls file =
 
 (* Whether some indirect call of [calls] may go to [f], by the test [run]
    chooses its candidates with. *)
-let callable_indirectly calls f =
-  List.exists (fun (phi, n) -> arity_ok f n && Cil.areCompatibleTypes f.vtype phi) calls
+let callable_indirectly ~drop_excess calls f =
+  List.exists (fun (phi, n) -> candidate ~drop_excess f phi n) calls
 
 (* The expressions of atexit's argument and of pthread_create's start
    function: a function designator under casts. *)
@@ -190,7 +214,7 @@ let rec fn_value e =
       if is_fn_ptr (Cil.typeOf e') then not (is_fn_ptr t) else (not (is_fn_ptr t)) && fn_value e'
   | _ -> false
 
-let check () =
+let check ?(drop_excess = false) () =
   let file = Ast.get () in
   let des = designators file in
   let indirect = lazy (indirect_calls file) in
@@ -318,7 +342,7 @@ let check () =
                           through its address; with none at a compatible
                           type, the number is never called and the external
                           function never sees a function number *)
-                       && callable_indirectly (Lazy.force indirect) f
+                       && callable_indirectly ~drop_excess (Lazy.force indirect) f
                then
                  report loc "function-pointer-external"
                    "the address of external function %s, which takes or returns a function \
@@ -364,7 +388,7 @@ let insert_before_functions gs globals =
 
 let noreturn = [ ("noreturn", []) ]
 
-let run () =
+let run ?(drop_excess = false) () =
   if not (uses_fn_ptrs ()) then none
   else begin
     let file = Ast.get () in
@@ -416,7 +440,7 @@ let run () =
         (fun (s, fd, phi, n) ->
           let cands =
             List.filter
-              (fun f -> arity_ok f n && Cil.areCompatibleTypes f.vtype phi)
+              (fun f -> candidate ~drop_excess f phi n)
               functions
           in
           (s, fd, cands))
@@ -515,6 +539,11 @@ let run () =
               let args' =
                 match Ast_types.unroll_node f.vtype with
                 | TFun (_, Some ps, _) ->
+                    (* the arguments past [f]'s parameters (a candidate only
+                       under [drop_excess]) are dropped: a CIL expression has
+                       no side effect, so not evaluating them changes
+                       nothing *)
+                    let args = List.filteri (fun i _ -> i < List.length ps) args in
                     List.map2 (fun a (_, t, _) -> Cil.mkCast ~newt:t a) args ps
                 | _ -> args
               in

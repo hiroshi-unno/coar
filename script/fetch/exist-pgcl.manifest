@@ -1,5 +1,5 @@
-# exist-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.7.16 (branch benchauto-1122).
+# exist-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.7.16.
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/exist/exact_BiasDir_p1_x00_lb.pgcl	c3a30353ee298cae0a658848d53c36efbaf2c3f5b5ddd266892cde5db6da9c46
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/exist/exact_BiasDir_p1_x00_ub.pgcl	d300cf8f847db50ed6e424fc5fbd8b907159e6e8f40a2b3b7789708a78b19269
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/exist/exact_BiasDir_p1_x11_lb.pgcl	c96b5c56b806239128e8d4aadd26d635915a480126c7ecc56814cd1a8bf8e431

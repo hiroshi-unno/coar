@@ -10,6 +10,7 @@ module Q = MuCLP.Qelim.Make (struct
         elimination = MuCLP.Qelim.SkolemFun;
         share_witnesses = No_witness_sharing;
         bool_witness = false;
+        keep_pure_exists = false;
         verbose = false;
       }
 end)
@@ -171,6 +172,7 @@ let check_boolean_alias_bounds () =
           elimination = SkolemPred;
           share_witnesses = No_witness_sharing;
           bool_witness = false;
+          keep_pure_exists = false;
           verbose = false;
         }
   end) in
@@ -273,6 +275,7 @@ let check_generated_witness_names () =
           elimination = SkolemPred;
           share_witnesses = No_witness_sharing;
           bool_witness = false;
+          keep_pure_exists = false;
           verbose = false;
         }
   end) in

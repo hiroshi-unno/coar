@@ -21,6 +21,12 @@
    - [SMT.Smtlib2.rigid_of], now remembered for the last set asked, against
      the filter it wraps, on random sets asked in random order, repeats
      included.
+   - [Typeinf] restores outer variable sorts after quantifier, random,
+     term-let, array-lambda and fixpoint scopes, removes fresh local bindings,
+     and checks fixpoint actuals against their declared formal sorts.
+   - [Typeinf] restores outer variable sorts after quantifier, random,
+     term-let, array-lambda and fixpoint scopes, removes fresh local bindings,
+     and checks fixpoint actuals against their declared formal sorts.
 
    Build and run with
      dune build test/reader_lookups.exe && ./_build/default/test/reader_lookups.exe *)
@@ -454,18 +460,15 @@ let test_recursive_selector_parameters () =
       ("bare self", tree "Tree", "expects 1 sort argument(s), got 0");
       ("empty self", tree "(Tree)", "expects 1 sort argument(s), got 0");
       ("extra self", tree "(Tree T T)", "expects 1 sort argument(s), got 2");
-      ("changed self", tree "(Tree Bool)", "unsupported non-uniform recursive");
       ("unknown argument", tree "(Tree Missing)", "Missing is not defined");
       ( "compound changed self",
         tree "(Tree (Array Bool T))",
         "unsupported non-uniform recursive" );
-      ("swapped self", pair "(Pair U T)", "unsupported non-uniform recursive");
-      ( "constant alias",
-        "(define-sort C () Bool) " ^ tree "(Tree C)",
-        "unsupported non-uniform recursive" );
-      ( "captured alias",
-        "(define-sort T () Bool) (define-sort C () T) " ^ tree "(Tree C)",
-        "unsupported non-uniform recursive" );
+      (* reading the declaration succeeds; the instance (Pair Int Bool)
+         reaches (Pair Bool Int), which reaches (Pair Int Bool) again *)
+      ( "swapped self",
+        pair "(Pair U T)" ^ " (declare-const p (Pair Int Bool))",
+        "reaches itself" );
     ]
     ~f:(fun (label, source, diagnostic) ->
       check
@@ -473,6 +476,80 @@ let test_recursive_selector_parameters () =
         (match outcome (fun () -> read_smt source) with
         | Error msg -> String.is_substring msg ~substring:diagnostic
         | Ok _ -> false));
+  (* A recursive argument that is a closed sort, or a formal parameter, keeps
+     the instances reachable from any ground instance finite: such a
+     declaration reads, and a use of it builds the separate instance. *)
+  List.iter
+    [
+      ("changed self", tree "(Tree Bool)" ^ " (declare-const t (Tree Int))");
+      ( "constant alias",
+        "(define-sort C () Bool) " ^ tree "(Tree C)"
+        ^ " (declare-const t (Tree Int))" );
+      ( "captured alias",
+        "(define-sort T () Bool) (define-sort C () T) " ^ tree "(Tree C)"
+        ^ " (declare-const t (Tree Int))" );
+      ("swapped self", pair "(Pair U T)");
+      ( "swapped self at a symmetric instance",
+        pair "(Pair U T)" ^ " (declare-const p (Pair Int Int))" );
+    ]
+    ~f:(fun (label, source) ->
+      check
+        ("recursive selector reads " ^ label)
+        (match outcome (fun () -> read_smt source) with
+        | Ok _ -> true
+        | Error _ -> false));
+  (* A group member inside another datatype's arguments is a nested datatype,
+     read as a mutual declaration over the instances it reaches.  A member
+     under a non-datatype sort, or inside a recursive member's arguments, has
+     no such reading and is refused by name, never an internal "is not
+     defined" failure. *)
+  let lst =
+    "(declare-datatypes ((Lst 1)) ((par (T) ((nil) (cons (hd T) (tl (Lst \
+     T)))))))"
+  in
+  List.iter
+    [
+      ( "through a parametric datatype",
+        lst
+        ^ " (declare-datatypes ((Tree 0)) (((node (val Int) (kids (Lst \
+           Tree))))))" );
+      ( "through a sibling",
+        lst
+        ^ " (declare-datatypes ((A 0) (B 0)) (((a (f (Lst B)))) ((b (g A)) \
+           (bnil))))" );
+      ( "legacy syntax",
+        lst ^ " (declare-datatypes () ((Tree (node (kids (Lst Tree))))))" );
+    ]
+    ~f:(fun (label, source) ->
+      check
+        ("nested datatype reads " ^ label)
+        (match outcome (fun () -> read_smt source) with
+        | Ok _ -> true
+        | Error _ -> false));
+  List.iter
+    [
+      ( "through an array",
+        "(declare-datatypes ((Tree 0)) (((leaf) (node (kids (Array Int \
+         Tree))))))" );
+      ("in a recursive member's argument", lst ^ " " ^ tree "(Tree (Lst Tree))");
+    ]
+    ~f:(fun (label, source) ->
+      check
+        ("nested datatype refused " ^ label)
+        (match outcome (fun () -> read_smt source) with
+        | Error msg ->
+            String.is_substring msg ~substring:"unsupported nested datatype"
+        | Ok _ -> false));
+  check "a parameter shadowing a member is not nesting"
+    (match
+       outcome (fun () ->
+           read_smt
+             (lst
+            ^ " (declare-datatypes ((Box 1)) ((par (Box) ((box (v (Lst \
+               Box)))))))"))
+     with
+    | Ok _ -> true
+    | Error _ -> false);
   let mutual tail =
     "(declare-datatypes ((A 1) (B 1)) ((par (T) ((anil) (acons (ab " ^ tail
     ^ ")))) (par (U) ((bnil) (bcons (ba (A U)))))))"
@@ -777,14 +854,14 @@ let test_mutual_datatype_instances () =
     "(declare-datatypes ((A 1) (B 1)) ((par (T) ((anil) (acons (ab (B \
      Bool))))) (par (U) ((bnil) (bcons (ba (A U)))))))"
   in
-  check "mutual non-uniform instance is explicitly refused"
+  (* A(Int) reaches B(Bool), which reaches A(Bool): finitely many
+     instances, each built apart. *)
+  check "mutual non-uniform instance reads"
     (match
        outcome (fun () -> read_smt (nonuniform ^ " (declare-const x (A Int))"))
      with
-    | Error msg ->
-        String.is_substring msg
-          ~substring:"unsupported non-uniform recursive datatype instance"
-    | Ok _ -> false);
+    | Error _ -> false
+    | Ok _ -> true);
   List.iter
     [
       ( "concrete mutual specialization retains constructor inference",
@@ -2759,8 +2836,223 @@ let test_definition_site_capture () =
     (phys_equal source
        (SMT.Smtlib2.rename_bound_occurrences scope_env Map.Poly.empty source))
 
+let test_typeinf_constructor_arguments () =
+  let accepts_formula phi =
+    try
+      ignore
+        (Typeinf.typeinf_formula ~print:(fun _ -> ()) ~default:None phi);
+      true
+    with exn when not (Common.Timer.is_async exn) -> false
+  in
+  let accepts_term term =
+    try
+      ignore (Typeinf.typeinf_term ~print:(fun _ -> ()) ~default:None term);
+      true
+    with exn when not (Common.Timer.is_async exn) -> false
+  in
+  let int n = T_int.mk_int (Z.of_int n) in
+  let real n = T_real.mk_real (Q.of_int n) in
+  let atom psym left right =
+    Formula.mk_atom (Atom.mk_app (Predicate.Psym psym) [ left; right ])
+  in
+  check "type inference accepts integer divisibility"
+    (accepts_formula (atom T_int.PDiv (int 2) (int 4)));
+  check "type inference accepts integer non-divisibility"
+    (accepts_formula (atom T_int.NotPDiv (int 3) (int 4)));
+  check "type inference visits the divisor of divisibility"
+    (not (accepts_formula (atom T_int.PDiv (real 2) (int 4))));
+  check "type inference visits the dividend of divisibility"
+    (not (accepts_formula (atom T_int.NotPDiv (int 3) (real 4))));
+  let embedded = T_bool.Formula (Formula.mk_true ()) in
+  check "type inference accepts a nullary embedded formula"
+    (accepts_term (Term.mk_fsym_app embedded []));
+  check "type inference rejects arguments of an embedded formula"
+    (not (accepts_term (Term.mk_fsym_app embedded [ int 0 ])))
+
 (* Decimal source spelling carries Real rank even when its rational
    value is integral. Unconstrained generic numerals can default to Int later. *)
+let test_typeinf_lexical_scope () =
+  let tv s = Ident.Tvar s in
+  let var x sort = Term.mk_var x sort in
+  let int n = T_int.mk_int (Z.of_int n) in
+  let typeinf_ok ?(senv = Map.Poly.empty) phi =
+    try
+      ignore
+        (Typeinf.typeinf_formula ~print:(fun _ -> ()) ~senv ~default:None phi);
+      true
+    with exn when not (Common.Timer.is_async exn) -> false
+  in
+  let x = tv "typeinf_scope_x" in
+  let outer sort = Map.Poly.singleton x sort in
+  let bool_use = Formula.eq (var x T_bool.SBool) (T_bool.mk_true ()) in
+  let int_use = Formula.eq (var x T_int.SInt) (int 0) in
+  let real_use =
+    Formula.eq (var x T_real.SReal) (T_real.mk_real Q.zero)
+  in
+  check "type inference restores an outer quantifier binding"
+    (not
+       (typeinf_ok ~senv:(outer T_int.SInt)
+          (Formula.mk_and
+             (Formula.mk_forall [ (x, T_real.SReal) ] real_use)
+             bool_use)));
+  check "type inference keeps an outer quantifier binding"
+    (typeinf_ok ~senv:(outer T_int.SInt)
+       (Formula.mk_and
+          (Formula.mk_forall [ (x, T_real.SReal) ] real_use)
+          int_use));
+  let draw = Rand.mk_int_uniform (int 0) (int 1) in
+  check "type inference restores an outer random binding"
+    (typeinf_ok ~senv:(outer T_bool.SBool)
+       (Formula.mk_and
+          (Formula.mk_random draw [ (x, T_int.SInt) ] int_use)
+          bool_use));
+  check "type inference removes a fresh random binding"
+    (typeinf_ok
+       (Formula.mk_and
+          (Formula.mk_random draw [ (x, T_int.SInt) ] int_use)
+          bool_use));
+  let ill_let =
+    Term.mk_let_term x T_int.SInt (int 0) (var x T_bool.SBool)
+  in
+  check "type inference constrains a term-let body by its binder"
+    (not (typeinf_ok (Formula.eq ill_let (T_bool.mk_true ()))));
+  let good_let =
+    Term.mk_let_term x T_int.SInt (int 0) (var x T_int.SInt)
+  in
+  check "type inference shadows and restores a term-let binder"
+    (typeinf_ok ~senv:(outer T_bool.SBool)
+       (Formula.mk_and (Formula.eq good_let (int 0)) bool_use));
+  let lambda =
+    T_array.mk_lambda (x, T_int.SInt) T_int.SInt (var x T_int.SInt)
+  in
+  check "type inference shadows and restores an array-lambda binder"
+    (typeinf_ok ~senv:(outer T_bool.SBool)
+       (Formula.mk_and (Formula.eq lambda lambda) bool_use));
+  let p = Ident.Pvar "typeinf_scope_p" in
+  let fix body actual =
+    Formula.mk_atom
+      (Atom.mk_app
+         (Predicate.mk_fix Predicate.Mu p [ (x, T_int.SInt) ] body)
+         [ actual ])
+  in
+  check "type inference scopes a fixpoint formal"
+    (typeinf_ok ~senv:(outer T_bool.SBool)
+       (Formula.mk_and (fix int_use (int 0)) bool_use));
+  check "type inference checks a fixpoint actual against its formal"
+    (not (typeinf_ok (fix int_use (T_bool.mk_true ()))));
+  let self = Ident.pvar_to_tvar p in
+  let recursive_body =
+    Formula.mk_atom
+      (Atom.mk_pvar_app p [ T_int.SInt ] [ var x T_int.SInt ])
+  in
+  let self_use = Formula.eq (var self T_bool.SBool) (T_bool.mk_true ()) in
+  check "type inference shadows and restores a fixpoint self binding"
+    (typeinf_ok
+       ~senv:
+         (Map.Poly.of_alist_exn
+            [ (x, T_bool.SBool); (self, T_bool.SBool) ])
+       (Formula.mk_and (fix recursive_body (int 0)) self_use));
+  let p = Ident.Pvar "typeinf_letrec_p" in
+  let q = Ident.Pvar "typeinf_letrec_q" in
+  let px = tv "typeinf_letrec_x" in
+  let qx = tv "typeinf_letrec_y" in
+  let papp name sort actual =
+    Formula.mk_atom (Atom.mk_pvar_app name [ sort ] [ actual ])
+  in
+  let def name arg body : Formula.t Formula.def =
+    { kind = Predicate.Mu; name; args = [ arg ]; body }
+  in
+  let p_int body = def p (px, T_int.SInt) body in
+  let p_zero = papp p T_int.SInt (int 0) in
+  check "type inference checks a letrec definition body"
+    (not
+       (typeinf_ok
+          (Formula.mk_letrec
+             [
+               p_int
+                 (Formula.eq (var px T_bool.SBool) (T_bool.mk_true ()));
+             ]
+             p_zero)));
+  check "type inference checks a letrec actual against its formal"
+    (not
+       (typeinf_ok
+          (Formula.mk_letrec [ p_int (Formula.mk_true ()) ]
+             (papp p T_bool.SBool (T_bool.mk_true ())))));
+  let mutual_defs =
+    [
+      p_int (papp q T_int.SInt (var px T_int.SInt));
+      def q (qx, T_int.SInt) (papp p T_int.SInt (var qx T_int.SInt));
+    ]
+  in
+  check "type inference accepts mutually recursive letrec definitions"
+    (typeinf_ok (Formula.mk_letrec mutual_defs p_zero));
+  let p_term = Ident.pvar_to_tvar p in
+  let outer_p_use =
+    Formula.eq (var p_term T_bool.SBool) (T_bool.mk_true ())
+  in
+  check "type inference restores an outer name after letrec"
+    (typeinf_ok ~senv:(Map.Poly.singleton p_term T_bool.SBool)
+       (Formula.mk_and
+          (Formula.mk_letrec [ p_int (Formula.mk_true ()) ] p_zero)
+          outer_p_use));
+  let collision_p = Ident.Pvar "typeinf_fix_collision" in
+  let collision_x = Ident.pvar_to_tvar collision_p in
+  let collision_actual = var collision_x T_int.SInt in
+  let collision_body =
+    Formula.mk_and
+      (Formula.eq collision_actual (int 0))
+      (papp collision_p T_int.SInt collision_actual)
+  in
+  let collision_fix =
+    Formula.mk_atom
+      (Atom.mk_app
+         (Predicate.mk_fix Predicate.Mu collision_p
+            [ (collision_x, T_int.SInt) ] collision_body)
+         [ int 0 ])
+  in
+  check "type inference separates a fixpoint formal from its predicate"
+    (typeinf_ok collision_fix);
+  let shadowed_collision_body =
+    Formula.mk_and
+      (Formula.mk_forall [ (collision_x, T_bool.SBool) ]
+         (Formula.eq (var collision_x T_bool.SBool) (T_bool.mk_true ())))
+      (papp collision_p T_int.SInt collision_actual)
+  in
+  check "type inference preserves an inner shadow of a colliding formal"
+    (typeinf_ok
+       (Formula.mk_atom
+          (Atom.mk_app
+             (Predicate.mk_fix Predicate.Mu collision_p
+                [ (collision_x, T_int.SInt) ] shadowed_collision_body)
+             [ int 0 ])));
+  let ill_collision_body =
+    Formula.mk_and
+      (Formula.eq (var collision_x T_bool.SBool) (T_bool.mk_true ()))
+      (papp collision_p T_int.SInt collision_actual)
+  in
+  check "type inference still constrains a colliding fixpoint formal"
+    (not
+       (typeinf_ok
+          (Formula.mk_atom
+             (Atom.mk_app
+                (Predicate.mk_fix Predicate.Mu collision_p
+                   [ (collision_x, T_int.SInt) ] ill_collision_body)
+                [ int 0 ]))));
+  let mutual_p = Ident.Pvar "typeinf_collision_mutual_p" in
+  let mutual_q = Ident.Pvar "typeinf_collision_mutual_q" in
+  let q_formal = Ident.pvar_to_tvar mutual_q in
+  let mutual_defs =
+    [
+      def mutual_p (q_formal, T_int.SInt)
+        (papp mutual_q T_int.SInt (var q_formal T_int.SInt));
+      def mutual_q (qx, T_int.SInt) (Formula.mk_true ());
+    ]
+  in
+  check "type inference separates letrec formals from sibling predicates"
+    (typeinf_ok
+       (Formula.mk_letrec mutual_defs
+          (papp mutual_p T_int.SInt (int 0))))
+
 let test_decimal_source_ranks () =
   let parse source = Sexp.of_string source in
   let read ~inline source =
@@ -3909,6 +4201,8 @@ let () =
       test_extension_symbol_collisions;
       test_definition_site_capture;
       test_random_binder_scope;
+      test_typeinf_constructor_arguments;
+      test_typeinf_lexical_scope;
       test_decimal_source_ranks;
       test_quoted_literal_names;
       test_mixed_numeric_source;

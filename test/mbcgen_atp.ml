@@ -15,7 +15,10 @@
    4. under [Annotated], an ATP operation handled by a clause that does not
       resume its continuation in tail position is refused, and a
       tail-resumptive clause for it is accepted; under [Off] neither is
-      refused.
+      refused;
+   5. the exact final [| _ -> None] case required by OCaml's open effect
+      interface is ignored by the shared handler reader, while other wildcard
+      cases are not mistaken for it.
 
    Run from the repository root (it reads the RCaml solver configuration).
    Prints one line per check and exits non-zero on a failure. *)
@@ -324,5 +327,53 @@ let h () = perform_atp Tick
       check
         (sprintf "Off: a %s clause is not refused" name)
         (not (refused ~annotated:false (handler clause))));
+  (* 5: the declared-interface spelling of an exhaustive handler.  This goes
+     through [RCaml.MBcgen], the generator instantiated by both RCaml and
+     EffCaml; the switch changes ATP classification, not catch-all reading. *)
+  let handler_with_tail tail =
+    sprintf
+      {|let main () =
+  match_with (fun () -> perform Ask + 1) ()
+    { retc = (fun x -> x); exnc = raise;
+      effc = (fun (type b) (e : b eff) -> match e with
+        | Ask -> Some (fun (k : (b, _) continuation) -> continue k 41)
+        | Get -> Some (fun (k : (b, _) continuation) -> continue k 0)
+        | Tick -> Some (fun (k : (b, _) continuation) -> continue k ())
+        %s) }
+|}
+      tail
+  in
+  let accepted ~annotated src =
+    try not (refused ~annotated src) with _ -> false
+  in
+  List.iter [ false; true ] ~f:(fun annotated ->
+      let mode = if annotated then "Annotated" else "Off" in
+      check (mode ^ ": final wildcard None is ignored")
+        (accepted ~annotated (handler_with_tail "| _ -> None"));
+      check (mode ^ ": wildcard Some is not ignored")
+        (not
+           (accepted ~annotated
+              (handler_with_tail
+                 "| _ -> Some (fun (_ : (b, _) continuation) -> 0)")));
+      check (mode ^ ": a non-final wildcard None is not ignored")
+        (let src =
+           {|let main () =
+  match_with (fun () -> perform Ask) ()
+    { retc = (fun x -> x); exnc = raise;
+      effc = (fun (type b) (e : b eff) -> match e with
+        | _ -> None
+        | Ask -> Some (fun (k : (b, _) continuation) -> continue k 41)) }
+|}
+         in
+         not (accepted ~annotated src));
+      check (mode ^ ": a sole wildcard None is not ignored")
+        (let src =
+           {|let main () =
+  match_with (fun () -> perform Ask) ()
+    { retc = (fun x -> x); exnc = raise;
+      effc = (fun (type b) (_e : b eff) -> match _e with | _ -> None) }
+|}
+         in
+         not (accepted ~annotated src)));
   printf "%d failed\n" !failures;
   if !failures > 0 then exit 1

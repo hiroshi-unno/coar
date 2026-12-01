@@ -3,8 +3,9 @@
 
   exception SyntaxError of string
 
-  let float_of_string_safe s =
-    try Q.of_string s with _ -> raise (SyntaxError ("Invalid float: " ^ s))
+  let float_of_string_safe ?(convert = Q.of_string) s =
+    try convert s
+    with Invalid_argument _ -> raise (SyntaxError ("Invalid float: " ^ s))
 }
 
 let space = ' ' | '\t'

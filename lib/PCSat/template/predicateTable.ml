@@ -679,7 +679,13 @@ struct
     let pred = Logic.Term.mk_lambda binders (Logic.BoolTerm.and_of conjuncts) in
     let constrs =
       List.concat_map gens ~f:(fun ((g, t), (_, cs, _, _)) ->
-          List.map cs ~f:(fun (hard, l, c) -> (hard, At (g, t, l), c)))
+          List.map cs ~f:(fun (hard, l, c) ->
+              (* the row's label goes to the row, and a bound its atoms need
+                 stays recognisable as one ([Function.with_atom_bounds]) *)
+              match l with
+              | BoundOfSingleTermAtoms l ->
+                  (hard, BoundOfSingleTermAtoms (At (g, t, l)), c)
+              | l -> (hard, At (g, t, l), c)))
     in
     let senv =
       List.fold gens ~init:Map.Poly.empty ~f:(fun acc (_, (_, _, senv, _)) ->
@@ -800,4 +806,6 @@ struct
   (* the rows' templates may read the generated qualifiers; [true] is the
      answer that is always safe *)
   let reads_generated_qualifiers () = true
+
+  let reads_learned_qualifiers () = true
 end

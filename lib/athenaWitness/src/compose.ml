@@ -42,7 +42,9 @@
    (a path that ends inside a generated check function, such as an overflow
    check, ends at a call of that function, and the operation it checks is
    determined by its name), narrowed to those in the function the end line
-   names as the helper's caller when it names one and some are. Among those left, the one at the smallest input
+   names as the helper's caller when it names one and some are, then to
+   those after the path's last state, then to those on the caller's
+   [target_line] when it gives one and some are. Among those left, the one at the smallest input
    position is taken: a witness at a target the violation is not reached at
    is merely not confirmed, which scores as no witness at all. *)
 
@@ -60,6 +62,9 @@ type request = {
   uuid : string;
   creation_time : string;
   invariant_lines : Invariants.line list;  (** --invariants; empty without it *)
+  target_line : int option;
+      (** --target-line: among several candidate targets, those on this input
+          line; the caller learnt it from a run that checked that line alone *)
 }
 
 type outcome =
@@ -455,17 +460,47 @@ let violation r note =
               after)
       | _ -> candidates
     in
+    (* A target line the caller determined (a run that checked only that
+       line's operations and found a violation) decides among several. *)
+    let candidates =
+      match (candidates, r.target_line) with
+      | _ :: _ :: _, Some l -> (
+          match
+            List.filter
+              (fun ((pos : Record.input_position), _) -> pos.line = l)
+              candidates
+          with
+          | [] ->
+              note (Printf.sprintf "no target on line %d, the given target line" l);
+              candidates
+          | on_line ->
+              note
+                (Printf.sprintf "%d of %d targets on line %d, the given target line"
+                   (List.length on_line) (List.length candidates) l);
+              on_line)
+      | _ -> candidates
+    in
     let pos =
       match candidates with
       | [] -> no_witness "no target of %s in the source map" name
       | [ (pos, _) ] -> pos
       | (pos, _) :: rest ->
+          (* the lines, in the order given, without repeats: a caller reads
+             them to find which line the violation is at *)
+          let lines =
+            List.fold_left
+              (fun acc ((p : Record.input_position), _) ->
+                if List.mem p.line acc then acc else acc @ [ p.line ])
+              [] candidates
+          in
           note
             (Printf.sprintf
-               "guessed the target: %d candidates for %s, took the first (line \
-                %d)"
+               "guessed the target: %d candidates for %s on lines %s, took the \
+                first (line %d)"
                (1 + List.length rest)
-               name pos.line);
+               name
+               (String.concat ", " (List.map string_of_int lines))
+               pos.line);
           pos
     in
     let location =

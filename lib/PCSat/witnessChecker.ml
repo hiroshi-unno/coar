@@ -67,6 +67,28 @@ let str_of_report what r =
 
 let timeout = Some 5000
 
+(* Allocate one name for each reduced predicate before building any erasure
+   formula.  The map is shared by the definitions and the clauses checked
+   against them; allocating at either use site would let their choices drift.
+   [erased] is a set, so folding its ordered list makes suffix assignment
+   independent of clause traversal order. *)
+let reduced_predicate_names ~reserved erased =
+  let occupied = ref reserved in
+  let fresh base =
+    let rec loop i =
+      let name = if i = 0 then base else sprintf "%s%d" base i in
+      if Set.mem !occupied name then loop (i + 1)
+      else (
+        occupied := Set.add !occupied name;
+        Ident.Pvar name)
+    in
+    loop 0
+  in
+  List.fold (Set.to_list erased) ~init:Map.Poly.empty ~f:(fun acc pv ->
+      let pvar = Ident.tvar_to_pvar pv in
+      let reduced = fresh (Ident.name_of_tvar pv ^ "#reduced") in
+      Map.Poly.set acc ~key:pvar ~data:reduced)
+
 (* Every read of a sequence concatenation is split by index before a formula
    is handed to Z3 here: [nth (a ++ b) j] becomes an [ite] over whether [j]
    falls in [a], in [b], or in neither, and the third branch keeps the original
@@ -346,12 +368,34 @@ let valid_by_instances ?(seq_as_array = false) ?matched ?ladder
 let retry_budget_ms = 5000
 let retry_file_count = Atomic.make 0
 
-(* [true] iff [tool args FILE], FILE holding [text], prints [unsat] first *)
+(* [true] iff [tool args FILE], FILE holding [text], exits 0 with [unsat]
+   first.  Each call also counts how it ended as the event
+   [<tool>-outcome/checker/<outcome>] ([Cvc5Proof.classify]: unsat, sat,
+   unknown, timeout, parse-error, error, crashed -- ended by a signal not sent
+   by the clock -- or none), so a report that leaves a constraint unchecked
+   says whether the solver declined, ran out of time, could not read the text
+   or crashed, four different causes.  [COAR_CVC5_RETRY_DUMP=<dir>] writes
+   each text asked to <dir> as [checker_<tool>_p<pid>_<n>.smt2], and
+   [COAR_CVC5_RETRY_LOG=<file>] appends one line per call with its outcome
+   (with the signal and the first lines printed for a crash or an error). *)
 let unsat_by_process tool args text =
-  let file =
-    sprintf "temp_check_%s_p%d_%d.smt2" tool
-      (Pid.to_int @@ Core_unix.getpid ())
-      (Atomic.fetch_and_add retry_file_count 1)
+  let n = Atomic.fetch_and_add retry_file_count 1 in
+  let pid = Pid.to_int @@ Core_unix.getpid () in
+  let file = sprintf "temp_check_%s_p%d_%d.smt2" tool pid n in
+  let counted outcome =
+    (* counted only: how the call ended; changes nothing *)
+    Common.PhaseTime.event_here
+      (sprintf "%s-outcome/checker/%s" tool (Cvc5Proof.outcome_name outcome))
+  in
+  let dumped =
+    match Cvc5Proof.dump_dir () with
+    | None -> "-"
+    | Some dir -> (
+        let name = sprintf "%s/checker_%s_p%d_%d.smt2" dir tool pid n in
+        try
+          Out_channel.write_all name ~data:text;
+          name
+        with e when not (Common.Timer.is_async e) -> "-")
   in
   Exn.protect
     ~finally:(fun () ->
@@ -363,37 +407,49 @@ let unsat_by_process tool args text =
       if String.equal tool "cvc5" then
         Common.PhaseTime.event_here "cvc5-call/checker";
       match
-        Common.Util.Command.sync_command "timeout"
-          ([
-             (* SIGTERM alone did not stop cvc5 on a 4 MB question: the
-                route took 35 s against the 7 s of this clock *)
-             "-k";
-             "1";
-             Int.to_string ((retry_budget_ms / 1000) + 2);
-             Common.Util.Command.resolve_tool tool;
-           ]
-          @ args @ [ file ])
-          []
+        (* SIGTERM alone did not stop cvc5 on a 4 MB question: the route
+           took 35 s against the 7 s of this clock, hence the SIGKILL one
+           second after it *)
+        Cvc5Proof.run_with_status
+          ~secs:((retry_budget_ms / 1000) + 2)
+          tool (args @ [ file ])
       with
-      | first :: _ -> String.equal (String.strip first) "unsat"
-      | [] -> false
-      | exception e when not (Common.Timer.is_interrupt e) -> false)
+      | lines, status ->
+          let outcome = Cvc5Proof.classify ~status lines in
+          counted outcome;
+          Cvc5Proof.append_log
+            (sprintf "%s-check site=checker outcome=%s%s text=%s" tool
+               (Cvc5Proof.outcome_name outcome)
+               (match outcome with
+               | Cvc5Proof.Crashed sg ->
+                   sprintf " signal=%d first=%s" sg (Cvc5Proof.excerpt lines)
+               | Cvc5Proof.Parse_error | Cvc5Proof.Other_error ->
+                   sprintf " first=%s" (Cvc5Proof.excerpt lines)
+               | _ -> "")
+               dumped);
+          (match outcome with Cvc5Proof.Unsat -> true | _ -> false)
+      | exception e when not (Common.Timer.is_interrupt e) ->
+          counted Cvc5Proof.Other_error;
+          false)
 
-(* With [Cvc5Proof.unindex_recursive] set, Z3's indexed spelling of a
-   recursive function's application is rewritten first
-   ([Cvc5Proof.unindex_recursive_text]); a text that rewrite declines is not
-   asked, which reads as no answer like any other refusal. *)
+(* The text is made cvc5's ([Cvc5Proof.for_cvc5]: a recursive function's
+   application in plain spelling under the configured policy, the operator
+   spellings and reserved names cvc5 reads); a text that rewrite declines is
+   not asked, which reads as no answer like any other refusal.  Why: Z3
+   prints every application of a [define-funs-rec] function as [((_ f 0) x)],
+   which cvc5 refuses at parse time; this route used to read only the
+   process-wide legacy switch for the plain spelling, which the configured
+   policy does not set, and on a Rust-derived coroutine input every one of its
+   calls was such a parse error.  Only [unsat] passes a constraint, so the
+   rewrite can add passed constraints to a report and changes no verdict. *)
 let unsat_by_cvc5 text =
-  match
-    if !Cvc5Proof.unindex_recursive then Cvc5Proof.unindex_recursive_text text
-    else Some text
-  with
+  match Cvc5Proof.for_cvc5 text with
   | None -> false
   | Some text ->
       unsat_by_process "cvc5"
         ([ "--enum-inst"; sprintf "--tlimit=%d" retry_budget_ms ]
         @ Cvc5Proof.options_for text)
-        (text ^ "(check-sat)\n")
+        text
 
 let unsat_by_z3_process text =
   unsat_by_process "z3"
@@ -981,7 +1037,7 @@ let check_kind_constraints ~id ?(certs = Map.Poly.empty) ?(only = fun _ -> true)
             List.map
               (match which with `X -> px | `Y -> py)
               ~f:(fun (d, rs) ->
-                (T_bool.let_formula (rename (T_bool.of_formula d)),
+                (Formula.alpha_rename_vars raw bools calls d,
                  List.map rs ~f:rename))) )
     in
     let groups =
@@ -1345,9 +1401,7 @@ let check_kind_constraints ~id ?(certs = Map.Poly.empty) ?(only = fun _ -> true)
                                Map.Poly.set calls ~key:(x, sort) ~data:y
                              else calls))
                       in
-                      T_bool.let_formula
-                        (Formula.alpha_rename_term_vars raw bools calls
-                           (T_bool.of_formula body))
+                      Formula.alpha_rename_vars raw bools calls body
                     in
                     let dec =
                       Formula.or_of
@@ -3062,7 +3116,26 @@ and check_preprocessing ~id orig (w : UnsatWitness.t) =
          [P'(rest) <=> Q_k xs_k ... Q_1 xs_1. P(all)], the last committed
          phase outermost, RAF positions existential, FAR positions universal
          *)
-      let reduced_name pv = Ident.Pvar (Ident.name_of_tvar pv ^ "#reduced") in
+      let used_clauses = clauses_used w in
+      let predicate_names pvs =
+        Set.fold pvs ~init:String.Set.empty ~f:(fun acc pv ->
+            Set.add acc (Ident.name_of_tvar pv))
+      in
+      let reserved_reduced_names =
+        List.fold used_clauses
+          ~init:
+            (Set.union
+               (predicate_names (Map.key_set osenv))
+               (predicate_names (Map.key_set (PCSP.Problem.senv_of pre))))
+          ~f:(fun acc c -> Set.union acc (predicate_names (Clause.pvs_of c)))
+        |> fun names -> Set.union names (predicate_names erased)
+      in
+      let reduced_names =
+        reduced_predicate_names ~reserved:reserved_reduced_names erased
+      in
+      let reduced_name pv =
+        Map.Poly.find_exn reduced_names (Ident.tvar_to_pvar pv)
+      in
       let erasure_defs pvs =
         List.filter_map (Set.to_list pvs) ~f:(fun pv ->
             let pvar = Ident.tvar_to_pvar pv in
@@ -3113,7 +3186,7 @@ and check_preprocessing ~id orig (w : UnsatWitness.t) =
       in
       let csenv = clause_senv w in
       let r =
-        List.fold (clauses_used w) ~init:empty ~f:(fun r c ->
+        List.fold used_clauses ~init:empty ~f:(fun r c ->
             let pvs = Clause.pvs_of c in
             let erased_here = Set.filter pvs ~f:(Set.mem erased) in
             let defs_er = erasure_defs erased_here in
@@ -3324,6 +3397,7 @@ and check_preprocessing ~id orig (w : UnsatWitness.t) =
         List.filter_map named_defs ~f:(fun (pv', d) ->
             if order_of pv' < order then Some d else None)
       in
+      let underivable_in_orig = lazy (PCSP.Problem.underivable_pvars orig) in
       let check_def r (pv, def) =
         let name = Ident.name_of_tvar pv in
         match Map.Poly.find (PCSP.Problem.elimination_reasons_of pre) pv with
@@ -3418,6 +3492,22 @@ and check_preprocessing ~id orig (w : UnsatWitness.t) =
                     "a definition was recorded for %s, which was replaced by \
                      an existential over its result and therefore has none"
                     name))
+        | Some (Underivable, _) ->
+            (* satisfiability-preserving, not implied: the side condition is
+               that no clause derives the predicate.  It is re-read on the
+               original problem; a predicate the preprocessing introduced (a
+               copy made by a split) or one that became underivable only after
+               earlier steps is [Unchecked], never [Failed] *)
+            if Set.mem (Lazy.force underivable_in_orig) pv then
+              passed_kind r "def: no clause derives it"
+            else
+              add r
+                (Unchecked
+                   (sprintf
+                      "%s was set to false as underivable, which the original \
+                       problem does not show by itself: an earlier step must \
+                       have removed its derivations"
+                      name))
         | Some (Unused, _) ->
             (* the default is justified by the steps that removed the
                occurrences, which this stage does not re-derive.  What it can

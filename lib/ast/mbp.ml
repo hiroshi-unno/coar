@@ -1152,6 +1152,27 @@ module FinDom = struct
                 imin k (acc + prod))
       | _ -> imin 1 k
 
+  (* [card_upto] counts a sort it cannot size (an uninterpreted sort, a bit-vector of unknown
+     width, anything else unlisted) as one element: a lower bound in every model, not the
+     cardinality.  [card_is_fixed] holds when no such sort is reachable, so the count is the
+     same in every model of the background theory.  A recursive occurrence does not spoil the
+     answer; the other fields decide it. *)
+  let rec card_is_fixed his sort =
+    List.exists his ~f:(fun s -> Stdlib.(s = sort))
+    ||
+    let his = sort :: his in
+    match sort with
+    | T_int.SInt | T_real.SReal | T_string.SString | T_bool.SBool
+    | T_bv.SBV (Some _) ->
+        true
+    | T_tuple.STuple sorts -> List.for_all sorts ~f:(card_is_fixed his)
+    | T_array.SArray (idx_s, elem_s) ->
+        card_is_fixed his idx_s && card_is_fixed his elem_s
+    | T_dt.SDT dt ->
+        List.for_all (Datatype.conses_of dt) ~f:(fun cons ->
+            List.for_all (Datatype.sorts_of_cons dt cons) ~f:(card_is_fixed his))
+    | _ -> false
+
   let rec val_eq v1 v2 =
     match (v1, v2) with
     | Value.BV (s1, b1), Value.BV (s2, b2) -> (
@@ -1193,6 +1214,15 @@ module FinDom = struct
         Some t
     | _ -> None
 
+  (* Projects [x] of the finite sort [sort] out of [atoms], whose only atoms mentioning [x]
+     are [x != t].  With [n] partners [t], [x] exists iff the partners leave a value free:
+     always when [|sort| > n] (the result drops the disequalities), and otherwise iff they
+     take at most [|sort| - 1] distinct values, which the model-chosen value classes witness
+     (the result equates each class).  The second case needs the exact cardinality in every
+     model; where it depends on an uninterpreted sort (D = A(U) | B has two elements when
+     [|U| = 1] and more otherwise) the class equations would claim [x] exists in a model with
+     [|U| = 1] where it does not, so [None] is returned and the caller must project [x] some
+     other way.  The first case uses only a lower bound and stays. *)
   let elim_diseq ~print model x sort atoms =
     let partners, rest =
       Set.fold atoms ~init:([], Set.Poly.empty) ~f:(fun (ps, rs) atom ->
@@ -1206,7 +1236,15 @@ module FinDom = struct
       @@ lazy
            (sprintf "[mbp findom] %s: n=%d < |D| -> top" (Ident.name_of_tvar x)
               n);
-      rest)
+      Some rest)
+    else if not (card_is_fixed [] sort) then (
+      print
+      @@ lazy
+           (sprintf
+              "[mbp findom] %s: n=%d >= the lower bound, but |D| varies with \
+               the model -> declined"
+              (Ident.name_of_tvar x) n);
+      None)
     else (
       print
       @@ lazy
@@ -1217,7 +1255,7 @@ module FinDom = struct
           | rep :: others -> List.map others ~f:(fun t -> mk_eq rep t)
           | [] -> [])
       in
-      Set.union rest (Set.Poly.of_list eqs))
+      Some (Set.union rest (Set.Poly.of_list eqs)))
 end
 
 module LRA = struct
@@ -1334,7 +1372,17 @@ module LRA = struct
     | None, _ -> None
     | Some t, (_, eps) -> Some (t, eps)
 
-  let model_based_projection ~print model tvar atoms =
+  (* Loos-Weispfenning style projection of the real [tvar] under [model]
+     (Bjorner and Janota, "Playing with Quantified Satisfaction", LPAR 2015,
+     section 2.3): the result holds in [model] and implies [exists tvar.
+     /\ atoms].  With [one_sided_rest], a variable bounded on one side only
+     (after disequalities are oriented by the model) is projected to the atoms
+     not mentioning it, since [exists x. rest /\ /\_i l_i <(=) x] is
+     equivalent to [rest] over the reals when [x] does not occur in [rest]
+     (the test point is +oo, resp. -oo); the default instead keeps the order
+     atoms between the bounds, which is also sound but stronger than needed.
+     If an atom of [rest] still mentions [tvar], the default rule is used. *)
+  let model_based_projection_gen ~one_sided_rest ~print model tvar atoms =
     match Set.find_map atoms ~f:(eq_atom tvar) with
     | Some t ->
         let sub = Map.Poly.singleton tvar t in
@@ -1412,7 +1460,14 @@ module LRA = struct
              (sprintf "[mbp lra] rest: %s"
              @@ String.concat_map_set ~sep:", " rest ~f:(fun atm ->
                  sprintf "%s" (Atom.str_of atm)));
+        let one_sided_exact =
+          one_sided_rest
+          && (not @@ Set.exists rest ~f:(fun atm -> Set.mem (Atom.tvs_of atm) tvar))
+        in
         match (lub, glb) with
+        | (Some _, None | None, Some _) when one_sided_exact ->
+            print @@ lazy "[mbp lra] one-sided: projected to rest";
+            rest
         | Some (lub, _), Some (glb, glb_eps) ->
             Set.Poly.union_list
               [
@@ -1461,6 +1516,18 @@ module LRA = struct
         | None, None ->
             let sub = Map.Poly.singleton tvar @@ Term.mk_dummy T_real.SReal in
             Set.Poly.map rest ~f:(Atom.subst sub))
+
+  let model_based_projection ~print model tvar atoms =
+    model_based_projection_gen ~one_sided_rest:false ~print model tvar atoms
+end
+
+(* The real projection with the exact one-sided rule of
+   [LRA.model_based_projection_gen]; everything else is [LRA]'s. *)
+module LRA_one_sided = struct
+  include LRA
+
+  let model_based_projection ~print model tvar atoms =
+    model_based_projection_gen ~one_sided_rest:true ~print model tvar atoms
 end
 
 module LIA = struct
@@ -5739,10 +5806,24 @@ module ADT = struct
               let tvars' =
                 List.filter tvars ~f:(fun v -> not (Ident.tvar_equal v x))
               in
+              (* [elim_diseq] reads only atoms of the shape [x != t]; it passes any other atom
+                 through unchanged, so one mentioning [x] elsewhere (an array index
+                 [a[cons 2 x]], with [x] a field variable introduced by [del_sel]) would leave
+                 [x] in the projection.  Such an atom sends [x] to [elim_other], which
+                 substitutes the model's value. *)
+              let only_diseqs =
+                Set.for_all atoms ~f:(fun a ->
+                    (not (Set.mem (Atom.fvs_of a) x))
+                    || Option.is_some (FinDom.diseq_atom x a))
+              in
               match Map.Poly.find model x with
-              | Some (Term.FunApp (T_dt.DTCons (_, _, dt), _, _)) ->
-                  model_based_projection_aux ~print model tvars'
-                  @@ elim_diseq ~print model x dt atoms
+              | Some (Term.FunApp (T_dt.DTCons (_, _, dt), _, _)) when only_diseqs
+                -> (
+                  match elim_diseq ~print model x dt atoms with
+                  | Some atoms -> model_based_projection_aux ~print model tvars' atoms
+                  | None ->
+                      model_based_projection_aux ~print model tvars'
+                      @@ elim_other ~print model x atoms)
               | _ ->
                   model_based_projection_aux ~print model tvars'
                   @@ elim_other ~print model x atoms

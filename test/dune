@@ -1,7 +1,62 @@
 (executable
+ (name tb_classifier_keys)
+ (libraries core CoAR.PCSat.classification)
+ (modules tb_classifier_keys))
+
+; Is predicate-head equality total when signatures or tester symbols carry
+; polymorphic sorts whose bound-variable sets contain comparator closures?
+;   dune build test/predicate_equality.exe &&
+;     ./_build/default/test/predicate_equality.exe
+; Expected: "12 predicate-equality checks, 0 violations", exit 0.
+(executable
+ (name predicate_equality)
+ (libraries core CoAR.ast CoAR.PCSat.resolution)
+ (modules predicate_equality))
+
+; Does the persistent-frame interpolation key alpha-rename binders without
+; capturing a free name on either side of the query?
+(executable
+ (name mucyc_frame_left_key)
+ (libraries core CoAR.ast CoAR.MuCyc)
+ (modules mucyc_frame_left_key))
+
+(executable
  (name skolem_witness_kinds)
  (libraries core CoAR.ast CoAR.muCLP CoAR.pCSP CoAR.SMT)
  (modules skolem_witness_kinds))
+
+; Do diagnostic census writers release their serialization mutex when their
+; file or channel I/O is interrupted by the process timer?
+;   dune build test/census_write_timeout.exe && ./_build/default/test/census_write_timeout.exe
+(executable
+ (name census_write_timeout)
+ (libraries core core_unix.filename_unix core_unix.sys_unix unix CoAR.common CoAR.ast
+   CoAR.Z3Smt)
+ (modules census_write_timeout))
+
+; Do the process-wide act and qualifier-elimination censuses serialize calls
+; from solver domains, through their production entry points?
+;   dune build test/census_mutex_lifetime.exe && ./_build/default/test/census_mutex_lifetime.exe
+(executable
+ (name census_mutex_lifetime)
+ (libraries core unix CoAR.common CoAR.ast)
+ (modules census_mutex_lifetime))
+
+; Does MemProfile release its callback mutexes and full-major ownership after
+; an asynchronous exception, while still admitting only one full-major owner?
+;   dune build test/memprofile_async_cleanup.exe && ./_build/default/test/memprofile_async_cleanup.exe
+(executable
+ (name memprofile_async_cleanup)
+ (libraries unix threads.posix CoAR.common)
+ (modules memprofile_async_cleanup))
+
+; Are MemProfile's multi-counter updates atomic under interruption, and is
+; full-major admission decided from one locked state?
+;   dune build test/memprofile_consistency.exe && ./_build/default/test/memprofile_consistency.exe
+(executable
+ (name memprofile_consistency)
+ (libraries unix threads.posix CoAR.common)
+ (modules memprofile_consistency))
 
 (executable
  (name athena_process_stop)
@@ -77,6 +132,22 @@
  (libraries core core_unix.sys_unix core_unix.filename_unix CoAR.common CoAR.ast
    CoAR.muCLP CoAR.pCSP CoAR.HOMC CoAR.LTS CoAR.QFL CoAR.SGCL CoAR.pGCL CoAR.SyGuS CoAR.HOSAT CoAR.HOMCSat CoAR.DQSAT CoAR.Printer CoAR.SMT CoAR.PLTS CoAR.c CoAR.SAT camlzip unix yojson compiler-libs.common CoAR.RCaml CoAR.EffCaml)
  (modules round_trip))
+
+; Does HOMCSat's sort check give a shadowing binder its own sort while keeping
+; the outermost-first environment order needed by generated HORS parameters?
+;   dune build test/hosat_shadow_sort.exe && ./_build/default/test/hosat_shadow_sort.exe
+(executable
+ (name hosat_shadow_sort)
+ (libraries core CoAR.common CoAR.HOMC CoAR.HOSAT CoAR.HOMCSat)
+ (modules hosat_shadow_sort))
+
+; Does each T2 read carry its block-update semantics as an argument, so a
+; simultaneous reader cannot alter an omitted argument's sequential default?
+;   dune build test/lts_block_reading_isolation.exe && ./_build/default/test/lts_block_reading_isolation.exe
+(executable
+ (name lts_block_reading_isolation)
+ (libraries core CoAR.ast CoAR.LTS)
+ (modules lts_block_reading_isolation))
 
 ; Do the TRecS and Bitwuzla wrappers turn every output their tool can print (each verdict, an
 ; error line, empty, short or truncated output, a failed exit) into the right answer or a
@@ -466,6 +537,33 @@
  (name lts_conversion_options)
  (libraries core CoAR CoAR.LTS)
  (modules lts_conversion_options))
+
+; Sequent comparison must not use polymorphic equality through SPoly's
+; comparator closure.
+(executable
+ (name mucyc_sequent_equality)
+ (libraries core CoAR.ast CoAR.MuCyc)
+ (modules mucyc_sequent_equality))
+
+; Vocabulary-refinement path construction compares shared parameter sorts
+; without following SPoly's comparator closure.
+(executable
+ (name muval_varrefine_sort)
+ (libraries core CoAR.ast CoAR.MuVal)
+ (modules muval_varrefine_sort))
+; Sequence pinning and congruence witness matching compare sorts structurally:
+; an SPoly contains a Set.Poly comparator closure and cannot be compared with
+; polymorphic equality.
+(executable
+ (name seq_sort_equality)
+ (libraries core CoAR.ast CoAR.PCSat.common)
+ (modules seq_sort_equality))
+
+; QFL ranking iterations key polymorphic predicates by their declared names.
+(executable
+ (name muval_qfl_pred_keys)
+ (libraries core CoAR CoAR.ast CoAR.QFL CoAR.MuVal)
+ (modules muval_qfl_pred_keys))
 
 ; Semantic round trips through all finite Boolean equation families.
 (executable
@@ -912,7 +1010,8 @@
 ; compared write, an array equality, a bound array, a literal, a lambda, a partial curried read;
 ; eight recorded counterexample queries undecided as arrays at 2 s are decided as functions, and
 ; each read-back model satisfies the array formula; unsat stays unsat; read-back shapes agree
-; with the function.  Run from the repository root:
+; with the function; the length-restricted attempt's sat models satisfy the original, and its unsat
+; falls back.  Run from the repository root:
 ;   dune build test/arrays_as_functions.exe && ./_build/default/test/arrays_as_functions.exe
 (executable
  (name arrays_as_functions)
@@ -1262,6 +1361,15 @@
  (libraries core zarith CoAR.ast CoAR.PCSat.coordination)
  (modules shared_premise_inst))
 
+; Does quantified-premise preprocessing handle multiple candidate terms and
+; extensionally equal SPoly terms without comparing Set.Poly or Map.Poly
+; comparator closures?  No solver runs.
+;   dune build test/quantified_premise_inst.exe && ./_build/default/test/quantified_premise_inst.exe
+(executable
+ (name quantified_premise_inst)
+ (libraries core zarith CoAR.ast CoAR.pCSP)
+ (modules quantified_premise_inst))
+
 ; Opening a counterexample's equal-valued variables together as one parameter
 ; (ExClauseSet.of_model_with_subst ~group_equal, the validator's
 ; partial_model_group_equal_values): the equated pair of a step clause becomes one
@@ -1337,6 +1445,14 @@
  (name piece_groups)
  (libraries core CoAR.ast CoAR.Z3Smt CoAR.PCSat.common)
  (modules piece_groups))
+
+; Are the process-wide grouped-question diagnostic counters free of lost
+; updates, and is the proved-question/piece pair observed atomically?
+;   dune build test/grouping_diagnostics.exe && ./_build/default/test/grouping_diagnostics.exe
+(executable
+ (name grouping_diagnostics)
+ (libraries core CoAR.PCSat.common)
+ (modules grouping_diagnostics))
 
 ; Replacing a clause's defined sequence-valued projection of a variable by its definition
 ; (Evaluator.subst_seq_projection_definitions): equivalent in every model (asked of Z3), fires under
@@ -1421,6 +1537,15 @@
  (name restart_shape)
  (libraries core yojson CoAR.common CoAR.ast CoAR.PCSat.template)
  (modules restart_shape))
+
+; Does a learned qualifier count as progress only when the present Adm/Integ
+; template shape reads it?
+;   dune build test/learned_qualifier_progress.exe &&
+;     ./_build/default/test/learned_qualifier_progress.exe
+(executable
+ (name learned_qualifier_progress)
+ (libraries core yojson CoAR.common CoAR.ast CoAR.PCSat.template CoAR.PCSat.synthesis)
+ (modules learned_qualifier_progress))
 
 ; Does the bounded re-asking behind shrink_candidate_literals keep its contract (a result no worse
 ; than its input, at most the stated number of calls, minimal given enough of them, the input kept
@@ -2152,6 +2277,15 @@
  (libraries core core_unix CoAR.ast CoAR.PCSat.common)
  (modules flatten_concat))
 
+; Does the on-demand enumeration of the functional-unknown assumptions
+; (PCSatCommon.FnAssume.candidate_tuples, coefficient_vectors) give exactly the first max
+; elements of the eager definitions, in their order?  Build and run with
+;   dune build test/fn_assume_lazy.exe && ./_build/default/test/fn_assume_lazy.exe
+(executable
+ (name fn_assume_lazy)
+ (libraries core core_unix CoAR.ast CoAR.PCSat.common)
+ (modules fn_assume_lazy))
+
 ; Deciding the unknown-free clauses first (the coordinator's unknown_free_clauses.prove_first):
 ; refuted -> unsat before synthesis, proved valid -> dropped with the answer unchanged (an unsatisfiable
 ; rest stays unsat), and the same answers where no clause is unknown-free?
@@ -2188,6 +2322,13 @@
  (name seqinst_fast_paths)
  (libraries core CoAR.ast CoAR.PCSat.common)
  (modules seqinst_fast_paths))
+
+; Does sequence-instantiation diagnostic comparison retain ordinary failures
+; as values while propagating process-control and resource exceptions?
+(executable
+ (name seqinst_async_exceptions)
+ (libraries core core_unix CoAR.common CoAR.PCSat.common)
+ (modules seqinst_async_exceptions))
 
 ; Two Houdini pre-pass switches: houdini_max_membership_candidates (the contract memberships get a quota of
 ; their own beside the cap: off keeps none under a small cap, on keeps 1..q and every atom kept off) and
@@ -2478,6 +2619,14 @@
  (name relation_pin_policy)
  (libraries core CoAR.PCSat.common)
  (modules relation_pin_policy))
+
+; Does fixed-length binder expansion return whether this call changed its
+; formula, independently of a concurrent call in another domain?
+;   dune build test/relation_pin_local_event.exe && ./_build/default/test/relation_pin_local_event.exe
+(executable
+ (name relation_pin_local_event)
+ (libraries core zarith CoAR.ast CoAR.PCSat.common)
+ (modules relation_pin_local_event))
 
 ; Measurement tool, parse-only: how many unknowns the lower-bound probe would relax in each input
 ; (zero: the probe is not tried there).
@@ -2924,6 +3073,13 @@
  (name finite_instance_fenv)
  (libraries core core_unix.filename_unix core_unix.sys_unix CoAR.common CoAR.ast CoAR.pCSP CoAR.PCSat.common CoAR.preprocessing)
  (modules finite_instance_fenv))
+
+; Does the finite-instance environment bracket release ownership when an
+; asynchronous exception arrives immediately after admission?
+(executable
+ (name finite_env_bracket_async)
+ (libraries core CoAR.common CoAR.preprocessing)
+ (modules finite_env_bracket_async))
 
 ; Does unfolding defined functions along their guards (Evaluator.unfold_rec_apps, behind
 ; eval_recursive_qualifiers_ground) agree with Z3 at random ground arguments, compute the length of a list of
@@ -4325,6 +4481,22 @@
  (libraries core core_unix.filename_unix core_unix.sys_unix CoAR.common CoAR.ast CoAR.Z3Smt CoAR.SMT CoAR.pCSP CoAR.PCSat.common)
  (modules user_lemmas))
 
+; Does the guess of closed-form polynomial lemmas (PCSatCommon.RecFunClosedForm) fit exactly
+; what it is given: random polynomials in up to 3 variables of degree up to 3, divided by a
+; random L, recovered exactly from a region's grid; no fit for 2^x; on sum(x) the true
+; 2 v = x^2 + x on x >= 0, and the false odd fit 6 v = x^3 + 5 x that the symmetric grid alone
+; admits rejected by the held-out points; subsumption by box inclusion; and the check
+; (RecFunReconstruct.prove_lemmas ~closed_form, Z3 as the oracle) records only lemmas true at
+; every point of [-12, 12]^k on definitions inside and outside the class, records each class
+; instance's closed form, refutes a spike beyond the grid (fails with a lying oracle), and
+; leaves the pass's stage-1 questions and name draws unchanged, and keeps a repeated-addition
+; recursion after elimination only when its closed forms cover its domain, never composed with.
+;   dune build test/closed_form.exe && ./_build/default/test/closed_form.exe
+(executable
+ (name closed_form)
+ (libraries core core_unix.filename_unix core_unix.sys_unix zarith CoAR.common CoAR.ast CoAR.Z3Smt CoAR.SMT CoAR.pCSP CoAR.PCSat.common)
+ (modules closed_form))
+
 ; Does merging the defining clauses of a predicate before resolving it away
 ; (preprocessor.elimination.merge_definitions) keep each merged clause equivalent to its group, keep
 ; verdicts and solution recovery on random problems eliminated with the threshold unbounded, and
@@ -4853,6 +5025,14 @@
  (libraries core core_unix core_unix.filename_unix core_unix.sys_unix str threads.posix yojson CoAR.common CoAR.ast CoAR.pCSP CoAR.Z3Smt CoAR.PCSat.common CoAR.PCSat)
  (modules ub_max_input_bytes))
 
+; Does the law-pin stage consult the proof/refutation direction installed in
+; its current domain while sibling domains and the process fallback differ?
+;   dune build test/ladder_dls_read.exe && ./_build/default/test/ladder_dls_read.exe
+(executable
+ (name ladder_dls_read)
+ (libraries core CoAR.PCSat.common)
+ (modules ladder_dls_read))
+
 ; The rewrites behind the shape proof of an obligation without unknowns: the
 ; constructor one-point through testers, the merge of definitions by cases and
 ; the single-constructor split everywhere are equivalences; the abstraction of
@@ -4925,6 +5105,15 @@
  (libraries core core_unix.filename_unix core_unix.sys_unix yojson CoAR.ast CoAR.pCSP
    CoAR.SPACER CoAR.MuStrat)
  (modules mustrat_verdict_validation))
+
+; Does one retained MuStrat solver module scope mutable operation state to each
+; public solve while sharing it with that solve's child domains?
+;   dune build test/mustrat_operation_state.exe &&
+;     ./_build/default/test/mustrat_operation_state.exe
+(executable
+ (name mustrat_operation_state)
+ (libraries core yojson CoAR.MuStrat)
+ (modules mustrat_operation_state))
 
 ; Does the sign-cell ranking construction with empty cell combinations dropped
 ; (chain_pair_lex_candidate_sign_cells_prune) find a ranking whenever the
@@ -5234,7 +5423,8 @@
 ; Is the one-point step's game-shape extension (one_point_split, MuCLP.OnePoint.formula_split:
 ; strict-order pairs read as disequations, a quantifier distributed over the moves of a game,
 ; the rule over the reals, with one_point_linear_real also for an equation at coefficient 1 or -1,
-; and with one_point_linear_real_atomic only where the solution is a variable or a constant)
+; and with one_point_linear_real_atomic only where the solution is a variable or a constant,
+; on the split path also a translation y + c)
 ; an equivalence of each body (Z3 over linear real arithmetic, predicate atoms read as linear
 ; constraints) on generated game-shaped instances and the non-cases, and does it remove the
 ; variables it should?  Build and run with
@@ -5375,6 +5565,20 @@
  (libraries core CoAR.OptPCSat)
  (modules optpcsat_id_isolation))
 
+; Does OptPCSat release its process-wide preprocessing mutex when solver
+; control flow leaves the critical section?
+(executable
+ (name optpcsat_preprocessor_mutex_lifetime)
+ (libraries CoAR.common CoAR.OptPCSat)
+ (modules optpcsat_preprocessor_mutex_lifetime))
+
+; Does one OptPCSat optimization call reuse a simplified candidate from a
+; preceding or overlapping call through the same optimizer functor instance?
+(executable
+ (name optpcsat_old_theta_scope)
+ (libraries core CoAR.ast CoAR.OptPCSat CoAR.pCSP CoAR.PCSPSolver CoAR.CHCOpt)
+ (modules optpcsat_old_theta_scope))
+
 ; Are the primal/dual exchange counts owned by one MuVal solve while child
 ; work shares that solve's synchronized table?
 (executable
@@ -5390,6 +5594,14 @@
  (name cnf_name_facts)
  (libraries core zarith CoAR.common CoAR.ast CoAR.pCSP CoAR.PCSat.common)
  (modules cnf_name_facts))
+; The three clause-free images of the clausal form (a disjunctive head under a keep set, the pure parts'
+; free variables, the body names and heads) against the same functions of cnf_of's clauses, on 20,000
+; seeded random let-free NNF formulas; mismatches are printed minimised.
+;   dune build test/cnf_image.exe && ./_build/default/test/cnf_image.exe
+(executable
+ (name cnf_image)
+ (libraries core zarith CoAR.common CoAR.ast)
+ (modules cnf_image))
 ; The parity reduction's priority switch (alternation depth's priorities first, the loop hierarchy's at a
 ; family's first shape failure): the initial priorities and names are alternation depth's, the target is the
 ; loop levels', a flat component carries none, the switch is taken once, and on the nested component every
@@ -5444,14 +5656,14 @@
  (modules mbp_extend_model))
 
 ; Does the determinization of a ground play's choices by losing relations (MuStrat's
-; refine_guards = Cav24_sound) answer exactly when a choice vector wins, take the first winning
+; refine_guards = Mk_determinize) answer exactly when a choice vector wins, take the first winning
 ; vector under the least labels and a winning one under any solution, and, through the selection,
 ; give one unguarded function where one term serves every copy?  Build and run with
-;   dune build test/cav24_guards.exe && ./_build/default/test/cav24_guards.exe
+;   dune build test/mk_determ_guards.exe && ./_build/default/test/mk_determ_guards.exe
 (executable
- (name cav24_guards)
+ (name mk_determ_guards)
  (libraries core CoAR.ast CoAR.pCSP CoAR.Z3Smt CoAR.MuStrat)
- (modules cav24_guards))
+ (modules mk_determ_guards))
 
 ; Evaluator.eliminate_pointwise_defined_sequences: an existential sequence read only through its length
 ; and one guarded pointwise condition replaced by an existential over its length.  The loop-exit shape
@@ -5490,11 +5702,11 @@
 ; plays the symbolic play makes true (against enumeration, with a mutant that leaves the copy's own
 ; result free); does the decision-list search answer exactly when some order meets the point
 ; condition; and through the selection, are region-guarded definitions valid?  Build and run with
-;   dune build test/cav24_regions.exe && ./_build/default/test/cav24_regions.exe
+;   dune build test/mk_determ_regions.exe && ./_build/default/test/mk_determ_regions.exe
 (executable
- (name cav24_regions)
+ (name mk_determ_regions)
  (libraries core CoAR.ast CoAR.pCSP CoAR.Z3Smt CoAR.MuStrat)
- (modules cav24_regions))
+ (modules mk_determ_regions))
 
 ; PPDP 2009's unwinding procedure (Unwinding.solve_clauses) on the paper's examples: C_sum
 ; (solved), its x <= 1 variant (refuted, the model y = 1, nu1 = 1, nu2 = 0), izip (solved) and
@@ -5799,9 +6011,9 @@
  (libraries core core_unix.sys_unix str CoAR.common CoAR.ast CoAR.QFL CoAR.pGCL CoAR.SGCL)
  (modules qfl_print_round_trip))
 
-; Verdicts of two sets of QFL files paired by stem, side by side (the printed
-; QFL of the Diabolo SGCL sources against benchmarks/QFL/bounds/diabolo); a
-; measurement tool, not a pass/fail check.
+; Verdicts of two sets of QFL files paired by stem, side by side (written to
+; compare the printed QFL of the Diabolo SGCL sources with hand-written QFL
+; files of the same programs); a measurement tool, not a pass/fail check.
 ;   ./_build/default/test/qfl_verdict_pairs.exe WRAPPER EXE CONFIG SECS GENDIR PREFIX HANDDIR
 (executable
  (name qfl_verdict_pairs)
@@ -5893,6 +6105,20 @@
  (name fp_template_vocabulary)
  (libraries core CoAR.ast CoAR.Z3Smt CoAR.PCSat.common)
  (modules fp_template_vocabulary))
+
+; Does the cvc5 process raced with a native floating-point question remain
+; owned through proof, cancellation, concurrent completion and an exception?
+(executable
+ (name cvc5_race_lifetime)
+ (libraries core core_unix core_unix.filename_unix CoAR.ast CoAR.PCSat.common)
+ (modules cvc5_race_lifetime))
+
+; Does the reinforcement-learning channel release serialization after solver
+; control flow and exclude concurrent transactions from other domains?
+(executable
+ (name rl_channel_mutex_lifetime)
+ (libraries core CoAR.common CoAR.PCSat.common)
+ (modules rl_channel_mutex_lifetime))
 
 ; Property tests of the CAD library's polynomial layer (ring laws, exact
 ; division, pseudo-remainders, resultants against the Sylvester determinant,
@@ -6048,6 +6274,60 @@
  (libraries core CoAR.common CoAR.ast CoAR.SMT CoAR.Z3Smt CoAR.interpolation CoAR.Cvc5)
  (modules cvc5_backend))
 
+; Are cvc5 adapter failures declined while timeout, interrupt, resource
+; exhaustion and cleanup wrappers carrying one propagate to their owner?
+;   dune build test/cvc5_async_exceptions.exe && ./_build/default/test/cvc5_async_exceptions.exe
+(executable
+ (name cvc5_async_exceptions)
+ (libraries base core_unix CoAR.common CoAR.Cvc5)
+ (modules cvc5_async_exceptions))
+
+; Is cvc5's answer read past the positioned warnings it prints first
+; (FILE:LINE.COL: ..., four of them for a text without set-logic): does a text with
+; set-logic classify as before, one without classify by its answer line, and a line of
+; another shape still count as the first line?  Asks ./cvc5 for its last four checks.
+;   dune build test/cvc5_answer_lines.exe && ./_build/default/test/cvc5_answer_lines.exe
+(executable
+ (name cvc5_answer_lines)
+ (libraries core core_unix CoAR.common CoAR.Cvc5)
+ (modules cvc5_answer_lines))
+
+; Does the checker-specific interrupt classifier preserve timeout and break
+; through cleanup wrappers without reclassifying resource exhaustion?
+;   dune build test/timer_interrupt_wrappers.exe &&
+;     ./_build/default/test/timer_interrupt_wrappers.exe
+(executable
+ (name timer_interrupt_wrappers)
+ (libraries base core_unix CoAR.common)
+ (modules timer_interrupt_wrappers))
+
+; Does pooled Z3 scope recovery reset only after ordinary pop failures while
+; preserving direct and wrapped timeout, interrupt and resource exceptions?
+;   dune build test/z3_pop_async_exceptions.exe &&
+;     ./_build/default/test/z3_pop_async_exceptions.exe
+(executable
+ (name z3_pop_async_exceptions)
+ (libraries base core_unix CoAR.common CoAR.Z3Smt)
+ (modules z3_pop_async_exceptions))
+
+; Does each MuStrat operation own its verbose unbound-environment diagnostic
+; policy across nesting, exceptions and concurrent configured modules?
+;   dune build test/mustrat_diagnostic_scope.exe &&
+;     ./_build/default/test/mustrat_diagnostic_scope.exe
+(executable
+ (name mustrat_diagnostic_scope)
+ (libraries core yojson CoAR.ast CoAR.MuStrat)
+ (modules mustrat_diagnostic_scope))
+
+; Does Spacer lemma carry belong to one operation and one domain, restoring
+; its caller after normal, exceptional and nested exits?
+;   dune build test/spacer_carry_scope.exe &&
+;     ./_build/default/test/spacer_carry_scope.exe
+(executable
+ (name spacer_carry_scope)
+ (libraries core yojson CoAR.common CoAR.SPACER CoAR.MuStrat)
+ (modules spacer_carry_scope))
+
 ; CoAR's MathSAT back end: satisfiability with exact model values checked by Z3, the
 ; divisibility predicate of MathSAT's integer interpolants read through mod, and the
 ; Mathsat_itp interpolation leaf on linear real, integer (parity, which Farkas_lia declines)
@@ -6112,9 +6392,20 @@
  (libraries core zarith CoAR.ast CoAR.PolyQEnt)
  (modules pqe_candidate))
 
+; Does the native PQE back end's finite-instantiation refuter refute exactly the random small systems (integer
+; universals over finite ranges) that brute force finds unsatisfiable, stop with "no new point" on the others, and
+; respect its size bound?  A brute force that forgets a point must be caught.  Z3 (the linked library) decides:
+;   dune build test/pqe_samples.exe && ./_build/default/test/pqe_samples.exe
+(executable
+ (name pqe_samples)
+ (libraries core zarith CoAR.ast CoAR.Z3Smt CoAR.PolyQEnt)
+ (modules pqe_samples))
+
 ; Does PolyQEnt.RootIsolation isolate the real roots of a rational polynomial exactly (rational roots reported
 ; exactly, irrational ones in disjoint rational intervals with a sign change), and is its characteristic polynomial
-; right (Cayley-Hamilton on 20 fixed matrices)?  No solver runs:
+; right (Cayley-Hamilton on 20 fixed matrices), and does negative_point find a point where a polynomial is negative
+; on an interval exactly when there is one (against a sign oracle on 313 polynomials built from known roots)?
+; No solver runs:
 ;   dune build test/pqe_root_isolation.exe && ./_build/default/test/pqe_root_isolation.exe
 (executable
  (name pqe_root_isolation)
@@ -6150,13 +6441,14 @@
 
 ; Offline replay of one decomposition question (Cad.Decomp.make) from
 ; polynomials printed by Cad.Poly.to_string, or of one stochastic Horn reading
-; (read_tau_linear) from a formula printed by Cad.Formula.to_string, for
+; (read_tau_linear) from a formula printed by Cad.Formula.to_string, or of
+; dumped satisfiability queries through Cad.NraSat.sat itself (sat mode), for
 ; diagnosing a decomposition that does not return in a solver run.  Not a property test: it prints the
 ; basis sizes, the cell count and the time.  Build and run with
 ;   dune build test/cad_replay.exe && ./_build/default/test/cad_replay.exe NVARS FILE
 (executable
  (name cad_replay)
- (libraries zarith unix CoAR.cad CoAR.MuCyc)
+ (libraries zarith unix core z3 CoAR.cad CoAR.MuCyc)
  (modules cad_replay))
 ; The choice of a plane decomposition's coordinates (Cad.Decomp.plane_coords)
 ; on a stochastic Horn reading's 25 polynomials: the change and its inverse,
@@ -6384,11 +6676,19 @@
 
 ; Are process-wide generality reports exact under concurrent solver domains?
 ;   dune build test/generality_monitor.exe && ./_build/default/test/generality_monitor.exe
-; Expected: "3 generality-monitor concurrency checks, 0 violations", exit 0.
+; Expected: "5 generality-monitor checks, 0 violations", exit 0.
 (executable
  (name generality_monitor)
- (libraries core core_unix CoAR.PCSat.common)
+ (libraries core core_unix CoAR.PCSat.common CoAR.PCSat.coordination)
  (modules generality_monitor))
+
+; Does each QFL solve/attempt own its verdict tally and deferred output sink?
+;   dune build test/qfl_output_state.exe && ./_build/default/test/qfl_output_state.exe
+; Expected: "QFL output state: 8 checks, 0 failures", exit 0.
+(executable
+ (name qfl_output_state)
+ (libraries core CoAR CoAR.MuVal)
+ (modules qfl_output_state))
 
 ; Is the optional example-multiplicity report exact under concurrent domains?
 ;   dune build test/example_multiplicity.exe && ./_build/default/test/example_multiplicity.exe
@@ -6397,3 +6697,195 @@
  (name example_multiplicity)
  (libraries core CoAR.ast CoAR.PCSat.common)
  (modules example_multiplicity))
+
+; Does BTOR2 literal parsing reject malformed numbers without consuming the
+; caller's process-control exceptions?
+;   dune build test/btor2_literal_exception.exe &&
+;     ./_build/default/test/btor2_literal_exception.exe
+(executable
+ (name btor2_literal_exception)
+ (libraries core core_unix.sys_unix CoAR.common CoAR.BTOR2)
+ (modules btor2_literal_exception))
+
+; Are BitFrame's persistent and temporary decision-variable sets restored
+; atomically when pin setup or solving raises?
+;   dune build test/bitframe_domain_rollback.exe &&
+;     ./_build/default/test/bitframe_domain_rollback.exe
+(executable
+ (name bitframe_domain_rollback)
+ (libraries core CoAR.common CoAR.MuCyc)
+ (modules bitframe_domain_rollback))
+
+; Does the HFL-from-OCaml syntax boundary translate ordinary parser failures
+; while preserving process-control and resource exceptions?
+;   dune build test/hfl_parse_exception.exe &&
+;     ./_build/default/test/hfl_parse_exception.exe
+(executable
+ (name hfl_parse_exception)
+ (libraries core core_unix.sys_unix CoAR.common CoAR.HFL)
+ (modules hfl_parse_exception))
+
+; Do malformed QFL inputs return their diagnostic without writing it into the
+; stdout answer channel?
+;   dune build test/qfl_parse_diagnostics.exe &&
+;     ./_build/default/test/qfl_parse_diagnostics.exe
+(executable
+ (name qfl_parse_diagnostics)
+ (libraries core core_unix.sys_unix core_unix.filename_unix CoAR.QFL)
+ (modules qfl_parse_diagnostics))
+
+; Do the MuVal witness and MuCyc lemma boundaries compare polymorphic sorts
+; extensionally without reaching collection comparator closures?
+;   dune build test/fixpoint_sort_equality.exe &&
+;     ./_build/default/test/fixpoint_sort_equality.exe
+(executable
+ (name fixpoint_sort_equality)
+ (libraries core CoAR.ast CoAR.MuCyc CoAR.MuVal)
+ (modules fixpoint_sort_equality))
+
+; Does each SMT-LIB problem retain only its own declared termination measures?
+;   dune build test/declared_measure_scope.exe &&
+;     ./_build/default/test/declared_measure_scope.exe
+(executable
+ (name declared_measure_scope)
+ (libraries core core_unix.sys_unix core_unix.filename_unix CoAR.pCSP CoAR.Z3Smt)
+ (modules declared_measure_scope))
+
+; Do the muCLP, pGCL and SGCL readers return malformed-input diagnostics
+; without writing them into the stdout answer channel?
+;   dune build test/parser_diagnostic_channels.exe &&
+;     ./_build/default/test/parser_diagnostic_channels.exe
+(executable
+ (name parser_diagnostic_channels)
+ (libraries core core_unix.sys_unix core_unix.filename_unix CoAR.muCLP CoAR.pGCL CoAR.SGCL)
+ (modules parser_diagnostic_channels))
+
+; Do optional query-sort and example-sort diagnostics use stderr rather than the
+; stdout verdict channel?
+;   dune build test/diagnostic_output_channels.exe &&
+;     ./_build/default/test/diagnostic_output_channels.exe
+(executable
+ (name diagnostic_output_channels)
+ (libraries core core_unix.sys_unix core_unix.filename_unix CoAR.ast CoAR.Z3Smt CoAR.PCSat.common)
+ (modules diagnostic_output_channels))
+
+; Does a failed term-substitution construction keep its internal diagnostic off
+; the stdout verdict channel?
+;   dune build test/term_subst_diagnostic_channel.exe &&
+;     ./_build/default/test/term_subst_diagnostic_channel.exe
+(executable
+ (name term_subst_diagnostic_channel)
+ (libraries core core_unix.sys_unix core_unix.filename_unix CoAR.ast)
+ (modules term_subst_diagnostic_channel))
+
+; Do HOMC parser diagnostics classify only ordinary parser failures and leave
+; asynchronous control flow unadorned?
+;   dune build test/homc_parse_exception.exe &&
+;     ./_build/default/test/homc_parse_exception.exe
+(executable
+ (name homc_parse_exception)
+ (libraries core core_unix.sys_unix core_unix.filename_unix CoAR.HOMC)
+ (modules homc_parse_exception))
+
+; Do the RCaml and EffCaml OCaml parser boundaries attach source positions only
+; to ordinary input failures, leaving asynchronous control flow unadorned?
+;   dune build test/ocaml_frontend_parse_exception.exe &&
+;     ./_build/default/test/ocaml_frontend_parse_exception.exe
+(executable
+ (name ocaml_frontend_parse_exception)
+ (libraries core core_unix.sys_unix core_unix.filename_unix CoAR.RCaml CoAR.EffCaml)
+ (modules ocaml_frontend_parse_exception))
+
+; Does a duplicate PCSP sort-environment diagnostic stay off the stdout verdict
+; channel while the construction failure propagates?
+;   dune build test/pcsp_sort_env_diagnostic.exe &&
+;     ./_build/default/test/pcsp_sort_env_diagnostic.exe
+(executable
+ (name pcsp_sort_env_diagnostic)
+ (libraries core core_unix.sys_unix core_unix.filename_unix CoAR.pCSP CoAR.SMT)
+ (modules pcsp_sort_env_diagnostic))
+
+; Does an unresolved nested configuration report on stderr without contaminating
+; the stdout answer channel while preserving the abort?
+;   dune build test/ext_file_diagnostic_channel.exe &&
+;     ./_build/default/test/ext_file_diagnostic_channel.exe
+(executable
+ (name ext_file_diagnostic_channel)
+ (libraries core core_unix.sys_unix core_unix.filename_unix CoAR.common)
+ (modules ext_file_diagnostic_channel))
+
+; Does T2 rational-literal classification preserve control/resource exceptions
+; while converting only malformed numeric text into a syntax error?
+;   dune build test/t2_literal_exception.exe &&
+;     ./_build/default/test/t2_literal_exception.exe
+(executable
+ (name t2_literal_exception)
+ (libraries core CoAR.common CoAR.LTS)
+ (modules t2_literal_exception))
+
+; Does a retained MCTS Boolean-function synthesizer serialize its learned tree
+; and visit counter across public calls from concurrent domains?
+;   dune build test/mcts_bfsynth_state.exe && ./_build/default/test/mcts_bfsynth_state.exe
+(executable
+ (name mcts_bfsynth_state)
+ (libraries core CoAR.PCSat.common CoAR.PCSat.bf_synthesis)
+ (modules mcts_bfsynth_state))
+
+; Do the relational MuCyc search's formula cache and folded-atom deduplication
+; remain total when internal typed values carry independently built SPoly sorts?
+;   dune build test/mucyc_inductive_equality.exe &&
+;     ./_build/default/test/mucyc_inductive_equality.exe
+(executable
+ (name mucyc_inductive_equality)
+ (libraries core CoAR.ast CoAR.MuCyc)
+ (modules mucyc_inductive_equality))
+
+; Does class-row alignment compare polymorphic owned-argument sorts without
+; entering Set.Poly's comparator closure?
+;   dune build test/class_row_sort_equality.exe &&
+;     ./_build/default/test/class_row_sort_equality.exe
+(executable
+ (name class_row_sort_equality)
+ (libraries core CoAR.ast CoAR.PCSat.synthesis)
+ (modules class_row_sort_equality))
+
+; Does the explicit-state termination search (fold off and fold on, and on
+; systems read back from T2 text) answer random small transition systems as a
+; brute-force search of their concrete states does?  Solver-free.
+;   dune build test/lts_explicit_search_random.exe &&
+;     ./_build/default/test/lts_explicit_search_random.exe [CASES] [SEED]
+; Expected: "... 0 wrong", exit 0.
+(executable
+ (name lts_explicit_search_random)
+ (libraries core CoAR.ast CoAR.LTS CoAR.MuVal)
+ (modules lts_explicit_search_random))
+
+; Does a query dump (COAR_Z3_DUMP_DIR) print Z3's internal halves of seq.nth (seq.nth_i, seq.nth_u) as
+; SMT-LIB that asks the same question?  Each case is asked of Z3, its dump read back by Z3 (and by cvc5
+; when ./cvc5 is present) must answer alike, and printing the halves as a plain seq.nth must change the
+; answer of the cases that tell them apart.  Expected: "8 of 8 cases pass", exit 0.
+;   dune build test/dump_seq_nth_halves.exe && ./_build/default/test/dump_seq_nth_halves.exe
+(executable
+ (name dump_seq_nth_halves)
+ (libraries core z3 CoAR.Z3Smt)
+ (modules dump_seq_nth_halves))
+
+; Do old-AST sort pattern matching, predicate substitution and both binder
+; deduplication paths compare SPoly values without following comparator closures?
+;   dune build test/sort_equality_boundaries.exe &&
+;     ./_build/default/test/sort_equality_boundaries.exe
+(executable
+ (name sort_equality_boundaries)
+ (libraries core CoAR.ast)
+ (modules sort_equality_boundaries))
+
+(executable
+ (name sygus_solution_closedness)
+ (libraries core CoAR.ast CoAR.pCSP CoAR.SyGuS)
+ (modules sygus_solution_closedness))
+
+; Conversion cache sort comparisons decline unsupported closure-bearing sorts.
+(executable
+ (name conversion_cache_sort_equality)
+ (libraries core CoAR.ast)
+ (modules conversion_cache_sort_equality))

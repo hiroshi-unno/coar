@@ -56,8 +56,8 @@ let problem () =
 let calls = Atomic.make 0
 
 module Solver : PCSPSolver.Solver.SolverType = struct
-  let solve ?timeout ?bpvs ?print_sol ?preds ?copreds _pcsp =
-    ignore (timeout, bpvs, print_sol, preds, copreds);
+  let solve ?timeout ?bpvs ?print_sol ?preds ?copreds ?objective _pcsp =
+    ignore (timeout, bpvs, print_sol, preds, copreds, objective);
     let answer =
       match Atomic.fetch_and_add calls 1 with
       | 0 -> PCSP.Problem.Sat seed
@@ -71,6 +71,10 @@ module Solver : PCSPSolver.Solver.SolverType = struct
   let solve_with_kind_certificates ?timeout ?bpvs pcsp =
     Result.map (solve ?timeout ?bpvs pcsp) ~f:(fun (sol, iter) ->
         (sol, iter, Map.Poly.empty))
+
+  let solve_with_pqe_evidence ?timeout ?objective pcsp =
+    Result.map (solve ?timeout ?objective pcsp) ~f:(fun (sol, iter) ->
+        (sol, iter, None))
 
   let preprocess ?bpvs pcsp =
     ignore bpvs;

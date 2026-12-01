@@ -22,13 +22,16 @@
    function touches (only main's thread does), globals nothing writes while
    another thread may run (reads do not conflict with reads), and globals
    every access to which, while another thread may run, holds one mutex (two
-   threads cannot hold it at once).
+   threads cannot hold it at once) or is inside an atomic region (a race
+   needs an access that is not atomic).
 
    "While another thread may run" leaves out the statements of main's top
    level that run with main's thread alone: those before the first thread is
    created, and those after every thread created so far has been joined,
    when each was created at main's top level with a handle used by its
-   create and its joins alone.  Those statements are not instrumented either:
+   create and its joins alone (when main has a goto, only those before the
+   first create that no goto from later enters), and the bodies of the
+   functions only those statements call.  Those are not instrumented either:
    no access of theirs can be one of two next at once.  The locksets are a
    must-analysis over each function, entered with the meet of the locksets at
    its calls (none for main, start functions and functions whose address is
@@ -137,6 +140,15 @@ let rec offset_atomic = function
    table of functions does not know the ones the transformation added. *)
 let visit_function v fd = ignore (Cil.visitCilFunction (v :> Cil.cilVisitor) fd)
 
+(* Statements compared physically: a goto names its target by the statement
+   itself. *)
+module SH = Hashtbl.Make (struct
+  type t = stmt
+
+  let equal = ( == )
+  let hash (s : stmt) = Hashtbl.hash s.sid
+end)
+
 (* The calls of the output, as (caller, callee, arguments). *)
 let calls file =
   let out = ref [] in
@@ -216,8 +228,9 @@ let address_taken file =
 
 (* The globals the program may write while another thread may run: the host
    of a written left value outside [single] (the statements of main that run
-   with no other thread, below), or a global whose address is taken. *)
-let written file single =
+   with no other thread, below) and outside the functions of [alone] (those
+   only such statements call), or a global whose address is taken. *)
+let written file single alone =
   let acc = address_taken file in
   let host = function (Var g, _) when g.vglob -> Hashtbl.replace acc g.vid () | _ -> () in
   let v =
@@ -231,7 +244,9 @@ let written file single =
         Cil.DoChildren
     end
   in
-  List.iter (function GFun (fd, _) -> visit_function v fd | _ -> ()) file.globals;
+  List.iter
+    (function GFun (fd, _) when not (Hashtbl.mem alone fd.svar.vid) -> visit_function v fd | _ -> ())
+    file.globals;
   acc
 
 (* ---- the statements of main that run with no other thread ---- *)
@@ -323,6 +338,52 @@ let has_goto (fd : fundec) =
     fd;
   !found
 
+(* The statements of main's top level before the first that may create a
+   thread, cut before the first of them that holds the target of a goto from
+   elsewhere (a goto in a later statement, or after the cut), to a fixed
+   point.  A goto inside the kept statements to a kept target leaves main's
+   thread alone; one from a later statement may come after a create. *)
+let goto_safe_prefix (main : fundec) may_create =
+  let rec before = function [] -> [] | s :: rest -> if may_create s then [] else s :: before rest in
+  let inside top =
+    let acc = SH.create 16 in
+    List.iter
+      (fun s ->
+        ignore
+          (Cil.visitCilStmt
+             (object
+                inherit Cil.nopCilVisitor
+
+                method! vstmt s' =
+                  SH.replace acc s' ();
+                  Cil.DoChildren
+             end)
+             s))
+      top;
+    acc
+  in
+  let gotos = ref [] in
+  visit_function
+    (object
+       inherit Cil.nopCilVisitor
+
+       method! vstmt s =
+         (match s.skind with Goto (r, _) -> gotos := (s, !r) :: !gotos | _ -> ());
+         Cil.DoChildren
+    end)
+    main;
+  let rec cut prefix =
+    let kept = inside prefix in
+    let entered = SH.create 4 in
+    List.iter (fun (g, t) -> if (not (SH.mem kept g)) && SH.mem kept t then SH.replace entered t ()) !gotos;
+    if SH.length entered = 0 then prefix
+    else
+      let holds s = let h = inside [ s ] in SH.fold (fun t () b -> b || SH.mem h t) entered false in
+      let rec upto = function [] -> [] | s :: rest -> if holds s then [] else s :: upto rest in
+      cut (upto prefix)
+  in
+  cut (before main.sbody.bstmts)
+
 (* The statements of main's body (its top level) during which main's thread
    is the only thread: those before the first statement that may create a
    thread, and those after a statement that joins the last of the threads
@@ -335,8 +396,11 @@ let has_goto (fd : fundec) =
    other way (a create in a nested statement, in another function, or
    through a call by pointer), no later statement counts.  Nothing counts
    when main is called or its address taken (its body would run beside
-   threads), or when main contains a goto (a jump could enter a counted
-   statement with threads alive). *)
+   threads).  When main contains a goto, only the statements before the
+   first that may create a thread count, less those from the first that a
+   goto from outside them can enter: a jump back from after a create would
+   run them with threads alive, and a statement after a join could be
+   entered from where threads still run. *)
 let single_threaded file =
   match List.find_map (function GFun (fd, _) when fd.svar.vname = "main" -> Some fd | _ -> None) file.globals with
   | None -> []
@@ -345,7 +409,6 @@ let single_threaded file =
       if
         List.exists (fun (_, (f : varinfo), _) -> f == main.svar) all_calls
         || Hashtbl.mem (function_addresses file) main.svar.vid
-        || has_goto main
       then []
       else
         let cr = creating file in
@@ -353,6 +416,8 @@ let single_threaded file =
           let cs, indirect = call_info (fun v -> ignore (Cil.visitCilStmt v s)) in
           indirect || List.exists (fun f -> Pthread.is_create f || Hashtbl.mem cr f.vid) cs
         in
+        if has_goto main then goto_safe_prefix main may_create
+        else
         let handle e =
           match (Pthread.strip_casts e).enode with
           | AddrOf (Var h, NoOffset) when not h.vglob -> Some h
@@ -415,6 +480,74 @@ let single_threaded file =
           main.sbody.bstmts;
         !acc
 
+(* The defined functions that run only while main's thread is alone: every
+   direct call of them is in a statement of [single] or in the body of
+   another such function, none has its address taken, none is main, and
+   none is reached from a thread's start function; the greatest such set
+   among the functions the statements of [single] reach.  Their bodies are
+   not instrumented and their accesses count neither as writes nor as
+   accesses for the locksets, as those of [single].  A statement of [single]
+   creates no thread, directly or through a callee, so neither does one of
+   these functions. *)
+let alone_functions file single =
+  let alone = Hashtbl.create 8 in
+  if single <> [] then begin
+    let main_vid =
+      List.find_map (function GFun (fd, _) when fd.svar.vname = "main" -> Some fd.svar.vid | _ -> None) file.globals
+    in
+    let defined = defined_functions file in
+    let addresses = function_addresses file in
+    let threads = thread_functions file in
+    let all_calls = calls file in
+    (* the direct calls in the statements of [single], by callee *)
+    let from_single = Hashtbl.create 8 in
+    List.iter
+      (fun s ->
+        let cs, _ = call_info (fun v -> ignore (Cil.visitCilStmt v s)) in
+        List.iter
+          (fun (f : varinfo) ->
+            Hashtbl.replace from_single f.vid (1 + Option.value ~default:0 (Hashtbl.find_opt from_single f.vid)))
+          cs)
+      single;
+    let candidate (f : varinfo) =
+      Hashtbl.mem defined f.vid
+      && Some f.vid <> main_vid
+      && (not (Hashtbl.mem addresses f.vid))
+      && not (Hashtbl.mem threads f.vid)
+    in
+    (* the candidates reached from [single] by direct calls *)
+    let rec reach (f : varinfo) =
+      if candidate f && not (Hashtbl.mem alone f.vid) then begin
+        Hashtbl.replace alone f.vid ();
+        List.iter (fun ((c : fundec), g, _) -> if c.svar.vid = f.vid then reach g) all_calls
+      end
+    in
+    List.iter
+      (fun s -> List.iter reach (fst (call_info (fun v -> ignore (Cil.visitCilStmt v s)))))
+      single;
+    (* drop each whose calls are not all accounted for, to a fixed point *)
+    let changed = ref true in
+    while !changed do
+      changed := false;
+      Hashtbl.iter
+        (fun id () ->
+          let total = List.length (List.filter (fun (_, (g : varinfo), _) -> g.vid = id) all_calls) in
+          let ok_calls =
+            Option.value ~default:0 (Hashtbl.find_opt from_single id)
+            + List.length
+                (List.filter
+                   (fun ((c : fundec), (g : varinfo), _) -> g.vid = id && Hashtbl.mem alone c.svar.vid)
+                   all_calls)
+          in
+          if total <> ok_calls then begin
+            Hashtbl.remove alone id;
+            changed := true
+          end)
+        (Hashtbl.copy alone)
+    done
+  end;
+  alone
+
 (* ---- locksets ---- *)
 
 (* The mutexes a thread holds at a point, [Top] where no execution arrives.
@@ -441,6 +574,45 @@ let mutex_key e =
 
 let lock_fn = "pthread_mutex_lock"
 let unlock_fn = "pthread_mutex_unlock"
+let atomic_begin_fn = "__VERIFIER_atomic_begin"
+let atomic_end_fn = "__VERIFIER_atomic_end"
+
+(* The pseudo-mutex held inside an atomic region.  A mutex's key starts with
+   a variable's id, a digit, so no mutex is named so.  Regions do not nest
+   downstream (the consumer's [__VERIFIER_atomic_end] ends whatever region is
+   open), so an end removes it however many begins came before. *)
+let atomic_key = "atomic"
+
+(* A function of the program whose body the consumer makes one atomic region
+   (begin at its entry, end before each return). *)
+let is_atomic_function (f : varinfo) =
+  String.starts_with ~prefix:"__VERIFIER_atomic_" f.vname
+  && f.vname <> atomic_begin_fn && f.vname <> atomic_end_fn
+
+(* The gotos of one function: each statement's position in the order the
+   analysis walks a body (CIL's pre-order), the gotos to each target, and
+   while walking, the meet of the locksets at the gotos walked so far. *)
+type jumps = { pos : int SH.t; into : stmt list SH.t; at : lockset SH.t; seen : unit SH.t }
+
+let no_jumps () = { pos = SH.create 1; into = SH.create 1; at = SH.create 1; seen = SH.create 1 }
+
+let jumps_of (fd : fundec) =
+  let j = { pos = SH.create 64; into = SH.create 8; at = SH.create 8; seen = SH.create 8 } in
+  let n = ref 0 in
+  visit_function
+    (object
+       inherit Cil.nopCilVisitor
+
+       method! vstmt s =
+         SH.replace j.pos s !n;
+         incr n;
+         (match s.skind with
+          | Goto (r, _) -> SH.replace j.into !r (s :: Option.value ~default:[] (SH.find_opt j.into !r))
+          | _ -> ());
+         Cil.DoChildren
+    end)
+    fd;
+  j
 
 type lenv = {
   record : bool;  (** whether [site] is called *)
@@ -451,6 +623,11 @@ type lenv = {
           [None]: any *)
   defined : (int, fundec) Hashtbl.t;
   skip : stmt -> bool;  (** main's statements that run alone: no sites *)
+  mutable jumps : jumps;  (** the gotos of the function being walked *)
+  generated : fundec -> bool;
+      (** a function the rewriting generated: its atomic regions are not the
+          program's *)
+  mutable in_generated : bool;  (** whether the function being walked is one *)
 }
 
 let globals_used visit =
@@ -471,7 +648,9 @@ let call_effect env ls (f : varinfo) args =
   match ls with
   | Top -> Top
   | Held h ->
-      if Pthread.is_pthread_function f then
+      if f.vname = atomic_begin_fn then (if env.in_generated then ls else Held (SS.add atomic_key h))
+      else if f.vname = atomic_end_fn then Held (SS.remove atomic_key h)
+      else if Pthread.is_pthread_function f then
         if f.vname = lock_fn then
           match List.map mutex_key args with Some k :: _ -> Held (SS.add k h) | _ -> ls
         else if f.vname = unlock_fn then
@@ -489,26 +668,63 @@ let instr_effect env ls = function
   | Call (_, Mem _, _, _) -> ( match ls with Top -> Top | Held _ -> none)
   | _ -> ls
 
+(* A goto [g] to [target] walked with [ls]. *)
+let rec jumped env g target ls =
+  let j = env.jumps in
+  SH.replace j.seen g ();
+  SH.replace j.at target (meet ls (Option.value ~default:Top (SH.find_opt j.at target)))
+
 (* Every global of [s] a site with no mutex held, and every callee called
    with none: for the statements this analysis does not follow. *)
-let opaque env s =
+and opaque env s =
   if env.record && not (env.skip s) then
     List.iter (fun g -> env.site g none) (globals_used (fun v -> ignore (Cil.visitCilStmt v s)));
   let cs, _ = call_info (fun v -> ignore (Cil.visitCilStmt v s)) in
   List.iter (fun (f : varinfo) -> if Hashtbl.mem env.defined f.vid then env.on_call f none) cs;
+  ignore
+    (Cil.visitCilStmt
+       (object
+          inherit Cil.nopCilVisitor
+
+          method! vstmt s' =
+            (match s'.skind with Goto (r, _) -> jumped env s' !r none | _ -> ());
+            Cil.DoChildren
+       end)
+       s);
   none
+
+(* The lockset at the target of a goto: the meet of the locksets at the
+   gotos to it, when all of them come before it in the walk's order and have
+   been walked; otherwise (a goto back, or one not walked) no mutex.  The
+   walk follows CIL's pre-order, so a goto before its target is walked
+   before it on each pass over the enclosing body, and the meet over all
+   passes is below the last pass's. *)
+and entered_by_goto env s =
+  let j = env.jumps in
+  match SH.find_opt j.into s with
+  | None | Some [] -> Top
+  | Some gotos ->
+      let before g =
+        match (SH.find_opt j.pos g, SH.find_opt j.pos s) with
+        | Some pg, Some ps -> pg < ps && SH.mem j.seen g
+        | _ -> false
+      in
+      if List.for_all before gotos then Option.value ~default:Top (SH.find_opt j.at s) else none
 
 (* The lockset after [s] entered with [ls], a must-analysis: a mutex is in
    the set only when every path to the point locked it and has not unlocked
-   it since.  A labelled statement may be entered by a goto, so it starts
-   with no mutex; one with a case label meets the lockset of its switch. *)
-let rec walk env ~switch_in ~brk ~cont ls s =
+   it since.  A statement a goto targets meets the locksets at its gotos
+   when they all come before it (CIL writes && and || as forward gotos, which
+   would otherwise end every region and every lock at each condition), and
+   starts with no mutex when a goto comes back to it; one with a case label
+   meets the lockset of its switch. *)
+and walk env ~switch_in ~brk ~cont ls s =
   let ls =
-    if List.exists (function Label _ -> true | _ -> false) s.labels then none
-    else if List.exists (function Case _ | Default _ -> true | _ -> false) s.labels then
+    if List.exists (function Case _ | Default _ -> true | _ -> false) s.labels then
       match switch_in with Some e -> meet ls e | None -> none
     else ls
   in
+  let ls = if SH.mem env.jumps.into s then meet ls (entered_by_goto env s) else ls in
   let sites visit =
     if env.record && not (env.skip s) then List.iter (fun g -> env.site g ls) (globals_used visit)
   in
@@ -523,7 +739,9 @@ let rec walk env ~switch_in ~brk ~cont ls s =
   | Return (eo, _) ->
       Option.iter exp_sites eo;
       Top
-  | Goto _ -> Top
+  | Goto (r, _) ->
+      jumped env s !r ls;
+      Top
   | Break _ ->
       brk := ls :: !brk;
       Top
@@ -532,7 +750,12 @@ let rec walk env ~switch_in ~brk ~cont ls s =
       Top
   | If (c, b1, b2, _) ->
       exp_sites c;
-      meet (block env ls b1) (block env ls b2)
+      (* the then branch first, in the order of the positions: a goto CIL
+         writes for && or || jumps from it into the else branch, and must be
+         walked before its target (OCaml evaluates arguments right to left) *)
+      let l1 = block env ls b1 in
+      let l2 = block env ls b2 in
+      meet l1 l2
   | Switch (c, b, cases, _) ->
       exp_sites c;
       let brk' = ref [] in
@@ -560,24 +783,36 @@ let rec walk env ~switch_in ~brk ~cont ls s =
   | UnspecifiedSequence l -> List.fold_left (fun ls (s', _, _, _, _) -> walk env ~switch_in ~brk ~cont ls s') ls l
   | Throw _ | TryCatch _ | TryFinally _ | TryExcept _ -> opaque env s
 
+(* A function the consumer makes one region starts inside it. *)
 let walk_function env ls (fd : fundec) =
+  env.jumps <- jumps_of fd;
+  env.in_generated <- env.generated fd;
+  let ls =
+    match ls with
+    | Held h when is_atomic_function fd.svar -> Held (SS.add atomic_key h)
+    | _ -> ls
+  in
   ignore
     (List.fold_left (fun ls s -> walk env ~switch_in:None ~brk:(ref []) ~cont:(ref []) ls s) ls fd.sbody.bstmts)
 
 (* The mutexes a call of each defined function may unlock, directly or in a
    callee; [None]: any mutex (an unlock by an untracked address, or a call
-   by pointer). *)
+   by pointer).  An atomic region's end, and the return of a function the
+   consumer makes one region, unlock the region's pseudo-mutex. *)
 let releases_of defined =
   let direct = Hashtbl.create 16 in
   Hashtbl.iter
     (fun id fd ->
-      let keys = ref (Some SS.empty) and callees = ref [] in
+      let keys = ref (Some (if is_atomic_function fd.svar then SS.singleton atomic_key else SS.empty))
+      and callees = ref [] in
       visit_function
         (object
            inherit Cil.nopCilVisitor
 
            method! vinst i =
              (match i with
+              | Call (_, Var f, _, _) when f.vname = atomic_end_fn ->
+                  keys := Option.map (SS.add atomic_key) !keys
               | Call (_, Var f, args, _) when Pthread.is_pthread_function f && f.vname = unlock_fn -> (
                   match (List.map mutex_key args, !keys) with
                   | Some k :: _, Some ks -> keys := Some (SS.add k ks)
@@ -612,17 +847,26 @@ let releases_of defined =
 
 (* The globals every access to which, by a thread while another thread may
    run, is made holding one mutex, the same for all: no two threads can then
-   have accesses to it next at once, since both would hold that mutex.
-   Accesses inside atomic regions count like any other (the property is about
-   every access, atomic or not), the statements of [single] do not count, and
-   a global whose address is taken is never protected (an access through
-   the address has another host).
+   have accesses to it next at once, since both would hold that mutex.  An
+   access inside an atomic region holds the region's pseudo-mutex, and one
+   outside holds none; a global every access to which holds it has atomic
+   accesses alone, and a race needs one access that is not atomic.  A
+   global accessed inside regions by some threads and outside them by others
+   holds no common mutex and stays shared.  Only the program's regions count:
+   the rewriting brackets its own multi-byte load and store helpers as
+   regions so that each is one step, but the program's access they stand for
+   was not atomic, and two threads' plain stores through one pointer would
+   otherwise look protected (a region a helper opens holds nothing; the end
+   it closes with still ends any region open downstream).  The statements of [single] and
+   the bodies of the functions of [alone] do not count, and a global whose
+   address is taken is never protected (an access through the address has
+   another host).
 
    A function starts with the meet of the locksets at its calls; main, the
    start functions of threads, the functions whose address is taken and the
    functions never called start with none.  The entries descend from the top
    to the greatest fixed point, and a last pass reads the sites. *)
-let protected_globals file single =
+let protected_globals ctx file single alone =
   let defined = defined_functions file in
   let all_calls = calls file in
   let roots = function_addresses file in
@@ -639,6 +883,7 @@ let protected_globals file single =
   let entry = Hashtbl.create 16 in
   Hashtbl.iter (fun id _ -> Hashtbl.replace entry id (if starts_empty id then none else Top)) defined;
   let skip s = List.memq s single in
+  let generated fd = not (program_function ctx fd) in
   let changed = ref true in
   while !changed do
     changed := false;
@@ -646,7 +891,7 @@ let protected_globals file single =
     let on_call (f : varinfo) ls =
       Hashtbl.replace contrib f.vid (meet ls (Option.value ~default:Top (Hashtbl.find_opt contrib f.vid)))
     in
-    let env = { record = false; site = (fun _ _ -> ()); on_call; releases; defined; skip } in
+    let env = { record = false; site = (fun _ _ -> ()); on_call; releases; defined; skip; jumps = no_jumps (); generated; in_generated = false } in
     Hashtbl.iter (fun id fd -> walk_function env (Hashtbl.find entry id) fd) defined;
     List.iter
       (fun (id, cur) ->
@@ -661,14 +906,14 @@ let protected_globals file single =
   let site (g : varinfo) ls =
     Hashtbl.replace at g.vid (meet ls (Option.value ~default:Top (Hashtbl.find_opt at g.vid)))
   in
-  let env = { record = true; site; on_call = (fun _ _ -> ()); releases; defined; skip } in
-  Hashtbl.iter (fun id fd -> walk_function env (Hashtbl.find entry id) fd) defined;
+  let env = { record = true; site; on_call = (fun _ _ -> ()); releases; defined; skip; jumps = no_jumps (); generated; in_generated = false } in
+  Hashtbl.iter (fun id fd -> if not (Hashtbl.mem alone id) then walk_function env (Hashtbl.find entry id) fd) defined;
   let addr = address_taken file in
   fun (g : varinfo) ->
     (not (Hashtbl.mem addr g.vid))
     && match Hashtbl.find_opt at g.vid with Some (Held h) -> not (SS.is_empty h) | Some Top | None -> true
 
-let shared_globals (ctx : Transform.ctx) file single =
+let shared_globals (ctx : Transform.ctx) file single alone =
   let candidate = Hashtbl.create 16 in
   List.iter
     (function
@@ -707,8 +952,8 @@ let shared_globals (ctx : Transform.ctx) file single =
           Hashtbl.iter (fun k () -> Hashtbl.replace by_threads k ()) (hosts fd)
       | _ -> ())
     file.globals;
-  let wr = written file single in
-  let protected = protected_globals file single in
+  let wr = written file single alone in
+  let protected = protected_globals ctx file single alone in
   let shared = Hashtbl.create 16 in
   Hashtbl.iter
     (fun id (v, byte) ->
@@ -1157,7 +1402,8 @@ let run (ctx : Transform.ctx) =
     if !CExtensions.atomic_in_memory then
       unsupported "an _Atomic object whose address is taken (it would live in a region)";
     let single = single_threaded file in
-    let shared = shared_globals ctx file single in
+    let alone = alone_functions file single in
+    let shared = shared_globals ctx file single alone in
     if Hashtbl.length shared > 0 then begin
       let begin_, d1 = declare file "__VERIFIER_atomic_begin" in
       let end_, d2 = declare file "__VERIFIER_atomic_end" in
@@ -1178,6 +1424,10 @@ let run (ctx : Transform.ctx) =
       let run_mode = run_mode st in
       List.iter
         (function
+          | GFun (fd, _) when program_function ctx fd && Hashtbl.mem alone fd.svar.vid ->
+              (* it runs while main's thread is alone: no access of it can be
+                 in a race *)
+              visit_function run_mode fd
           | GFun (fd, _) when program_function ctx fd ->
               fd.sbody.bstmts <- stmts st fd fd.sbody.bstmts
           | GFun (fd, _) when not (Hashtbl.mem st.models fd.svar.vid) ->

@@ -186,21 +186,30 @@ let solution_validates ~timeout_ms chc sol =
    formula by formula, so a run that checks many wins over a large heap
    spent most of its time collecting: on a termination input, 654 of the
    run's 655 forced collections, about 120 s of a 200 s run, around questions
-   Z3 answered in under a second in all.  So here the collection is forced
-   before every [solution_check_full_major_every]-th new context only, and at
-   most that many minus one dropped contexts (about 16 MB of Z3's memory each
-   for questions this small) wait for the collector.  Every question is still
-   asked as the first question of a fresh context, so the questions and Z3's
-   answers are the same; only when dropped contexts are released changes. *)
-let solution_check_full_major_every = 8
+   Z3 answered in under a second in all.  A collection every 8th context
+   still cost 84 collections, 23.5 s of a 25.3 s check, on a lustre contract
+   whose process held about 4 GB resident, for 676 questions Z3 answered in
+   0.44 s in all.  What the collection guards is memory: a dropped context's
+   native memory (about 16 MB of Z3's for questions this small) is released
+   only by a collection.  So here the collection is forced by that memory
+   itself ([Z3interface.with_new_context_full_major_z3_mb]): only when Z3's
+   own count of its allocated memory has grown by
+   [solution_check_full_major_z3_mb] megabytes since the lowest reading after
+   the last forced collection, which bounds the dropped contexts waiting for
+   the collector, plus whatever live memory grew meanwhile, by that much at
+   every new context -- about 64 of these contexts per collection.  Every
+   question is still asked as the first question of a fresh context, so the
+   questions and Z3's answers are the same; only when dropped contexts are
+   released changes. *)
+let solution_check_full_major_z3_mb = 1024
 
 let solution_refuted ~timeout_ms chc sol =
   if Map.Poly.is_empty sol then None
   else
     let exi_senv = PCSP.Problem.senv_of chc in
     let unknowns = unknowns_of chc in
-    Z3Smt.Z3interface.with_new_context_full_major_every
-      solution_check_full_major_every
+    Z3Smt.Z3interface.with_new_context_full_major_z3_mb
+      solution_check_full_major_z3_mb
     @@ fun () ->
     Set.find_map (PCSP.Problem.formulas_of chc) ~f:(fun (uni_senv, phi) ->
         match

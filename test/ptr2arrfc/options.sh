@@ -314,6 +314,13 @@ x 0 "" --wrap-integers=unsigned --wrap-integers -o i2.c "$in"
 x 0 "" --check-overflow -o i3.c "$in"
 x 0 "" --check-overflow --wrap-integers -o i4.c "$in"
 x 0 "" --check-overflow --data-model=ILP32 -o i5.c "$in"
+x 0 "" --wrap-integers=arbitrary -o i6.c "$in"
+x 0 "" --wrap-integers=arbitrary --data-model=ILP32 -o i7.c "$in"
+x 1 "--wrap-integers given twice" --wrap-integers=arbitrary --wrap-integers -o e.c "$in"
+x 1 "--check-overflow and --wrap-integers=arbitrary exclude each other" \
+    --check-overflow --wrap-integers=arbitrary -o e.c "$in"
+x 1 "--integers and --wrap-integers exclude each other" \
+    --integers=auto --wrap-integers=arbitrary -o e.c "$in"
 x 1 "--wrap-integers given twice" --wrap-integers=all --wrap-integers -o e.c "$in"
 x 1 "invalid --wrap-integers=signed" --wrap-integers=signed -o e.c "$in"
 for m in --memory-safety --memory-cleanup --assume-safety; do
@@ -330,6 +337,10 @@ x 1 "--violation-markers is used only with --memory-safety" \
     --check-overflow --violation-markers=reach-error -o e.c "$in"
 p 0 "" "$in" -ptr2arr -ptr2arr-wrap-integers -ptr2arr-wrap-integers-kind all -ptr2arr-output d1.c
 p 0 "" "$in" -ptr2arr -ptr2arr-check-overflow -ptr2arr-wrap-integers -ptr2arr-output d2.c
+p 0 "" "$in" -ptr2arr -ptr2arr-wrap-integers -ptr2arr-wrap-integers-kind arbitrary -ptr2arr-output d3.c
+p 1 "-ptr2arr-check-overflow and -ptr2arr-wrap-integers-kind arbitrary exclude each other" \
+    "$in" -ptr2arr -ptr2arr-check-overflow -ptr2arr-wrap-integers \
+    -ptr2arr-wrap-integers-kind arbitrary -ptr2arr-output e.c
 p 1 "-ptr2arr-wrap-integers-kind is used only with -ptr2arr-wrap-integers" \
     "$in" -ptr2arr -ptr2arr-wrap-integers-kind all -ptr2arr-output e.c
 p 1 "invalid -ptr2arr-wrap-integers-kind signed" \
@@ -554,6 +565,30 @@ else
   pass=$((pass + 1)); echo "ok	the output of asm_copy_user_true.c reads the assembly as C"
 fi
 x 2 "outside the normal mode" --memory-safety -o cu.c "$tdir/asm_copy_user_true.c"
+
+echo "== overflow checks on chosen lines"
+x 1 "--check-overflow-lines is used only with --check-overflow" --check-overflow-lines=7 -o ol.c "$tdir/overflow_lines_false.c"
+x 1 "is not a line number" --check-overflow --check-overflow-lines=x -o ol.c "$tdir/overflow_lines_false.c"
+x 0 "" --check-overflow --check-overflow-lines=8 -o ol.c "$tdir/overflow_lines_false.c"
+# line 8 alone: its subtraction reaches reach_error, line 7's addition (and
+# the sum on line 9) end the execution instead
+if grep -q '__p2a_overflow_sub_s32(a' "$work/ol.c" && grep -q '__p2a_overflow_add_s32_ends(a' "$work/ol.c" \
+   && ! grep -q '__p2a_overflow_add_s32(a' "$work/ol.c" && grep -q 'abort();' "$work/ol.c"; then
+  pass=$((pass + 1)); echo "ok	--check-overflow-lines=8 checks line 8 alone and ends the execution elsewhere"
+else
+  fail=$((fail + 1)); echo "FAIL	--check-overflow-lines=8 did not check line 8 alone"
+fi
+
+echo "== calls through a pointer with excess arguments"
+x 0 "" -o ea0.c "$tdir/excess_arguments_call_true.c"
+x 0 "" --drop-excess-arguments -o ea1.c "$tdir/excess_arguments_call_true.c"
+# without the option thr1 is no candidate (the call is undefined); with it the
+# call reaches thr1 with the argument dropped
+if grep -q 'thr1()' "$work/ea1.c" && ! grep -q 'thr1()' "$work/ea0.c" && grep -q '__p2a_bad_function_call();' "$work/ea0.c"; then
+  pass=$((pass + 1)); echo "ok	--drop-excess-arguments makes the call reach thr1, and only with it"
+else
+  fail=$((fail + 1)); echo "FAIL	--drop-excess-arguments did not change which functions the call reaches"
+fi
 
 echo "ok: $pass"
 echo "FAIL: $fail"

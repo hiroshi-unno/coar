@@ -11,10 +11,14 @@
    play is the derivation's steps as a tree of ground atoms, one node per
    distinct step.
 
-   Everything here is a reading: nothing asks a solver, and the clause set is
-   built only when it is read.  [Make] takes what the strategy check holds:
-   its configuration (read only through [Config.chain_pairs_from_play] and
-   the field [refine_counter_play]) and its trace. *)
+   Everything here is a reading, and the clause set is built only when it is
+   read; the one solver question is [prune_key_disconnected]'s, asked only
+   under [refine_prune_key_disconnected], on closed sentences split off the
+   clauses.  [Make] takes what the strategy check holds: its configuration
+   (read through [Config.chain_pairs_from_play] and the fields
+   [refine_counter_play], [refine_inline_segments],
+   [refine_prune_key_disconnected] and [isolated_outlier_factor]) and its
+   trace. *)
 
 open Core
 open Common.Ext
@@ -202,6 +206,33 @@ struct
     in
     go hres
 
+  (* [paths_of_cex cex]: the number of [hyper-res] steps of the counter-play
+     [cex] (an [mp] proof term) counted per path, i.e. as a tree, saturating
+     at [Int.max_value]; each distinct step (physically the same term) is
+     read once.  A term not of the [mp]/[hyper-res] shape counts as
+     [Int.max_value], so a caller that bounds by the count does not print
+     what it cannot measure.  Pure: no solver, no fresh name. *)
+  let paths_of_cex cex =
+    let add a b = if a > Int.max_value - b then Int.max_value else a + b in
+    try
+      let memo = StepTbl.create 256 in
+      let rec go h =
+        match StepTbl.find_opt memo h with
+        | Some s -> s
+        | None ->
+            let _, hress, _ = let_hyper_res h in
+            let s = List.fold hress ~init:1 ~f:(fun acc c -> add acc (go c)) in
+            StepTbl.replace memo h s;
+            s
+      in
+      let hres, _, _ = let_mp cex in
+      go hres
+    with exn when not (Common.Timer.is_async exn) -> Int.max_value
+
+  (* The largest counter-play, in steps counted per path, the trace prints in
+     full ([read_counter_play]). *)
+  let cex_print_max_paths = 100_000
+
   (* [derivation_roots ~unknowns cex]: the topmost derived atoms of the
      derivation [cex] (an [mp]/[hyper-res] proof term), as
      [VerdictValidation.refutation_validates] reads them.  The backend's
@@ -297,8 +328,25 @@ struct
      Effects: the trace, and fresh names drawn when the clauses are built. *)
   let read_counter_play ~orig_keys_wf ~orig_keys_fn cex =
     let open Ast.LogicOld in
-    (*if verbose then*)
-    Debug.print @@ lazy (sprintf "## cex: %s\n" (Formula.str_of cex));
+    (* The trace prints the counter-play in full only when its derivation,
+       unfolded per path, is at most [cex_print_max_paths] steps: the printer
+       walks the proof term as a tree, so a derivation that shares its steps
+       printed as large as its number of paths, and one with 1,906 distinct
+       steps and 13,280,285 paths filled an 8 GB heap before the string was
+       done, ending a verbose run that a quiet run of the same input outlived.
+       Larger, the trace says how large.  Only the trace differs: the count
+       reads the term and draws no fresh name. *)
+    Debug.print
+    @@ lazy
+         (let paths = paths_of_cex cex in
+          if paths <= cex_print_max_paths then
+            sprintf "## cex: %s\n" (Formula.str_of cex)
+          else
+            sprintf
+              "## cex: not printed, a derivation of %s steps unfolded per \
+               path\n"
+              (if paths = Int.max_value then "more than max_int"
+               else string_of_int paths));
     let play =
       if Config.chain_pairs_from_play config then
         let hres, _, _ = let_mp cex in
@@ -655,12 +703,202 @@ struct
       in
       (Set.Poly.of_list out, Set.Poly.of_list (Hash_set.to_list inlinable))
 
+  (* [prune_key_disconnected pairs]: the clauses [pairs] (each its
+     universals and its formula, as [inline_segments] returns them) with each
+     key-disconnected block decided and removed, and the numbers of
+     conjuncts dropped, of clauses dropped, of questions asked and of blocks
+     answered from the memo.
+
+     In a clause [forall X. body => head], a block is a set of top-level
+     conjuncts of [body] that mention no predicate, closed under sharing a
+     variable, and sharing none with [head], with a conjunct that mentions a
+     predicate, or with a conjunct mentioning a variable outside [X]; a
+     ground conjunct is a block by itself.  Its variables [Y] occur nowhere
+     else in the clause, so the clause is equivalent to
+     [(exists Y. D) => forall (X \ Y). (body' => head)], with [D] the
+     block's conjunction and [body'] the rest; the sentence [exists Y. D]
+     is closed, and its truth in a model of the theory does not depend on
+     any predicate.  So, for every interpretation of the predicates, the
+     clause is the one without [D] where the sentence holds, and holds
+     outright where it does not.
+     A block is dropped when the sentence holds in every model: Z3 finds [D]
+     satisfiable and [D] has no interpretation-dependent term (a division by
+     a term that is not a non-zero literal, an unconstrained selector, ...),
+     whose value a model is free to choose.  The clause is dropped when the
+     sentence holds in no model: Z3 finds [D] unsatisfiable, which it does
+     only when no model and no assignment satisfies it.  Any other answer,
+     and a block that is quantified, applies a function variable or a
+     defined function, or is one Z3 may not return on (decided from its
+     shape before asking), stays in place.  So the result is equivalent to
+     [pairs] clause by clause, for every interpretation of every predicate
+     (universals that no longer occur are dropped too; every sort is
+     non-empty).
+     One question per distinct block: blocks equal after renaming their
+     variables in order of first occurrence (a key-free branch of a
+     derivation copied once per path yields such copies) share the answer;
+     equal keys are alpha-equivalent blocks, so sharing never changes an
+     answer, and a key the memo cannot compare is asked afresh.
+     Clauses not of the shape [body => head] come back unchanged. *)
+  let prune_key_disconnected pairs =
+    let open Ast.LogicOld in
+    let memo = Hashtbl.PolyDeep.create () in
+    let asked = ref 0 and hits = ref 0 in
+    let dropped_conj = ref 0 and dropped_clauses = ref 0 in
+    let askable d =
+      Formula.number_of_quantifiers d = 0
+      && (not
+            (Set.exists (Formula.funsyms_of d) ~f:(function
+              | FVar _ | FunCall _ -> true
+              | _ -> false)))
+      && not (Z3Smt.Z3interface.may_not_return d)
+    in
+    (* [`True]: the block's closure holds in every model; [`False]: in
+       none; [`Unknown]: not decided *)
+    let ask conjs =
+      let d = Formula.and_of conjs in
+      if not (askable d) then `Unknown
+      else (
+        incr asked;
+        match Z3Smt.Z3interface.check_sat ~id:None (get_fenv ()) [ d ] with
+        | `Unsat -> `False
+        | `Sat _ ->
+            if ClauseOld.interpretation_dependent d then `Unknown else `True
+        | _ -> `Unknown)
+    in
+    let decide conjs =
+      let vars =
+        let seen = Hash_set.Poly.create () in
+        List.concat_map conjs ~f:(fun c ->
+            List.filter (Set.to_list (Formula.term_sort_env_of c))
+              ~f:(fun (v, _) ->
+                if Hash_set.mem seen v then false
+                else (
+                  Hash_set.add seen v;
+                  true)))
+      in
+      let key =
+        let ren =
+          Map.Poly.of_alist_exn
+          @@ List.mapi vars ~f:(fun i (v, s) ->
+              (v, Term.mk_var (Ident.Tvar ("cp$" ^ string_of_int i)) s))
+        in
+        (List.map vars ~f:snd, List.map conjs ~f:(Formula.subst ren))
+      in
+      match Hashtbl.find memo key with
+      | Some r ->
+          incr hits;
+          r
+      | None ->
+          let r = ask conjs in
+          Hashtbl.set memo ~key ~data:r;
+          r
+      | exception exn when not (Common.Timer.is_async exn) -> ask conjs
+    in
+    let prune_clause ((uni, phi) as c) =
+      if not (Formula.is_imply phi) then Some c
+      else
+        let body, head, _ = Formula.let_imply phi in
+        let conjs = Array.of_list (Formula.conjuncts_list_of body) in
+        let n = Array.length conjs in
+        let tvs = Array.map conjs ~f:Formula.tvs_of in
+        (* conjuncts that are never in a block: they seed the connected part *)
+        let seed i =
+          (not (Set.is_empty (Formula.pvs_of conjs.(i))))
+          || Set.exists tvs.(i) ~f:(fun v -> not (Map.Poly.mem uni v))
+        in
+        let occ = Hashtbl.Poly.create () in
+        Array.iteri tvs ~f:(fun i vs ->
+            Set.iter vs ~f:(fun v -> Hashtbl.add_multi occ ~key:v ~data:i));
+        let comp = Array.create ~len:n (-1) in
+        let seen_v = Hash_set.Poly.create () in
+        (* marks with [id] every unmarked conjunct reachable from [vs] *)
+        let flood id vs =
+          let stack = ref (Set.to_list vs) in
+          while not (List.is_empty !stack) do
+            let v = List.hd_exn !stack in
+            stack := List.tl_exn !stack;
+            if not (Hash_set.mem seen_v v) then (
+              Hash_set.add seen_v v;
+              List.iter
+                (Option.value ~default:[] (Hashtbl.find occ v))
+                ~f:(fun i ->
+                  if comp.(i) < 0 then (
+                    comp.(i) <- id;
+                    stack := Set.to_list tvs.(i) @ !stack)))
+          done
+        in
+        flood 0 (Formula.tvs_of head);
+        for i = 0 to n - 1 do
+          if comp.(i) < 0 && seed i then (
+            comp.(i) <- 0;
+            flood 0 tvs.(i))
+        done;
+        let next = ref 1 in
+        for i = 0 to n - 1 do
+          if comp.(i) < 0 then (
+            comp.(i) <- !next;
+            flood !next tvs.(i);
+            incr next)
+        done;
+        if !next = 1 then Some c
+        else
+          let blocks = Array.create ~len:!next [] in
+          for i = n - 1 downto 0 do
+            blocks.(comp.(i)) <- conjs.(i) :: blocks.(comp.(i))
+          done;
+          let verdicts =
+            Array.mapi blocks ~f:(fun id b ->
+                if id = 0 then `Unknown else decide b)
+          in
+          if Array.exists verdicts ~f:(function `False -> true | _ -> false)
+          then (
+            incr dropped_clauses;
+            None)
+          else
+            let kept =
+              List.filteri (Array.to_list conjs) ~f:(fun i _ ->
+                  match verdicts.(comp.(i)) with `True -> false | _ -> true)
+            in
+            let d = n - List.length kept in
+            if d = 0 then Some c
+            else (
+              dropped_conj := !dropped_conj + d;
+              let fvs =
+                List.fold kept ~init:(Formula.tvs_of head) ~f:(fun acc k ->
+                    Set.union acc (Formula.tvs_of k))
+              in
+              Some
+                ( Map.Poly.filter_keys uni ~f:(Set.mem fvs),
+                  Formula.mk_imply (Formula.and_of kept) head ))
+    in
+    let out =
+      Set.Poly.of_list (List.filter_map (Set.to_list pairs) ~f:prune_clause)
+    in
+    (out, !dropped_conj, !dropped_clauses, !asked, !hits)
+
   (* [inline_problem ~keep raw]: [raw] (the clauses read off a counter-play,
-     not in clausal form) with [inline_segments] applied, the inlined
+     not in clausal form) with [inline_segments] applied (and then, under
+     [refine_prune_key_disconnected], [prune_key_disconnected]), the inlined
      predicates removed from its signature; [raw] itself when nothing is
      inlinable or the clauses cannot be read (traced).  Counted in the phase
      account: the event [mustrat-refine-inlined] per refinement that inlined,
-     and the row [inlined-predicates] with how many. *)
+     and the row [inlined-predicates] with how many.
+     The inlined clauses are converted back to the new representation in a
+     fresh exact term-conversion scope, so that a node they share is
+     converted once.  Inlining substitutes a segment's body for each of its
+     occurrences, so the clauses share subformulas on many paths: on one
+     counter-play two inlined clauses held about 2.3e8 nodes as trees and
+     670 thousand as a physical DAG, and converting them node by node
+     exhausted a 14 GB memory cap, against 0.6 s and under 1 GB shared.
+     Exact: [ExtTerm.of_old] draws no fresh name and reads no mutable state
+     (only the conversion's own memo tables), and old terms are immutable,
+     so the image of a node is a function of the node and a memo keyed by
+     physical identity returns the value the plain conversion computes,
+     with the same names; only physical sharing differs.  The scope is
+     opened fresh even inside an enclosing one ([without_shared_term_conversion]
+     first): an enclosing scope that does not remember term images would
+     otherwise be reused as it is and convert the shared terms as trees
+     again; that, too, changed only sharing, never the value. *)
   let inline_problem ~keep raw =
     Common.PhaseTime.with_phase "mustrat-cex-inline" @@ fun () ->
     try
@@ -678,7 +916,28 @@ struct
       in
       let out, inlined = inline_segments ~keep pairs in
       if Set.is_empty inlined then raw
-      else (
+      else
+        let out =
+          if not config.Config.refine_prune_key_disconnected then out
+          else
+            Common.PhaseTime.with_phase "mustrat-cex-prune" @@ fun () ->
+            let out, conjs, clauses, asked, hits = prune_key_disconnected out in
+            if conjs > 0 || clauses > 0 then
+              Common.PhaseTime.event "mustrat-refine-pruned";
+            Common.PhaseTime.add_here "pruned-conjuncts" ~secs:0. ~count:conjs;
+            Common.PhaseTime.add_here "pruned-clauses" ~secs:0. ~count:clauses;
+            Common.PhaseTime.add_here "prune-questions" ~secs:0. ~count:asked;
+            Common.PhaseTime.add_here "prune-memo-hits" ~secs:0. ~count:hits;
+            Debug.print
+            @@ lazy
+                 (sprintf
+                    "## pruned the counter-play's key-disconnected blocks: %d \
+                     conjunct(s) and %d clause(s) dropped, %d question(s), %d \
+                     memo hit(s)"
+                    conjs clauses asked hits);
+            out
+        in
+        (
         Common.PhaseTime.event "mustrat-refine-inlined";
         Common.PhaseTime.add_here "inlined-predicates" ~secs:0.
           ~count:(Set.length inlined);
@@ -689,7 +948,8 @@ struct
                  -> %d"
                 (Set.length inlined) (Set.length pairs) (Set.length out));
         let drop = Set.Poly.map inlined ~f:Ident.pvar_to_tvar in
-        PCSP.Problem.of_old_formulas
+        let convert () = Set.Poly.map out ~f:Logic.ExtTerm.of_old in
+        PCSP.Problem.of_formulas
           ~params:
             {
               params with
@@ -697,7 +957,10 @@ struct
                 Map.Poly.filter_keys params.PCSP.Params.senv ~f:(fun x ->
                     not (Set.mem drop x));
             }
-          out)
+          (LogicOld.share_checked "mustrat-inline-of-old" ~plain:convert
+             ~shared:(fun () ->
+               Logic.ExtTerm.without_shared_term_conversion @@ fun () ->
+               Logic.ExtTerm.with_exact_term_conversion convert)))
     with exn when not (Common.Timer.is_async exn) ->
       Debug.print
       @@ lazy

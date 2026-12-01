@@ -8,9 +8,12 @@
  * query's answer, a [sat] model reading back to arrays.  What is checked:
  *   - the fragment test accepts select-only formulas (reads under a binder,
  *     a curried array read in full, a read of a write) and refuses a write
- *     that is compared, an array equality, an array bound by a quantifier, an
- *     array literal, a lambda, a partial read of a curried array, an array
- *     passed to an [ite] outside a read, and a formula with no array;
+ *     that is compared, an array equality, a partial read of a curried
+ *     array, an array passed to an [ite] outside a read, an array bound by a
+ *     quantifier under its free name, and a formula with no array;
+ *   - the test is per variable: beside an array literal, a lambda, an array
+ *     compared with a constant array or another array, or a bound array, the
+ *     arrays read only through full chains are translated and only they;
  *   - on eight recorded counterexample queries of a candidate over two arrays
  *     (benchmarks/SMT/simple/two_arrays_cand_*_sat.smt2), which Z3 leaves
  *     undecided as arrays at 11 s when each is asked alone, the function query
@@ -25,6 +28,15 @@
  *   - a function interpretation whose default depends on its argument, and one
  *     with a closed default, read back to arrays that agree with the function
  *     at the indices asked about.
+ *   - the length-restricted attempt ([Ast.ArrayLengthRestrict], the switch
+ *     [length_restriction]): on a predicate over sequences constrained by
+ *     laws that are universals over sequences, each rule acts (R on every
+ *     application, the one-point rule, O2, O3) and no binder over an array is
+ *     left, the attempt decides [sat] and its model satisfies the original;
+ *     where the restricted question is [unsat] and the original is not (two
+ *     sequences of one length told apart by a cell) the original is asked and
+ *     decided [sat]; on 40 random small instances every model the attempt
+ *     returns satisfies the original, which is never [unsat] beside it.
  *
  * Run from the repository root (the recorded queries are read by path):
  *   dune build test/arrays_as_functions.exe && ./_build/default/test/arrays_as_functions.exe *)
@@ -94,20 +106,60 @@ let fragment () =
     (Formula.gt (sel (store a j v) i) (int 0));
   accepts "a read of an array-valued ite (pushed into the branches)"
     (Formula.eq (sel (T_bool.ifte (Formula.gt i (int 0)) a b) j) (int 1));
+  (* per variable: an array the formula also uses otherwise is left an array,
+     and the select-only ones beside it are still translated *)
+  let translated_only name phi wanted =
+    match AF.translate phi with
+    | Ok tr ->
+        let got =
+          List.map tr.bindings ~f:(fun bd -> Ident.name_of_tvar bd.AF.arr_var)
+        in
+        printf "     translated %s, kept %d\n"
+          (String.concat ~sep:"," got)
+          tr.kept;
+        check ("translates only " ^ name) (List.equal String.equal got wanted)
+    | Error r ->
+        printf "     refused: %s\n" r;
+        check ("translates only " ^ name) false
+  in
   (* each refused formula also reads the array it misuses, so that it is not
      refused merely for reading nothing: replacing the read and leaving the
      misuse would disconnect the function from the array *)
   let with_read phi = Formula.mk_and (Formula.gt (sel a i) (int 0)) phi in
   refuses "a write that is compared" (with_read (Formula.eq (store a j v) b));
   refuses "an array equality" (with_read (Formula.eq a b));
-  refuses "an array bound by a quantifier"
+  translated_only "the free array beside an array bound by a quantifier"
     (Formula.forall
        [ (Ident.Tvar "d", arr) ]
-       (Formula.eq (sel (var "d" arr) (int 0)) (sel a i)));
-  refuses "an array literal read"
-    (Formula.eq (sel (T_array.mk_const_array ii ii (int 0)) i) (sel a i));
-  refuses "a lambda read"
-    (Formula.eq (sel (T_array.mk_lambda (k, ii) ii kv) i) (sel a i));
+       (Formula.eq (sel (var "d" arr) (int 0)) (sel a i)))
+    [ "a" ];
+  refuses "an array bound by a quantifier with the read array's name"
+    (Formula.mk_and
+       (Formula.gt (sel a i) (int 0))
+       (Formula.forall
+          [ (Ident.Tvar "a", arr) ]
+          (Formula.eq (sel a (int 0)) (int 1))));
+  translated_only "the read array beside an array literal read"
+    (Formula.eq (sel (T_array.mk_const_array ii ii (int 0)) i) (sel a i))
+    [ "a" ];
+  translated_only "the read array beside a lambda read"
+    (Formula.eq (sel (T_array.mk_lambda (k, ii) ii kv) i) (sel a i))
+    [ "a" ];
+  translated_only
+    "the array read under a universal beside one compared with a constant array"
+    (Formula.and_of
+       [
+         Formula.forall
+           [ (k, ii) ]
+           (Formula.geq (sel a kv) (sel a (T_int.mk_add kv (int 1))));
+         Formula.neq b (T_array.mk_const_array ii ii (int 0));
+         Formula.eq (sel b i) (int 1);
+       ])
+    [ "a" ];
+  translated_only "the read array beside an array equality"
+    (Formula.and_of
+       [ Formula.eq b (var "e" arr); Formula.gt (sel a i) (sel b j) ])
+    [ "a" ];
   refuses "a partial read of a curried array"
     (with_read (Formula.eq (T_array.mk_select ii arr c2 i) a));
   refuses "an array-valued ite outside a read"
@@ -193,6 +245,39 @@ let recorded () =
             (model_satisfies phi model)
       | _ -> check (q ^ ": the function query decides sat") false)
 
+(* two recorded counterexample queries of a candidate over the cells of one
+   integer array, whose clause also compares a Boolean array with a constant
+   array: the Boolean array is left an array, the integer one translated *)
+let partial_recorded () =
+  List.iter [ "goal"; "step" ] ~f:(fun q ->
+      let file =
+        dir ^ "one_array_cells_beside_compared_array_cand_" ^ q ^ "_sat.smt2"
+      in
+      (* the dump shares subterms with SMT-LIB [let]s, which the Z3 encoder
+         refuses on every route, so a question that reaches it has none *)
+      let phi = Formula.elim_let (parse file) in
+      let name = "compared array beside cells, " ^ q in
+      (match AF.translate phi with
+      | Ok tr ->
+          check
+            (name ^ ": one array translated, one kept")
+            (List.length tr.bindings = 1 && tr.kept = 1)
+      | Error r ->
+          printf "     refused: %s\n" r;
+          check (name ^ ": one array translated, one kept") false);
+      let res, outcome =
+        Zi.check_sat_arrays_as_functions ~timeout:(Some 2000) ~id:None (fenv ())
+          [ phi ]
+      in
+      match (res, outcome) with
+      | `Sat model, `Decided ->
+          check (name ^ ": the function query decides sat") true;
+          List.iter (arrays_of model) ~f:(printf "       %s\n");
+          check
+            (name ^ ": the read-back model satisfies the array formula")
+            (model_satisfies phi model)
+      | _ -> check (name ^ ": the function query decides sat") false)
+
 let stays_unsat () =
   let ask name phi =
     let res, outcome =
@@ -274,15 +359,162 @@ let read_back_shapes () =
   check "a closed default reads back as writes over a constant array"
     (T_array.is_store t);
   agrees "the writes agree with the function, first entry winning" fv_closed t
-    [ -1; 0; 3; 7 ]
+    [ -1; 0; 3; 7 ];
+  (* a model's elements of an uninterpreted sort are named [<sort>!val!<k>]
+     and decoded as variables, but they are closed values of the model: a
+     default that names one and not the parameter is the constant of the
+     array, as in the solver's own array model *)
+  let sa = Sort.SVar (Ident.Svar "a1") in
+  let elem k = Term.mk_var (Ident.Tvar (sprintf "a1!val!%d" k)) sa in
+  let fv_elem =
+    {
+      FunValue.params = [ (Ident.mk_fresh_tvar (), ii) ];
+      entries = [ ([ int 3 ], elem 1) ];
+      default = elem 0;
+    }
+  in
+  let t = AF.array_of_fun_value ~index_sorts:[ ii ] ~elem_sort:sa fv_elem in
+  printf "     element-valued default: %s\n" (Term.str_of t);
+  check "a default naming a model element reads back as writes over a constant array"
+    (T_array.is_store t);
+  let at_elem k =
+    Evaluator.simplify_term (T_array.mk_select ii sa t (int k))
+  in
+  check "the element-valued writes agree with the function"
+    (Stdlib.(at_elem 3 = elem 1) && Stdlib.(at_elem 7 = elem 0))
+
+(* ---- the length-restricted attempt ([Ast.ArrayLengthRestrict]) ---- *)
+
+module LR = Ast.ArrayLengthRestrict
+
+let restricted_counts () =
+  ( Atomic.get Zi.length_restriction_sat,
+    Atomic.get Zi.length_restriction_unsat,
+    Atomic.get Zi.length_restriction_undecided,
+    Atomic.get Zi.length_restriction_unread )
+
+let ask_restricted phi =
+  let before = restricted_counts () in
+  let res, outcome =
+    Zi.check_sat_arrays_as_functions ~timeout:(Some 10000)
+      ~length_restriction:true ~id:None (fenv ()) [ phi ]
+  in
+  let s0, u0, d0, r0 = before and s1, u1, d1, r1 = restricted_counts () in
+  (res, outcome, (s1 - s0, u1 - u0, d1 - d0, r1 - r0))
+
+let restricted () =
+  (* the laws of a relation over sequences, each rule of the rewriting acting:
+     R on every application, the one-point rule on the push law's defined
+     sequence, O2 on every bound sequence, O3 on the cell read at index 0 *)
+  let laws = parse (dir ^ "predicate_over_sequence_laws_sat.smt2") in
+  (match AF.translate laws with
+  | Error r ->
+      printf "     refused: %s\n" r;
+      check "sequence laws: translated" false
+  | Ok tr -> (
+      match LR.rewrite tr with
+      | Error r ->
+          printf "     not rewritten: %s\n" r;
+          check "sequence laws: rewritten" false
+      | Ok lr ->
+          printf "     apps %d, one-point %d, O2 %d, O3 %d, left %d\n" lr.apps
+            lr.onepoint lr.o2 lr.o3 lr.left;
+          check "sequence laws: R rewrites every application" (lr.apps = 5);
+          check "sequence laws: the one-point rule removes the pushed sequence"
+            (lr.onepoint >= 1);
+          check "sequence laws: O2 splits every bound sequence" (lr.o2 >= 3);
+          check "sequence laws: O3 removes the bound cells" (lr.o3 >= 1);
+          check "sequence laws: no binder over an array is left" (lr.left = 0)));
+  (match ask_restricted laws with
+  | `Sat model, `Decided, (1, 0, 0, 0) ->
+      check "sequence laws: decided sat by the restricted attempt" true;
+      check "sequence laws: the read-back model satisfies the original"
+        (model_satisfies laws model)
+  | _, _, (s, u, d, r) ->
+      printf "     restricted sat %d unsat %d undecided %d unread %d\n" s u d r;
+      check "sequence laws: decided sat by the restricted attempt" false);
+  (* the fall-back: the restricted question is unsat, the question is not *)
+  let collision =
+    parse (dir ^ "predicate_over_sequence_length_collision_sat.smt2")
+  in
+  (match ask_restricted collision with
+  | `Sat model, `Decided, (0, 1, 0, 0) ->
+      check "length collision: restricted unsat, asked as before, sat" true;
+      check "length collision: the model satisfies the original"
+        (model_satisfies collision model)
+  | _, _, (s, u, d, r) ->
+      printf "     restricted sat %d unsat %d undecided %d unread %d\n" s u d r;
+      check "length collision: restricted unsat, asked as before, sat" false);
+  (* random small instances: literals of a predicate over three sequences of
+     small lengths and first cells, with or without the empty-sequence law;
+     every model the restricted attempt returns must satisfy the original,
+     and the original must never be unsat beside it *)
+  Random.init 7;
+  let tested = ref 0 and restricted_sat = ref 0 and wrong = ref 0 in
+  for k = 1 to 40 do
+    let b = Buffer.create 512 in
+    let add = Buffer.add_string b in
+    add "(set-logic ALL)\n";
+    add
+      "(declare-datatypes ((IntSeq 0)) (((seq (seq_cells (Array Int Int)) \
+       (seq_len Int)))))\n";
+    add "(declare-fun q () (Array Int (Array IntSeq Bool)))\n";
+    for i = 0 to 2 do
+      add (sprintf "(declare-fun s%d () IntSeq)\n" i);
+      add (sprintf "(assert (= (seq_len s%d) %d))\n" i (Random.int 3));
+      add
+        (sprintf "(assert (= (select (seq_cells s%d) 0) %d))\n" i (Random.int 3))
+    done;
+    for _ = 1 to 1 + Random.int 3 do
+      let lit =
+        sprintf "(select (select q %d) s%d)" (Random.int 2) (Random.int 3)
+      in
+      add
+        (sprintf "(assert %s)\n"
+           (if Random.bool () then lit else "(not " ^ lit ^ ")"))
+    done;
+    if Random.bool () then
+      add
+        "(assert (forall ((x Int) (s IntSeq)) (=> (= (seq_len s) 0) (select \
+         (select q x) s))))\n";
+    add "(check-sat)\n";
+    let file = Stdlib.Filename.temp_file "lenr" ".smt2" in
+    Out_channel.write_all file ~data:(Buffer.contents b);
+    let phi = parse file in
+    Stdlib.Sys.remove file;
+    incr tested;
+    match ask_restricted phi with
+    | `Sat model, `Decided, (1, _, _, _) ->
+        incr restricted_sat;
+        let original =
+          Zi.check_sat ~timeout:(Some 10000) ~id:None (fenv ()) [ phi ]
+        in
+        if
+          (not (model_satisfies phi model))
+          || match original with `Unsat -> true | _ -> false
+        then (
+          incr wrong;
+          printf "     instance %d: a restricted model is not a model\n%s" k
+            (Buffer.contents b))
+    | _ -> ()
+  done;
+  printf "     random instances: %d, decided sat by the restricted attempt %d\n"
+    !tested !restricted_sat;
+  check "random instances: every restricted model is a model of the original"
+    (!wrong = 0);
+  check "random instances: the restricted attempt decides some"
+    (!restricted_sat > 0)
 
 let () =
   fragment ();
   read_back_shapes ();
   stays_unsat ();
   recorded ();
+  partial_recorded ();
+  restricted ();
   printf "info the array query decided %d of the 8 recorded queries at 2 s\n"
     !arrays_decided;
   printf "%s\n" (Zi.arrays_as_functions_report ());
+  printf "%s\n" (Zi.length_restriction_report ());
   printf "arrays_as_functions: %d ok, %d failed\n" !ok !bad;
   if !bad > 0 then exit 1

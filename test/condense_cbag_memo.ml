@@ -110,10 +110,10 @@ let random_int_formula rand =
   go (1 + Random.State.int rand 3)
 
 (* integer formulas with applications of function variables: [\f] (unary) and [\c] (nullary)
-   uninterpreted, [\g] (binary) a defined function ([defined_fvars]), and now and then a term
+   uninterpreted, [\g] (binary) a defined function ([is_defined_fvar]), and now and then a term
    variable named [f] beside the head [\f] (a name standing for two things) *)
 let fvar_g = Ident.Tvar "g"
-let () = Hash_set.add defined_fvars fvar_g
+let () = add_defined_fvar fvar_g
 
 let random_fvar_formula rand =
   let vars = List.init 4 ~f:(fun k -> v (sprintf "i%d" k)) in

@@ -1,4 +1,0 @@
-Y 0.0 1.0 >= 1.9
-s.t.
-X (c:real) (x:real): real =mu if (x = 1.0) then 1.0 / 2.0 * X c 0.0 + (1.0 - 1.0 / 2.0) * X (c + 1.0) x else c;
-Y (c:real) (x:real): real =mu (1.0 - 1.0 / 2.0) * Y (c + 1.0) x + (1.0 - (1.0 - 1.0 / 2.0)) * X c x;

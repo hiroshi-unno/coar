@@ -1,0 +1,14 @@
+/* A universal query over an argument the solution never reads, on an equation with a requires domain.
+   X is the walk with reset: from x >= 2 it is reset to 0 with probability 1/2 and otherwise moves by +1 or
+   -1 with probability 1/4 each; it is worth 1 at x = 1 and 0 at x <= 0.  The second argument y only counts
+   the steps: it is passed on to y + 1 and never compared, so X's solution does not depend on it, and the query
+   for every y >= 0 is the query at any one such y.  The value at x = 2 is 2 - sqrt(3) = 0.2679...  `requires
+   x >= 0` is closed (every call from x >= 2 lands at 0, x - 1 >= 1 or x + 1) and holds at 2.  An exponential
+   template c * t^x on x >= 2, with the exit values kept exact, proves every rational bound above the value.
+   Expected: valid. */
+forall (y : int). y >= 0 => X 2 y <= 0.53
+s.t.
+X (x : int) (y : int) : real requires x >= 0 =mu
+  if x = 1 then 1.0
+  else if x <= 0 then 0.0
+  else 0.5 * X 0 (y + 1) + 0.25 * X (x + 1) (y + 1) + 0.25 * X (x - 1) (y + 1);

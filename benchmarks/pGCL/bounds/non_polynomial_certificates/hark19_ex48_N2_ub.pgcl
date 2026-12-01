@@ -1,0 +1,39 @@
+# Source: M. Hark, B. L. Kaminski, J. Giesl, J.-P. Katoen, "Aiming Low Is Harder: Induction for Lower Bounds in
+# Probabilistic Program Verification", POPL 2020 (PACMPL 4, POPL, Article 37), https://doi.org/10.1145/3371105; the
+# example numbers are those of the extended version, arXiv:1904.01117v3 (https://doi.org/10.48550/arXiv.1904.01117),
+# Example 48 (coupon collector, p. 23; Example 47 of the published version), written by hand from the example as a
+# pGCL program, at N = 2, with the expected runtime of the ert calculus the example uses (Table 2 of the paper).
+# Program: x := N; while (0 < x) { i := N + 1; while (0 < x < i) { i := Unif[1..N] }; x := x - 1 }, x, i in N.
+# Translation: ert charges 1 for each assignment, skip and probabilistic choice, and 1 for each evaluation of a
+# loop guard (its characteristic function is 1 + [not G] t + [G] ert(body)(X)); each charge is a tick(1), a
+# loop's guard charge a tick(1) first in its body and one after it; Unif[1..2] is the choice {i := 1}[1/2]{i := 2},
+# one random assignment, charged 1.
+# Value: ert(C_cc)(0) = 16 at N = 2 (the equations solved by hand in exact arithmetic: 15 from the outer loop at
+# x = 2, plus 1 for x := N).
+#
+# This file: the expected runtime asked as an upper bound at the value.
+# Expected: valid.
+nat x;
+nat i;
+
+x := 2;
+tick(1);
+while (0 < x) {
+	tick(1);
+	i := 3;
+	tick(1);
+	while ((0 < x) & (x < i)) {
+		tick(1);
+		{
+			i := 1;
+		}[1 / 2]{
+			i := 2;
+		}
+		tick(1);
+	}
+	tick(1);
+	x := x - 1;
+	tick(1);
+}
+tick(1);
+?Ert[0] <= 16

@@ -1,0 +1,49 @@
+{
+       "eliminate_tot_preds": true,
+       "phase_list": [
+              [
+                     "S",
+                     [
+                            "Filename",
+                            "./config/pcsat/synthesizer/tbq_ar_cellguard_wide_preimage_quals_scalar_affine.json"
+                     ]
+              ],
+              [
+                     "V",
+                     [
+                            "Filename",
+                            "./config/pcsat/validator/nce.json"
+                     ]
+              ],
+              [
+                     "L",
+                     [
+                            "Filename",
+                            "./config/pcsat/labeler/sat1.json"
+                     ]
+              ],
+              [
+                     "R",
+                     [
+                            "Filename",
+                            "./config/pcsat/resolver/smt.json"
+                     ]
+              ],
+              [
+                     "L",
+                     [
+                            "Filename",
+                            "./config/pcsat/labeler/sat1.json"
+                     ]
+              ]
+       ],
+       "rl_config": [
+              "Filename",
+              "./config/pcsat/rl/disable.json"
+       ],
+       "zero_unknown": {
+              "pins": {
+                     "law_relations": true
+              }
+       }
+}

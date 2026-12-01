@@ -1,0 +1,25 @@
+# Source: M. Hark, B. L. Kaminski, J. Giesl, J.-P. Katoen, "Aiming Low Is Harder: Induction for Lower Bounds in
+# Probabilistic Program Verification", POPL 2020 (PACMPL 4, POPL, Article 37), https://doi.org/10.1145/3371105; the
+# example numbers are those of the extended version, arXiv:1904.01117v3 (https://doi.org/10.48550/arXiv.1904.01117),
+# Example 51 (negative binomial loop with non-constant updates, p. 33), written by hand from the example as a pGCL
+# program.
+# Program: while (x > 0) { { x := x - 1; y := y + x } [1/2] { skip } }, x, y in N; post-expectation y.
+# Value: the example proves I = [x = 0] y + [x > 0] (y + x (x - 1)/2) the least fixed point; at (x, y) = (2, 0) it
+# is 1.
+#
+# This file: asked as an upper bound at the value.
+# Expected: valid.
+nat x;
+nat y;
+
+x := 2;
+y := 0;
+while (x > 0) {
+	{
+		x := x - 1;
+		y := y + x;
+	}[1 / 2]{
+		skip;
+	}
+}
+?Ex[y] <= 1

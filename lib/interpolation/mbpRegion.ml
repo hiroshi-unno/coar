@@ -48,11 +48,150 @@ open Ast.LogicOld
    satisfiability call it replaces has that one answer), so the region is the
    one the call would give.
 
+   With [eq_before_value] the projection eliminates a variable whose theory
+   rule fails through an affine equation solving for it, when one is among
+   its literals, before using its model value ([MbpProject.get_mbp_with]); the
+   contract above is unchanged, and the region is no longer a single point in
+   the directions such an equation reaches.
+
+   The region is returned after [drop_weaker_bounds], which removes integer
+   bounds another conjunct with the same linear part implies; the result is
+   equivalent, so the contract above is unchanged.
+
    Why the model is checked: the projection reads the sign of every literal
    at [model] and trusts it; at an assignment that falsifies [phi] it returns
    a cube of the literals as that assignment signs them, which can hold at
    the kept point and still describe pairs no instance of [phi] joins. *)
-let project ?(print = fun _ -> ()) ~model ~kept phi =
+(* [drop_weaker_bounds region]: [region] with each integer linear conjunct
+   removed that another conjunct with the same non-constant part implies.
+
+   Every conjunct of the form [t1 R t2] with [R] one of [<=], [>=], [<], [>]
+   over integers, or [=] over integers, whose difference [t1 - t2] is linear,
+   is read as [p + c >= 0] or [p + c = 0] for a linear form [p] without
+   constant and an integer [c] (a strict comparison is [p + c - 1 >= 0], exact
+   over the integers).  An inequality [p + c >= 0] is dropped when
+   - another inequality [p + c' >= 0] with [c' < c] is kept, or one with
+     [c' = c] occurs earlier (it implies this one), or
+   - an equality fixes [p] (as [p + d = 0] or [-p + d = 0]) at a value that
+     satisfies it;
+   an equality is dropped only when the same equality (same [p], same
+   constant, either sign) occurs earlier.  Any other conjunct is kept, and so
+   is one whose terms the linear reading does not handle.
+
+   Post: the result is the conjunction of a sub-list of [region]'s conjuncts,
+   in their order, and it is equivalent to [region] over the integers: each
+   dropped conjunct is implied by one kept conjunct, by a syntactic
+   comparison of constants, with no solver call.  [region] itself is returned
+   when nothing is dropped.
+
+   Why: a region projected out of a play that unrolls a loop k times carries,
+   for one bound of the loop guard, the k instances [0 <= j + x] (j = 1..k)
+   that the eliminated iterations leave behind; only the tightest says
+   anything, and the others multiply the ranking's linear-programming rows and
+   keep equal regions apart under a textual comparison. *)
+let drop_weaker_bounds region =
+  let conjuncts = Formula.conjuncts_list_of region in
+  if List.length conjuncts < 2 then region
+  else
+    let linear t1 t2 =
+      try
+        let m =
+          Normalizer.linear_int_monomials_of (Value.Int Z.one)
+            (T_int.mk_sub t1 t2)
+        in
+        let c =
+          Option.value_map (Map.Poly.find m None) ~default:Z.zero
+            ~f:Value.int_of
+        in
+        let p =
+          Map.Poly.fold m ~init:[] ~f:(fun ~key ~data acc ->
+              match key with
+              | None -> acc
+              | Some t ->
+                  let k = Value.int_of data in
+                  if Z.equal k Z.zero then acc else (Term.str_of t, k) :: acc)
+          |> List.sort ~compare:(fun (a, _) (b, _) -> String.compare a b)
+        in
+        if List.is_empty p then None else Some (p, c)
+      with exn_ when not (Common.Timer.is_async exn_) -> None
+    in
+    let key p =
+      String.concat ~sep:" "
+      @@ List.map p ~f:(fun (x, k) -> Z.to_string k ^ "*" ^ x)
+    in
+    let neg p = List.map p ~f:(fun (x, k) -> (x, Z.neg k)) in
+    (* [`Ge (p, c)]: p + c >= 0; [`Eq (p, c)]: p + c = 0 *)
+    let read c =
+      match c with
+      | Formula.Atom (Atom.App (Predicate.Psym psym, [ t1; t2 ], _), _) -> (
+          let is_int =
+            match Term.sort_of t1 with T_int.SInt -> true | _ -> false
+          in
+          if not is_int then None
+          else
+            match psym with
+            | T_int.Geq ->
+                Option.map (linear t1 t2) ~f:(fun (p, c) -> `Ge (p, c))
+            | T_int.Leq ->
+                Option.map (linear t2 t1) ~f:(fun (p, c) -> `Ge (p, c))
+            | T_int.Gt ->
+                Option.map (linear t1 t2) ~f:(fun (p, c) ->
+                    `Ge (p, Z.(c - one)))
+            | T_int.Lt ->
+                Option.map (linear t2 t1) ~f:(fun (p, c) ->
+                    `Ge (p, Z.(c - one)))
+            | T_bool.Eq ->
+                Option.map (linear t1 t2) ~f:(fun (p, c) -> `Eq (p, c))
+            | _ -> None)
+      | _ -> None
+    in
+    let read_all = List.map conjuncts ~f:(fun c -> (c, read c)) in
+    let tightest = Hashtbl.create (module String) in
+    let fixed = Hashtbl.create (module String) in
+    List.iter read_all ~f:(function
+      | _, Some (`Ge (p, c)) ->
+          Hashtbl.update tightest (key p) ~f:(function
+            | Some c' when Z.leq c' c -> c'
+            | _ -> c)
+      | _, Some (`Eq (p, c)) ->
+          (* p = -c, and so -p = c *)
+          Hashtbl.add_multi fixed ~key:(key p) ~data:(Z.neg c);
+          Hashtbl.add_multi fixed ~key:(key (neg p)) ~data:c
+      | _, None -> ());
+    let seen_ge = Hash_set.create (module String) in
+    let seen_eq = Hash_set.create (module String) in
+    let kept =
+      List.filter_map read_all ~f:(fun (conj, r) ->
+          match r with
+          | None -> Some conj
+          | Some (`Ge (p, c)) ->
+              let k = key p in
+              let by_eq =
+                (* p fixed at v: p + c >= 0 holds iff v + c >= 0 *)
+                List.exists (Hashtbl.find_multi fixed k) ~f:(fun v ->
+                    Z.geq Z.(v + c) Z.zero)
+              in
+              let tight = Z.equal (Hashtbl.find_exn tightest k) c in
+              if by_eq || (not tight) || Hash_set.mem seen_ge k then None
+              else (
+                Hash_set.add seen_ge k;
+                Some conj)
+          | Some (`Eq (p, c)) ->
+              let k1 = key p ^ " = " ^ Z.to_string c
+              and k2 = key (neg p) ^ " = " ^ Z.to_string (Z.neg c) in
+              if Hash_set.mem seen_eq k1 then None
+              else (
+                Hash_set.add seen_eq k1;
+                Hash_set.add seen_eq k2;
+                Some conj))
+    in
+    let dropped = List.length conjuncts - List.length kept in
+    if dropped = 0 then region
+    else (
+      Common.PhaseTime.event "mbp-region-weaker-bounds";
+      Formula.and_of kept)
+
+let project ?(print = fun _ -> ()) ?(eq_before_value = false) ~model ~kept phi =
   let kept_set = Set.Poly.of_list (List.map kept ~f:fst) in
   let eliminated =
     Set.filter (Formula.term_sort_env_of phi) ~f:(fun (x, _) ->
@@ -71,7 +210,7 @@ let project ?(print = fun _ -> ()) ~model ~kept phi =
       Evaluator.simplify
       @@ MbpProject.get_mbp_with
            ~conditionals:(MbpProject.All_paths_up_to 1_000)
-           ~forced_completion:true ~check_validity:false ~print model
+           ~forced_completion:true ~eq_before_value ~check_validity:false ~print model
            eliminated phi
     in
     let fvs = Formula.fvs_of region in
@@ -84,7 +223,7 @@ let project ?(print = fun _ -> ()) ~model ~kept phi =
       with exn_ when not (Common.Timer.is_async exn_) -> false
     in
     if holds && Set.is_subset fvs ~of_:kept_set && not (Set.is_empty fvs) then
-      Some region
+      Some (drop_weaker_bounds region)
     else None
 
 (* [drop_implied ?timeout_ms ?implies region]: [region] with each conjunct

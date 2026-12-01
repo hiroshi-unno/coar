@@ -12,6 +12,9 @@
  *      decided by name.  [judge_by_solver] (Z3 asked of the instance and of
  *      its negation) decides the quantified atom too, rightly, and leaves an
  *      atom open on a variable the model leaves out undecided.
+ *   1c. [judge] on quantifiers whose integer variable meets range guards
+ *      (linear comparisons with a numeral once the model is substituted)
+ *      beside reads of a store chain: every such atom decided, as Z3 does.
  *   2. [run], on an abstract clause (a finite set of worlds satisfying its
  *      body, each atom true or false in each, the judge allowed to leave any
  *      atom undecided, the question allowed to come back undecided, some
@@ -64,6 +67,14 @@
  *      not (an invalid goal is never reported solved), and on one whose
  *      goal reads an unknown the pre-pass holds no atom for (its candidate
  *      [true] violates the goal, which is still checked).
+ *   9. [ByModel.merge_universals] ([houdini.questions.merge_universal_heads]):
+ *      on random lists of quantifier-free atoms and universals over one or
+ *      two bound integers, the merged conjunction is equivalent to the
+ *      original (both directions asked of Z3), the atoms it does not merge
+ *      come back physically, in order; two universals over one integer
+ *      become one in the first one's place, a member in which the group's
+ *      bound name is free is not merged (its renaming would capture it), and
+ *      universals over different bound sort lists are not merged.
  *
  * Mutations, each failing a check: [judge] deciding an equation of two
  * distinct model elements as true (part 1); [judge_by_solver] reading the
@@ -78,7 +89,8 @@
  * read as a refutation, an undecided outcome of [Switch] or [Dovetail] read
  * as a refutation, the dovetail's route slice skipped, the race's loser
  * left unkilled (part 7); the final check skipping the goal clauses too
- * (part 8).
+ * (part 8); [merge_universals] dropping the free-variable test, or merging
+ * across bound sort lists (part 9).
  *
  * Build and run from the repository root (configuration files are read by
  * relative path) with
@@ -224,6 +236,101 @@ let part1 () =
     (Stdlib.( = ) (HBM.judge model (Formula.eq ua uc)) `True);
   check "judge: a variable the model leaves out is undecided"
     (Stdlib.( = ) (HBM.judge model (Formula.eq ua (e "d"))) `Undecided)
+
+(* ---- part 1c: quantifiers over a model's arrays with range guards ---- *)
+
+(* [judge] on [forall]/[exists] atoms whose integer variable meets linear
+   comparisons (range guards) as well as reads of a store chain, under a
+   model that gives the array as a chain over a constant and the bound
+   [n] a numeral: every atom is decided, and the value is Z3's *)
+let part1c () =
+  let int_s = T_int.SInt in
+  let arr_s = T_array.mk_array_sort int_s int_s in
+  let a = Term.mk_var (Ident.Tvar "a") arr_s in
+  let n = var "n" in
+  let z = Ident.Tvar "z" in
+  let zt = Term.mk_var z int_s in
+  let rd = T_array.mk_select int_s int_s a zt in
+  let right = ref 0 and wrong = ref 0 and undecided = ref 0 and noz3 = ref 0 in
+  for _ = 1 to 300 do
+    let chain =
+      List.fold
+        (List.init (Random.int 4) ~f:(fun _ -> (Random.int 10 - 3, Random.int 2)))
+        ~init:(T_array.mk_const_array int_s int_s (int (Random.int 2)))
+        ~f:(fun acc (i, v) -> T_array.mk_store int_s int_s acc (int i) (int v))
+    in
+    let nv = Random.int 9 - 2 in
+    let model : model =
+      [
+        ((Ident.Tvar "a", arr_s), Some chain);
+        ((Ident.Tvar "n", int_s), Some (int nv));
+      ]
+    in
+    let eqs = [ Formula.eq a chain; Formula.eq n (int nv) ] in
+    let v = int (Random.int 2) in
+    let lo = int (Random.int 7 - 3) in
+    let k = Random.int 3 + 1 in
+    let phi =
+      match Random.int 5 with
+      | 0 ->
+          Formula.mk_forall [ (z, int_s) ]
+            (Formula.mk_imply
+               (Formula.and_of [ Formula.leq lo zt; Formula.lt zt n ])
+               (Formula.eq rd v))
+      | 1 ->
+          Formula.mk_exists [ (z, int_s) ]
+            (Formula.and_of
+               [
+                 Formula.geq zt lo;
+                 Formula.leq (T_int.mk_mul (int k) zt) (T_int.mk_add n (int 2));
+                 Formula.neq rd v;
+               ])
+      | 2 ->
+          Formula.mk_forall [ (z, int_s) ]
+            (Formula.or_of
+               [
+                 Formula.eq rd v;
+                 Formula.geq (T_int.mk_add zt (T_int.mk_mul (int (-1)) n)) (int 0);
+                 Formula.geq (T_int.mk_mul (int (-1)) zt) (int 0);
+               ])
+      | 3 ->
+          Formula.mk_exists [ (z, int_s) ]
+            (Formula.and_of
+               [
+                 Formula.gt (int 1) (T_int.mk_sub zt n);
+                 Formula.gt (int 0) (T_int.mk_neg zt);
+                 Formula.neq (T_int.mk_sub (int 1) rd) (int 0);
+               ])
+      | _ ->
+          Formula.mk_forall [ (z, int_s) ]
+            (Formula.or_of
+               [
+                 Formula.neq (T_int.mk_mul (int k) zt) (T_int.mk_add n lo);
+                 Formula.eq rd v;
+               ])
+    in
+    match (HBM.judge model phi, z3_value eqs phi) with
+    | _, None -> incr noz3
+    | `True, Some true | `False, Some false -> incr right
+    | `Undecided, _ -> incr undecided
+    | _ -> incr wrong
+  done;
+  printf "judge, range-guarded quantifiers: %d right, %d wrong, %d undecided, %d not decided by Z3\n"
+    !right !wrong !undecided !noz3;
+  check "judge: range-guarded quantifier over a chain decided" (!undecided = 0);
+  check "judge: range-guarded quantifier agrees with Z3" (!wrong = 0 && !right > 0);
+  (* a comparison of two bound variables stays off the shape *)
+  let w = Ident.Tvar "w" in
+  let two =
+    Formula.mk_forall [ (z, int_s); (w, int_s) ]
+      (Formula.or_of [ Formula.leq zt (Term.mk_var w int_s); Formula.eq rd (int 0) ])
+  in
+  let model : model =
+    [ ((Ident.Tvar "a", arr_s), Some (T_array.mk_const_array int_s int_s (int 1))) ]
+  in
+  (* false: [z = w + 1] falsifies it *)
+  check "judge: a comparison of two bound variables is never judged true"
+    (not (Stdlib.( = ) (HBM.judge model two) `True))
 
 (* ---- part 2: run on an abstract clause ---- *)
 
@@ -1041,9 +1148,107 @@ let part8 () =
   check "final check, goals only, an unknown with no atom: never solved"
     ((not (String.is_prefix on ~prefix:"solution")) && String.equal off on)
 
+(* ---- part 9: merging universals in the conjunction question's head ---- *)
+
+(* a random linear atom over [names] *)
+let random_lin names =
+  let lhs =
+    List.fold names ~init:(int 0) ~f:(fun acc n ->
+        T_int.mk_add acc (T_int.mk_mul (int (Random.int 5 - 2)) (var n)))
+  in
+  let k = int (Random.int 7 - 3) in
+  match Random.int 3 with
+  | 0 -> Formula.leq lhs k
+  | 1 -> Formula.neq lhs k
+  | _ -> Formula.mk_neg (Formula.leq k lhs)
+
+(* a universal over one or two bound names drawn from [u], [v] and [y] (the
+   last also free in other atoms, so that some members cannot join), or a
+   quantifier-free atom *)
+let random_universal_or_atom () =
+  let bound () = List.nth_exn [ "u"; "v"; "y" ] (Random.int 3) in
+  match Random.int 4 with
+  | 0 -> random_lin xs
+  | 1 ->
+      let b = bound () in
+      Formula.mk_forall
+        [ (Ident.Tvar b, T_int.SInt) ]
+        (Formula.or_of [ random_lin (b :: xs); random_lin [ b; "x" ] ])
+  | _ ->
+      let b1 = bound () in
+      let b2 = if String.equal b1 "u" then "v" else "u" in
+      Formula.mk_forall
+        [ (Ident.Tvar b1, T_int.SInt); (Ident.Tvar b2, T_int.SInt) ]
+        (Formula.or_of [ random_lin [ b1; b2; "y" ]; random_lin [ b2; "z" ] ])
+
+let part9 () =
+  let open HBM in
+  let wrong = ref 0 and undecided = ref 0 and decided = ref 0 in
+  let merged = ref 0 and identity_lost = ref 0 in
+  for _ = 1 to 60 do
+    let atoms = List.init 6 ~f:(fun _ -> random_universal_or_atom ()) in
+    let out = merge_universals atoms in
+    if List.length out < List.length atoms then incr merged;
+    (* every output element is an input atom, physically, or a new universal,
+       and the quantifier-free atoms keep their order *)
+    let qf l = List.filter l ~f:Formula.is_quantifier_free in
+    if
+      not
+        (List.for_all out ~f:(fun o ->
+             List.exists atoms ~f:(phys_equal o)
+             || match o with Formula.Bind (Formula.Forall, _, _, _) -> true | _ -> false)
+        && List.equal phys_equal (qf atoms) (qf out))
+    then incr identity_lost;
+    let a = Formula.and_of atoms and m = Formula.and_of out in
+    List.iter
+      [ Formula.mk_and a (Formula.mk_neg m); Formula.mk_and m (Formula.mk_neg a) ]
+      ~f:(fun phi ->
+        match
+          Z3Smt.Z3interface.check_sat ~timeout:(Some 5000) ~id:None
+            Map.Poly.empty [ phi ]
+        with
+        | `Unsat -> incr decided
+        | `Sat _ -> incr wrong
+        | _ -> incr undecided)
+  done;
+  printf "  merge_universals: %d lists merged of 60; %d directions proved, %d undecided\n"
+    !merged !decided !undecided;
+  check "merge_universals: never inequivalent" (!wrong = 0);
+  check "merge_universals: most directions decided" (!decided >= 100);
+  check "merge_universals: some lists merged" (!merged >= 20);
+  check "merge_universals: other atoms kept physically, in order"
+    (!identity_lost = 0);
+  let tv n = Ident.Tvar n in
+  let fa b body = Formula.mk_forall [ (tv b, T_int.SInt) ] body in
+  let a1 = fa "u" (Formula.leq (int 0) (var "u"))
+  and a2 = fa "v" (Formula.leq (var "x") (var "v"))
+  and a3 = Formula.leq (int 0) (var "x") in
+  let out = merge_universals [ a1; a3; a2 ] in
+  check "merge_universals: two universals over [int] become one, in place"
+    (match out with
+    | [ Formula.Bind (Formula.Forall, [ (x, _) ], _, _); b ] ->
+        Ident.tvar_equal x (tv "u") && phys_equal b a3
+    | _ -> false);
+  (* the second atom's free [y] is the group's bound name: renaming its [u]
+     to [y] would capture it, so it stays as it is *)
+  let c1 = fa "y" (Formula.leq (int 0) (var "y"))
+  and c2 = fa "u" (Formula.leq (var "y") (var "u")) in
+  let out = merge_universals [ c1; c2 ] in
+  check "merge_universals: a member with the group's bound name free stays"
+    (List.equal phys_equal out [ c1; c2 ]);
+  (* different bound sort lists are never merged *)
+  let d2 =
+    Formula.mk_forall
+      [ (tv "u", T_int.SInt); (tv "v", T_int.SInt) ]
+      (Formula.leq (var "u") (var "v"))
+  in
+  check "merge_universals: different bound sort lists stay apart"
+    (List.equal phys_equal (merge_universals [ a1; d2 ]) [ a1; d2 ])
+
 let () =
   Random.init 20261003;
   part1 ();
+  part1c ();
   part2 ();
   part3 ();
   part4 ();
@@ -1052,5 +1257,6 @@ let () =
   part6 ();
   part7 ();
   part8 ();
+  part9 ();
   printf "%d ok, %d failed\n" !ok !bad;
   if !bad > 0 then exit 1

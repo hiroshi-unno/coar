@@ -3,9 +3,6 @@
     {
         "verbose": true,
         "simplify": true,
-        "reduce": true,
-        "slice_forward": true,
-        "slice_backward": true,
         "gen_lemmas_with_ai": false,
         "gen_determ_conjs": false,
         "pcsp_solver": [

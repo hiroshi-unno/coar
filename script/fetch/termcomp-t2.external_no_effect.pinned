@@ -1,5 +1,6 @@
 # T2 outputs of script/gen_termcomp_t2.sh, pinned: source_path<TAB>sha256 of the output
-# from the run of 2026-11-23T12:42:10Z, CoAR 013cef347f (a public-path snapshot of it, same lib, config, script, main.ml, dune and CoAR.opam trees), image sha256:8b831991c2d57b1260eeed5908baa8dd251473f13d35de1292df895c31e2f763
+# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it
+# image sha256:8b831991c2d57b1260eeed5908baa8dd251473f13d35de1292df895c31e2f763
 # frama-c: 33.0 (Arsenic) (opam 33.0 ); clang: Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2); llvm: 19.1.1; OCaml bindings: llvm 19-shared 
 C/SV-COMP_Mixed_Categories/rekcba_aso_false-unreach-call.1.M1.c	3f2e156c87899da1d1d1740c1facb8871d51ec4c9d8d3552edf2b0ee15f0bb14
 C/SV-COMP_Mixed_Categories/rekcba_nxt_false-unreach-call.1.M1.c	0fdefa01c1a7d7c003e7e6f949f5865d43679e9736e9b2110e0bdf200d576b72

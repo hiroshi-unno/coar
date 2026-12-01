@@ -1,5 +1,6 @@
 # t2 outputs of script/gen_termcomp_t2.sh, pinned: source_path<TAB>sha256 of the output
-# from the run of 2026-11-23T08:09:31Z, CoAR 816fc318c2 (built from a snapshot with the same source trees, 2c88bab3eb), image sha256:d43e50b25578b8a4fdf1a4ff45eaba2408ebd7f3923af9ed330fc9a95823d112
+# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it
+# image sha256:d43e50b25578b8a4fdf1a4ff45eaba2408ebd7f3923af9ed330fc9a95823d112
 # frama-c: 33.0 (Arsenic) (opam 33.0 ); clang: Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2); llvm: 19.1.1; OCaml bindings: llvm 19-shared 
 loop/Missing_Corner-case_Handling_4_NT.c	df1518c65f7936f83f9aa6aec2fd95c3fa6db8b7f0123165e0ca71808bf84ee6
 loop/Missing_Corner-case_Handling_4_T.c	0a3760de7112953b27b9e29a0c3a251df4ca7d6cc3f2a76e4aebb276e889d146

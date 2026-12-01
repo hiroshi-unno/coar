@@ -130,6 +130,11 @@ let late_pins_read = function
   | Proof_only -> false
   | Both | Refutation_only -> true
 
+(* Whether this domain's caller reads the refutation produced by a pin stage.
+   Keep the DLS read at the boundary: consulting [read] directly would ignore
+   an override installed by [with_read] in this domain. *)
+let pins_read_here () = late_pins_read (read_here ())
+
 (* [early_order ~pins_after_exact ?cheap_pins_first ?pins_raced
    ?point_pin_first ()] is the order the early stages are run in: the pins
    first (the order before this option existed) unless [pins_after_exact],

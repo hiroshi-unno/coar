@@ -56,6 +56,7 @@ type policy = {
   condense_fruitless_memo : bool;
   condense_fruitless_min_checks : int;
   condense_private_copies : bool;
+  condense_canonical_names : bool;
   merge_pattern_gate : int;
 }
 
@@ -197,8 +198,22 @@ let condense_fruitless_min_checks = ref 1_000 (* global-ok: direct-helper fallba
    dropped ([ClauseOld.condense_private_copies], an equivalence of the clause) *)
 let condense_private_copies = ref false (* global-ok: direct-helper fallback (off, as the tests make); configured preprocessing reads [condensation.pure.private_copies], default true, from the inherited DLS policy *)
 
+(* the preprocessor's [condensation.pure.canonical_names]: the pure-part
+   condensation of a resolvent searches its canonical spelling
+   ([CanonCondense.canon]) and maps the result back, and the fruitless memo is
+   keyed by that spelling.  Condensation is an equivalence whatever it drops,
+   so the result stays exact; what changes is which condensation a
+   budget-bounded search finds, which then depends on the clause up to
+   renaming and the order of its disjuncts rather than on its names *)
+let condense_canonical_names = ref false (* global-ok: direct-helper fallback (off); configured preprocessing reads [condensation.pure.canonical_names] from the inherited DLS policy *)
+
 let fruitless_seen : (string, unit) Hashtbl.t Stdlib.Domain.DLS.key =
   Stdlib.Domain.DLS.new_key (fun () -> Hashtbl.create (module String))
+
+(* [COAR_STROF_PROF] (instrument, read once at start-up): time each
+   [fruitless_key] as the phase [fruitless-key]; unset, one test of a
+   constant *)
+let fruitless_key_prof = Option.is_some (Stdlib.Sys.getenv_opt "COAR_STROF_PROF")
 
 (* the key of [condense_fruitless_memo]: the pure part and the atoms, the free
    variables of all of them renamed together in the order of their names and
@@ -591,6 +606,251 @@ module ValidKey = struct
         |> Map.Poly.of_alist_exn
       in
       List.map ds ~f:(Formula.rename ren)
+end
+
+(* The canonical spelling of a resolvent for its pure-part condensation (the
+   preprocessor's [condensation.pure.canonical_names]).
+
+   [ClauseOld.condense_pure] numbers the variables in the order of their
+   names and the disjuncts by position, and its search visits them in that
+   order and stops at its budgets; so two renamed copies of one resolvent
+   (what resolving away a predicate produces once per occurrence, with fresh
+   names) can be searched differently, and the fruitless memo, keyed by the
+   name order, misses the copy whose names sort differently.  [canon] spells
+   the clause so that neither the names nor the order of its disjuncts and
+   atoms decide anything: the disjuncts, and the atoms of each polarity, are
+   sorted by a rendering in which every free variable other than an unknown
+   is written the same and the binders are numbered per formula; every
+   top-level quantifier block is ordered by sort, then first occurrence
+   ([ValidKey.order_blocks]); each free variable other than an unknown is
+   renamed [#cn<rank>], zero-padded so that the order of the new names is the
+   rank, where the rank is the position of its first occurrence in the
+   printed text of the sorted atoms (positive, then negative) and disjuncts;
+   the binders of the sorted disjuncts are renamed [#cnb<k>] by one counter
+   for the whole pure part.
+   Contract of [canon ~unknowns (ps, ns, phi)]: [None] when a formula of the
+   clause has a [let] or a [let rec], spells a name starting with [#cn], or
+   has a disjunct [true] or [false] (which [Formula.or_of] would fold);
+   otherwise [Some c] where [c.clause] is obtained from the argument by
+   reordering the pure part's disjuncts, permuting the variables of
+   top-level quantifier blocks, renaming the binders, and renaming the free
+   variables that are not unknowns injectively, so its universal closure is
+   equivalent to the argument's in every model and for every interpretation
+   of the unknowns; and [c.key] is the printed canonical clause with the
+   sorts of its free variables, so two clauses with one key have one
+   canonical clause, up to the printer's injectivity, whose (sort-annotated)
+   output the key is.  Deterministic in its argument; two renamed copies of
+   one clause get one canonical clause unless the sort of disjuncts or
+   atoms ties on the rendering, where the original order (and so the names)
+   breaks the tie, which can give two copies two keys, never one key to
+   two different clauses.
+   Contract of [back c (ps', ns', phi')], for a result of
+   [ClauseOld.condense_pure] on [c.clause] (whose disjuncts and atoms are a
+   subset of its argument's, physically): the same subset of the original
+   clause's disjuncts (in their original order) and atoms, spelled as in
+   the original; [None] when an element of the result is not one of
+   [c.clause]'s, physically or structurally. *)
+module CanonCondense = struct
+  let free_prefix = "#cn"
+  let bound_prefix = "#cnb"
+
+  type t = {
+    clause : Atom.t Set.Poly.t * Atom.t Set.Poly.t * Formula.t;
+    key : string;
+    reordered : bool;
+        (** the canonical order of the disjuncts or of the free variables
+            differs from the original one *)
+    orig_ds : Formula.t array;  (** the original disjuncts, in order *)
+    canon_ds : Formula.t array;
+        (** [canon_ds.(i)] is the canonical spelling of [orig_ds.(perm.(i))] *)
+    perm : int array;
+    orig_ps : (Atom.t * Atom.t) list;  (** canonical atom, original atom *)
+    orig_ns : (Atom.t * Atom.t) list;
+    phi : Formula.t;  (** the original pure part *)
+  }
+
+  let ours x = String.is_prefix (Ident.name_of_tvar x) ~prefix:free_prefix
+
+  let is_const = function
+    | Formula.Atom ((Atom.True _ | Atom.False _), _) -> true
+    | _ -> false
+
+  let canon ~unknowns (ps, ns, phi) =
+    let ds = Formula.disjuncts_list_of phi in
+    let atoms = Set.to_list ps @ Set.to_list ns in
+    if
+      List.exists ds ~f:(fun d ->
+          is_const d
+          || (not (Formula.is_let_free d))
+          || Set.exists (Formula.names_spelled_in d) ~f:ours)
+      || List.exists atoms ~f:(fun a -> Set.exists (Atom.tvs_of a) ~f:ours)
+    then None
+    else
+      let blind f =
+        let k = ref 0 in
+        let f =
+          Formula.aconv_tvar_norm
+            (fun () ->
+              incr k;
+              Ident.Tvar (sprintf "%s%d" bound_prefix !k))
+            f
+        in
+        let all_one =
+          Map.Poly.of_alist_exn
+          @@ List.filter_map (Set.to_list (Formula.tvs_of f)) ~f:(fun x ->
+              if Set.mem unknowns x then None
+              else Some (x, Ident.Tvar free_prefix))
+        in
+        Formula.str_of (Formula.rename all_one f)
+      in
+      let sort_by_blind xs ~f =
+        List.map xs ~f:(fun x -> (blind (f x), x))
+        |> List.stable_sort ~compare:(fun (s1, _) (s2, _) ->
+            String.compare s1 s2)
+        |> List.map ~f:snd
+      in
+      let ps_l = sort_by_blind (Set.to_list ps) ~f:Formula.mk_atom in
+      let ns_l = sort_by_blind (Set.to_list ns) ~f:Formula.mk_atom in
+      let ds_i =
+        sort_by_blind
+          (List.mapi ds ~f:(fun i d -> (i, ValidKey.order_blocks d)))
+          ~f:snd
+      in
+      let k = ref 0 in
+      let next () =
+        incr k;
+        Ident.Tvar (sprintf "%s%d" bound_prefix !k)
+      in
+      let ds_b = List.map ds_i ~f:(fun (_, d) -> Formula.aconv_tvar_norm next d) in
+      let fvs =
+        Set.to_list
+          (Set.diff
+             (Set.Poly.union_list
+                (List.map ds_b ~f:Formula.tvs_of
+                @ List.map atoms ~f:Atom.tvs_of))
+             unknowns)
+      in
+      let rank =
+        ValidKey.first_occurrence
+          (fun ren ->
+            String.concat ~sep:" | "
+              (List.map (ps_l @ ns_l) ~f:(fun a ->
+                   Formula.str_of (Formula.rename ren (Formula.mk_atom a)))
+              @ ("||" :: List.map ds_b ~f:(fun d -> Formula.str_of (Formula.rename ren d)))))
+          fvs
+      in
+      let ordered =
+        List.stable_sort fvs ~compare:(fun x y ->
+            match Int.compare (rank x) (rank y) with
+            | 0 -> Ident.tvar_compare x y
+            | c -> c)
+      in
+      let ren =
+        Map.Poly.of_alist_exn
+        @@ List.mapi ordered ~f:(fun i x ->
+            (x, Ident.Tvar (sprintf "%s%06d" free_prefix (i + 1))))
+      in
+      let canon_ds = Array.of_list (List.map ds_b ~f:(Formula.rename ren)) in
+      let perm = Array.of_list (List.map ds_i ~f:fst) in
+      let ren_atoms l = List.map l ~f:(fun a -> (Atom.rename ren a, a)) in
+      let orig_ps = ren_atoms ps_l and orig_ns = ren_atoms ns_l in
+      let phi_c = Formula.or_of (Array.to_list canon_ds) in
+      let ps_c = Set.Poly.of_list (List.map orig_ps ~f:fst) in
+      let ns_c = Set.Poly.of_list (List.map orig_ns ~f:fst) in
+      let reordered =
+        Array.existsi perm ~f:(fun i j -> i <> j)
+        || not
+             (List.equal Ident.tvar_equal ordered
+                (List.sort fvs ~compare:Ident.tvar_compare))
+      in
+      let key =
+        let senv =
+          Set.to_list
+            (Set.Poly.union_list
+               (Formula.term_sort_env_of phi_c
+               :: List.map (Set.to_list (Set.union ps_c ns_c))
+                    ~f:Atom.term_sort_env_of))
+          |> List.sort ~compare:(fun (x, _) (y, _) -> Ident.tvar_compare x y)
+        in
+        String.concat ~sep:"\n"
+          (Formula.str_of phi_c
+          :: String.concat ~sep:"&"
+               (List.map (Set.to_list ps_c) ~f:(fun a ->
+                    Formula.str_of (Formula.mk_atom a)))
+          :: String.concat ~sep:"&"
+               (List.map (Set.to_list ns_c) ~f:(fun a ->
+                    Formula.str_of (Formula.mk_atom a)))
+          :: List.map senv ~f:(fun (x, s) ->
+              sprintf "%s:%s" (Ident.name_of_tvar x) (Term.str_of_sort s)))
+      in
+      if Array.length canon_ds <> List.length (Formula.disjuncts_list_of phi_c)
+         || Set.length ps_c <> Set.length ps
+         || Set.length ns_c <> Set.length ns
+      then None
+      else
+        Some
+          {
+            clause = (ps_c, ns_c, phi_c);
+            key;
+            reordered;
+            orig_ds = Array.of_list ds;
+            canon_ds;
+            perm;
+            orig_ps;
+            orig_ns;
+            phi;
+          }
+
+  (* physically first, which is what [ClauseOld.condense_pure] returns, then
+     structurally *)
+  let find_same xs ~f x =
+    match List.find xs ~f:(fun y -> phys_equal (f y) x) with
+    | Some y -> Some y
+    | None ->
+        List.find xs ~f:(fun y ->
+            try Stdlib.(f y = x) with Invalid_argument _ -> false)
+
+  let back c (ps', ns', phi') =
+    let _, _, phi_c = c.clause in
+    let atoms s pairs =
+      List.fold (Set.to_list s) ~init:(Some Set.Poly.empty) ~f:(fun acc a ->
+          match acc with
+          | None -> None
+          | Some acc -> (
+              match find_same pairs ~f:fst a with
+              | Some (_, o) -> Some (Set.add acc o)
+              | None -> None))
+    in
+    let pure =
+      if phys_equal phi' phi_c then Some c.phi
+      else
+        let n = Array.length c.canon_ds in
+        let kept = Array.create ~len:n false in
+        let free =
+          List.init n ~f:(fun i -> (i, c.canon_ds.(i)))
+        in
+        let ok =
+          List.for_all (Formula.disjuncts_list_of phi') ~f:(fun d ->
+              match
+                find_same (List.filter free ~f:(fun (i, _) -> not kept.(i))) ~f:snd d
+              with
+              | Some (i, _) ->
+                  kept.(i) <- true;
+                  true
+              | None -> false)
+        in
+        if not ok then None
+        else
+          let keep_orig = Array.create ~len:n false in
+          Array.iteri kept ~f:(fun i b -> if b then keep_orig.(c.perm.(i)) <- true);
+          Some
+            (Formula.or_of
+               (List.filteri (Array.to_list c.orig_ds) ~f:(fun j _ ->
+                    keep_orig.(j))))
+    in
+    match (atoms ps' c.orig_ps, atoms ns' c.orig_ns, pure) with
+    | Some ps, Some ns, Some phi -> Some (ps, ns, phi)
+    | _ -> None
 end
 
 (* The complete elimination's repeats, remembered for one elimination.
@@ -2471,7 +2731,7 @@ let fc_timed census f =
    identity, as [count] reads them: conjunctions and disjunctions, and
    leaves), of which leaves, and its size as a tree (saturating at 2^60) *)
 let fc_sizes phi =
-  let tbl = ClauseOld.PhysFormula.create 1024 in
+  let tbl = ClauseOld.PhysFormula.create 16 in
   let leaves = ref 0 in
   let sat = 1 lsl 60 in
   let rec tree phi =
@@ -2558,7 +2818,7 @@ let fc_end census ~changed =
    [Formula.tvs_of] is the term variables and the undefined function
    variables met; and a variable met before any binder is free, so a [true]
    found before a binder is the definition's [true].  Reads
-   [defined_fvars] only for a name in [unknowns], as [Term.tvs_of] reads it.
+   [is_defined_fvar] only for a name in [unknowns], as [Term.tvs_of] reads it.
    Why: the leaf test built two sets per leaf, and on SV-COMP's memory-model
    4SB one formula had 8.3 x 10^6 leaves, each tested twice. *)
 exception Fr_binder
@@ -2570,7 +2830,7 @@ let fr_leaf_mentions unknowns phi =
         formula phi || List.exists args ~f:term
     | Term.FunApp (T_array.ALambda _, _, _) | Term.LetTerm _ -> raise Fr_binder
     | Term.FunApp (FVar (x, _, _), args, _) ->
-        (Set.mem unknowns x && not (Hash_set.Poly.mem defined_fvars x))
+        (Set.mem unknowns x && not (is_defined_fvar x))
         || List.exists args ~f:term
     | Term.FunApp (_, args, _) -> List.exists args ~f:term
   and formula = function
@@ -3124,7 +3384,7 @@ module GrowthGuard = struct
      as the returned function is held, since a clause a step leaves alone is
      the same value in the next step *)
   let clause_size () =
-    let tbl = ClauseOld.PhysFormula.create 1024 in
+    let tbl = ClauseOld.PhysFormula.create 16 in
     fun (_, pos, neg, phi) ->
       let atoms =
         Set.fold (Set.union pos neg) ~init:0 ~f:(fun acc a ->
@@ -4068,8 +4328,23 @@ struct
      [(c /\ a) \/ (not c /\ b)], every formula term is entered and rewritten
      the same way, and the result mentions an unknown only as an atom.  Each
      step replaces a Boolean term by a formula true exactly when the term is,
-     so the rewrite is an equivalence. *)
-  let expand_bool_eq_of_unknowns exi_senv =
+     so the rewrite is an equivalence.
+
+     With [tbl], the formula's nodes are rebuilt once each by physical
+     identity ([Formula.map_atom_shared], whose contract it has: the same
+     value as without it, only the sharing differs, and the diagnostic count
+     [bool-eq-expand-extended] is one per node rebuilt), and a caller passing one
+     table for several formulas gets their shared subformulas rebuilt once
+     for all of them.  The table is used by this function only, holds the
+     [unknowns] of one [exi_senv] (a table must not outlive it or be given
+     another), and is not shared between domains.  Why: without it the walk
+     is a tree walk that rebuilds every node, so the clauses a round hands to
+     the next (each a disjunction whose large pure parts are shared with
+     other clauses and within itself) came back as trees: on one LTL product
+     2,052 clauses of 528 thousand physical blocks became 5.7 million blocks
+     of 47 thousand distinct ones in the next round's clausal form, and every
+     later per-clause pass walked the copies. *)
+  let expand_bool_eq_of_unknowns ?tbl exi_senv =
     let unknowns = Map.key_set exi_senv in
     let mentions_unknown t =
       not (Set.are_disjoint (Term.fvs_of t) unknowns)
@@ -4082,8 +4357,8 @@ struct
        form makes: a conditional side, a lowered conditional, or an equality
        inside a formula term *)
     let extended () = Common.PhaseTime.event_here "bool-eq-expand-extended" in
-    let rec expand ?(nested = false) phi =
-      Formula.map_atom phi ~f:(function
+    let rec expand ?(nested = false) phi = Formula.map_atom phi ~f:(on_atom ~nested)
+    and on_atom ~nested = function
         | Atom.App
             (Predicate.Psym ((T_bool.Eq | T_bool.Neq) as psym), [ t1; t2 ], _)
           when (T_bool.is_formula t1 || T_bool.is_formula t2 || is_bool_ite t1
@@ -4094,7 +4369,7 @@ struct
             match psym with
             | T_bool.Eq -> Formula.mk_iff (fml t1) (fml t2)
             | _ -> Formula.mk_xor (fml t1) (fml t2))
-        | atom -> Formula.mk_atom atom)
+        | atom -> Formula.mk_atom atom
     (* [fml t]: a formula equivalent to the Boolean term [t]; nothing here
        raises: a formula term is read only where [T_bool.is_formula] holds, a
        conditional only with its three arguments, and the rest are
@@ -4112,7 +4387,10 @@ struct
               (Formula.mk_and (Formula.mk_neg c) (fml b))
         | _ -> Formula.eq t (T_bool.mk_true ())
     in
-    fun phi -> expand phi
+    fun phi ->
+      match tbl with
+      | None -> expand phi
+      | Some tbl -> Formula.map_atom_shared ~tbl ~f:(on_atom ~nested:false) phi
 
   (* Bounded, and a shape the solver may not return from is not asked.  The
      consumer is the clause simplification, which treats an undecided check as
@@ -4165,14 +4443,7 @@ struct
   let valid_memo_mutex = Caml_threads.Mutex.create ()
 
   let with_valid_memo f =
-    Caml_threads.Mutex.lock valid_memo_mutex;
-    match f valid_memo with
-    | ret ->
-        Caml_threads.Mutex.unlock valid_memo_mutex;
-        ret
-    | exception exn_ ->
-        Caml_threads.Mutex.unlock valid_memo_mutex;
-        raise exn_
+    Stdlib.Mutex.protect valid_memo_mutex (fun () -> f valid_memo)
 
   let valid_dump_count = Atomic.make 0
 
@@ -5322,7 +5593,7 @@ struct
         safe_sub = resolution_substitution_is_safe;
       }
     else
-      let can = PhysClause.create 1024 and nms = PhysClause.create 1024 in
+      let can = PhysClause.create 16 and nms = PhysClause.create 16 in
       let through tbl f cl =
         match PhysClause.find_opt tbl cl with
         | Some v ->
@@ -5344,8 +5615,8 @@ struct
              union of the clauses' names as before.  Why: the union of a
              clause's names, then of that with [acc], merged sets of hundreds
              of variables once per clause for parts shared by thousands *)
-          let seen = PhysClause.create 1024 and acc = ref Set.Poly.empty in
-          let part_seen = PhysMemo.Tbl.create 1024 in
+          let seen = PhysClause.create 16 and acc = ref Set.Poly.empty in
+          let part_seen = PhysMemo.Tbl.create 16 in
           let add_part key names =
             let key = Stdlib.Obj.repr key in
             if not (PhysMemo.Tbl.mem part_seen key) then (
@@ -5992,9 +6263,36 @@ struct
                           (ClauseOld.condense_profile_str ());
                         ClauseOld.condense_profile_reset ());
                       let t0 = if replay then Common.Clock.now_s () else t0 in
+                      (* with [condense_canonical_names] the search runs on
+                         the canonical spelling of the resolvent, and the memo
+                         key is that spelling: a hit is then the search this
+                         copy would have made, up to the renaming *)
+                      let canon =
+                        if configured_ref (fun p -> p.condense_canonical_names) condense_canonical_names then (
+                          let c = CanonCondense.canon ~unknowns (ps, ns, phi) in
+                          (match c with
+                           | None ->
+                               Common.PhaseTime.event_here
+                                 "condense-pure/canonical-skip"
+                           | Some c when c.CanonCondense.reordered ->
+                               Common.PhaseTime.event_here
+                                 "condense-pure/canonical-reordered"
+                           | Some _ -> ());
+                          c)
+                        else None
+                      in
                       let fkey =
                         if configured_ref (fun p -> p.condense_fruitless_memo) condense_fruitless_memo then
-                          Some (fruitless_key (ps, ns, phi))
+                          Some
+                            (match canon with
+                             | Some c -> c.CanonCondense.key
+                             | None ->
+                                 (* [COAR_STROF_PROF] (instrument): the
+                                    key's own phase *)
+                                 if fruitless_key_prof then
+                                   Common.PhaseTime.with_phase "fruitless-key"
+                                     (fun () -> fruitless_key (ps, ns, phi))
+                                 else fruitless_key (ps, ns, phi))
                         else None
                       in
                       let remembered =
@@ -6007,6 +6305,21 @@ struct
                       let ((_, _, phi') as res) =
                       if remembered then (ps, ns, phi)
                       else
+                      let back r =
+                        match canon with
+                        | None -> r
+                        | Some c -> (
+                            match CanonCondense.back c r with
+                            | Some r -> r
+                            | None ->
+                                (* not expected: the condensation keeps a
+                                   subset of its input's disjuncts and atoms;
+                                   dropping nothing is always exact *)
+                                Common.PhaseTime.event_here
+                                  "condense-pure/canonical-unmapped";
+                                (ps, ns, phi))
+                      in
+                      back @@
                       ClauseOld.condense_pure ~unknowns
                         ~checks_used:checks ~nodes_used:nodes
                         ~max_checks:Config.condense_pure_max_checks
@@ -6021,7 +6334,9 @@ struct
                         ~joint_prune_doomed:(configured_ref (fun p -> p.joint_prune_doomed) joint_prune_doomed)
                         ~merge_pattern_prune:(configured_ref (fun p -> p.merge_pattern_prune) merge_pattern_prune)
                         ~merge_pattern_gate:(configured_ref (fun p -> p.merge_pattern_gate) merge_pattern_gate)
-                        (ps, ns, phi)
+                        (match canon with
+                         | Some c -> c.CanonCondense.clause
+                         | None -> (ps, ns, phi))
                       in
                       let dropped_nothing =
                         let ps', ns', _ = res in
@@ -8146,7 +8461,7 @@ struct
       | Some f -> f
       | None ->
           if configured (fun p -> p.resolution_atom_pvs_memo) resolution_atom_pvs_memo then (
-            let tbl = ClauseOld.PhysAtom.create 1024 in
+            let tbl = ClauseOld.PhysAtom.create 16 in
             fun atm ->
               match ClauseOld.PhysAtom.find_opt tbl atm with
               | Some s -> s
@@ -8932,7 +9247,7 @@ struct
                     let sexp_of_t _ = Sexp.Atom "<formula>"
                   end)
               in
-              let cnf_of_one ~total cnt phi =
+              let cnf_of_one ~etbl ~total cnt phi =
                     cnt := !cnt + 1;
                     (match Stdlib.Sys.getenv_opt "COAR_CNF_PREDUMP" with
                     | Some dir ->
@@ -8965,7 +9280,7 @@ struct
                       | Some dir -> Some (dir, phi)
                       | None -> None
                     in
-                    let body = expand_bool_eq_of_unknowns exi_senv phi in
+                    let body = expand_bool_eq_of_unknowns ~tbl:etbl exi_senv phi in
                     (Atomic.get on_formula_clausal_form) "expanded";
                     (* [exclusive_guards]: an equivalent formula over the same
                        atoms whose exclusive branches are summed rather than
@@ -9122,8 +9437,10 @@ struct
                  [keep_memo] says whether a later clausal form of this round
                  (the second one of [Config.assign_before_cnf]) can ask
                  [cnf_memo]; without one the memo is never read, so nothing is
-                 put in it.  Each formula is then reachable from here only
-                 until its own clauses are built: the formulas are read off a
+                 put in it.  Apart from the expansion table below, which
+                 keeps every formula to the end of the call, each formula is
+                 then reachable from here only until its own clauses are
+                 built: the formulas are read off a
                  list consumed in the set's order, a memo entry is removed
                  when it is used (no later clausal form asks it again), and the
                  caller hands [phis] over without keeping it ([phis_cell]).
@@ -9133,10 +9450,18 @@ struct
                  those of the fold over the set. *)
               let clauses_of ~keep_memo phis =
                 let cnt = ref 0 in
+                (* one table for the expansion of Boolean equalities of all
+                   the formulas of this clausal form, so that a subformula
+                   they share is rebuilt once ([expand_bool_eq_of_unknowns]:
+                   the same values).  It keeps each formula of the call
+                   and its expansion reachable until the call ends (the
+                   expansion's pure parts are kept by the clauses anyway);
+                   dropped with this call *)
+                let etbl = PhysMemo.create () in
                 (if not (configured (fun p -> p.reuse_unassigned_cnf) reuse_unassigned_cnf) then
                    Common.PhaseTime.with_phase "cnf" (fun () ->
                        Set.concat_map phis
-                         ~f:(cnf_of_one ~total:(Set.length phis) cnt))
+                         ~f:(cnf_of_one ~etbl ~total:(Set.length phis) cnt))
                    |> (fun cls ->
                    Common.PhaseTime.with_phase "reduce" @@ fun () ->
                    let reduce = reduce_of () in
@@ -9164,7 +9489,7 @@ struct
                      Common.PhaseTime.with_phase "cnf" (fun () ->
                          let phi = Option.value_exn !cell in
                          cell := None;
-                         cnf_of_one ~total cnt phi)
+                         cnf_of_one ~etbl ~total cnt phi)
                      |> (fun cls ->
                      Common.PhaseTime.with_phase "reduce" @@ fun () ->
                      Set.Poly.map cls ~f:(fun (ps, ns, phi) ->
@@ -9670,8 +9995,14 @@ struct
                       (predicted_cnf_clauses unknowns body)
                       (Formula.ast_size body)
                       (cnf_skeleton unknowns body);
-                  if predicted_cnf_clauses unknowns body <= bound then
-                    Set.Poly.singleton (senv, phi)
+                  (* at or below the trigger the formula was not set aside
+                     by any round (a round sets aside exactly what exceeds
+                     it), so it is left as the rounds left it, as without the
+                     switch; with no trigger this is the bound itself *)
+                  if
+                    predicted_cnf_clauses unknowns body
+                    <= set_aside_trigger_of set_aside bound
+                  then Set.Poly.singleton (senv, phi)
                   else
                     let senv = Map.force_merge senv (Map.of_set_exn senv') in
                     if set_aside.aside_definitional then (
@@ -9699,11 +10030,36 @@ struct
                           (List.length phis) (List.length defs)
                           (String.concat_map_list ~sep:","
                              ~f:(snd >> List.length >> string_of_int) defs);
-                      Set.Poly.of_list
-                      @@ List.concat_map phis ~f:(fun phi ->
-                          Set.to_list
-                          @@ Set.Poly.map ~f:(to_clause senv)
-                          @@ Formula.cnf_of ~process_pure:false exi_senv_old phi))
+                      let t0 = Core_unix.gettimeofday () in
+                      let total = ref 0 in
+                      let out =
+                        Set.Poly.of_list
+                        @@ List.concat_map phis ~f:(fun phi ->
+                            let t = Core_unix.gettimeofday () in
+                            let cls =
+                              Formula.cnf_of ~process_pure:false exi_senv_old phi
+                            in
+                            total := !total + Set.length cls;
+                            (* a probe: each piece whose clausal form took
+                               a second or more, or has more than 1000
+                               clauses (read by nothing) *)
+                            (if Lazy.force set_aside_skeleton then
+                               let dt = Core_unix.gettimeofday () -. t in
+                               if Float.(dt >= 1.) || Set.length cls > 1000 then
+                                 Stdlib.Printf.eprintf
+                                   "[set-aside-piece] predicted=%d clauses=%d secs=%.2f\n%!"
+                                   (predicted_cnf_clauses unknowns phi)
+                                   (Set.length cls) dt);
+                            Set.to_list @@ Set.Poly.map ~f:(to_clause senv) cls)
+                      in
+                      if Lazy.force set_aside_skeleton then
+                        Stdlib.Printf.eprintf
+                          "[set-aside-expanded-def] clauses=%d secs=%.2f heap_mb=%d\n%!"
+                          !total
+                          (Core_unix.gettimeofday () -. t0)
+                          ((Stdlib.Gc.quick_stat ()).Stdlib.Gc.heap_words * 8
+                           / 1_000_000);
+                      out)
                     else
                     let cls = Formula.cnf_of ~process_pure:false exi_senv_old body in
                     if Lazy.force set_aside_skeleton then (
@@ -9739,6 +10095,12 @@ struct
     in
     Common.DagCensus.report "elim: after the set-aside expansion"
       (PCSP.Problem.formulas_of ~full_clauses:false res);
+    (* a probe: the elimination's end, so that a run killed later is read as
+       killed after it (read by nothing) *)
+    if Lazy.force set_aside_skeleton then
+      Stdlib.Printf.eprintf "[set-aside-end] formulas=%d heap_mb=%d\n%!"
+        (Set.length (PCSP.Problem.formulas_of ~full_clauses:false res))
+        ((Stdlib.Gc.quick_stat ()).Stdlib.Gc.heap_words * 8 / 1_000_000);
     Debug.print @@ lazy ("[elim_pvs] finished" ^ at ());
     ( ( !(eliminated_pvars ()),
         !(eliminated_reasons ()),

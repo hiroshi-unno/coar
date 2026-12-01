@@ -18,10 +18,16 @@
  *   drops:    restricting an entry to the kept positions drops exactly the
  *             atoms that mention a dropped parameter; an argument record is
  *             applied before the sorts are compared, and a sort mismatch gives
- *             nothing; moving an entry to a new unknown restricts it; and over
+ *             nothing, and the atoms it hides are reported as unread; moving
+ *             an entry to a new unknown restricts it;
+ *   carry:    a dropped argument with a definition (a constant, or a chain of
+ *             equalities ending at a kept argument) is substituted into the
+ *             atoms, so none is lost, and one without a definition loses
+ *             exactly the atoms over it, which are reported; and over
  *             the preprocessor as configured by default, an unknown whose
- *             argument is dropped (shared with another argument, or erased)
- *             keeps just the atoms over what is left, read at its arity;
+ *             argument is shared with another keeps every atom, carried onto
+ *             the kept argument, and one whose argument is erased keeps just
+ *             the atoms over what is left, read at its arity;
  *   houdini:  on a loop whose full conjunction of atoms is not inductive but a
  *             subset is, the pre-pass returns that subset and it satisfies
  *             every clause; where the inductive subset misses the goal it
@@ -217,6 +223,41 @@ let xs3 = [ (a, T_int.SInt); (b, T_int.SInt); (c, T_int.SInt) ]
 let atoms3 = [ Formula.geq va zero; Formula.eq va vb; Formula.leq vc zero ]
 
 let () =
+  let alpha = Ident.Svar "candidate_alpha" in
+  let beta = Ident.Svar "candidate_beta" in
+  let poly = Sort.SPoly (Set.Poly.singleton alpha, Sort.SVar alpha) in
+  let poly' =
+    Sort.SPoly (Set.add Set.Poly.empty alpha, Sort.SVar alpha)
+  in
+  let other = Sort.SPoly (Set.Poly.singleton beta, Sort.SVar beta) in
+  let p = Ident.Tvar "PolyCandidates" in
+  let x = Ident.Tvar "poly_x" in
+  let y = Ident.Tvar "poly_y" in
+  let vx = Term.mk_var x poly in
+  let vy = Term.mk_var y poly' in
+  let params =
+    {
+      PCSP.Params.empty with
+      candidate_atoms =
+        Map.Poly.singleton p ([ (x, poly) ], [ Formula.eq vx vx ]);
+      late_candidate_atoms =
+        Map.Poly.singleton p ([ (y, poly') ], [ Formula.eq vy vy ]);
+    }
+  in
+  (match PCSP.Params.candidate_atoms_at params p [ poly' ] with
+  | Some (xs, atoms) ->
+      check "drops: equal independently built SPoly sorts are accepted"
+        (List.length xs = 1 && List.length atoms = 2);
+      check "drops: an equal SPoly late entry is renamed and merged"
+        (List.for_all atoms ~f:(fun phi ->
+             Set.equal (Formula.tvs_of phi) (Set.Poly.singleton x)))
+  | None ->
+      check "drops: equal independently built SPoly sorts are accepted" false;
+      check "drops: an equal SPoly late entry is renamed and merged" false);
+  check "drops: different SPoly sorts are rejected"
+    (Option.is_none (PCSP.Params.candidate_atoms_at params p [ other ]))
+
+let () =
   let xs, atoms =
     PCSP.Params.restrict_candidate_atoms (xs3, atoms3) ~keep:(fun i -> i <> 1)
   in
@@ -258,7 +299,47 @@ let () =
   check "drops: moving an entry to a new unknown restricts it"
     (match Map.Poly.find moved.candidate_atoms q with
     | Some (xs, atoms) -> List.length xs = 1 && List.length atoms = 1
+    | None -> false);
+  check "drops: the atoms an argument record hides are reported as unread"
+    (List.length
+       (PCSP.Params.candidate_atoms_unread_at params p [ T_int.SInt; T_int.SInt ])
+     = 1);
+  let lost = ref [] in
+  let carried =
+    PCSP.Params.move_candidate_atoms params' ~from:p
+      ~sorts:[ T_int.SInt; T_int.SInt; T_int.SInt ] ~to_:q
+      ~keep:(fun i -> i <> 1)
+      ~defs:(fun _ -> [ (1, T_int.from_int 5) ])
+      ~on_lost:(fun l -> lost := l)
+  in
+  check "carry: a dropped constant argument is substituted, no atom lost"
+    (List.is_empty !lost
+    &&
+    match Map.Poly.find carried.candidate_atoms q with
+    | Some (xs, atoms) ->
+        List.length xs = 2
+        && List.length atoms = 3
+        && List.for_all atoms ~f:(fun phi -> not (Set.mem (Formula.tvs_of phi) b))
     | None -> false)
+
+let () =
+  (* b := c and c := a: the chain is followed to the kept argument *)
+  let (xs, atoms), lost =
+    PCSP.Params.carry_candidate_atoms (xs3, atoms3) ~keep:(fun i -> i = 0)
+      ~defs:(fun ys -> [ (1, List.nth_exn ys 2); (2, List.nth_exn ys 0) ])
+  in
+  check "carry: chained definitions reach the kept argument"
+    (List.is_empty lost
+    && List.equal String.equal (names xs) [ "a" ]
+    && List.length atoms = 3
+    && List.for_all atoms ~f:(fun phi ->
+           Set.is_subset (Formula.tvs_of phi) ~of_:(Set.Poly.singleton a)));
+  let (_, atoms), lost =
+    PCSP.Params.carry_candidate_atoms (xs3, atoms3) ~keep:(fun i -> i <> 1)
+      ~defs:(fun _ -> [])
+  in
+  check "carry: without a definition the atoms over the dropped argument are lost"
+    (List.length atoms = 2 && List.length lost = 1)
 
 let preprocess pcsp =
   let cfg =
@@ -302,19 +383,18 @@ let () =
        ~f:(fun (k, (n, (_, atoms))) ->
          sprintf "%s/%d: %s" (Ident.name_of_tvar k) n
            (String.concat_map_list ~sep:", " atoms ~f:Formula.str_of)));
-  (* which of the two copies is kept is the pass's choice: the atoms left are
-     exactly those over the kept one alone *)
-  let over_alone = function
-    | "a" -> 2 (* a >= 0, a <= 10 *)
-    | "b" -> 1 (* b <= 10 *)
-    | _ -> -1
-  in
-  check "drops: through preprocessing, a copied argument takes its atoms with it"
+  (* which of the two copies is kept is the pass's choice; either way the
+     dropped copy equals the kept one, so every atom is carried by putting the
+     kept parameter in its place: four atoms, all over the kept one alone *)
+  check "drops: through preprocessing, a copied argument's atoms are carried"
     (Map.Poly.length cur = 1
     && Map.Poly.for_all cur ~f:(fun (n, (xs, atoms)) ->
            n = 1
            && List.length xs = 1
-           && List.length atoms = over_alone (List.hd_exn (names xs))))
+           && List.length atoms = 4
+           && List.for_all atoms ~f:(fun phi ->
+                  Set.is_subset (Formula.tvs_of phi)
+                    ~of_:(Set.Poly.of_list (List.map xs ~f:fst)))))
 
 let () =
   (* [z] is fresh in the only fact, so the dimension reducer erases it *)

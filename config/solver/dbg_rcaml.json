@@ -3,7 +3,7 @@
     {
         "solver": [
             "Filename",
-            "./config/solver/dbg_pcsat.json"
+            "./config/solver/dbg_pcsat_rcaml.json"
         ],
         "chc_optimizer": [
             "Filename",

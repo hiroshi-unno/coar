@@ -115,5 +115,26 @@ let () =
      (assert (P 0 1))\n\
      (check-sat)\n"
     false;
+  let erased = Set.Poly.of_list [ Ident.Tvar "P"; Ident.Tvar "Q" ] in
+  let names reserved =
+    PCSat.WitnessChecker.reduced_predicate_names
+      ~reserved:(String.Set.of_list reserved) erased
+  in
+  let preferred = names [] in
+  check "reduced predicates keep the preferred spelling when it is free"
+    (Stdlib.( = )
+       (Map.Poly.find_exn preferred (Ident.Pvar "P"))
+       (Ident.Pvar "P#reduced")
+    && Stdlib.( = )
+         (Map.Poly.find_exn preferred (Ident.Pvar "Q"))
+         (Ident.Pvar "Q#reduced"));
+  let colliding = names [ "P#reduced"; "P#reduced1"; "Q#reduced" ] in
+  check "reduced predicates skip every source predicate spelling"
+    (Stdlib.( = )
+       (Map.Poly.find_exn colliding (Ident.Pvar "P"))
+       (Ident.Pvar "P#reduced2")
+    && Stdlib.( = )
+         (Map.Poly.find_exn colliding (Ident.Pvar "Q"))
+         (Ident.Pvar "Q#reduced1"));
   printf "%d ok, %d violations\n" !ok !bad;
   if !bad > 0 then exit 1

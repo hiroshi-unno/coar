@@ -104,6 +104,42 @@ let part_a () =
   if !wrong = 0 then pass (sprintf "A5: %d rendered terms mean what eval computes" !checked)
   else fail (sprintf "A5: %d of %d rendered terms disagree with eval" !wrong (!checked + !wrong))
 
+let part_a_concurrent () =
+  let workers = 8 in
+  let ready = Atomic.make 0 in
+  let go = Atomic.make false in
+  let ints = Array.create ~len:workers None in
+  let reals = Array.create ~len:workers None in
+  let work i =
+    ignore (Atomic.fetch_and_add ready 1 : int);
+    while not (Atomic.get go) do
+      Domain.cpu_relax ()
+    done;
+    ints.(i) <- Some (RC.Ints.layer ~arity:5 2);
+    reals.(i) <- Some (RC.Reals.layer ~arity:5 2)
+  in
+  let domains = List.init workers ~f:(fun i -> Domain.spawn (fun () -> work i)) in
+  while Atomic.get ready <> workers do
+    Domain.cpu_relax ()
+  done;
+  Atomic.set go true;
+  List.iter domains ~f:Domain.join;
+  let same a =
+    match a.(0) with
+    | None -> false
+    | Some first ->
+        Array.for_all a ~f:(function
+          | Some value -> phys_equal first value
+          | None -> false)
+  in
+  if same ints && same reals then
+    pass
+      (sprintf
+         "A6: %d concurrent misses return one installed integer and real layer"
+         workers)
+  else
+    fail "A6: concurrent layer misses returned different installed arrays"
+
 (* ------------------------------------------------------------------ *)
 
 let part_b () =
@@ -216,6 +252,7 @@ let part_c () =
 
 let () =
   part_a ();
+  part_a_concurrent ();
   part_b ();
   part_c ();
   printf "%d ok, %d violations\n" !ok !bad;

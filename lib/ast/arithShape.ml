@@ -127,12 +127,11 @@ module Census = struct
           sprintf "%s\t%s\t%s\t%s\t%.3f\t%d\t%s\n" site key event outcome secs
             (Formula.ast_size phi) (Lazy.force input)
         in
-        Stdlib.Mutex.lock lock;
-        (try
-           Out_channel.with_file file ~append:true ~f:(fun oc ->
-               Out_channel.output_string oc line)
-         with exn_ when not (Common.Timer.is_async exn_) -> ());
-        Stdlib.Mutex.unlock lock
+        Stdlib.Mutex.protect lock (fun () ->
+            try
+              Out_channel.with_file file ~append:true ~f:(fun oc ->
+                  Out_channel.output_string oc line)
+            with exn_ when not (Common.Timer.is_async exn_) -> ())
 
   let key () =
     sprintf "%d.%d"

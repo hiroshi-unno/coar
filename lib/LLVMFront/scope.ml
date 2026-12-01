@@ -760,19 +760,34 @@ let check_modelled ~floats call fn modelled =
 (* Whether a call of a declared-only function is read as [External], and the
    names so read in first-seen order.  Classification is asked from passes
    that do not carry the frontend configuration, so keep the complete state
-   with the domain running that frontend operation. *)
+   with the domain running that frontend operation.  [declared_results] is
+   the C integer type of declared-only functions' results, (kind, bits) with
+   kind 0 signed, 1 unsigned, 2 _Bool, as the debug information of a
+   companion compile of the same C program gives it (the IR's integers carry
+   no signedness, and the compile the frontend reads, at -O0, describes no
+   declaration); empty when there is none. *)
 type external_state = {
   no_effect : bool;
   mutable assumed_rev : string list;
+  declared_results : (string * (int * int)) list;
 }
 
 let external_state_key =
   Domain.DLS.new_key
     ~split_from_parent:(fun state -> { state with assumed_rev = state.assumed_rev })
-    (fun () -> { no_effect = false; assumed_rev = [] })
+    (fun () -> { no_effect = false; assumed_rev = []; declared_results = [] })
 
-let reset_externals ~no_effect =
-  Domain.DLS.set external_state_key { no_effect; assumed_rev = [] }
+let reset_externals ?(declared_results = []) ~no_effect () =
+  Domain.DLS.set external_state_key { no_effect; assumed_rev = []; declared_results }
+
+(* The C integer type of a declared-only function's result, (signed, bits),
+   when a companion compile described it as a signed or unsigned integer;
+   [None] for any other function or type. *)
+let declared_result name =
+  match List.assoc_opt name (Domain.DLS.get external_state_key).declared_results with
+  | Some (0, bits) -> Some (true, bits)
+  | Some (1, bits) -> Some (false, bits)
+  | _ -> None
 
 let assumed_externals () =
   List.rev (Domain.DLS.get external_state_key).assumed_rev

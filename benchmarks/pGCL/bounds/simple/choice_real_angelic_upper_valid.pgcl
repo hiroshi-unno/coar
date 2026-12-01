@@ -1,0 +1,7 @@
+# x := angelic(a, b): x is chosen from [a, b] for the claim; against an upper bound that is the infimum over the
+# interval, read by a witness. The choice x = 0 gives E[x] = 0.
+real x;
+
+x := angelic(0, 1);
+
+?Ex[x] <= 0

@@ -57,7 +57,7 @@ let with_shared_normalize f =
     | Some _ -> f ()
     | None ->
         Stdlib.Domain.DLS.set normalize_scope
-          (Some { fmls = PhysFml.create 1024; atoms = PhysAtm.create 1024 });
+          (Some { fmls = PhysFml.create 16; atoms = PhysAtm.create 1024 });
         Exn.protect ~f ~finally:(fun () ->
             Stdlib.Domain.DLS.set normalize_scope None)
 

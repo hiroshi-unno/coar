@@ -85,13 +85,12 @@ let rec ltl3ba_string_of = function
       let pvar, _, _, _ = Atom.let_pvar_app atom in
       Ident.name_of_pvar pvar
 
-(* The command runs under [bash -c '...'], so the formula is double-quoted for
-   that shell: [ltl3ba_string_of] emits no quote, [$], backquote or backslash.
+(* The command boundary transports the formula as one literal argument.
    [resolve_tool] already prefers [./ltl3ba]; a non-zero exit (the tool
    missing, which bash reports as "command not found", or a formula LTL3BA
    rejects) is reported with LTL3BA's own output rather than as "not found". *)
 let bastr_of_ltlstr ltlstr =
-  (let args = [ "-f"; "\"" ^ ltlstr ^ "\"" ] in
+  (let args = [ "-f"; ltlstr ] in
    try
      Common.Util.Command.sync_command
        (Common.Util.Command.resolve_tool "ltl3ba")

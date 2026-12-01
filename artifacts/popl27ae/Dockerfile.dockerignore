@@ -1,0 +1,17 @@
+.git
+**/.git
+_build
+.vscode
+
+artifacts/cav21ae_dt
+artifacts/cav21ae_rel
+artifacts/popl24ae
+artifacts/icfp24ae
+artifacts/oopsla25ae
+artifacts/pldi26ae_lower
+artifacts/pldi26ae_omega
+artifacts/cav26ae
+script/starexec
+learner
+script/bench_runs_private.txt
+cvc5

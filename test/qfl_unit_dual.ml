@@ -198,25 +198,31 @@ let () =
         (sprintf "meaning: %s dual value %g, expected %g" name dv (1. -. v))
         (Float.( < ) (Float.abs (dv -. (1. -. v))) 1e-9));
   let in_fragment = ref 0 and outside = ref 0 in
-  List.iter
-    [ "benchmarks/QFL/omega_regular" ]
-    ~f:(fun dir ->
-      Sys_unix.ls_dir dir
-      |> List.filter ~f:(String.is_suffix ~suffix:".qhes")
-      |> List.sort ~compare:String.compare
-      |> List.iter ~f:(fun f ->
-          let path = Filename.concat dir f in
-          match QFL.Util.from_file ~print:Silent.print path with
-          | Error _ -> check (sprintf "%s: does not parse" path) false
-          | Ok problems ->
-              List.iter problems ~f:(fun qfl ->
-                  match QFL.UnitInterval.check qfl with
-                  | Ok () ->
-                      incr in_fragment;
-                      involution path qfl
-                  | Error e ->
-                      incr outside;
-                      printf "outside the [0,1] fragment: %s (%s)\n" path e)));
+  (* every .qhes below the directory, at any depth: its files sit in one
+     subdirectory per source, and a listing of the top level alone saw none of
+     them.  [ltlverp_prob] is a generated corpus that is not in the tree. *)
+  let rec qhes_under dir =
+    Sys_unix.ls_dir dir
+    |> List.sort ~compare:String.compare
+    |> List.concat_map ~f:(fun f ->
+        let path = Filename.concat dir f in
+        if Sys_unix.is_directory_exn path then
+          if String.equal f "ltlverp_prob" then [] else qhes_under path
+        else if String.is_suffix f ~suffix:".qhes" then [ path ]
+        else [])
+  in
+  List.iter (qhes_under "benchmarks/QFL/omega_regular") ~f:(fun path ->
+      match QFL.Util.from_file ~print:Silent.print path with
+      | Error _ -> check (sprintf "%s: does not parse" path) false
+      | Ok problems ->
+          List.iter problems ~f:(fun qfl ->
+              match QFL.UnitInterval.check qfl with
+              | Ok () ->
+                  incr in_fragment;
+                  involution path qfl
+              | Error e ->
+                  incr outside;
+                  printf "outside the [0,1] fragment: %s (%s)\n" path e));
   printf "benchmarks: %d systems in the fragment, %d outside\n" !in_fragment
     !outside;
   (* QFL_UNIT_CENSUS=1: every .qhes under benchmarks/QFL, the [0,1] ones listed

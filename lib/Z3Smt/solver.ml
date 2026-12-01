@@ -58,7 +58,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
        defining equation asserted, or with no known function at all); they
        are only printed.  The certificate paths below leave it empty, so a
        function there prints as a don't-care. *)
-    let fun_values = ref [] in
+    let fun_values = ref Z3interface.no_fun_model in
     let result =
       if Z3interface.supports_defining_equations fenv then
         Z3interface.check_sat_base ~fresh_solver:true ~defining_equations:true
@@ -95,7 +95,8 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         let solution = SMT.Problem.Sat model in
         if print_sol then
           print_endline
-            (SMT.Problem.str_of_solution ~fun_values:!fun_values solution);
+            (SMT.Problem.str_of_solution
+               ~fun_values:!fun_values.Z3interface.fm_values solution);
         Ok solution
     | `Unsat ->
         let solution = SMT.Problem.Unsat in

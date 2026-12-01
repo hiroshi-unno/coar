@@ -1,5 +1,6 @@
 # T2 outputs of script/gen_termcomp_t2.sh, pinned: source_path<TAB>sha256 of the output
-# from the run of 2026-11-23T13:00:42Z, CoAR 013cef347f (a public-path snapshot of it, same lib, config, script, main.ml, dune and CoAR.opam trees), image sha256:d00bd2141894df9c9f3217ac5a6263c07f55cdc84f282033c841c28ea3d8575b
+# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it
+# image sha256:d00bd2141894df9c9f3217ac5a6263c07f55cdc84f282033c841c28ea3d8575b
 # frama-c: 33.0 (Arsenic) (opam 33.0 ); clang: Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2); llvm: 19.1.1; OCaml bindings: llvm 19-shared 
 p1.c	fa1c46d1f96cbae7740b05fb6af8fb2119574397e32c4240a56960fe31e9f486
 p10.c	3370e7a0350914350c6a8cf1b01cb094ef5e495ccbddf80f1a5eeeeec7031b30

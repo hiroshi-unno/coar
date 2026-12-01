@@ -10,5 +10,5 @@
  (preprocess
   (pps ppx_deriving_yojson CoAR.ppx_config_full_json))
  (libraries core CoAR.pCSP CoAR.ast CoAR.common CoAR.LTS CoAR.omegaAutomata CoAR.SMT)
- (modules unif moments relaxReals stochBinders accel pred problem accumulatorLoop unitInterval omegaTrans productTrans admClauses lexer parser util qhes ltsProb)
+ (modules unif moments relaxReals stochBinders accel pred vectors problem accumulatorLoop unitInterval omegaTrans productTrans admClauses lexer parser util qhes ltsProb)
  (synopsis "The definition of quantitative muCLP"))

@@ -382,11 +382,11 @@ let () =
      function that bounds the chains of applications) refute the 500-state
      chain at 0.3 within depth 3 and never at 0.4. *)
   let template =
-    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:false ~query_cut:false ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32 ~rounds:40
+    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:false ~query_cut:false ~query_cut_negated:false ~query_box:false ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32 ~rounds:40
       ~lower:false
   in
   let template_lower =
-    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:false ~query_cut:false ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32 ~rounds:40
+    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:false ~query_cut:false ~query_cut_negated:false ~query_box:false ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32 ~rounds:40
       ~lower:true
   in
   let long_chain ~n ~q bound =
@@ -496,7 +496,7 @@ let () =
   done;
   check "template regions: the cases of f and of not f partition the draws' mass (200 random formulas)" !part_ok;
   let template_regions =
-    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:true ~query_cut:false ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32 ~rounds:40 ~lower:false
+    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:true ~query_cut:false ~query_cut_negated:false ~query_box:false ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32 ~rounds:40 ~lower:false
   in
   let draw_exit bound =
     Printf.sprintf
@@ -542,7 +542,7 @@ let () =
      2, and not without the cut.  The bound 0 (the value is positive) is
      never proved. *)
   let template_cut =
-    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:true ~query_cut:true ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32
+    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:true ~query_cut:true ~query_cut_negated:false ~query_box:false ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32
       ~rounds:40 ~lower:false
   in
   let cut_walk bound =
@@ -558,6 +558,28 @@ let () =
   check "template query cut off: walk cut after 21 rounds at 1/2 not proved within depth 2"
     (timed_answer "cut walk 1/2, off" ~template:template_regions ~max_depth:2
        (cut_walk "0.5") <> QFL.Problem.Valid);
+  (* the same walk with the guard stated as an else branch: the cell that
+     continues is not (t > 20), which bounds the counter only when the query
+     cut reads negated conditions (stochastic_horn_template_query_cut_negated);
+     with it the walk is proved as above, without it the cell has no bound
+     for the cut and the bound is not proved. *)
+  let template_cut_negated =
+    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:true ~query_cut:true ~query_cut_negated:true ~query_box:false ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32
+      ~rounds:40 ~lower:false
+  in
+  let cut_walk_else bound =
+    Printf.sprintf
+      "W 0.0 2.0 <= %s\ns.t.\nW (t : real) (x : real) : real =mu\n\
+      \  if t > 20.0 then 1.0\n\
+      \  else (rnd z in [-2.0, 1.0]. if x + z <= 0.0 then 0.0 else W (t + 1.0) (x + z));\n"
+      bound
+  in
+  check "template query cut, negated: else-branch walk W(0, 2) <= 1/2 proved within depth 2"
+    (timed_answer "cut walk else 1/2, negated" ~template:template_cut_negated ~max_depth:2
+       (cut_walk_else "0.5") = QFL.Problem.Valid);
+  check "template query cut, not negated: else-branch walk at 1/2 not proved within depth 2"
+    (timed_answer "cut walk else 1/2, cut" ~template:template_cut ~max_depth:2
+       (cut_walk_else "0.5") <> QFL.Problem.Valid);
   check "template query cut: walk cut after 21 rounds at 0 (below the value) never proved"
     (timed_answer "cut walk 0, cut" ~template:template_cut ~max_depth:2 (cut_walk "0.0")
     <> QFL.Problem.Valid);
@@ -576,7 +598,7 @@ let () =
      is checked: 2/5, below the value (about 1/2), is never proved; the
      answers at 7/10 are printed as notes. *)
   let template_mixed =
-    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:true ~regions:true ~query_cut:false ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32
+    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:true ~regions:true ~query_cut:false ~query_cut_negated:false ~query_box:false ~sup_draws:false ~region_ends:false ~exceed_check:false ~max_pieces:32
       ~rounds:40 ~lower:false
   in
   let mixed_walk bound =
@@ -603,7 +625,7 @@ let () =
      proved in 0.1 s at 3/5 and at 7/10, none in 60 s without it).  2/5 is
      still never proved. *)
   let template_tangent =
-    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:true ~mixed:true ~regions:true ~query_cut:false ~sup_draws:false ~region_ends:true ~exceed_check:false ~max_pieces:32
+    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:true ~mixed:true ~regions:true ~query_cut:false ~query_cut_negated:false ~query_box:false ~sup_draws:false ~region_ends:true ~exceed_check:false ~max_pieces:32
       ~rounds:40 ~lower:false
   in
   check "template end tangents: symmetric walk W(2) <= 7/10 proved within depth 2"
@@ -630,7 +652,7 @@ let () =
       bound
   in
   let template_sup ~region_ends =
-    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:true ~query_cut:false ~sup_draws:true ~region_ends ~exceed_check:false
+    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:true ~query_cut:false ~query_cut_negated:false ~query_box:false ~sup_draws:true ~region_ends ~exceed_check:false
       ~max_pieces:32 ~rounds:40 ~lower:false
   in
   check "template sup_draws + region_ends: ruin walk P(0) <= 1/5 (the value) proved within depth 1"
@@ -659,7 +681,7 @@ let () =
      no attempt is made, so nothing is proved within depth 1 (a share that
      were ignored would prove it) *)
   let template_share ~work_share ~work_first =
-    MuCyc.StochasticHornTemplate.generaliser ~work_share ~work_first ~limit_ends:false ~mixed:false ~regions:true ~query_cut:false ~sup_draws:true
+    MuCyc.StochasticHornTemplate.generaliser ~work_share ~work_first ~limit_ends:false ~mixed:false ~regions:true ~query_cut:false ~query_cut_negated:false ~query_box:false ~sup_draws:true
       ~region_ends:true ~exceed_check:false ~max_pieces:32 ~rounds:40 ~lower:false
   in
   check "template work share with a first allowance: ruin walk P(0) <= 1/5 proved within depth 1"
@@ -676,7 +698,7 @@ let () =
      still found at depth 1 and the bound below the value still never
      proved *)
   let template_exceed =
-    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:true ~query_cut:false ~sup_draws:true
+    MuCyc.StochasticHornTemplate.generaliser ~work_share:0 ~work_first:0 ~limit_ends:false ~mixed:false ~regions:true ~query_cut:false ~query_cut_negated:false ~query_box:false ~sup_draws:true
       ~region_ends:true ~exceed_check:true ~max_pieces:32 ~rounds:40 ~lower:false
   in
   check "template check by exceed sets: ruin walk P(0) <= 1/5 proved within depth 1"
@@ -1816,6 +1838,133 @@ let () =
    check
      (Printf.sprintf "query lemma: the set above f by body_gt is the one body_value gives (%d empty, %d not, of 60)" !empty !nonempty)
      (!ok && !empty > 0 && !nonempty > 0));
+  (* the integral over the faces of a linear arrangement is the
+     decomposition's function: random partitions of (x0, x1, z) by linear
+     atoms (some in z, some not), random values linear in (x0, x1, z), a
+     uniform or a linear density; both integrals evaluated at grid points,
+     many of them on the arrangement's lower-dimensional faces *)
+  (let st = Random.State.make [| 20261128; 7 |] in
+   let ri k = Random.State.int st (2 * k + 1) - k in
+   let lin ~z =
+     Poly.add
+       (Poly.add (Poly.scale (Q.of_int (ri 2)) (Poly.var 0)) (Poly.scale (Q.of_int (ri 2)) (Poly.var 1)))
+       (Poly.add
+          (if z then Poly.scale (Q.of_int (1 + Random.State.int st 2) |> fun c -> if Random.State.bool st then c else Q.neg c) (Poly.var 2) else Poly.zero)
+          (Poly.const (Q.of_ints (ri 4) 4)))
+   in
+   let atom () =
+     let p = lin ~z:(Random.State.int st 3 > 0) in
+     let rel = match Random.State.int st 3 with 0 -> Formula.Lt | 1 -> Formula.Le | _ -> Formula.Eq in
+     Formula.atom p rel
+   in
+   let value () =
+     { H.num = (if Random.State.bool st then Poly.const (Q.of_ints (Random.State.int st 5) 4) else lin ~z:true); den = Poly.one }
+   in
+   let eval_pw (f : H.pw) env =
+     match List.filter (fun (phi, _) -> Formula.eval_q env phi) f with
+     | [ (_, r) ] -> Some (Q.div (Poly.eval env r.H.num) (Poly.eval env r.H.den))
+     | _ -> None
+   in
+   let ok = ref true and fired = ref 0 and points = ref 0 in
+   for _ = 1 to 25 do
+     let a1 = atom () and a2 = atom () and a3 = atom () in
+     let f =
+       [
+         (a1, value ());
+         (Formula.and_ [ Formula.not_ a1; a2 ], value ());
+         (Formula.and_ [ Formula.not_ a1; Formula.not_ a2; a3 ], value ());
+         (Formula.and_ [ Formula.not_ a1; Formula.not_ a2; Formula.not_ a3 ], value ());
+       ]
+     in
+     let r =
+       if Random.State.bool st then { H.lo = Q.zero; hi = Q.one; density = Poly.one }
+       else { H.lo = Q.of_int (-1); hi = Q.one; density = Poly.add (Poly.var 2) Poly.one }
+     in
+     match H.integrate_linear_cells ~n:2 r f with
+     | None -> ok := false
+     | Some g ->
+         incr fired;
+         H.integrate_linear_cells_flag () := false;
+         let e = H.integrate_whole_given ~n:2 r f in
+         for i = -4 to 4 do
+           for j = -4 to 4 do
+             let pt = [| Q.of_ints i 4; Q.of_ints j 4 |] in
+             let env w = pt.(w) in
+             incr points;
+             match (eval_pw g env, eval_pw e env) with
+             | Some x, Some y -> if not (Q.equal x y) then ok := false
+             | _ -> ok := false
+           done
+         done
+   done;
+   check
+     (Printf.sprintf "linear-cell integration agrees with the decomposition (%d of 25 fired, %d points)" !fired !points)
+     (!ok && !fired = 25));
+  (* the constant-root bracket checks its stand-in on the whole base cell:
+     the piece x - z on the sector sqrt 2 < z < x (and x - 1 < z), 0
+     elsewhere, under z ~ U[1, 2].  For x in (sqrt 2, 2) the exact integral
+     is (x - sqrt 2)^2 / 2.  The lower end sqrt 2 is replaced by a rational
+     r0 just above it, which lies in the sector at the base cell's sample but
+     not for x in (sqrt 2, r0], where integrating the polynomial from r0 to x
+     gives (r0 - x)^2 / 2, far above the exact value: both results must
+     bracket the exact value at every point, and still be within 2^-19 of
+     it away from sqrt 2 (the cell is split, not refused) *)
+  (let x = Poly.var 0 and z = Poly.var 1 in
+   let sector =
+     Formula.and_
+       [
+         Formula.atom (Poly.sub (Poly.mul z z) (Poly.const (Q.of_int 2))) Formula.Gt;
+         Formula.atom (Poly.sub z x) Formula.Lt;
+         Formula.atom (Poly.sub (Poly.sub x z) Poly.one) Formula.Lt;
+       ]
+   in
+   let f =
+     [
+       (sector, { H.num = Poly.sub x z; den = Poly.one });
+       (Formula.not_ sector, { H.num = Poly.zero; den = Poly.one });
+     ]
+   in
+   let r = { H.lo = Q.one; hi = Q.of_int 2; density = Poly.one } in
+   let eval_pw (g : H.pw) pt =
+     let env _ = pt in
+     match List.filter (fun (phi, _) -> Formula.eval_q env phi) g with
+     | [ (_, v) ] -> Some (Q.div (Poly.eval env v.H.num) (Poly.eval env v.H.den))
+     | _ -> None
+   in
+   (* sqrt 2 lies in (s_lo, s_hi) *)
+   let s_lo = Q.of_string "141421356237/100000000000"
+   and s_hi = Q.of_string "141421356238/100000000000" in
+   let exact_lo x = if Q.leq x s_hi then Q.zero else Q.div (Q.mul (Q.sub x s_hi) (Q.sub x s_hi)) (Q.of_int 2)
+   and exact_hi x = if Q.leq x s_lo then Q.zero else Q.div (Q.mul (Q.sub x s_lo) (Q.sub x s_lo)) (Q.of_int 2) in
+   let points =
+     List.map Q.of_string
+       [ "1"; "6/5"; "707/500"; "7071067812/5000000000"; "14142135625/10000000000"; "1414214/1000000";
+         "141422/100000"; "283/200"; "3/2"; "19/10" ]
+   in
+   let tol = Q.div Q.one (Q.of_int (1 lsl 19)) in
+   H.bracket_width () := Some (Q.div Q.one (Q.of_int (1 lsl 20)));
+   let run side = try Ok (H.integrate_whole_given ~side ~n:1 r f) with H.Unknown m -> Error m in
+   let lower = run `Lower and upper = run `Upper in
+   H.bracket_width () := None;
+   match (lower, upper) with
+   | Ok lower, Ok upper ->
+       let bad = ref [] in
+       List.iter
+         (fun p ->
+           match (eval_pw lower p, eval_pw upper p) with
+           | Some l, Some u ->
+               if Q.gt l (exact_hi p) || Q.lt u (exact_lo p) then bad := Q.to_string p :: !bad;
+               if Q.geq p (Q.of_string "3/2")
+                  && (Q.lt l (Q.sub (exact_lo p) tol) || Q.gt u (Q.add (exact_hi p) tol))
+               then bad := ("loose at " ^ Q.to_string p) :: !bad
+           | _ -> bad := ("no value at " ^ Q.to_string p) :: !bad)
+         points;
+       check
+         (Printf.sprintf "bracketed root sector with an x-dependent other end is bounded on both sides at %d points%s"
+            (List.length points)
+            (if !bad = [] then "" else " (wrong at " ^ String.concat ", " (List.rev !bad) ^ ")"))
+         (!bad = [])
+   | Error m, _ | _, Error m -> check ("bracketed root sector with an x-dependent other end: refused (" ^ m ^ ")") false);
   (* the seed check's step verdict: a proof step only when the refinement
      succeeded with no previous-frame bound changed *)
   let sv = MuCyc.StochasticHornSearch.seed_step_verdict in

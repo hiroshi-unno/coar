@@ -327,7 +327,9 @@ let bound_cyclic_bumps ~precision (ctx : Transform.ctx) =
 (* The pointer-replacing transformation: a copy of the input, transformed in
    place. Raises what [Transform.run] raises. *)
 (* [wrap] is the --wrap-integers mode, if any; [check_overflow] adds the
-   checks of signed overflow; [check_data_race] the checks of conflicting
+   checks of signed overflow ([overflow_lines]: on those input lines only,
+   an overflow elsewhere ending the execution), [arbitrary_overflow] (--wrap-integers=arbitrary)
+   the choices of a value for an overflowing signed operation in their place; [check_data_race] the checks of conflicting
    accesses of threads, on the transformed program (DataRace); [uninit] is the --uninit mode. They rewrite
    the copy before the transformation: the nondeterministic starting values
    first, so that the reductions reduce what their generators draw, then the
@@ -338,7 +340,8 @@ let bound_cyclic_bumps ~precision (ctx : Transform.ctx) =
    chooses the fixed-width reading (no reductions) or places them leaving
    out those it shows cannot change a value. *)
 let transform ?(defunc = Defunc.none) ~size ?unbounded ?counter_stops ?scalar_cells ~safety ?markers ?memtrack_check ?check_memtrack ?nonterminating ?narrow ~wrap
-    ?(check_overflow = false) ?(check_data_race = false) ?(uninit = "keep") ?integers_auto ?eva_precision () =
+    ?(check_overflow = false) ?overflow_lines ?(arbitrary_overflow = false) ?(check_data_race = false)
+    ?(uninit = "keep") ?integers_auto ?eva_precision () =
   let prj, pairs = copy "ptr2arr_output" in
   let ctx =
     Project.on prj
@@ -357,7 +360,11 @@ let transform ?(defunc = Defunc.none) ~size ?unbounded ?counter_stops ?scalar_ce
         in
         let ust = if uninit = "nondet" then Some (Uninit.create ?fnid:defunc.fnid_type ()) else None in
         Option.iter Uninit.run ust;
-        let ost = if check_overflow then Some (Overflow.create ()) else None in
+        let ost =
+          if check_overflow then Some (Overflow.create ?only:overflow_lines ())
+          else if arbitrary_overflow then Some (Overflow.create ~choose:true ())
+          else None
+        in
         Option.iter Overflow.run ost;
         let wst =
           match integers_auto with
@@ -405,7 +412,7 @@ let transform ?(defunc = Defunc.none) ~size ?unbounded ?counter_stops ?scalar_ce
             List.iter
               (fun v -> Hashtbl.replace ctx.Transform.roles v.Cil_types.vid "generated")
               (Overflow.created o);
-            Option.iter
+            List.iter
               (fun v -> Hashtbl.replace ctx.Transform.roles v.Cil_types.vid "program")
               (Overflow.renamed o);
             Option.iter

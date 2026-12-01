@@ -146,6 +146,25 @@ let wraps_signed_in_rewriting (cfg : Config.t) ~question =
   | (Modulo | Bit_vector), Wraps, _ -> true
   | _ -> false
 
+(* Whether the rewriting makes an overflowing signed operation yield an
+   arbitrary value of its type ([--wrap-integers=arbitrary]): under
+   [Arbitrary_value] with [Modulo] integers, where it would otherwise make
+   the unsigned wrap-around alone explicit, so that both translations read
+   the choices it writes; not for a no-overflow question, whose check the
+   choice would take the place of. *)
+let chooses_in_rewriting (cfg : Config.t) ~question =
+  match (cfg.integers, signed_overflow cfg, question) with
+  | _, _, Q_no_overflow -> false
+  | Modulo, Arbitrary_value, _ -> true
+  | _ -> false
+
+(* Whether llvm2lts reads a signed overflow as yielding an arbitrary value
+   of its type (its [--signed-overflow=arbitrary]): under [Arbitrary_value],
+   in every representation that reaches it ([Unbounded] has no signed
+   overflow, [Wraps] none to choose at). *)
+let llvm2lts_overflow_arbitrary (cfg : Config.t) =
+  match signed_overflow cfg with Arbitrary_value -> true | Wraps | Undefined -> false
+
 (* Whether llvm2lts's Int mode reads a signed overflow as stopping the
    execution (its [--signed-overflow=stops]): under [Undefined] with
    [Mathematical] integers, and with [Modulo] ones when the rewriting wraps
@@ -181,6 +200,7 @@ let rewrite (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~src
               [])
       | Unbounded_regions, Bit_vector | Bounded, _ -> [])
     @ (if wraps_signed_in_rewriting cfg ~question then [ "--wrap-integers=all" ]
+       else if chooses_in_rewriting cfg ~question then [ "--wrap-integers=arbitrary" ]
        else
          match cfg.integers with
          | Modulo -> [ "--wrap-integers" ]
@@ -194,6 +214,9 @@ let rewrite (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~src
     @ (match cfg.allocation with
       | Never_fails -> []
       | May_fail -> [ "--allocation-may-fail" ])
+    @ (match cfg.indirect_calls with
+      | Compatible_types -> []
+      | Excess_arguments_dropped -> [ "--drop-excess-arguments" ])
     @ (match (cfg.print_strings, question) with
       | Skip_outside_safety, (Q_termination | Q_unreach_call | Q_no_overflow) ->
           [ "--skip-printed-strings" ]
@@ -205,7 +228,14 @@ let rewrite (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~src
     match question with
     | Q_termination when assume_safety -> [ "--assume-safety" ]
     | Q_termination | Q_unreach_call -> []
-    | Q_no_overflow -> [ "--check-overflow" ]
+    | Q_no_overflow ->
+        "--check-overflow"
+        ::
+        (match cfg.overflow_lines with
+        | [] -> []
+        | lines ->
+            [ "--check-overflow-lines="
+              ^ String.concat ~sep:"," (List.map lines ~f:Int.to_string) ])
     | Q_memory_safety ->
         [
           "--memory-safety";
@@ -237,7 +267,7 @@ let rewrite (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~src
           ((match data_model with LP64 -> "-m64" | ILP32 -> "-m32") :: cfg.clang_flags)
         ~dir ~src ~out
     with
-    | Some names ->
+    | VlaFlatten.Flattened names ->
         prerr_endline
           ("note: the arrays " ^ String.concat ~sep:", " names
          ^ " have a variable-length inner dimension and are read as \
@@ -245,7 +275,15 @@ let rewrite (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~src
             access past the end of a row but inside the array, undefined in \
             C, is read as an ordinary access");
         dir ^/ out
-    | None -> src
+    | VlaFlatten.Unchanged -> src
+    | VlaFlatten.Unreadable reason ->
+        (* said, so that a refusal of a variable-length inner dimension by
+           Frama-C later on is not the first and only trace *)
+        prerr_endline
+          ("note: arrays with a variable-length inner dimension were not \
+            looked for, since clang could not read the program (" ^ reason
+         ^ "); the program goes to the rewriting as it is");
+        src
   in
   let p2a ?timeout options =
     P2aEntry.run ~env ?timeout ~cwd:dir
@@ -272,6 +310,24 @@ let rewrite (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~src
            status)
   | P2aEntry.Timed_out -> Some "the rewriting (Ptr2ArrFC) timed out"
 
+(* --check-data-race: the name of the function the rewriting's race checks
+   call, from its record's [violations], or [None] when it placed no check
+   (the rewriting makes the marker at its first check and records it then,
+   so an entry is there exactly when some check is).  [Error] when the
+   record cannot be read. *)
+let record_race_marker record =
+  match Yojson.Safe.from_file record with
+  | json -> (
+      match Yojson.Safe.Util.(json |> member "violations" |> to_list) with
+      | entries ->
+          Ok
+            (List.find_map entries ~f:(fun e ->
+                 match Yojson.Safe.Util.(member "property" e, member "name" e) with
+                 | `String "no-data-race", `String name -> Some name
+                 | _ -> None))
+      | exception Yojson.Safe.Util.Type_error (m, _) -> Error m)
+  | exception (Yojson.Json_error m | Sys_error m) -> Error m
+
 (* [Auto]: the reading the rewriting chose, from its record *)
 let record_reads_bv record =
   match Yojson.Safe.from_file record with
@@ -289,9 +345,16 @@ let record_reads_bv record =
    [shl] with no flag the translation could read, unless signed arithmetic
    wraps, where such a shift is defined (gcc documents its signed [<<] as
    two's complement) and the caller passes [~shift_check:false]. *)
-let compile (cfg : Config.t) ~data_model ~shift_check ~dir ~c_file ~ll =
+let compile ?(declarations = false) (cfg : Config.t) ~data_model ~shift_check ~dir ~c_file
+    ~ll =
   let args =
-    [ "-S"; "-emit-llvm"; "-O0"; "-Xclang"; "-disable-O0-optnone" ]
+    (if declarations then
+       (* optimisation on for the front end, every LLVM pass off: clang then
+          attaches to each declared-only function called a subprogram giving
+          its C type (call-site information, emitted only when optimising),
+          which it gives none at -O0; the file is read for that only *)
+       [ "-S"; "-emit-llvm"; "-O1"; "-Xclang"; "-disable-llvm-passes" ]
+     else [ "-S"; "-emit-llvm"; "-O0"; "-Xclang"; "-disable-O0-optnone" ])
     (* without the flag clang marks every loop C11 6.8.5p6 lets it assume to
        end ([llvm.loop.mustprogress]), which the LLVM frontend then reads *)
     @ (match cfg.progress_rule with
@@ -393,15 +456,18 @@ let memory_safety_markers =
    unquoted name may hold.  [`Absent]: no marker of [renames], so no check
    was placed and the property holds; [`Conflict]: the input already names
    a target. *)
+let ir_name_char c = Char.is_alphanum c || String.mem "-$._" c
+
+(* Whether the LLVM IR [text] mentions the global [name], matched whole. *)
+let ir_mentions text name =
+  let pat = "@" ^ name and n = String.length text in
+  List.exists (String.substr_index_all text ~may_overlap:false ~pattern:pat)
+    ~f:(fun i ->
+      let j = i + String.length pat in
+      j >= n || not (ir_name_char text.[j]))
+
 let select_markers ~renames ir =
-  let name_char c = Char.is_alphanum c || String.mem "-$._" c in
-  let occurs text name =
-    let pat = "@" ^ name and n = String.length text in
-    List.exists (String.substr_index_all text ~may_overlap:false ~pattern:pat)
-      ~f:(fun i ->
-        let j = i + String.length pat in
-        j >= n || not (name_char text.[j]))
-  in
+  let name_char = ir_name_char and occurs = ir_mentions in
   let rename text ~from ~into =
     let pat = "@" ^ from and n = String.length text in
     let buf = Buffer.create (n + 64) in
@@ -538,12 +604,45 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
                 let sel = Filename.chop_suffix ll ".ll" ^ "_sel.ll" in
                 Out_channel.write_all (dir ^/ sel) ~data:text;
                 k sel)
-        | None -> k ll
+        | None -> (
+            match question with
+            | Q_no_data_race -> (
+                (* --check-data-race renames the input's own error events
+                   and calls its marker for races alone.  The record, not
+                   the compiled program, says whether a check was placed: a
+                   test on the program's names alone would answer TRUE if
+                   the marker reached it under another name, with every
+                   check silently gone.  With no check (no shared location,
+                   or every one excluded as not racing) no race is
+                   reachable and the threads need not be translated; with
+                   checks, the program must call them by a name the
+                   translations read as the error event *)
+                match record_race_marker (dir ^/ record) with
+                | Error m -> Ok (Declined ("the rewriting's record cannot be read: " ^ m))
+                | Ok None -> Ok Holds_unchecked
+                | Ok (Some marker) ->
+                    let text = In_channel.read_all (dir ^/ ll) in
+                    if
+                      (String.equal marker "reach_error" || String.equal marker "__VERIFIER_error")
+                      && ir_mentions text marker
+                    then k ll
+                    else
+                      Ok
+                        (Declined
+                           (sprintf
+                              "the rewriting placed race checks calling %s, which the \
+                               compiled program does not call as its error event"
+                              marker)))
+            | _ -> k ll)
       in
       match cfg.route with
       | Llvm2lts -> (
           let ll = stem ^ "_llvm2lts.ll" in
-          match compile cfg ~data_model ~shift_check:false ~dir ~c_file ~ll with
+          (* clang's check of a signed left shift only where its failure
+             yields an arbitrary value (llvm2lts rewrites the check into that
+             choice); otherwise such a shift is read as the IR's shl *)
+          let shift_check = llvm2lts_overflow_arbitrary cfg in
+          match compile cfg ~data_model ~shift_check ~dir ~c_file ~ll with
           | Some reason -> Ok (Declined reason)
           | None ->
               select ll @@ fun ll ->
@@ -553,6 +652,13 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
                  nondeterministic value unbounded *)
               let mode : Llvm2ltsEntry.mode =
                 match cfg.integers with
+                | Mathematical | Modulo when llvm2lts_overflow_arbitrary cfg ->
+                    (* clang's shift check tests the shifted value with a
+                       right shift by a constant, a bitwise operation the
+                       plain Int mode refuses; on values in their types'
+                       ranges Int_bitwise reads it as C does and reads the
+                       rest as Int *)
+                    Int_bitwise
                 | Mathematical | Modulo -> Int
                 | Bit_vector -> Bv
                 | Auto -> if reads_bv then Bv else Int_bitwise
@@ -586,6 +692,7 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
                   | May_not_return -> true
                   | Returns -> false)
                 ~signed_overflow_stops:(signed_overflow_stops_in_int cfg ~question)
+                ~signed_overflow_arbitrary:(llvm2lts_overflow_arbitrary cfg)
                 ~hoist:(match cfg.hoist with Hoisted -> true | Not_hoisted -> false)
                 ~accumulator_recursion:
                   (match cfg.tail_recursion with
@@ -640,6 +747,26 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
           match compile cfg ~data_model ~shift_check ~dir ~c_file ~ll with
           | Some reason -> Ok (Declined reason)
           | None ->
+              (* the C types of declared-only functions' results, from a
+                 second compile of the same program: under termCOMP's reading
+                 with [Type_range] a result is then read in its type's range,
+                 not in the union of both ranges of its width.  A failure of
+                 that compile leaves the union, an over-approximation.  Made
+                 where termCOMP's reading can apply: [Unbounded], or a
+                 frontend file of the configuration's own (which may state
+                 it) *)
+              let declarations_ir =
+                match (cfg.integers, cfg.llvmfront, cfg.nondet_range) with
+                | Unbounded, _, Type_range | _, Some _, Type_range -> (
+                    let decl_ll = stem ^ "_decls.ll" in
+                    match
+                      compile ~declarations:true cfg ~data_model ~shift_check ~dir ~c_file
+                        ~ll:decl_ll
+                    with
+                    | None -> [ ("declarations_ir", `String (dir ^/ decl_ll)) ]
+                    | Some _ -> [])
+                | _ -> []
+              in
               select ll @@ fun ll ->
               let config =
                 match (cfg.llvmfront, cfg.integers) with
@@ -670,6 +797,23 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
                 @ (match cfg.progress_rule with
                   | Off -> []
                   | Silent_divergence_is_ub -> [ ("progress_rule", `Bool true) ])
+                @ (match cfg.direct_wrap_reduction with
+                  | Remainder -> []
+                  | One_period ->
+                      [ ("wrap_reduction", `List [ `String "One_period_all" ]) ]
+                  | Unguarded_only -> (
+                      (* only in the wrapping reading with [Undefined]:
+                         there a result an [nsw] or [nuw] guard covers lies
+                         in its range on every execution that continues,
+                         so holding it as the mathematical reading does is
+                         C's value.  Under any other reading the file's own
+                         form stands, so this default changes no other
+                         reading's problem (the frontend would read it as
+                         [One_period] there) *)
+                      match (cfg.integers, signed_overflow cfg) with
+                      | (Wrapping | Wrap_unsigned), Undefined ->
+                          [ ("wrap_reduction", `List [ `String "Unguarded_only" ]) ]
+                      | _ -> []))
                 (* how a declared-only function is read, the range of a
                    nondeterministic value and the reading of a declared-only
                    assume are this configuration's on both routes, whatever
@@ -700,6 +844,7 @@ let prepare (cfg : Config.t) ~data_model ~question ~assume_safety ~dir ~stem
                             (match cfg.assume with
                             | Assume_loops -> "Assume_loops"
                             | Assume_exits -> "Assume_exits") ] ) ]
+                @ declarations_ir
                 @
                 (* [floats] is the frontend's [float_reading] here: [Floats_havoc]
                    is its [Havoc], the same over-approximation (a YES holds for
@@ -1067,9 +1212,9 @@ let run_term_memsafe (cfg : Config.t) ~data_model ~direct_available
       let deadline =
         Option.map cfg.safety_wait_s ~f:(fun s -> started +. Float.of_int s)
       in
-      Exn.protect
+      Common.Timer.protect
         ~finally:(fun () -> List.iter !live ~f:Process.stop)
-        ~f:(fun () ->
+        (fun () ->
           let rec loop ~term_done ~safe_done ~safe_result =
             let safe_done, safe_result =
               match safe_pid with
@@ -1148,6 +1293,117 @@ let side_of_line line =
   | Some "NO" -> Side_no
   | _ -> Side_other
 
+(* The verdict line of a run's standard output [file]: the last line whose
+   first comma-separated field is YES, NO or MAYBE, since a run that writes
+   its certificate (the LLVM frontend's [witness]) writes its lines after the
+   verdict; the last line when there is none *)
+let verdict_line file =
+  let lines =
+    try In_channel.read_lines file with Sys_error _ -> []
+  in
+  let strip = String.strip ~drop:(Char.equal '\r') in
+  match
+    List.find (List.rev lines) ~f:(fun line ->
+        match List.hd (String.split (strip line) ~on:',') with
+        | Some ("YES" | "NO" | "MAYBE") -> true
+        | _ -> false)
+  with
+  | Some line -> strip line
+  | None -> last_line file
+
+(* The lines a run wrote to [file] after its verdict line ([verdict_line]):
+   its certificate's lines when it writes one; empty when it has no verdict
+   line *)
+let after_verdict_lines file =
+  let lines =
+    List.map
+      (try In_channel.read_lines file with Sys_error _ -> [])
+      ~f:(String.strip ~drop:(Char.equal '\r'))
+  in
+  let is_verdict line =
+    match List.hd (String.split line ~on:',') with
+    | Some ("YES" | "NO" | "MAYBE") -> true
+    | _ -> false
+  in
+  match List.findi (List.rev lines) ~f:(fun _ l -> is_verdict l) with
+  | Some (i, _) -> List.drop lines (List.length lines - i)
+  | None -> []
+
+(* The undefined operations [lines] (a certificate's lines) name as the error
+   event reached, each as "<operation> at line L, column C", without
+   repeats: an error event labelled [ub_<operation>_<line>_<column>] (the
+   LLVM frontend's [ub_events], with every character other than a letter, a
+   digit or an underscore of the operation written as an underscore), read
+   from the witness writer's line [(error-event "ub_...")] or from MuVal's
+   own [(error-reached Error_event_ub_..._<n> ...)], whose predicate name
+   carries the label before its last [__] *)
+let ub_sites lines =
+  let label_of line =
+    match String.chop_prefix line ~prefix:"(error-event \"ub_" with
+    | Some rest ->
+        Some
+          (String.rstrip
+             ~drop:(fun c -> Char.equal c ')' || Char.equal c '"')
+             rest)
+    | None -> (
+        match
+          String.chop_prefix line ~prefix:"(error-reached Error_event_ub_"
+        with
+        | None -> None
+        | Some rest -> (
+            let name =
+              List.hd_exn (String.split rest ~on:' ')
+              |> String.rstrip ~drop:(Char.equal ')')
+            in
+            match String.substr_index_all name ~may_overlap:false ~pattern:"__" with
+            | [] -> Some name
+            | idx -> Some (String.prefix name (List.last_exn idx))))
+  in
+  List.filter_map lines ~f:(fun line ->
+      Option.map (label_of line) ~f:(fun label ->
+          match List.rev (String.split label ~on:'_') with
+          | col :: line :: (_ :: _ as op) -> (
+              let op = String.concat ~sep:"_" (List.rev op) in
+              match (Int.of_string_opt line, Int.of_string_opt col) with
+              | Some l, Some c -> (op, Some l, Some c)
+              | _ -> (label, None, None))
+          | _ -> (label, None, None)))
+  |> List.dedup_and_sort ~compare:Poly.compare
+
+(* a site of [ub_sites] in words: "<operation> at line L, column C" *)
+let string_of_ub_site = function
+  | op, Some l, Some c -> sprintf "%s at line %d, column %d" op l c
+  | label, _, _ -> label
+
+let ub_events_reached lines = List.map (ub_sites lines) ~f:string_of_ub_site
+
+(* [input_position record ~line ~col]: the position in the input file of
+   the statement of the rewritten program that holds line [line], column
+   [col] of it, from the [source_map] of the rewriting's [record]: the last
+   statement printed at or before that position, when the record says
+   where in the input it comes from; [None] without a record, a map, or an
+   input position (a statement the rewriting made) *)
+let input_position record ~line ~col =
+  let open Yojson.Safe.Util in
+  try
+    let statements =
+      Yojson.Safe.from_file record |> member "source_map" |> member "statements"
+      |> to_list
+    in
+    let at s = (member "output_line" s |> to_int, member "output_column" s |> to_int) in
+    let before =
+      List.filter statements ~f:(fun s -> Poly.( <= ) (at s) (line, col))
+    in
+    match List.last before with
+    | None -> None
+    | Some s -> (
+        match member "input" s with
+        | `Null -> None
+        | input -> Some (member "line" input |> to_int, member "column" input |> to_int))
+  with
+  | Yojson.Json_error _ | Yojson.Safe.Util.Type_error _ | Sys_error _ -> None
+
+
 (* [three_valued_verdict ~chaos ~stop]: the verdict the two runs decide so
    far, [chaos] the run with undefined behaviour read as anything at all
    ([Literal_c], whose YES says the property holds however the program is
@@ -1194,13 +1450,32 @@ let ub_reading_override reading overrides =
    covers every value, so the NO holds whatever value an implementation
    yields (robustly false over those implementations), and the YES says
    that some choice of values makes the property hold. *)
-let run_overrides ~arbitrary reading overrides =
+let run_overrides ?(witness = false) ~arbitrary reading overrides =
   let o =
     List.filter (ub_reading_override reading overrides) ~f:(fun (k, _) ->
-        not (String.equal k "value_choice"))
+        not
+          (String.equal k "value_choice"
+          || witness
+             && List.mem [ "witness"; "ub_events"; "ub_only_errors" ] k
+                  ~equal:String.equal))
   in
-  if arbitrary && String.equal reading "Stop_path" then
-    o @ [ ("value_choice", `List [ `String "Angelic" ]) ]
+  let o =
+    if arbitrary && String.equal reading "Stop_path" then
+      o @ [ ("value_choice", `List [ `String "Angelic" ]) ]
+    else o
+  in
+  (* with [witness]: each run maps its predicates to the C program and
+     prints its certificate's lines after its verdict, and the run reading
+     undefined behaviour as anything names each guard's failure as an error
+     event, so that the path of its NO says which undefined operation it
+     reaches and where (the LLVM frontend's [ub_events]) *)
+  if witness then
+    o
+    @ [ ("witness", `Bool true) ]
+    @
+    if String.equal reading "Literal_c" then
+      [ ("ub_events", `Bool true); ("ub_only_errors", `Bool true) ]
+    else []
   else o
 
 (* The answer of [Three_valued] for reach-error safety ([property]
@@ -1227,8 +1502,9 @@ let run_overrides ~arbitrary reading overrides =
    demonic in the [Literal_c] run and angelic in the [Stop_path] run
    ([run_overrides]).  The integer reading is the configuration's, and only
    [Wrapping] reads C's unsigned arithmetic as wrapping. *)
-let run_three_valued (cfg : Config.t) ~data_model ~property ~direct_available
-    ~solver_config src =
+let run_three_valued ?(on_verdict = fun (_ : three_valued) -> ())
+    ?(on_witness = fun (_ : string list) -> ()) (cfg : Config.t)
+    ~data_model ~property ~direct_available ~solver_config src =
   let open Or_error.Monad_infix in
   normalise cfg >>= fun cfg ->
   (match (cfg.route, cfg.undefined_behaviour) with
@@ -1268,12 +1544,12 @@ let run_three_valued (cfg : Config.t) ~data_model ~property ~direct_available
       (* the LLVM frontend's configuration of one run: a copy of [config]
          stating [reading]; a file that is not a JSON object cannot state
          it, and both runs would read one reading *)
-      let config_for reading =
+      let config_for ?(witness = false) reading =
         let copy =
           config_with_overrides
-            ~file:(file ^ "." ^ reading)
+            ~file:(file ^ "." ^ reading ^ if witness then ".witness" else "")
             config
-            (run_overrides
+            (run_overrides ~witness
                ~arbitrary:
                  (match signed_overflow cfg with
                  | Arbitrary_value -> true
@@ -1294,8 +1570,8 @@ let run_three_valued (cfg : Config.t) ~data_model ~property ~direct_available
       >>= fun chaos_config ->
       solver_config_with_llvmfront ~file:stop_config solver_config stop_config
       >>= fun stop_config ->
-      let start config ~out =
-        Process.spawn_session Sys_unix.executable_name
+      let start ?err ?(kind = kind) config ~out =
+        Process.spawn_session ?stderr:err Sys_unix.executable_name
           [ "-c"; config; "-p"; kind; file ]
           ~stdout:out
       in
@@ -1307,13 +1583,13 @@ let run_three_valued (cfg : Config.t) ~data_model ~property ~direct_available
         if List.mem !live pid ~equal:Int.equal then
           if Process.ended pid then (
             live := List.filter !live ~f:(fun p -> p <> pid);
-            Some (side_of_line (last_line out)))
+            Some (side_of_line (verdict_line out)))
           else None
-        else Some (side_of_line (last_line out))
+        else Some (side_of_line (verdict_line out))
       in
-      Exn.protect
+      Common.Timer.protect
         ~finally:(fun () -> List.iter !live ~f:Process.stop)
-        ~f:(fun () ->
+        (fun () ->
           let rec loop () =
             let chaos = finished chaos_pid chaos_out in
             let stop = finished stop_pid stop_out in
@@ -1334,4 +1610,70 @@ let run_three_valued (cfg : Config.t) ~data_model ~property ~direct_available
                 Caml_unix.sleepf 0.2;
                 loop ()
           in
-          loop ()))
+          loop ())
+      >>= fun verdict ->
+      on_verdict verdict;
+      (* With [witness], after a UB-DEPENDENT answer has been given: the run
+         reading undefined behaviour as anything once more, alone, with each
+         undefined operation's failure named as an error event and under
+         [witness_solver], for its certificate.  The verdict is the two runs'
+         above, which read neither, so it is the verdict without [witness]
+         and never waits on a certificate.  This run's own answer is not read
+         as a verdict: a certificate that ends at an error event is a path of
+         the problem, replayed before it is written, whatever that run
+         answers. *)
+      match verdict with
+      | Ub_dependent when cfg.witness -> (
+          match
+            config_for ~witness:true "Literal_c" >>= fun llvmfront ->
+            solver_config_with_llvmfront ~file:(llvmfront ^ ".solver")
+              (Option.value cfg.witness_solver ~default:solver_config)
+              llvmfront
+          with
+          | Error e ->
+              (* the verdict stands; only its witness is missing *)
+              prerr_endline
+                ("three-valued: no witness run: " ^ Error.to_string_hum e);
+              Ok verdict
+          | Ok witness_config ->
+          let out = dir ^/ "witness.out" and err = dir ^/ "witness.err" in
+          (* reach-error safety whatever the property: with the program's
+             own errors read as none ([ub_only_errors]) and each guard's
+             failure an error event ([ub_events]), its NO's path ends at an
+             undefined operation reached; that question is decided NO after
+             a UB-DEPENDENT answer, since the two readings differ only where
+             a guard fails (with the progress rule on, a silent divergence
+             can be the difference instead, and has no event) *)
+          let pid = start ~err ~kind:"llvmsafe" witness_config ~out in
+          Common.Timer.protect
+            ~finally:(fun () -> if not (Process.ended pid) then Process.stop pid)
+            (fun () ->
+              while not (Process.ended pid) do
+                Caml_unix.sleepf 0.2
+              done);
+          let lines = after_verdict_lines out in
+          (* the run's standard error, kept in a file so that MuVal's own
+             certificate lines (written there, since the frontend writes what
+             follows the verdict) can be read, and passed on as it was *)
+          let err_lines =
+            try In_channel.read_lines err with Sys_error _ -> []
+          in
+          List.iter err_lines ~f:prerr_endline;
+          let record = dir ^/ (base ^ "_Ptr2ArrFC.p2a.json") in
+          List.iter (ub_sites (lines @ err_lines)) ~f:(fun site ->
+              prerr_endline
+                ("three-valued: the run reading undefined behaviour as \
+                  anything reaches " ^ string_of_ub_site site
+                ^
+                match site with
+                | _, Some line, Some col -> (
+                    match input_position record ~line ~col with
+                    | Some (l, c) ->
+                        sprintf " of the prepared program, in the statement at \
+                                 line %d, column %d of the input" l c
+                    | None -> " of the prepared program"
+                  )
+                | _ -> ""));
+          on_witness lines;
+          Ok verdict)
+      | Robust_yes | Robust_no | Ub_dependent | Undecided -> Ok verdict)

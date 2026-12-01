@@ -20,6 +20,7 @@
         },
         "set_aside": {
             "max_clauses": 100,
+            "trigger_clauses": null,
             "definitional": true
         }
     },

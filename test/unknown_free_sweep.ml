@@ -178,6 +178,7 @@ let solver ?(pre = false) ?(early = false) ?(post_elim_hook = false)
               {
                 sweep_before_finite_instances = pre;
                 sweep_before_elimination = early;
+                sweep_case_split_equation_binders = false;
                 (* the bad clause below quantifies over a sequence, a shape
                    the preprocessor's sweeps do not ask about in this process
                    (the solver may not return on it); [Some m] asks it in a
@@ -220,13 +221,27 @@ let solver ?(pre = false) ?(early = false) ?(post_elim_hook = false)
             Coordination.Coordinator.Config.unknown_free_clauses =
               { sweep; prove_first = Coordination.Coordinator.Config.No_prove_first };
           };
-      (* the recursive-function encoding after elimination, when its hook
-         is passed to the preprocessor, sweeps the unknown-free clauses
-         itself right before the hook and refutes the invalid clause there;
-         off unless asked, so that the coordinator's sweep and the loop are
-         what answer in the cases that measure them *)
+      (* the preprocessor sweeps the unknown-free clauses right before its
+         post-elimination hook whenever a hook is passed, and refutes the
+         invalid clause there.  Two passes each pass the hook: the
+         recursive-function graph encoding placed after elimination, and the
+         function reconstruction run again after elimination (on by
+         default).  Both off unless asked, so that the coordinator's sweep
+         and the loop are what answer in the cases that measure them; with
+         the reconstruction left on, the clause was refuted before the hook
+         in every case, whatever the case's own switches *)
       recursive_functions =
         (let rf = cfg.recursive_functions in
+         let rf =
+           match rf.reconstruction with
+           | Reconstruct r ->
+               {
+                 rf with
+                 reconstruction =
+                   Reconstruct { r with after_elimination = post_elim_hook };
+               }
+           | No_reconstruction -> rf
+         in
          match rf.graph with
          | Graph { placement = After_elimination a | After_preprocessing a } ->
              {

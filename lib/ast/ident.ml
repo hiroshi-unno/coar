@@ -31,11 +31,7 @@ let enable_draw_gate () = Atomic.set draw_gate_on true
 
 let gated_slow f =
   if Atomic.get draw_gate_owner = self_domain () then f ()
-  else (
-    Stdlib.Mutex.lock draw_gate;
-    match f () with
-    | v -> Stdlib.Mutex.unlock draw_gate; v
-    | exception e -> Stdlib.Mutex.unlock draw_gate; raise e)
+  else Stdlib.Mutex.protect draw_gate f
 
 let gated f = if Atomic.get draw_gate_on then gated_slow f else f ()
 
@@ -43,12 +39,11 @@ let with_exclusive_draws f =
   if (not (Atomic.get draw_gate_on))
      || Atomic.get draw_gate_owner = self_domain ()
   then f ()
-  else (
-    Stdlib.Mutex.lock draw_gate;
-    Atomic.set draw_gate_owner (self_domain ());
-    Exn.protect ~f ~finally:(fun () ->
-        Atomic.set draw_gate_owner (-1);
-        Stdlib.Mutex.unlock draw_gate))
+  else
+    Stdlib.Mutex.protect draw_gate (fun () ->
+        Atomic.set draw_gate_owner (self_domain ());
+        Exn.protect ~f ~finally:(fun () ->
+            Atomic.set draw_gate_owner (-1)))
 
 type tvar = Tvar of string
 

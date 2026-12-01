@@ -67,12 +67,16 @@ let rec unwrap_async e =
   | Base.Exn.Finally (_, b) when is_async b -> unwrap_async b
   | _ -> e
 
-(* The interrupts alone: a timeout or a user break, without the resource
-   exhaustions [is_async] also names.  For a handler that must let the
-   caller's budget through but should still turn a stack or heap exhaustion
-   into a local failure -- the solution checker, which runs after the answer
-   is printed and must not end the run. *)
-let is_interrupt = function Timeout | Sys_unix.Break -> true | _ -> false
+(* The interrupts alone, also through a clean-up wrapper: a timeout or a user
+   break, without the resource exhaustions [is_async] also names.  For a
+   handler that must let the caller's budget through but should still turn a
+   stack or heap exhaustion into a local failure -- the solution checker,
+   which runs after the answer is printed and must not end the run. *)
+let rec is_interrupt = function
+  | Timeout | Sys_unix.Break -> true
+  | Stdlib.Fun.Finally_raised e -> is_interrupt e
+  | Base.Exn.Finally (a, b) -> is_interrupt a || is_interrupt b
+  | _ -> false
 
 (* [Option.try_with] with the asynchronous exceptions let through: [Some (f ())]
    when [f] returns, [None] when it raises an ordinary exception, and a

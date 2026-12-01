@@ -1,0 +1,6 @@
+// A maximising choice against a lower bound, read by a witness: the shift 1/4 (the lower end of [1/4, 1/2])
+// reaches x >= 1 from 0 in four steps, so the failure probability is 1 and the bound 1/2 holds.
+P 0.0 >= 0.5
+s.t.
+P (x : real) : real =mu
+  if x >= 1.0 then 1.0 else (sup w. if 0.25 <= w and w <= 0.5 then P (x + w) else 0.0);

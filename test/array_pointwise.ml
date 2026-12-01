@@ -14,6 +14,10 @@
      cell by an order, for a universal of two variables, for an array
      compared with another array, or with no universal; a disjunction of
      array definitions is split into one case per disjunct.
+   - A quantified body that is one Boolean array read [b[k]] (the atom
+     [b[k] = true]), under a top-level existential and under an eliminated
+     array's universal: never declined by an exception, and the
+     existential's question is rewritten with Z3's answer.
    - Two arrays, the first one's universal reading the second at its
      variable (so both are eliminated, the first one's witness depending on
      the second): the read-back model satisfies the question.  Before the
@@ -422,11 +426,78 @@ let scope_checks () =
     | Ok _ -> false);
   printf "array_pointwise_scope: %d ok, %d failures\n" !passed !failures
 
+(* A quantified body that is one Boolean term read as a formula -- the atom
+   [t = true] that [Formula.of_bool_term] builds for a read [b[k]] of an
+   [Array Int Bool] -- under a top-level existential (renamed by the
+   normalisation) and under the universal of an eliminated array (renamed by
+   the elimination).  Before the renaming kept such a body a formula, both
+   renamings unwrapped the bare term [b[k]] and failed an assertion, and the
+   whole question was declined as "not rewritten" and asked again by the
+   validator's fallback.  The existential's question is rewritten and its
+   answer agrees with Z3's; the universal's is either rewritten or declined
+   for its shape, never by an exception. *)
+let boolean_atom_bodies () =
+  let sb = T_array.SArray (si, T_bool.SBool) in
+  let b = var "b" sb in
+  let read_b i = Formula.of_bool_term (T_array.mk_select si T_bool.SBool b i) in
+  let kv = Ident.Tvar "k" and tv = Ident.Tvar "t" in
+  let k = Term.mk_var kv si and t = Term.mk_var tv si in
+  check "the body b[k] is the atom (b[k] = true)"
+    (match read_b k with
+     | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ _; r ], _), _) ->
+         T_bool.is_true r
+     | _ -> false)
+    (Formula.str_of (read_b k));
+  (* the validator's form of a negated cell read, [false != b[k]]: the
+     other atom [T_bool.of_formula] returns as the bare term *)
+  let neq_false =
+    Formula.mk_atom
+      (T_bool.mk_neq (T_bool.mk_false ()) (T_array.mk_select si T_bool.SBool b k))
+  in
+  check "existential (false != b[k]) body: no exception"
+    (match
+       ArrayPointwise.rewrite
+         (Formula.and_of
+            [ Formula.mk_exists [ (kv, si) ] neq_false;
+              Formula.mk_forall [ (tv, si) ] (Formula.eq (select a t) t) ])
+     with
+     | Ok _ -> true
+     | Error why -> not (String.is_prefix why ~prefix:"not rewritten"))
+    (Formula.str_of neq_false);
+  let ex = Formula.mk_exists [ (kv, si) ] (read_b k) in
+  let ident = Formula.mk_forall [ (tv, si) ] (Formula.eq (select a t) t) in
+  List.iter
+    [ ("sat", Formula.and_of [ ex; ident; Formula.eq (select a (lit 0)) (lit 0) ]);
+      ("unsat", Formula.and_of [ ex; ident; Formula.eq (select a (lit 0)) (lit 1) ]) ]
+    ~f:(fun (want, psi) ->
+      match ArrayPointwise.rewrite psi with
+      | Error why ->
+          check ("existential b[k] body (" ^ want ^ "): rewritten") false why
+      | Ok r ->
+          let verdict, models_ok = rewritten_answer psi r in
+          let orig = answer [ psi ] in
+          check
+            ("existential b[k] body (" ^ want ^ "): rewritten, answer agrees")
+            (String.equal (str verdict) want
+            && (Poly.equal orig `Undecided || Poly.equal orig verdict)
+            && models_ok)
+            (sprintf "rewritten %s, original %s" (str verdict) (str orig)));
+  let univ = Formula.mk_forall [ (tv, si) ] (read_b (select a t)) in
+  let psi = Formula.and_of [ univ; Formula.eq (select a x) (lit 0) ] in
+  check "universal b[a[t]] body: no exception"
+    (match ArrayPointwise.rewrite psi with
+     | Ok _ -> true
+     | Error why -> not (String.is_prefix why ~prefix:"not rewritten"))
+    (match ArrayPointwise.rewrite psi with
+     | Ok _ -> "rewritten"
+     | Error why -> why)
+
 let () =
   scope_checks ();
   if Array.exists (Sys.get_argv ()) ~f:(String.equal "--scope-only") then
     exit (if !failures = 0 then 0 else 1);
   shape ();
+  boolean_atom_bodies ();
   two_arrays ();
   motivating ();
   exactness ();

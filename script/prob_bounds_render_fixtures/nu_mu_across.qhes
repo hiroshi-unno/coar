@@ -1,0 +1,6 @@
+X 0.0 >= 0.5
+where
+Y (x : real) : real =nu
+  (unif unif_r_0. (X x));
+X (x : real) : real =mu
+  (if x >= 10.0 then 0.0 else (Y x));

@@ -44,6 +44,7 @@ module Make (Cfg : Config.ConfigType) = struct
               let params =
                 PCSP.Params.make ~dtenv:(LogicOld.get_dtenv ())
                   ~fenv:(LogicOld.get_fenv ())
+                  ~declared_measures:(LogicOld.get_declared_measures ())
                   (Logic.of_old_sort_env_map senv)
               in
               let bpvs = Map.key_set senv in
@@ -87,11 +88,6 @@ module Make (Cfg : Config.ConfigType) = struct
     let timed name f x = FrameSearch.phase_time name (fun () -> f x) in
     problem
     |> (if config.simplify then timed "pre-simplify" Problem.simplify else Fn.id)
-    |> (if config.reduce then timed "pre-reduce" Problem.reduce else Fn.id)
-    |> (if config.slice_forward then timed "pre-slice-fwd" Problem.slice_forward
-        else Fn.id)
-    |> (if config.slice_backward then timed "pre-slice-bwd" Problem.slice_backward
-        else Fn.id)
     |> (if config.gen_lemmas_with_ai then Problem.gen_lemmas ~print else Fn.id)
     |>
     if config.gen_determ_conjs then Problem.gen_determ_conjs ~print ~config
@@ -548,6 +544,23 @@ module Make (Cfg : Config.ConfigType) = struct
         solve_uchc ~print_sol pcsp
     | Config.Frame_search | Config.Relational ->
     PCSP.Problem.refuse_non_ord_kinds ~backend:"MuCyc" pcsp;
+    (* A universally quantified array that a clause only reads becomes one
+       element variable per read ([ReadOnlyArrays.elim_clause], exact in every
+       model of the array theory).  Left as it is, preprocessing substitutes a
+       read into a predicate argument, the array becomes a variable of the
+       sequent, and every induction hypothesis built from it quantifies over
+       arrays, so each query that uses one asks the SMT solver a quantified
+       array question. *)
+    let pcsp =
+      if config.elim_read_only_arrays then
+        PCSP.Problem.map_old_changed pcsp ~f:(fun c ->
+            match ReadOnlyArrays.elim_clause c with
+            | None -> None
+            | Some c ->
+                Common.PhaseTime.event_here "mucyc-fire-read-only-array";
+                Some c)
+      else pcsp
+    in
     let (module Preprocessor : Preprocessor.PreprocessorType) =
       Preprocessor.(
         make @@ Config.make config.enable_pvar_elim config.verbose 4 4 true)
@@ -643,10 +656,10 @@ module Make (Cfg : Config.ConfigType) = struct
   let solve_smt ?(print_sol = false) ?(threshold = Q.of_ints 1 2) g =
     Debug.print
     @@ lazy (sprintf "original input: %s\n" @@ LogicOld.Formula.str_of g);
-    let g =
-      let senv = Set.to_list @@ LogicOld.Formula.sort_env_of g in
-      LogicOld.Formula.mk_exists_if_bounded senv g
-    in
+    (* the declared constants, closed here with an outermost existential;
+       kept only so that a refusal of their sorts names them *)
+    let free = Set.to_list @@ LogicOld.Formula.sort_env_of g in
+    let g = LogicOld.Formula.mk_exists_if_bounded free g in
     Debug.print @@ lazy (sprintf "closed: %s\n" @@ LogicOld.Formula.str_of g);
     let g =
       LogicOld.Formula.move_quantifiers_to_front @@ Normalizer.normalize
@@ -704,9 +717,39 @@ module Make (Cfg : Config.ConfigType) = struct
       List.filter_map (fst @@ LogicOld.Formula.split_quantifiers g)
         ~f:(function LogicOld.Formula.Random rand, _ -> Some rand | _ -> None)
     in
-    let g =
-      Normalizer.normalize @@ Evaluator.simplify @@ LogicOld.Formula.rm_div_mod
+    let g, div_mod_defs =
+      LogicOld.Formula.rm_div_mod_defs
+        ~universal_under_forall:config.qsat_universal_quotients
+        ~drop_implied_pairs:config.qsat_drop_implied_quotient_pairs
       @@ LogicOld.Formula.elim_redundant_quantifiers g
+    in
+    let g = Normalizer.normalize @@ Evaluator.simplify g in
+    (* With universally bound quotients, the dividend and the quotient and
+       remainder of an operation share a block, and the projection eliminates
+       a block's variables in the order of their depth here: 0 for an input
+       variable, one more than the deepest operand variable for a quotient or
+       remainder ([div_mod_defs] is acyclic).  Without the option the map is
+       empty and the order is the one before. *)
+    let aux_depth =
+      if not config.qsat_universal_quotients then Map.Poly.empty
+      else
+        let memo = Hashtbl.Poly.create () in
+        let rec depth x =
+          match Map.Poly.find div_mod_defs x with
+          | None -> 0
+          | Some operands -> (
+              match Hashtbl.find memo x with
+              | Some d -> d
+              | None ->
+                  let d =
+                    1
+                    + Set.fold operands ~init:0 ~f:(fun acc y ->
+                          Int.max acc (depth y))
+                  in
+                  Hashtbl.set memo ~key:x ~data:d;
+                  d)
+        in
+        Map.Poly.mapi div_mod_defs ~f:(fun ~key ~data:_ -> depth key)
     in
     Debug.print @@ lazy (sprintf "input: %s\n" (LogicOld.Formula.str_of g));
     let quantifiers, f = LogicOld.Formula.split_quantifiers g in
@@ -755,19 +798,43 @@ module Make (Cfg : Config.ConfigType) = struct
            solved as a non-stochastic one. *)
         `Res Qsat.UNSAT
       else
-      match Qsat.decide_theory quantifiers with
+      (* the SMT solver's [unknown] on a check the search needed decided is the
+         answer [unknown], with its reason on stderr (the stdout line stays the
+         verdict alone) *)
+      let res_of solve =
+        match solve () with
+        | r -> `Res r
+        | exception Qsat.Undecided reason ->
+            Out_channel.output_string Out_channel.stderr
+              (sprintf
+                 "note: the SMT solver answered unknown to a check MuCyc's \
+                  QSAT solver needed decided, so the answer is unknown; the \
+                  solver's reason: %s\n"
+                 reason);
+            Out_channel.flush Out_channel.stderr;
+            `Unknown
+      in
+      match Qsat.decide_theory ~free quantifiers with
       | QBF ->
           let open Qsat.QSAT (Mbp.Boolean) in
-          `Res (solve ~config ~print:Debug.print quantifiers f)
+          res_of (fun () ->
+              solve ~aux_depth ~config ~print:Debug.print quantifiers f)
+      | LRA when config.lra_one_sided_rest ->
+          let open Qsat.QSAT (Mbp.LRA_one_sided) in
+          res_of (fun () ->
+              solve ~aux_depth ~config ~print:Debug.print quantifiers f)
       | LRA ->
           let open Qsat.QSAT (Mbp.LRA) in
-          `Res (solve ~config ~print:Debug.print quantifiers f)
+          res_of (fun () ->
+              solve ~aux_depth ~config ~print:Debug.print quantifiers f)
       | LIA ->
           let open Qsat.QSAT (Mbp.LIA) in
-          `Res (solve ~config ~print:Debug.print quantifiers f)
+          res_of (fun () ->
+              solve ~aux_depth ~config ~print:Debug.print quantifiers f)
       | BV ->
           let open Qsat.QSAT (Mbp.BV) in
-          `Res (solve ~config ~print:Debug.print quantifiers f)
+          res_of (fun () ->
+              solve ~aux_depth ~config ~print:Debug.print quantifiers f)
       | (PLRA | PLIA) as theory ->
           (* Two probabilistic solvers, and which one applies is decided by the
              *shape of the prefix*, not by running one and catching what it
@@ -930,6 +997,7 @@ module Make (Cfg : Config.ConfigType) = struct
               ~cancel:config.stochastic_horn_cancel
               ~sat_attempt_work:config.stochastic_horn_sat_attempt_work
               ~nlsat_fixed_tactic:config.stochastic_horn_nlsat_fixed_tactic
+              ~sat_smt_work:config.stochastic_horn_sat_smt_work
               ~budget_strict_late_on:config.stochastic_horn_budget_strict_late
               ~bracket:config.stochastic_horn_bracket
               ~nonpoly:config.stochastic_horn_nonpoly_bound
@@ -943,11 +1011,14 @@ module Make (Cfg : Config.ConfigType) = struct
               ~reading_coords_pairs_on:config.stochastic_horn_reading_coords_pairs
               ~cover_coords_pairs_on:config.stochastic_horn_cover_coords_pairs
               ~cover_by_models_on:config.stochastic_horn_cover_by_models
+              ~cover_by_disjuncts_on:config.stochastic_horn_cover_by_disjuncts
+              ~cover_coords_forms_on:config.stochastic_horn_cover_coords_forms
               ~cover_incremental_on:config.stochastic_horn_cover_incremental
               ~reading_by_models_on:config.stochastic_horn_reading_by_models
               ~reading_by_models_signs_on:config.stochastic_horn_reading_by_models_signs
               ~reading_by_models_min_polys_n:config.stochastic_horn_reading_by_models_min_polys
               ~integrate_coords_pairs_on:config.stochastic_horn_integrate_coords_pairs
+              ~integrate_linear_cells_on:config.stochastic_horn_integrate_linear_cells
               ~coarsen_budget_n:config.stochastic_horn_coarsen_budget
               ~coarsen_ladder_n:config.stochastic_horn_coarsen_ladder
               ~coarsen_box_grid_n:config.stochastic_horn_coarsen_box_grid
@@ -975,6 +1046,9 @@ module Make (Cfg : Config.ConfigType) = struct
                         ~mixed:config.stochastic_horn_template_mixed
                         ~regions:config.stochastic_horn_template_regions
                         ~query_cut:config.stochastic_horn_template_query_cut
+                        ~query_cut_negated:
+                          config.stochastic_horn_template_query_cut_negated
+                        ~query_box:config.stochastic_horn_template_query_box
                         ~sup_draws:config.stochastic_horn_template_sup_draws
                         ~region_ends:config.stochastic_horn_template_region_ends
                         ~exceed_check:config.stochastic_horn_template_check_exceed

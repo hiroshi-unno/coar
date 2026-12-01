@@ -301,7 +301,41 @@ type fun_sym = ..
 type fun_sym += FunCall of string | FVar of Ident.tvar * Sort.t list * Sort.t
 type pred_sym = ..
 
-let defined_fvars : Ident.tvar Hash_set.Poly.t = Hash_set.Poly.create ()
+(* Installed after [FunEnv] is defined.  Production classification then
+   derives directly from the current immutable function environment, rather
+   than retaining a second mutable index with a different lifetime. *)
+let defined_fvar_lookup : (Ident.tvar -> bool) Atomic.t =
+  Atomic.make (fun _ -> false)
+
+(* A small explicit overlay is used by structural tests that need to classify
+   a synthetic head without constructing a recursive definition.  Immutable
+   snapshots keep those tests safe when domains run concurrently. *)
+let defined_fvar_overrides : Ident.tvar Set.Poly.t Atomic.t =
+  Atomic.make Set.Poly.empty
+
+let defined_fvars_version = Atomic.make 0 (* global-ok: generation of the process-global immutable function environment *)
+
+let is_defined_fvar x =
+  Atomic.get defined_fvar_lookup x
+  || Set.mem (Atomic.get defined_fvar_overrides) x
+
+let defined_fvars_generation () = Atomic.get defined_fvars_version
+
+let rec add_defined_fvar x =
+  let old = Atomic.get defined_fvar_overrides in
+  let updated = Set.add old x in
+  if phys_equal old updated then ()
+  else if Atomic.compare_and_set defined_fvar_overrides old updated then
+    Atomic.incr defined_fvars_version
+  else add_defined_fvar x
+
+let rec remove_defined_fvar x =
+  let old = Atomic.get defined_fvar_overrides in
+  let updated = Set.remove old x in
+  if phys_equal old updated then ()
+  else if Atomic.compare_and_set defined_fvar_overrides old updated then
+    Atomic.incr defined_fvars_version
+  else remove_defined_fvar x
 
 (* With this on, a linear template over parameters some of which are
    bit-vectors reads each bit-vector by its unsigned integer value and is
@@ -585,6 +619,8 @@ module Type = struct
     val pat_match_sort :
       Sort.t -> Sort.t -> opsig_subst * sort_subst * eff_subst
 
+    val equal_sort : Sort.t -> Sort.t -> bool
+
     val pat_match_cont :
       Sort.e -> Sort.e -> opsig_subst * sort_subst * eff_subst
 
@@ -671,6 +707,7 @@ module Type = struct
     val pred_sort_env_of : ?bpvs:Ident.pvar_set -> t -> pred_sort_env_set
     val sort_env_of : ?bpvs:Ident.pvar_set -> t -> sort_env_set
     val value_of : t -> Value.t
+    val param_witness : (t -> Value.t) -> Sort.t -> Value.t
     val funsyms_of : t -> fun_sym Set.Poly.t
     val predsyms_of : t -> pred_sym Set.Poly.t
     val fvar_apps_of : t -> t Set.Poly.t
@@ -752,6 +789,7 @@ module Type = struct
     val elim_neq : t -> t
     val elim_ite : t -> (formula * t) list
     val elim_min_max : int -> t -> t
+    val ite_of_min_max_on : Ident.tvar_set -> t -> t
     val elim_min_max_list : t -> t list
     val elim_pvars : Ident.tvar_set -> t -> t
     val scope_let_defs :
@@ -764,6 +802,11 @@ module Type = struct
       (Value.modulo * t * t, Ident.tvar * Ident.tvar) Map.Poly.t -> t -> t
     val complete_psort : pred_sort_env_map -> t -> t
     val complete_tsort : termSubst -> t -> t
+
+    (** Total syntactic equality.  Sort-bearing nodes compare their sorts by
+        structural sort keys, so an [SPoly] never exposes its [Set.Poly]
+        comparator closure to polymorphic equality. *)
+    val equal : t -> t -> bool
 
     (** Unification and Pattern Matching *)
 
@@ -811,6 +854,9 @@ module Type = struct
     val flip_psym : pred_sym -> pred_sym
     val negate_psym : pred_sym -> pred_sym
     val str_of_psym : ?c_style:bool -> pred_sym -> string
+
+    (** Total equality on predicate heads supported by matching. *)
+    val equal : t -> t -> bool
 
     (** Printing *)
 
@@ -1158,6 +1204,10 @@ module Type = struct
       ?raw_sorts:sort_env_map -> Ident.tvar_map -> Ident.tvar_map ->
       (Ident.tvar * Sort.t, Ident.tvar) Map.Poly.t -> term -> term
 
+    val alpha_rename_vars :
+      ?raw_sorts:sort_env_map -> Ident.tvar_map -> Ident.tvar_map ->
+      (Ident.tvar * Sort.t, Ident.tvar) Map.Poly.t -> t -> t
+
     val renames_by_names_only : t -> bool
     val exists_quantified_sort : f:(Sort.t -> bool) -> t -> bool
     val map_term : f:(term -> term) -> t -> t
@@ -1312,6 +1362,7 @@ module Type = struct
     val elim_neq : t -> t
     val elim_ite : t -> t
     val elim_min_max : int -> t -> t
+    val elim_min_max_list_at : pos:bool -> neg:bool -> t -> t list
     val elim_min_max_list : t -> t list
     val elim_pvars : Ident.tvar_set -> t -> t
     val elim_redundant_quantifiers : t -> t
@@ -1330,7 +1381,13 @@ module Type = struct
     val div_mod_axioms :
       Value.modulo -> term -> term -> term -> term -> t
 
-    val rm_div_mod : t -> t
+    val rm_div_mod : ?universal_under_forall:bool -> t -> t
+
+    val rm_div_mod_defs :
+      ?universal_under_forall:bool ->
+      ?drop_implied_pairs:bool ->
+      t ->
+      t * (Ident.tvar, Ident.tvar Set.Poly.t) Map.Poly.t
     val rm_atom : ?polarity:bool -> ?is_and:bool -> f:(atom -> bool) -> t -> t
     val to_atom : t -> atom
     val univ_clos : t -> t
@@ -2259,7 +2316,7 @@ module Type = struct
     val mk_dt : string -> Sort.t list -> dt
     val make : string -> dt list -> flag -> t
     val mk_uninterpreted_datatype : ?numeral:int -> string -> t
-    val mk_alias : string -> Sort.t -> t
+    val mk_alias : ?params:Sort.t list -> string -> Sort.t -> t
     val enum_cons_terms : int -> Sort.t -> term Set.Poly.t -> term Set.Poly.t
 
     (** Observation *)
@@ -2359,6 +2416,14 @@ module Type = struct
 
     (** Observation *)
 
+    (* A nested field ([Tree]'s field of sort [(Lst Tree)]) holds a member of
+       its own group by a reference variable, [member_ref_sort "Tree"], in
+       place of the member's sort; [sort_of_sel] and [sorts_of_cons] give the
+       field's sort with each reference replaced by the member's instance in
+       the group asked, which is how every consumer should read a field. *)
+    val member_ref_sort : string -> Sort.t
+    val member_of_ref_sort : Sort.t -> string option
+    val mentions_member_ref : Sort.t -> bool
     val sort_of_sel : t -> sel -> Sort.t
     val sorts_of_cons : t -> cons -> Sort.t list
     val sorts_of_cons_name : t -> string -> Sort.t list
@@ -2373,7 +2438,21 @@ module Type = struct
     val size_fun_of :
       t -> Ident.tvar * (sort_env_list * Sort.t * term * bool * formula)
 
+    val with_reached_instances : t list -> t list
+
     val app_size_fun : t -> term -> term
+
+    val is_structurally_comparable_sort : Sort.t -> bool
+    (** whether OCaml's polymorphic comparison at this sort is [cmp_term]'s
+        (see [cmp_fun_of]) *)
+
+    val cmp_fun_var_of : t -> Ident.tvar
+
+    val cmp_fun_of :
+      t -> Ident.tvar * (sort_env_list * Sort.t * term * bool * formula)
+
+    val cmp_term : Sort.t -> term -> term -> term
+    val is_peano : t -> bool
 
     (** Datatypes *)
 
@@ -2902,6 +2981,52 @@ let with_shared_rename f =
       Stdlib.Domain.DLS.set rename_scope
         (Some (PhysMemo.create (), PhysMemo.create ()));
       Exn.protect ~f ~finally:(fun () -> Stdlib.Domain.DLS.set rename_scope None)
+
+(* [with_stepwise_subst_rename f]: [f clear] inside one scope of
+   [with_shared_subst_preds] and of [with_shared_rename], where [clear ()]
+   empties the tables of each of the two scopes this call opened itself and
+   leaves alone a scope that was already open around it (an outer owner's
+   entries are its own).  [clear] may be called only between two steps of
+   [f]'s computation, when no substitution or renaming is in flight; there it
+   is exact ([PhysMemo.clear]): every later step returns the same values with
+   the same draws.  Why: a pipeline of steps each of which builds new
+   substitution and renaming maps (the muCLP reduction's elimination of one
+   least fixpoint after another) can never hit an entry of an earlier step,
+   since entries are keyed by the map's physical identity, yet the tables keep
+   every step's input and output alive until the scope closes -- gigabytes
+   over a few hundred steps -- so emptying them per step loses no sharing. *)
+let stepwise_clear_trace =
+  Option.is_some (Stdlib.Sys.getenv_opt "COAR_STEPWISE_CLEAR_TRACE")
+
+let with_stepwise_subst_rename f =
+  let own_preds = Option.is_none (Stdlib.Domain.DLS.get preds_scope) in
+  let own_rename = Option.is_none (Stdlib.Domain.DLS.get rename_scope) in
+  (* a trace only (COAR_STEPWISE_CLEAR_TRACE): how many steps emptied how
+     many entries; no computation reads them *)
+  let steps = ref 0 and dropped = ref 0 in
+  let r =
+    with_shared_subst_preds @@ fun () ->
+    with_shared_rename @@ fun () ->
+    let clear_scope own key =
+      if own then
+        match Stdlib.Domain.DLS.get key with
+        | None -> ()
+        | Some (terms, fmls) ->
+            if stepwise_clear_trace then
+              dropped := !dropped + PhysMemo.length terms + PhysMemo.length fmls;
+            PhysMemo.clear terms;
+            PhysMemo.clear fmls
+    in
+    f (fun () ->
+        incr steps;
+        clear_scope own_preds preds_scope;
+        clear_scope own_rename rename_scope)
+  in
+  if stepwise_clear_trace then
+    Stdlib.Printf.eprintf
+      "[stepwise-clear] owned=%b,%b steps=%d dropped=%d\n%!" own_preds
+      own_rename !steps !dropped;
+  r
 
 (* [with_shared_tvs f]: [f ()] with this domain's [Term.tvs_of] and
    [Formula.tvs_of] reading each physically shared node of their argument
@@ -3867,8 +3992,20 @@ module rec Term :
       cont_eff = fresh_rvs_cont c.cont_eff;
     }
 
+  (* Exact equality for supported sorts without following comparator closures
+     embedded in [SPoly].  An unknown extensible sort is equal when it is the
+     same value; otherwise declining lets the caller's ordinary mismatch path
+     handle it.  Asynchronous control exceptions must retain their meaning. *)
+  let equal_sort sort1 sort2 =
+    phys_equal sort1 sort2
+    || try
+         Sexp.equal
+           (Datatype.structural_sort_key sort1)
+           (Datatype.structural_sort_key sort2)
+       with exn when not (Common.Timer.is_async exn) -> false
+
   let rec pat_match_sort sort1 sort2 =
-    if Stdlib.(sort1 = sort2) then
+    if equal_sort sort1 sort2 then
       (Map.Poly.empty, Map.Poly.empty, Map.Poly.empty)
     else
       match (sort1, sort2) with
@@ -5013,7 +5150,7 @@ module rec Term :
              @@
              match fsym with
              | FVar (tvar, _, _)
-               when not @@ Hash_set.Poly.mem defined_fvars tvar ->
+               when not @@ is_defined_fvar tvar ->
                  Set.Poly.singleton tvar :: args
              | T_bool.Formula phi -> Formula.tvs_of phi :: args
              | T_array.ALambda ((x, _), _) ->
@@ -5057,7 +5194,7 @@ module rec Term :
             @@
             match fsym with
             | FVar (tvar, _, _)
-              when not @@ Hash_set.Poly.mem defined_fvars tvar ->
+              when not @@ is_defined_fvar tvar ->
                 Set.Poly.singleton tvar :: args
             | T_bool.Formula phi -> Formula.tvs_of phi :: args
             | T_array.ALambda ((x, _), _) ->
@@ -5106,34 +5243,45 @@ module rec Term :
      nothing where few are kept (the set operations on the whole environment
      dominate a long formula's traversal otherwise) *)
   let term_sort_env_of ?(keep = fun _ -> true) ?(bvs = Set.Poly.empty) t =
-    fold
-      ~f:
-        (object
-           method fvar x sort bvs =
-             if Set.mem bvs x || not (keep x) then Set.Poly.empty
-             else Set.Poly.singleton (x, sort)
-
-           method fapp fsym args bvs =
-             let bvs =
-               match fsym with
-               | T_array.ALambda ((x, _), _) -> Set.add bvs x
-               | _ -> bvs
-             in
-             Set.Poly.union_list
-             @@ (match fsym with
-                | FVar (x, sargs, sret)
-                  when (not @@ Hash_set.Poly.mem defined_fvars x) && keep x ->
-                    Set.Poly.singleton (x, Sort.mk_fun (sargs @ [ sret ]))
-                | T_bool.Formula phi -> Formula.term_sort_env_of ~keep ~bvs phi
-                | _ -> Set.Poly.empty)
-                :: List.map args ~f:(fun t -> t bvs)
-
-           method flet x sort def body bvs =
-             (* the definition is outside [x]'s scope, so an [x] free in it
-                stays; the body is read with [x] bound *)
-             Set.(union (def bvs) (remove (body (add bvs x)) (x, sort)))
-        end)
-      t bvs
+    (* One walk with an accumulator.  [bvs] holds the variables a binder above
+       has bound (an array lambda, a [let]); [bound] holds the pairs an
+       enclosing [let] removes from its body's result.  A pair found at a leaf
+       is added unless its variable is in [bvs] (variables only) or the pair
+       is in [bound]; the result is the set of the fold over the term in which
+       every node builds its children's sets and unions them, because union is
+       the only combination and a removal at a binder takes out exactly the
+       pairs found below it.  Live memory is the result and the recursion's
+       depth: the fold built one closure per node of the term (per node of
+       its tree, so a term whose subterms are physically shared paid for each
+       occurrence) before applying any. *)
+    let add bound acc p = if Set.mem bound p then acc else Set.add acc p in
+    let rec go bvs bound acc = function
+      | Var (x, sort, _) ->
+          if Set.mem bvs x || not (keep x) then acc else add bound acc (x, sort)
+      | FunApp (fsym, args, _) ->
+          let bvs =
+            match fsym with
+            | T_array.ALambda ((x, _), _) -> Set.add bvs x
+            | _ -> bvs
+          in
+          let acc =
+            match fsym with
+            | FVar (x, sargs, sret) when (not @@ is_defined_fvar x) && keep x ->
+                add bound acc (x, Sort.mk_fun (sargs @ [ sret ]))
+            | T_bool.Formula phi ->
+                Set.fold
+                  (Formula.term_sort_env_of ~keep ~bvs phi)
+                  ~init:acc ~f:(add bound)
+            | _ -> acc
+          in
+          List.fold args ~init:acc ~f:(go bvs bound)
+      | LetTerm (x, sort, def, body, _) ->
+          (* the definition is outside [x]'s scope, so an [x] free in it
+             stays; the body is read with [x] bound *)
+          let acc = go bvs bound acc def in
+          go (Set.add bvs x) (Set.add bound (x, sort)) acc body
+    in
+    go bvs Set.Poly.empty Set.Poly.empty t
 
   let pred_sort_env_of ?(bpvs = Set.Poly.empty) t =
     fold
@@ -5155,6 +5303,28 @@ module rec Term :
   let sort_env_of ?(bpvs = Set.Poly.empty) t =
     Set.union (term_sort_env_of t)
     @@ pred_to_sort_env @@ pred_sort_env_of ~bpvs t
+
+  (* The value standing for a datatype parameter in [Value.DTCons], which
+     only carries the parameter's sort: its one reader turns it back into a
+     term and takes [sort_of].  A datatype parameter gets a constructor of
+     that datatype with its own parameters' witnesses and NO fields, so the
+     witness is as finite as the sort term.  A full dummy value does not end
+     for a nested datatype: the dummy of [Tree] (a field of sort [Lst Tree])
+     holds a [Lst Tree] value, whose parameter is [Tree] again.  Any other
+     sort gets [value (mk_dummy sort)], as before.
+     Guarantees: terminates on every sort; [Term.sort_of] of the term the
+     witness converts back to is [sort]. *)
+  let rec param_witness value sort =
+    match sort with
+    | T_dt.SDT dt when Datatype.is_dt dt -> (
+        match Datatype.conses_of dt with
+        | cons :: _ ->
+            Value.DTCons
+              ( Datatype.name_of_cons cons,
+                List.map (Datatype.params_of dt) ~f:(param_witness value),
+                [] )
+        | [] -> value (Term.mk_dummy sort))
+    | _ -> value (Term.mk_dummy sort)
 
   let rec value_of = function
     | FunApp (T_bool.Formula (Formula.Atom (Atom.True _, _)), _, _) ->
@@ -5187,7 +5357,7 @@ module rec Term :
           failwith "Datatype constructor: number of terms does not match sorts";
         Value.DTCons
           ( name,
-            List.map (Datatype.params_of dt) ~f:(Term.mk_dummy >> value_of),
+            List.map (Datatype.params_of dt) ~f:(param_witness value_of),
             vs )
     | t ->
         (* The term is printed in the message only when it is small.  Callers
@@ -6380,15 +6550,85 @@ module rec Term :
     | LetTerm (var, sort, def, body, info) ->
         LetTerm (var, sort, elim_min_max idx def, elim_min_max idx body, info)
 
+  (* [elim_min_max_list t]: the terms obtained from [t] by replacing every
+     application of [min] or [max] (of any arity, a chosen argument's own
+     applications included) by one of its arguments, over every combination,
+     without duplicates.  At any valuation each application equals the
+     argument it attains, so [t]'s value is the value of one of them: [P >= t']
+     for every [t'] in the list implies [P >= t], and [P <= t'] for every one
+     implies [P <= t].  Where [t] is nondecreasing in each [max] and has no
+     [min], [t] is the largest of them, so the first conjunction is exact (and
+     dually for [min] and the second).  The list grows as the product of the
+     arities.  Selecting the [i]-th argument of every application at once for
+     [i = 0, 1, ...], as this did before, misses combinations: [P >= max a b +
+     max c d] became [P >= a + c] and [P >= b + d], which a [P] below [a + d]
+     satisfies, and a [max] inside a chosen argument was left in place. *)
+  (* Under a binder (an array lambda: the body of an integral, a draw, a
+     supremum or an infimum) the argument an application attains may change
+     with the bound variable, and then no single choice gives the binder's
+     value: [unif r. max r (1 - r)] is [3/4] while each choice integrates to
+     [1/2], so [P >= 1/2] would pass for an upper bound and [Q <= 1/2] for
+     [unif r. min r (1 - r)], which is [1/4], for a lower bound.  An
+     application whose arguments mention the variable of an enclosing lambda
+     is therefore written as the conditional it equals ([max a b] is
+     [if a >= b then a else b], [min] with [<=], folded left at higher arity)
+     and is not split; one whose arguments do not mention it has the same
+     attained argument throughout the binder's range and is split as above.
+     A formula embedded in [t] (a conditional's guard) is a value too, so a
+     quantifier in it is treated the same way whatever its polarity (see
+     [Formula.elim_min_max_list_at]): [if (forall z. max z (1 - z) >= 1/2)
+     then 1 else 0] is [1], while both splits of its guard are false.  So the
+     property stated above holds for every [t]. *)
+  (* [ite_of_min_max_on xs t]: [t] itself when it is not an application of
+     [min] or [max] whose arguments mention a variable of [xs]; otherwise the
+     conditional it equals ([max a b] is [if a >= b then a else b], [min]
+     with [<=], folded left at higher arity).  One node only; a caller maps it
+     over a term or a formula bottom-up.  GUARANTEES: the result equals [t] at
+     every valuation, so it may be applied anywhere, under any binder. *)
+  let ite_of_min_max_on xs = function
+    | FunApp
+        (FVar (Ident.Tvar (("min" | "max") as op), _, _), (_ :: _ as args), _)
+      when List.exists args ~f:(fun a ->
+               let tvs = tvs_of a in
+               Set.exists xs ~f:(Set.mem tvs)) ->
+        List.reduce_exn args ~f:(fun a b ->
+            T_bool.mk_if_then_else
+              (T_bool.of_formula
+                 (if String.equal op "max" then Formula.geq a b
+                  else Formula.leq a b))
+              a b)
+    | t -> t
+
   let elim_min_max_list t =
-    let rec loop idx acc =
-      try
-        let t' = elim_min_max idx t in
-        if Stdlib.(t = t') then Set.add acc t'
-        else loop (idx + 1) (Set.add acc t')
-      with exn_ when not (Common.Timer.is_async exn_) -> acc
+    let product lists =
+      List.fold_right lists ~init:[ [] ] ~f:(fun l acc ->
+          List.concat_map l ~f:(fun x -> List.map acc ~f:(fun r -> x :: r)))
     in
-    Set.to_list @@ loop 0 Set.Poly.empty
+    (* every [min]/[max] application whose arguments mention [x], as the
+       conditional it equals (bottom-up, so nested ones too) *)
+    let ite_on x body =
+      map_term true body ~f:(ite_of_min_max_on (Set.Poly.singleton x))
+    in
+    let rec all = function
+      | Var (_, _, _) as term -> [ term ]
+      | FunApp ((T_array.ALambda ((x, _), _) as fsym), [ body ], info) ->
+          List.map (all (ite_on x body)) ~f:(fun body ->
+              FunApp (fsym, [ body ], info))
+      | FunApp (T_bool.Formula phi, [], info) ->
+          List.map (Formula.elim_min_max_list_at ~pos:true ~neg:true phi)
+            ~f:(fun phi -> FunApp (T_bool.Formula phi, [], info))
+      | FunApp (FVar (Ident.Tvar ("min" | "max"), _sargs, _sret), args, _info)
+        ->
+          List.concat_map args ~f:all
+      | FunApp (fsym, ts, info) ->
+          List.map (product (List.map ts ~f:all)) ~f:(fun ts ->
+              FunApp (fsym, ts, info))
+      | LetTerm (var, sort, def, body, info) ->
+          List.concat_map (all def) ~f:(fun def ->
+              List.map (all body) ~f:(fun body ->
+                  LetTerm (var, sort, def, body, info)))
+    in
+    List.dedup_and_sort ~compare:Stdlib.compare (all t)
 
   let rec elim_pvars unknowns = function
     | Var (_, _, _) as term -> term
@@ -6620,11 +6860,38 @@ module rec Term :
         LetTerm
           (var, sort, complete_psort map def, complete_psort map body, info)
 
+  let equal_sort a b =
+    phys_equal a b
+    ||
+    try
+      Sexp.equal (Datatype.structural_sort_key a)
+        (Datatype.structural_sort_key b)
+    with exn_ when not (Common.Timer.is_async exn_) -> false
+
+  let safe_equal a b =
+    phys_equal a b
+    || try Stdlib.(a = b)
+       with exn_ when not (Common.Timer.is_async exn_) -> false
+
+  let rec equal t1 t2 =
+    phys_equal t1 t2
+    ||
+    match (t1, t2) with
+    | Var (x1, s1, i1), Var (x2, s2, i2) ->
+        Ident.tvar_equal x1 x2 && equal_sort s1 s2 && safe_equal i1 i2
+    | FunApp (f1, ts1, i1), FunApp (f2, ts2, i2) ->
+        safe_equal f1 f2 && List.equal equal ts1 ts2 && safe_equal i1 i2
+    | ( LetTerm (x1, s1, d1, b1, i1),
+        LetTerm (x2, s2, d2, b2, i2) ) ->
+        Ident.tvar_equal x1 x2 && equal_sort s1 s2
+        && equal d1 d2 && equal b1 b2 && safe_equal i1 i2
+    | _ -> false
+
   (** Unification and Pattern Matching *)
 
   let rec unify bvs t1 t2 =
     match (t1, t2) with
-    | t1, t2 when Stdlib.(t1 = t2) -> Option.some @@ Map.Poly.empty
+    | t1, t2 when equal t1 t2 -> Option.some @@ Map.Poly.empty
     | ( FunApp (T_bool.Formula (Formula.Atom (atm1, _)), [], _),
         FunApp (T_bool.Formula (Formula.Atom (atm2, _)), [], _) )
       when (Atom.is_true atm1 && Atom.is_true atm2)
@@ -6747,7 +7014,7 @@ module rec Term :
 
   (* variables in t1 and t2 belong to different name spaces *)
   let pattern_match bvs t1 t2 =
-    if (Set.is_empty @@ Term.tvs_of t1) && Stdlib.(t1 = t2) then
+    if (Set.is_empty @@ Term.tvs_of t1) && equal t1 t2 then
       Option.some @@ Map.Poly.empty
     else
       match (t1, t2) with
@@ -7339,6 +7606,48 @@ and Predicate :
     | Psym sym -> Psym sym
     | Fixpoint def ->
         Fixpoint { def with body = Formula.move_quantifiers_to_front def.body }
+
+  let equal_sort a b =
+    phys_equal a b
+    ||
+    try
+      Sexp.equal (Datatype.structural_sort_key a)
+        (Datatype.structural_sort_key b)
+    with exn_ when not (Common.Timer.is_async exn_) -> false
+
+  let equal_sorts = List.equal equal_sort
+
+  let equal_psym a b =
+    phys_equal a b
+    ||
+    match (a, b) with
+    | T_tuple.IsTuple xs, T_tuple.IsTuple ys
+    | T_tuple.NotIsTuple xs, T_tuple.NotIsTuple ys ->
+        equal_sorts xs ys
+    | T_dt.IsCons (name, dt), T_dt.IsCons (name', dt')
+    | T_dt.NotIsCons (name, dt), T_dt.NotIsCons (name', dt') ->
+        String.equal name name'
+        &&
+        (try String.equal (Datatype.instance_key dt) (Datatype.instance_key dt')
+         with exn_ when not (Common.Timer.is_async exn_) -> false)
+    | T_tuple.(IsTuple _ | NotIsTuple _), _
+    | _, T_tuple.(IsTuple _ | NotIsTuple _)
+    | T_dt.(IsCons _ | NotIsCons _), _
+    | _, T_dt.(IsCons _ | NotIsCons _) ->
+        false
+    | _ -> (
+        try Stdlib.(a = b)
+        with exn_ when not (Common.Timer.is_async exn_) -> false)
+
+  let equal a b =
+    phys_equal a b
+    ||
+    match (a, b) with
+    | Var (p, ss), Var (q, tt) ->
+        Ident.pvar_equal p q && equal_sorts ss tt
+    | Psym p, Psym q -> equal_psym p q
+    | Fixpoint _, Fixpoint _ -> false
+    | _ -> false
 end
 
 and Atom :
@@ -7833,7 +8142,7 @@ and Atom :
         | Predicate.Var (pvar, sort) -> (
             match Map.Poly.find psub pvar with
             | Some (senv, phi)
-              when List.equal Stdlib.( = ) (List.map senv ~f:snd) sort ->
+              when List.equal Term.equal_sort (List.map senv ~f:snd) sort ->
                 let tsub =
                   TermSubst.make ~name:(Ident.name_of_pvar pvar) senv args
                 in
@@ -7977,15 +8286,15 @@ and Atom :
     | App (pred, args, info) ->
         App (pred (*ToDo*), List.map args ~f:(Term.elim_min_max idx), info)
 
-  let elim_min_max_list t =
-    let rec loop idx acc =
-      try
-        let t' = elim_min_max idx t in
-        if Stdlib.(t = t') then Set.add acc t'
-        else loop (idx + 1) (Set.add acc t')
-      with exn_ when not (Common.Timer.is_async exn_) -> acc
-    in
-    Set.to_list @@ loop 0 Set.Poly.empty
+  (* every combination of the arguments' [Term.elim_min_max_list] *)
+  let elim_min_max_list = function
+    | (True _ | False _) as atm -> [ atm ]
+    | App (pred, args, info) ->
+        List.fold_right args ~init:[ [] ] ~f:(fun t acc ->
+            List.concat_map (Term.elim_min_max_list t) ~f:(fun t ->
+                List.map acc ~f:(fun r -> t :: r)))
+        |> List.map ~f:(fun args -> App (pred, args, info))
+        |> List.dedup_and_sort ~compare:Stdlib.compare
 
   let elim_false phi =
     (*ToDo: for PolyQEnt *)
@@ -8196,7 +8505,7 @@ and Atom :
     match (atom1, atom2) with
     | True _, True _ | False _, False _ -> Some Map.Poly.empty
     | App (pred1, ts1, _), App (pred2, ts2, _)
-      when Stdlib.(pred1 = pred2) && List.length ts1 = List.length ts2 ->
+      when Predicate.equal pred1 pred2 && List.length ts1 = List.length ts2 ->
         List.fold2_exn ts1 ts2 ~init:(Some Map.Poly.empty) ~f:(fun opt t1 t2 ->
             Option.(
               opt >>= fun map ->
@@ -8217,7 +8526,7 @@ and Atom :
     match (atom1, atom2) with
     | True _, True _ | False _, False _ -> Some Map.Poly.empty
     | App (pred1, ts1, _), App (pred2, ts2, _)
-      when Stdlib.(pred1 = pred2) && List.length ts1 = List.length ts2 -> (
+      when Predicate.equal pred1 pred2 && List.length ts1 = List.length ts2 -> (
         try
           List.fold2_exn ts1 ts2 ~init:(Some Map.Poly.empty)
             ~f:(fun opt t1 t2 ->
@@ -8274,12 +8583,15 @@ and Formula :
      quadratic scan was 70% of type inference's final substitution on a 25 MB
      input.  Short lists take the plain scan, which gives the same list. *)
   let dedup_bounds_keep_last (bounds : sort_env_list) =
-    if List.length bounds < 16 then List.dedup_keep_last bounds
+    let equal (x, s) (x', s') =
+      Ident.tvar_equal x x' && Term.equal_sort s s'
+    in
+    if List.length bounds < 16 then List.dedup_keep_last ~equal bounds
     else
       let later = Hashtbl.Poly.create () in
       List.fold_right bounds ~init:[] ~f:(fun (x, s) acc ->
           let ss = Option.value ~default:[] (Hashtbl.find later x) in
-          if List.exists ss ~f:(fun s' -> Stdlib.( = ) s s') then acc
+          if List.exists ss ~f:(Term.equal_sort s) then acc
           else (
             Hashtbl.set later ~key:x ~data:(s :: ss);
             (x, s) :: acc))
@@ -8853,7 +9165,12 @@ and Formula :
 
   (** Printing *)
 
-  let str_of ?(priority = Priority.lowest) ?(c_style = false) =
+  (* The reference printer: bottom-up, each subformula's string pasted into
+     its parent's.  [str_of] below prints the same text in one buffer; this
+     one is kept as the specification it is checked against
+     ([COAR_STROF_CHECK]) and is still what a [LetRec] or [LetFormula] node is
+     printed by. *)
+  let str_of_reference ?(priority = Priority.lowest) ?(c_style = false) =
     let rec aux ?(priority = Priority.lowest) ~next = function
       | Atom (atom, _) -> next @@ Atom.str_of ~priority ~c_style atom
       | UnaryOp (Not, phi, _) ->
@@ -8938,6 +9255,130 @@ and Formula :
                    (Term.str_of ~c_style def) s)
     in
     aux ~priority ~next:Fn.id
+
+  (* [str_of_body phi] is [str_of_reference phi], character for character,
+     written left to right into one buffer.  [str_of_reference] builds every
+     subformula's string and pastes it into its parent's, so a connective at
+     depth [d] copies its text [d] times: quadratic in the nesting, and each
+     copy of more than a few kilobytes is a major-heap allocation that drives
+     the major collector.  Here each piece is written once.  The work list
+     keeps the recursion off the call stack, as the continuation-passing
+     reference does.  Parentheses are added exactly where
+     [Priority.add_paren] adds them (outer priority above the connective's);
+     an atom is printed by [Atom.str_of] and a [LetRec] or [LetFormula] node
+     by [str_of_reference] itself, at the priority its position gives it. *)
+  type str_item = Text of string | Sub of int * t
+
+  let str_of_body ?(priority = Priority.lowest) ?(c_style = false) phi =
+    let buf = Buffer.create 256 in
+    let stack = ref [ Sub (priority, phi) ] in
+    let push items = stack := items @ !stack in
+    let paren outer inner items =
+      if outer > inner then push ((Text "(" :: items) @ [ Text ")" ])
+      else push items
+    in
+    let binary outer inner p1 op p2 phi1 phi2 =
+      paren outer inner [ Sub (p1, phi1); Text op; Sub (p2, phi2) ]
+    in
+    let bind outer head params body =
+      paren outer Priority.let_forall_exists
+        [
+          Text
+            (sprintf "%s %s. " head
+               (str_of_sort_env_list Term.str_of_sort params));
+          Sub (Priority.let_forall_exists, body);
+        ]
+    in
+    let rec loop () =
+      match !stack with
+      | [] -> ()
+      | item :: rest ->
+          stack := rest;
+          (match item with
+          | Text s -> Buffer.add_string buf s
+          | Sub (pr, f) -> (
+              match f with
+              | Atom (atom, _) ->
+                  Buffer.add_string buf (Atom.str_of ~priority:pr ~c_style atom)
+              | UnaryOp (Not, phi1, _) ->
+                  paren pr Priority.fun_app
+                    [
+                      Text (if c_style then "! " else "not ");
+                      Sub (Priority.fun_app + 1, phi1);
+                    ]
+              | BinaryOp (And, phi1, phi2, _) ->
+                  binary pr Priority.binary_and Priority.binary_and
+                    (if c_style then " && " else " /\\ ")
+                    Priority.binary_and phi1 phi2
+              | BinaryOp (Or, phi1, phi2, _) ->
+                  binary pr Priority.binary_or Priority.binary_or
+                    (if c_style then " || " else " \\/ ")
+                    Priority.binary_or phi1 phi2
+              | BinaryOp (Imply, phi1, phi2, _) ->
+                  binary pr Priority.imply_iff_xor Priority.binary_and " => "
+                    Priority.imply_iff_xor phi1 phi2
+              | BinaryOp (Iff, phi1, phi2, _) ->
+                  binary pr Priority.imply_iff_xor Priority.imply_iff_xor
+                    " <=> " Priority.imply_iff_xor phi1 phi2
+              | BinaryOp (Xor, phi1, phi2, _) ->
+                  binary pr Priority.imply_iff_xor Priority.imply_iff_xor
+                    " xor " Priority.imply_iff_xor phi1 phi2
+              | Bind (Forall, params, body, _) -> bind pr "forall" params body
+              | Bind (Exists, params, body, _) -> bind pr "exists" params body
+              | Bind (Random r, params, body, _) ->
+                  bind pr (Rand.str_of r) params body
+              | LetRec _ | LetFormula _ ->
+                  Buffer.add_string buf
+                    (str_of_reference ~priority:pr ~c_style f)));
+          loop ()
+    in
+    loop ();
+    Buffer.contents buf
+
+  (* [COAR_STROF_PROF] (instrument, read once at start-up): each outermost
+     call of [str_of] in a domain is timed as the phase [str_of] of the phase
+     report, so that the printing (and the major-heap work its string
+     allocations start) is attributed to the phase that asked for it.  The
+     result is the same either way, and with the variable unset [str_of] costs
+     one test of a constant. *)
+  let strof_prof = Option.is_some (Stdlib.Sys.getenv_opt "COAR_STROF_PROF")
+  let strof_depth = Stdlib.Domain.DLS.new_key (fun () -> ref 0)
+
+  (* [COAR_STROF_CHECK] (self-check, read once at start-up): the contract of
+     [str_of_body] is that its text is identical to [str_of_reference]'s for
+     every formula, priority and [c_style].  With the variable set, every call
+     of [str_of] also prints with [str_of_reference] and the process exits
+     with status 97 at the first difference, after writing the first differing
+     position and both texts around it to stderr.  Unset, it costs one test of
+     a constant. *)
+  let strof_check = Option.is_some (Stdlib.Sys.getenv_opt "COAR_STROF_CHECK")
+
+  let str_of_checked ?priority ?c_style phi =
+    let s = str_of_body ?priority ?c_style phi in
+    (if strof_check then
+       let r = str_of_reference ?priority ?c_style phi in
+       if not (String.equal s r) then (
+         let n = min (String.length s) (String.length r) in
+         let rec first i = if i < n && Char.equal s.[i] r.[i] then first (i + 1) else i in
+         let i = first 0 in
+         let cut x = String.sub x ~pos:(max 0 (i - 80)) ~len:(min 240 (String.length x - max 0 (i - 80))) in
+         eprintf "[strof-check] DIFFER at %d (lengths %d/%d)\nnew: %s\nref: %s\n%!" i
+           (String.length s) (String.length r) (cut s) (cut r);
+         Common.ProcessExit.exit 97));
+    s
+
+  let str_of ?priority ?c_style phi =
+    if not strof_prof then str_of_checked ?priority ?c_style phi
+    else
+      let d = Stdlib.Domain.DLS.get strof_depth in
+      if !d > 0 then str_of_checked ?priority ?c_style phi
+      else (
+        incr d;
+        Exn.protect
+          ~finally:(fun () -> decr d)
+          ~f:(fun () ->
+            Common.PhaseTime.with_phase "str_of" (fun () ->
+                str_of_checked ?priority ?c_style phi)))
 
   (* A rendering of [phi] cut at about [max_chars] characters, for traces of
      formulas too large to print whole.  It is written left to right into a
@@ -9204,7 +9645,7 @@ and Formula :
           @@
           match fsym with
           | FVar (tvar, _, _)
-            when not @@ Hash_set.Poly.mem defined_fvars tvar ->
+            when not @@ is_defined_fvar tvar ->
               Set.Poly.singleton tvar :: args
           | T_bool.Formula phi -> formula phi :: args
           | T_array.ALambda ((x, _), _) ->
@@ -9438,36 +9879,42 @@ and Formula :
         end)
 
   let term_sort_env_of ?keep ?(bvs = Set.Poly.empty) phi =
-    fold
-      ~f:
-        (object
-           method fatom atom bvs = Atom.term_sort_env_of ?keep ~bvs atom
-           method fnot r1 bvs = r1 bvs
-           method fand r1 r2 bvs = Set.union (r1 bvs) (r2 bvs)
-           method for_ r1 r2 bvs = Set.union (r1 bvs) (r2 bvs)
-           method fimply r1 r2 bvs = Set.union (r1 bvs) (r2 bvs)
-           method fiff r1 r2 bvs = Set.union (r1 bvs) (r2 bvs)
-           method fxor r1 r2 bvs = Set.union (r1 bvs) (r2 bvs)
-
-           method fbind binder senv r1 bvs =
-             Set.Poly.union_list
-               (Set.diff (r1 bvs) (Set.Poly.of_list senv)
-                :: List.map (binder_terms binder) ~f:(Term.term_sort_env_of ?keep ~bvs))
-
-           method fletrec funcs r1 bvs =
-             Set.Poly.union_list
-             @@ r1 bvs
-                :: List.map funcs ~f:(fun def ->
-                    Set.diff (def.body bvs) (Set.Poly.of_list def.args))
-
-           method flet tvar sort def body bvs =
-             (* the definition is outside [tvar]'s scope, so a [tvar] free in
-                it stays; the body is read with [tvar] bound *)
-             Set.union
-               (Term.term_sort_env_of ?keep ~bvs def)
-               (Set.remove (body (Set.add bvs tvar)) (tvar, sort))
-        end)
-      phi bvs
+    (* One walk with an accumulator, as [Term.term_sort_env_of]: [bound] holds
+       the pairs an enclosing binder takes out of its body's result (a
+       quantifier's [senv], a recursive definition's arguments, a [let]'s
+       variable), [bvs] the variables a [let] above has bound.  The result is
+       the set the fold over the formula computed -- unions everywhere, and a
+       binder's removal applied to exactly the pairs found below it -- and
+       live memory is the result and the recursion's depth, where the fold
+       built one closure per node of the formula's tree before applying any
+       (a formula whose subformulas are physically shared, as a weakest
+       precondition's substitutions make them, paid for each occurrence). *)
+    let add bound acc p = if Set.mem bound p then acc else Set.add acc p in
+    let union bound acc s =
+      if Set.is_empty bound then Set.union acc s
+      else Set.fold s ~init:acc ~f:(add bound)
+    in
+    let rec go bvs bound acc = function
+      | Atom (atom, _) -> union bound acc (Atom.term_sort_env_of ?keep ~bvs atom)
+      | UnaryOp (Not, phi, _) -> go bvs bound acc phi
+      | BinaryOp ((And | Or | Imply | Iff | Xor), phi1, phi2, _) ->
+          go bvs bound (go bvs bound acc phi1) phi2
+      | Bind (binder, senv, phi, _) ->
+          let acc =
+            List.fold (binder_terms binder) ~init:acc ~f:(fun acc t ->
+                union bound acc (Term.term_sort_env_of ?keep ~bvs t))
+          in
+          go bvs (Set.union bound (Set.Poly.of_list senv)) acc phi
+      | LetRec (funcs, phi, _) ->
+          List.fold funcs ~init:(go bvs bound acc phi) ~f:(fun acc def ->
+              go bvs (Set.union bound (Set.Poly.of_list def.args)) acc def.body)
+      | LetFormula (tvar, sort, def, body, _) ->
+          (* the definition is outside [tvar]'s scope, so a [tvar] free in
+             it stays; the body is read with [tvar] bound *)
+          let acc = union bound acc (Term.term_sort_env_of ?keep ~bvs def) in
+          go (Set.add bvs tvar) (Set.add bound (tvar, sort)) acc body
+    in
+    go bvs Set.Poly.empty Set.Poly.empty phi
 
   let pred_sort_env_of ?(bpvs = Set.Poly.empty) phi =
     fold
@@ -10775,6 +11222,15 @@ and Formula :
     in
     term raw bools calls value
 
+  (* [alpha_rename_vars raw bools calls phi]: [phi] with the renaming of
+     [alpha_rename_term_vars] applied, as a formula.  Total on every formula:
+     the formula is wrapped as the term [Formula phi] with no arguments, which
+     the renaming maps to a term of the same shape, so the unwrapping cannot
+     fail.  A caller that wraps [phi] with [T_bool.of_formula] instead and
+     unwraps the result with [T_bool.let_formula] is not total: [of_formula]
+     returns the Boolean term [t] itself for the atom [t = true] (and
+     [t != false]), which is no [Formula] application, and the unwrapping
+     raises an assertion failure. *)
   let alpha_rename_vars ?raw_sorts raw bools calls phi =
     T_bool.let_formula
       (alpha_rename_term_vars ?raw_sorts raw bools calls
@@ -11543,15 +11999,73 @@ and Formula :
   let elim_ite = map_atom ~f:Atom.elim_ite
   let elim_min_max idx = map_atom ~f:(Atom.elim_min_max idx >> mk_atom)
 
-  let elim_min_max_list t =
-    let rec loop idx acc =
-      try
-        let t' = elim_min_max idx t in
-        if Stdlib.(t = t') then Set.add acc t'
-        else loop (idx + 1) (Set.add acc t')
-      with exn_ when not (Common.Timer.is_async exn_) -> acc
+  (* [elim_min_max_list_at ~pos ~neg phi]: the formulas obtained from [phi] by
+     replacing every application of [min] or [max] by one of its arguments,
+     over every combination ([Term.elim_min_max_list] for each atom, products
+     across connectives), without duplicates.  [pos] says that [phi] may be
+     read positively (its truth is what is wanted), [neg] that it may be read
+     negatively (under a negation, on the left of an implication, under [<=>]
+     or exclusive or).
+     GUARANTEES, for every valuation of [phi]'s free variables: with [pos],
+     the conjunction of the list implies [phi]; with [neg], [phi] implies the
+     disjunction of the list.  With both, [phi] is equivalent to one of them at
+     each valuation, which is what a formula used as a value (a conditional's
+     guard) needs.  Why the polarity: without a binder each application
+     attains one of its arguments, so [phi] is one combination at each
+     valuation and both properties hold.  A binder whose truth is a
+     conjunction over its range -- [forall] read positively, [exists] read
+     negatively -- commutes with the conjunction of the combinations, so the
+     split under it stays sound.  An [exists] read positively (a [forall] read
+     negatively) does not: each combination may take its own witness, and
+     [exists y. max y (1 - y) <= 1/4] is false (the maximum is at least
+     [1/2]) while [exists y. y <= 1/4] and [exists y. 1 - y <= 1/4] both hold.
+     There, and under a probabilistic binder, every application that mentions
+     a bound variable is first written as the conditional it equals
+     ([Term.ite_of_min_max_on]) and is not split; an application that does
+     not mention one attains the same argument across the whole range and is
+     split as before.  The same rule as for an array lambda in
+     [Term.elim_min_max_list]. *)
+  let elim_min_max_list_at ~pos ~neg phi =
+    let rec all ~pos ~neg = function
+      | Atom (atm, info) ->
+          List.map (Atom.elim_min_max_list atm) ~f:(fun atm -> Atom (atm, info))
+      | UnaryOp ((Not as op), phi, info) ->
+          List.map (all ~pos:neg ~neg:pos phi) ~f:(fun phi ->
+              UnaryOp (op, phi, info))
+      | BinaryOp (op, phi1, phi2, info) ->
+          let (pos1, neg1), (pos2, neg2) =
+            match op with
+            | And | Or -> ((pos, neg), (pos, neg))
+            | Imply -> ((neg, pos), (pos, neg))
+            | Iff | Xor -> ((true, true), (true, true))
+          in
+          List.concat_map (all ~pos:pos1 ~neg:neg1 phi1) ~f:(fun phi1 ->
+              List.map (all ~pos:pos2 ~neg:neg2 phi2) ~f:(fun phi2 ->
+                  BinaryOp (op, phi1, phi2, info)))
+      | Bind (b, senv, phi, info) ->
+          let one_witness_per_combination =
+            match b with Forall -> neg | Exists -> pos | Random _ -> true
+          in
+          let phi =
+            if one_witness_per_combination then
+              map_term phi
+                ~f:
+                  (Term.ite_of_min_max_on
+                     (Set.Poly.of_list (List.map senv ~f:fst)))
+            else phi
+          in
+          List.map (all ~pos ~neg phi) ~f:(fun phi -> Bind (b, senv, phi, info))
+      | LetFormula (var, sort, def, body, info) ->
+          List.concat_map (Term.elim_min_max_list def) ~f:(fun def ->
+              List.map (all ~pos ~neg body) ~f:(fun body ->
+                  LetFormula (var, sort, def, body, info)))
+      | LetRec _ as phi -> [ phi ]
     in
-    Set.to_list @@ loop 0 Set.Poly.empty
+    List.dedup_and_sort ~compare:Stdlib.compare (all ~pos ~neg phi)
+
+  (* [phi] read positively: the conjunction of the list implies [phi] (an
+     obligation to be proved valid, such as a bound query) *)
+  let elim_min_max_list phi = elim_min_max_list_at ~pos:true ~neg:false phi
 
   let elim_pvars unknowns =
     map_atom ~f:(function
@@ -11952,10 +12466,44 @@ and Formula :
      operation carries.  A [div] and a [rem] of the same mode and operands
      share one pair of variables; the same operands under two modes get two
      pairs.  For a zero divisor the variables are unconstrained except that
-     two occurrences with equal operands and the same mode get equal values. *)
-  let rm_div_mod f =
+     two occurrences with equal operands and the same mode get equal values.
+     With [~universal_under_forall:true], the variables introduced at a
+     universal binder are bound universally instead, as
+     [forall d m. A /\ (axioms => B)], where [B] is the conjuncts of the
+     body that mention [d] or [m] (the whole body if it is a binder) and [A]
+     the others, when every operation introduced there
+     divides by a nonzero numeral.  Then the axioms have exactly one solution
+     for given operands, so [exists d m. axioms /\ body] and
+     [forall d m. axioms => body] are equivalent, and the result is equivalent
+     to [f] as before; what changes is the prefix after prenexing: the
+     existential form puts a new existential block below the universal one
+     (one more quantifier alternation than [f] has), the universal form
+     merges the variables into the universal block.  A binder where some
+     divisor is not a nonzero numeral keeps the existential form (for a zero
+     divisor the two forms differ). *)
+  (* [rm_div_mod_defs f] is [(rm_div_mod f, defs)], where [defs] maps each
+     quotient and remainder variable introduced to the variables of its
+     operation's dividend and divisor (after the replacement, so an operation
+     nested in another's operand gives the outer pair a dependency on the
+     inner pair's variables).  The map is acyclic: an operand never mentions
+     its own operation's variables.
+     With [~drop_implied_pairs:true], the consistency implication
+     [e1 = e2 /\ n1 = n2 => d1 = d2 /\ m1 = m2] is left out for two
+     operations of the same mode introduced at the same binder when either
+     divisor is a nonzero numeral.  Under its premise both divisors are that
+     numeral, so both operations' axioms are in force, and they have exactly
+     one solution for given operands ([div_mod_axioms]); the implication
+     follows from the two axioms, which are conjoined at the same place (and,
+     in the universal form, in the same hypothesis), so the result is
+     equivalent.  The implications are quadratic in the number of operations
+     of one binder: a prenexed input with a few hundred operations in one
+     block gets tens of thousands of them.  Pairs with an operation of an
+     enclosing binder are kept: they relate the quantifier blocks, and the
+     projection was seen to use them. *)
+  let rm_div_mod_defs ?(universal_under_forall = false)
+      ?(drop_implied_pairs = false) f =
     let divmod = div_rem_mode_of f in
-    if Set.is_empty divmod then f
+    if Set.is_empty divmod then (f, Map.Poly.empty)
     else
       let map =
         Set.to_map divmod
@@ -11981,12 +12529,38 @@ and Formula :
         in
         Formula.mk_imply atom1 atom2
       in
+      let nonzero_numeral = function
+        | Term.FunApp (T_int.Int k, [], _) -> not (Z.equal k Z.zero)
+        | _ -> false
+      in
       let check_zero outerlist innerlist =
+        (* [same] is the operations of this binder taken so far *)
         List.fold innerlist
-          ~init:(Formula.mk_true (), outerlist)
-          ~f:(fun (acc, outerlist) a ->
-            ( Formula.and_of (acc :: List.map outerlist ~f:(make_check_zero a)),
-              a :: outerlist ))
+          ~init:(Formula.mk_true (), outerlist, [])
+          ~f:(fun (acc, outerlist, same) a ->
+            let ((_, _, na), _) = a in
+            let partners =
+              if drop_implied_pairs && nonzero_numeral na then
+                List.filter outerlist ~f:(fun b ->
+                    not (List.mem same b ~equal:Stdlib.( == )))
+              else if drop_implied_pairs then
+                List.filter outerlist ~f:(fun b ->
+                    let ((_, _, nb), _) = b in
+                    not
+                      (nonzero_numeral nb
+                      && List.mem same b ~equal:Stdlib.( == )))
+              else outerlist
+            in
+            (* with the phase-time account on, one [quotient-pair-dropped]
+               per implication left out; observation only *)
+            (if drop_implied_pairs then
+               for _ = 1 to List.length outerlist - List.length partners do
+                 Common.PhaseTime.event "quotient-pair-dropped"
+               done);
+            ( Formula.and_of (acc :: List.map partners ~f:(make_check_zero a)),
+              a :: outerlist,
+              a :: same ))
+        |> fun (acc, outerlist, _) -> (acc, outerlist)
       in
       let make_restriction mapouter mapinner =
         let outerlist = Map.Poly.to_alist mapouter in
@@ -12037,10 +12611,42 @@ and Formula :
               Map.Poly.fold map1 ~init:[] ~f:(fun ~key:_ ~data:(d, m) l ->
                   (d, T_int.SInt) :: (m, T_int.SInt) :: l)
             in
+            let body = add_restriction newmap map2 newvars phi in
+            let numeral_divisors =
+              Map.Poly.for_alli map1 ~f:(fun ~key:(_, _, n) ~data:_ ->
+                  match n with
+                  | Term.FunApp (T_int.Int k, [], _) -> not (Z.equal k Z.zero)
+                  | _ -> false)
+            in
             let f =
-              Formula.mk_exists sortenv
-              @@ Formula.mk_and restriction
-                   (add_restriction newmap map2 newvars phi)
+              if
+                universal_under_forall
+                && (match binder with Forall -> true | _ -> false)
+                && (not (Map.Poly.is_empty map1))
+                && numeral_divisors
+              then
+                (* Only the conjuncts of the body that mention the new
+                   variables go under the implication; the others stay
+                   conjuncts of the matrix.  [forall d m. axioms => A /\ B]
+                   and [forall d m. A /\ (axioms => B)] are equivalent when [A]
+                   does not mention [d], [m] and the axioms are satisfiable
+                   (they are: one solution).  Under the implication, [A]
+                   would hold only where the axioms do, so a solver choosing
+                   values for the whole matrix could satisfy it by violating
+                   the axioms and ignore [A] altogether. *)
+                let ds = Set.Poly.of_list (List.map sortenv ~f:fst) in
+                let inside, outside =
+                  if Formula.is_bind body then ([ body ], [])
+                  else
+                    List.partition_tf (Formula.conjuncts_list_of body)
+                      ~f:(fun c ->
+                        not (Set.is_empty (Set.inter (Formula.tvs_of c) ds)))
+                in
+                Formula.mk_forall sortenv
+                @@ Formula.and_of
+                     (outside
+                     @ [ Formula.mk_imply restriction (Formula.and_of inside) ])
+              else Formula.mk_exists sortenv @@ Formula.mk_and restriction body
             in
             Bind (binder, bounds, f, info)
         | LetFormula (var, sort, def, body, info) ->
@@ -12054,8 +12660,19 @@ and Formula :
         Map.Poly.fold map1 ~init:[] ~f:(fun ~key:_ ~data:(d, m) l ->
             (d, T_int.SInt) :: (m, T_int.SInt) :: l)
       in
-      Formula.mk_exists sortenv
-      @@ Formula.mk_and init (add_restriction map1 map2 vars f)
+      let defs =
+        Map.Poly.fold newmap ~init:Map.Poly.empty
+          ~f:(fun ~key:(_, t1, t2) ~data:(d, m) defs ->
+            let operands = Set.union (Term.tvs_of t1) (Term.tvs_of t2) in
+            Map.Poly.set (Map.Poly.set defs ~key:d ~data:operands)
+              ~key:m ~data:operands)
+      in
+      ( Formula.mk_exists sortenv
+        @@ Formula.mk_and init (add_restriction map1 map2 vars f),
+        defs )
+
+  let rm_div_mod ?(universal_under_forall = false) f =
+    fst (rm_div_mod_defs ~universal_under_forall f)
 
   let rec rm_atom ?(polarity = true) ?(is_and = true) ~f = function
     | Atom (atom, info) ->
@@ -12407,6 +13024,22 @@ and Formula :
   let cnf_census_on =
     Option.is_some (Stdlib.Sys.getenv_opt "COAR_CNF_PRODUCT_CENSUS")
 
+  (* A safe point of the clausal form's products, called once per pair a
+     disjunction's product forms ([cnf_of_aux] and [cnf_deferred]).  The
+     product of a disjunction's clause sets has no bound of its own -- a
+     disjunction of [k] conjunctions over unknowns has [2^k] clauses, and one
+     formula of a TLA+ transition system predicted 5.6 x 10^11 -- so a worker
+     domain of a decided race ([Common.ForkGuard.park_if_stopped]) would
+     otherwise keep building it, allocating beside the winner, until the
+     product ends or the process dies.  Safe here: the clausal form is a pure
+     computation that holds no lock (its memo tables are domain-local), which
+     is what a parking point needs.  A [Common.Timer] timeout needs no call:
+     every pair allocates, the signal is taken at an allocation, and no
+     handler between here and [cnf_of]'s callers catches it ([Exn.protect]
+     re-raises).  Cost: one domain-local read and one atomic read per
+     enclosing race per pair, beside the three set unions of the pair. *)
+  let cnf_product_safe_point () = Common.ForkGuard.park_if_stopped ()
+
   type cnf_census = {
     mutable cc_or : int;
     mutable cc_pairs : int;
@@ -12634,6 +13267,7 @@ and Formula :
         let cls =
           Set.cartesian_map cls1 cls2
             ~f:(fun (ps1, ns1, phis1) (ps2, ns2, phis2) ->
+              cnf_product_safe_point ();
               (Set.union ps1 ps2, Set.union ns1 ns2, Set.union phis1 phis2))
         in
         if cnf_census_on then
@@ -12929,6 +13563,7 @@ and Formula :
             let cls =
               Set.cartesian_map cls1 cls2
                 ~f:(fun (ps1, ns1, phis1) (ps2, ns2, phis2) ->
+                  cnf_product_safe_point ();
                   (Set.union ps1 ps2, Set.union ns1 ns2, Set.union phis1 phis2))
             in
             if cnf_census_on then cc_or cls1 cls2 (Set.length cls);
@@ -13021,8 +13656,129 @@ and Formula :
   let cnf_defer_plain_arm =
     Option.is_some (Stdlib.Sys.getenv_opt "COAR_CNF_DEFER_PLAIN")
 
+  (* [factor_shared_conjuncts unknowns phi] rewrites every
+     disjunction of [phi] that [cnf_of_aux] would multiply out, taking a
+     conjunct shared by several of its disjuncts out of the disjunction:
+
+       (c /\ Q1) \/ ... \/ (c /\ Qk) \/ R1 \/ ... \/ Rm
+         ==  (c \/ R1 \/ ... \/ Rm) /\ (Q1 \/ ... \/ Qk \/ R1 \/ ... \/ Rm)
+
+     where each [Qi] is the conjunction of the other conjuncts of its
+     disjunct, and the [Rj] are the disjuncts that do not carry [c].  When
+     some [Qi] is empty (a disjunct is [c] itself) the second conjunct is
+     [true] and only the first is kept (absorption).  Both sides of the
+     rewrite are applied again, until no disjunction has a conjunct to share.
+
+     Contract.  Assumes what [cnf_of_aux] assumes ([phi] in NNF and
+     let-normalised).  Returns a formula equivalent to [phi] in every
+     interpretation of its predicate and term variables (the identity above
+     is distributivity of disjunction over conjunction, with no premise), in
+     NNF, with the same free variables and the same [let]s, binders and
+     non-[And]/[Or] connectives as subformulas: it rearranges only the
+     [And]/[Or] nodes above them and never looks inside a [let], a binder, a
+     negation or an implication.  A disjunction is rewritten only when it
+     mentions an unknown, and a shared conjunct is taken out only when one of
+     the disjuncts carrying it is a conjunction that mentions an unknown,
+     whatever [cnf_of]'s [process_pure]: without it [cnf_of_aux] keeps an
+     unknown-free subformula whole as one pure disjunct, so taking a conjunct
+     out of unknown-free disjuncts saves nothing, and a disjunct that is not a
+     conjunction adds no factor to the product; with it, the unknown-free case is left as it was on purpose, so
+     that [to_cnf] (no unknowns) keeps its clauses -- its callers read them as
+     the clauses of the formula they built.  So a formula that is one clause
+     already -- a disjunction of unknown-free subformulas and (negated)
+     unknown applications, [cnf_of_clause_tree]'s input -- is returned
+     physically unchanged, and so is any formula in which nothing is
+     rewritten.  Conjuncts are compared structurally.  Each step strictly
+     lowers the number of conjunct occurrences on each side (the shared
+     conjunct occurs in at least two disjuncts), so it terminates.
+
+     Why: [cnf_of_aux]'s clauses of a disjunction are the product of its
+     disjuncts' clauses, so [(c /\ Q1) \/ ... \/ (c /\ Qk)] with [c] a
+     conjunction of [e] parts gives [(e + 1)^k] clauses, almost all of them
+     subsumed, where the factored form gives [e + 1].  Substituting a
+     predicate's definition [P(xs) := E(xs) /\ Q(...)] for each of [k]
+     predicates applied to the same arguments in one clause makes exactly
+     this shape; on a TCP model with [k = 26] and six equalities in [E] the
+     product was 2^25 clauses and held about 2.5 GB.
+
+     With COAR_CNF_FACTOR_OFF set, [phi] is returned unchanged: a diagnostic
+     arm, so that one binary runs both.  With COAR_CNF_FACTOR_TRACE set, each
+     rewritten disjunction prints one stderr line with its number of
+     disjuncts and of conjuncts taken out.  Both read at start-up. *)
+  let cnf_factor_off =
+    Option.is_some (Stdlib.Sys.getenv_opt "COAR_CNF_FACTOR_OFF")
+
+  let cnf_factor_trace =
+    Option.is_some (Stdlib.Sys.getenv_opt "COAR_CNF_FACTOR_TRACE")
+
+  let factor_shared_conjuncts unknowns phi =
+    let pure phi = mentions_none_of unknowns phi in
+    let same a b = Stdlib.compare a b = 0 in
+    (* the conjunct carried by the most disjuncts of [dss] (each a sorted
+       duplicate-free conjunct list), if at least two carry it and one of
+       those is a conjunction that mentions an unknown *)
+    let shared dss =
+      let counts =
+        List.fold dss ~init:Map.Poly.empty ~f:(fun m cs ->
+            let impure =
+              List.length cs >= 2 && not (List.for_all cs ~f:pure)
+            in
+            List.fold cs ~init:m ~f:(fun m c ->
+                Map.Poly.update m c ~f:(function
+                  | None -> (1, impure)
+                  | Some (n, i) -> (n + 1, i || impure))))
+      in
+      Map.Poly.fold counts ~init:None ~f:(fun ~key ~data:(n, impure) best ->
+          if n < 2 || not impure then best
+          else
+            match best with
+            | Some (_, n') when n' >= n -> best
+            | _ -> Some (key, n))
+      |> Option.map ~f:fst
+    in
+    let taken = ref 0 in
+    let rec fac dss =
+      match shared dss with
+      | None -> or_of (List.map dss ~f:and_of)
+      | Some c ->
+          incr taken;
+          let s, r = List.partition_tf dss ~f:(fun cs -> List.mem cs c ~equal:same) in
+          let qs = List.map s ~f:(List.filter ~f:(fun x -> not (same x c))) in
+          let left = fac ([ c ] :: r) in
+          if List.exists qs ~f:List.is_empty then left
+          else mk_and left (fac (qs @ r))
+    in
+    let rec go phi =
+      match phi with
+      | _ when pure phi -> phi
+      | BinaryOp (And, a, b, info) ->
+          let a' = go a and b' = go b in
+          if phys_equal a a' && phys_equal b b' then phi
+          else BinaryOp (And, a', b', info)
+      | BinaryOp (Or, _, _, _) -> (
+          let ds = disjuncts_list_of phi in
+          let ds' = List.map ds ~f:go in
+          let dss =
+            List.map ds' ~f:(fun d ->
+                List.dedup_and_sort ~compare:Stdlib.compare (conjuncts_list_of d))
+          in
+          match shared dss with
+          | Some _ ->
+              taken := 0;
+              let phi' = fac dss in
+              if cnf_factor_trace then
+                Stdlib.Printf.eprintf "[cnf-factor] disjuncts=%d taken_out=%d\n%!"
+                  (List.length ds) !taken;
+              phi'
+          | None ->
+              if List.for_all2_exn ds ds' ~f:phys_equal then phi else or_of ds')
+      | _ -> phi
+    in
+    if cnf_factor_off then phi else go phi
+
   let cnf_of_plain ~process_pure exi_senv phi =
     let unknowns = Map.key_set exi_senv in
+    let phi = factor_shared_conjuncts unknowns phi in
     let aux = function
       | `Definition ->
           cnf_of_aux ~process_pure ~by_parts:false exi_senv unknowns
@@ -15623,7 +16379,13 @@ struct
       [ mk_dt name @@ List.init numeral ~f:(fun _ -> Sort.mk_fresh_svar ()) ]
       Undef
 
-  let mk_alias name sort = make name [] (Alias sort)
+  (* [mk_alias ~params name sort]: the abbreviation [type params name =
+     sort].  It has no constructors; its one [dt] record carries [params], the
+     sort variables that may occur free in [sort], so that an application of
+     [name] to arguments can be expanded by substituting them, and asking the
+     entry for its parameters does not fail. *)
+  let mk_alias ?(params = []) name sort =
+    make name [ mk_dt name params ] (Alias sort)
 
   let enum_cons_terms depth sort terms =
     let rec inner depth dts sort_term_map =
@@ -15964,8 +16726,26 @@ struct
      reachable member from its own formal vector, following the substituted
      InSel arguments. Freshening or changing only the root leaves inconsistent
      sibling definitions, which later merge as duplicate definitions of one
-     instance; choosing one conflicting copy would hide it. *)
-  let rec update_params t params =
+     instance; choosing one conflicting copy would hide it.
+
+     Non-uniform recursion (a field of [Tree(T)] of sort [Tree(Bool)]) reaches a
+     member a second time at different, fully known arguments.  That reference
+     cannot stay a by-name [InSel], which denotes the one instance of the member
+     in this group; it becomes an ordinary [Sel] whose sort is the separately
+     instantiated datatype ([update_params] of the same group at those
+     arguments).  The set of instances so reached is finite when every argument
+     of a recursive reference is a formal or mentions none (the reader refuses
+     the rest), but it can be cyclic, as in [A(T,U)] with a field [A(U,T)]:
+     [stack] holds the instances being built, and revisiting one is refused,
+     since each would have to contain the other as a complete value.
+
+     Guarantees: the result's members are the instances of the requested root
+     and of every member reached from it at agreeing arguments; every [InSel]
+     left in it names a member whose instance in the result has exactly that
+     argument vector, unless a sort variable is still unresolved in either. *)
+  let rec update_params t params = update_params_in [] t params
+
+  and update_params_in stack t params =
     if
       List.is_empty params
       && List.for_all (dts_of t) ~f:(fun dt -> List.is_empty (params_of_dt dt))
@@ -15987,28 +16767,35 @@ struct
       in
       let root_maps = maps_for (dt_of t) params in
       let instances = Hashtbl.Poly.create () in
+      let conflicting held args =
+        (not
+           (List.equal
+              (fun s1 s2 -> phys_equal s1 s2 || Stdlib.compare s1 s2 = 0)
+              held args))
+        (* Constructor inference substitutes partially resolved sorts.
+           Keep their explicit edges until the remaining variables are
+           resolved; the native local-index lookup also checks identity. *)
+        && not
+             (List.exists (held @ args) ~f:(fun sort ->
+                  not (Set.is_empty (Term.svs_of_sort sort))))
+      in
+      let key_of name args =
+        (name, List.map args ~f:(structural_sort_key >> Sexp.to_string))
+      in
+      let stack = key_of (name_of t) params :: stack in
+      let separate sel_name target args =
+        let key = key_of target args in
+        if List.mem stack key ~equal:Stdlib.( = ) then
+          Common.Refusal.refuse
+            "[update_params] unsupported non-uniform recursive datatype \
+             instance: %s reaches itself through a different instance (field \
+             %s)"
+            target sel_name;
+        sort_of (update_params_in stack { t with name = target } args)
+      in
       let rec instantiate name params =
         match Hashtbl.find instances name with
-        | Some dt ->
-            if
-              (not
-                 (List.equal
-                    (fun s1 s2 -> phys_equal s1 s2 || Stdlib.compare s1 s2 = 0)
-                    (params_of_dt dt) params))
-              (* Constructor inference substitutes partially resolved sorts.
-                 Keep their explicit edges until the remaining variables are
-                 resolved; the native local-index lookup also checks identity. *)
-              && not
-                   (List.exists
-                      (params_of_dt dt @ params)
-                      ~f:(fun sort ->
-                        not (Set.is_empty (Term.svs_of_sort sort))))
-            then
-              failwith
-              @@ sprintf
-                   "[update_params] unsupported non-uniform recursive datatype \
-                    instance: %s"
-                   name
+        | Some _ -> ()
         | None ->
             let source =
               match look_up_dt t name with
@@ -16019,10 +16806,29 @@ struct
             let dt = subst_dt (maps_for source params) source in
             (* Mark before visiting edges: a regular cycle must terminate. *)
             Hashtbl.set instances ~key:name ~data:dt;
-            List.iter (conses_of_dt dt) ~f:(fun cons ->
-                List.iter (sels_of_cons cons) ~f:(function
-                  | InSel (_, target, args) -> instantiate target args
-                  | Sel _ -> ()))
+            let edge sel_name target args =
+              match Hashtbl.find instances target with
+              | Some held when conflicting (params_of_dt held) args ->
+                  Sel (sel_name, separate sel_name target args)
+              | _ ->
+                  instantiate target args;
+                  InSel (sel_name, target, args)
+            in
+            Hashtbl.set instances ~key:name
+              ~data:
+                {
+                  dt with
+                  conses =
+                    List.map (conses_of_dt dt) ~f:(fun cons ->
+                        {
+                          cons with
+                          sels =
+                            List.map (sels_of_cons cons) ~f:(function
+                              | InSel (sel_name, target, args) ->
+                                  edge sel_name target args
+                              | Sel _ as sel -> sel);
+                        });
+                }
       in
       instantiate (name_of t) params;
       {
@@ -16123,6 +16929,31 @@ struct
   let changed_member_rename : (string -> string) option Stdlib.Domain.DLS.key =
     Stdlib.Domain.DLS.new_key (fun () -> None)
 
+  (* The reference variable's name starts with a character no SMT-LIB symbol
+     (other than a quoted one) and no generated sort variable starts with. *)
+  let member_ref_prefix = "#member:"
+  let member_ref_sort name = Sort.SVar (Ident.Svar (member_ref_prefix ^ name))
+
+  let member_of_ref_sort = function
+    | Sort.SVar (Ident.Svar n) -> String.chop_prefix n ~prefix:member_ref_prefix
+    | _ -> None
+
+  (* [smap] without the reference variables of [t]'s own members.  A
+     member's reference variable is bound by its declaration group, as a
+     sort variable is bound by [SPoly]: inside the group's fields it means
+     that member, whatever an enclosing substitution maps the variable to.
+     Invariant kept by [subst_sorts]: a substitution never rewrites a
+     reference to a member of the group whose fields it walks, so every copy
+     of a group keeps the same fields and a datatype environment sees one
+     definition per name.  Without it, a binding of the variable that arose
+     outside the group (type inference unifying an exposed reference with the
+     member's datatype) rewrote the field [N : (list #member:tree)] to
+     [N : (list tree)] in some copies of [tree] and not in others, and the
+     environment rejected the two as different definitions of [tree]. *)
+  let without_own_member_refs t smap =
+    List.fold (dts_of t) ~init:smap ~f:(fun m d ->
+        Map.Poly.remove m (Ident.Svar (member_ref_prefix ^ name_of_dt d)))
+
   let subst_sorts smap dt =
     let dt =
       update_params dt
@@ -16147,9 +16978,10 @@ struct
        environment holds one definition per name.  Substituting a whole
        environment at once and using it as the environment is what keeps the
        copies consistent with each other and the names unique. *)
+    let field_map = without_own_member_refs dt smap in
     let dts =
       List.map dt.dts ~f:(fun d ->
-          if List.is_empty d.params then subst_sorts_dt smap d else d)
+          if List.is_empty d.params then subst_sorts_dt field_map d else d)
     in
     match Stdlib.Domain.DLS.get changed_member_rename with
     | None -> { dt with dts }
@@ -16294,8 +17126,40 @@ struct
 
   (** Observation *)
 
+  (* Whether [sort] holds a reference variable, looking through sort
+     constructors and datatype parameters but never into a datatype's fields:
+     a reference stands only where a nested field put it, as a parameter. *)
+  let rec mentions_member_ref sort =
+    Option.is_some (member_of_ref_sort sort)
+    ||
+    match sort with
+    | T_array.SArray (s1, s2) -> mentions_member_ref s1 || mentions_member_ref s2
+    | T_seq.SSeq s | T_ref.SRef s -> mentions_member_ref s
+    | T_tuple.STuple ss | T_dt.SUS (_, ss) -> List.exists ss ~f:mentions_member_ref
+    | T_dt.SDT u -> (
+        match look_up_dt u (name_of u) with
+        | Some dt -> List.exists (params_of_dt dt) ~f:mentions_member_ref
+        | None -> false)
+    | _ -> false
+
+  (* [unfold_member_refs t sort]: [sort] with each reference to a member of
+     [t]'s group replaced by that member's instance in [t].  Uniformity is
+     the reader's obligation: a parametric member is referenced only by itself
+     at its own formals, so its instance in [t] is the one meant. *)
+  let unfold_member_refs t sort =
+    if not (mentions_member_ref sort) then sort
+    else
+      let map =
+        Map.Poly.of_alist_reduce ~f:(fun s _ -> s)
+        @@ List.map (dts_of t) ~f:(fun dt ->
+            match member_ref_sort (name_of_dt dt) with
+            | Sort.SVar sv -> (sv, sort_of (update_name t (name_of_dt dt)))
+            | _ -> assert false)
+      in
+      Term.subst_sorts_sort map sort
+
   let sort_of_sel t = function
-    | Sel (_, sort) -> sort
+    | Sel (_, sort) -> unfold_member_refs t sort
     | InSel (_, ret_name, params) -> (
         match look_up_dt t ret_name with
         | Some _ -> sort_of @@ update_params { t with name = ret_name } params
@@ -16335,7 +17199,13 @@ struct
     (* let t = fresh_of t in *)
     match look_up_sel t @@ name_of_sel sel with
     | None -> assert false
-    | Some (Sel (name, ret_sort)) -> T_dt.DTSel (name, t, ret_sort)
+    | Some (Sel (name, ret_sort)) ->
+        (* the range as [sort_of_sel] reads it: a selector term whose sort
+           kept a member's reference variable exposed that variable as a free
+           sort variable, type inference bound it to the member's datatype,
+           and the binding rewrote the group's own field (two different
+           definitions of one datatype under one name) *)
+        T_dt.DTSel (name, t, unfold_member_refs t ret_sort)
     | Some (InSel (name, ret_name, params)) -> (
         match look_up_dt t ret_name with
         | Some _ ->
@@ -16448,8 +17318,167 @@ struct
     in
     (fun_var, (params, T_int.SInt, def, true, prop))
 
+  (* [with_reached_instances dts]: [dts] followed by the monomorphic
+     datatype instances reached through the fields of [dts]' members that no
+     member of [dts] holds by name -- the datatypes whose size functions the
+     size functions of [dts] call.  A field of a sort-parametric datatype at
+     ground arguments ([Tree]'s field of sort [(Lst Tree)]) is such an
+     instance when the environment holds only the parametric declaration:
+     [size_fun_of Tree] calls [SizeOf_Lst], and without this nothing defines
+     it.  A size function is named by the datatype's name alone, so a name
+     reached at two different instances ([Lst Tree] and [Lst Int]) would need
+     two definitions under one name; such a name gets none, as before.
+     Guarantees: the result starts with [dts] unchanged; each added element
+     is a datatype or codatatype with no sort variable in its parameters,
+     named by no element of [dts] and by no other added element. *)
+  let with_reached_instances dts =
+    let held = Set.Poly.of_list (List.map dts ~f:name_of) in
+    let candidate dt = (is_dt dt || is_codt dt) && not (is_poly dt) in
+    let reached =
+      List.concat_map dts ~f:(fun dt ->
+          if not (candidate dt) then []
+          else Set.to_list (fst (used_dt_and_sorts_of dt)))
+      |> List.filter ~f:(fun dt ->
+             candidate dt && not (Set.mem held (name_of dt)))
+    in
+    Map.Poly.of_alist_multi
+      (List.map reached ~f:(fun dt -> (name_of dt, (instance_key dt, dt))))
+    |> Map.Poly.fold_right ~init:[] ~f:(fun ~key:_ ~data acc ->
+           match data with
+           | (key, dt) :: rest
+             when List.for_all rest ~f:(fst >> String.equal key) ->
+               dt :: acc
+           | _ -> acc)
+    |> List.append dts
+
   let app_size_fun dt x =
     Term.mk_fvar_app (size_fun_var_of dt) [ T_dt.SDT dt ] T_int.SInt [ x ]
+
+  (** OCaml's polymorphic comparison ([compare], [<], [=], ...) on the values
+      of a first-order sort, as an integer term in {-1, 0, 1}.
+
+      The comparable sorts are [int], [bool], tuples of comparable sorts, and
+      inductive datatypes without sort parameters all of whose constructor
+      arguments are comparable (recursion and mutual recursion allowed).  Any
+      other sort -- a function, an uninterpreted or abstract sort, [exn], a
+      reference, a real, a codatatype, a parametric datatype -- is not, and a
+      caller must not ask [cmp_term] at it.
+
+      The order is the one the OCaml runtime implements (runtime/compare.c of
+      OCaml 5.4, over the value representation of the manual's chapter
+      "Interfacing C with OCaml"): constant constructors are immediate
+      integers numbered in declaration order, non-constant ones are blocks
+      whose tags are numbered in declaration order, an immediate is below
+      every block, two blocks of different tags compare by tag, and two
+      blocks of one tag compare their fields left to right.  Hence: every
+      constant constructor is below every non-constant one, each group is
+      ordered by declaration, and one constructor's applications are ordered
+      lexicographically on their arguments.  [false < true]; tuples are
+      ordered lexicographically.  The manual itself promises only some total
+      order, so this is a fact of the implementation, not of the language.
+
+      [cmp_fun_of dt] is the recursive definition of [Cmp_<dt>]; every
+      recursive call is on selectors of both arguments under the testers of
+      their constructors, i.e. on proper subterms, so on an inductive
+      datatype the equation has exactly one solution in every model of the
+      theory, by induction on the first argument (as for [size_fun_of]).  The
+      result is 0 exactly when the arguments are equal, so [=] needs no
+      definition of its own.  The property is [true]. *)
+  let is_structurally_comparable_sort sort =
+    let rec comparable visited = function
+      | T_int.SInt | T_bool.SBool -> true
+      | T_tuple.STuple sorts -> List.for_all sorts ~f:(comparable visited)
+      | T_dt.SDT dt ->
+          is_dt dt
+          && List.is_empty (params_of dt)
+          && (Set.mem visited (name_of dt)
+             ||
+             let visited = Set.add visited (name_of dt) in
+             List.for_all (conses_of dt) ~f:(fun cons ->
+                 List.for_all (sorts_of_cons dt cons) ~f:(comparable visited)))
+      | _ -> false
+    in
+    comparable Set.Poly.empty sort
+
+  let cmp_fun_var_of dt = Ident.Tvar (sprintf "Cmp_%s" (name_of dt))
+
+  (* the first non-zero of [ks], and 0 when there is none *)
+  let rec lex_cmp = function
+    | [] -> T_int.zero ()
+    | [ k ] -> k
+    | k :: ks -> T_bool.ifte (Formula.neq k (T_int.zero ())) k (lex_cmp ks)
+
+  let rec cmp_term sort x y =
+    match sort with
+    | T_int.SInt ->
+        T_bool.ifte (Formula.lt x y) (T_int.from_int (-1))
+        @@ T_bool.ifte (Formula.eq x y) (T_int.zero ()) (T_int.one ())
+    | T_bool.SBool ->
+        T_bool.ifte (Formula.eq x y) (T_int.zero ())
+        @@ T_bool.ifte (Formula.of_bool_term x) (T_int.one ())
+             (T_int.from_int (-1))
+    | T_tuple.STuple sorts ->
+        lex_cmp
+        @@ List.mapi sorts ~f:(fun i s ->
+            cmp_term s (T_tuple.mk_tuple_sel sorts x i)
+              (T_tuple.mk_tuple_sel sorts y i))
+    | T_dt.SDT dt ->
+        Term.mk_fvar_app (cmp_fun_var_of dt) [ sort; sort ] T_int.SInt [ x; y ]
+    | _ ->
+        failwith
+        @@ sprintf "[Datatype.cmp_term] %s is not a comparable sort"
+             (Term.str_of_sort sort)
+
+  let cmp_fun_of dt =
+    let sort = T_dt.SDT dt in
+    let params = [ (Ident.Tvar "x", sort); (Ident.Tvar "y", sort) ] in
+    let x = Term.mk_var (Ident.Tvar "x") sort in
+    let y = Term.mk_var (Ident.Tvar "y") sort in
+    let consts, nonconsts =
+      List.partition_tf (conses_of dt) ~f:(sels_of_cons >> List.is_empty)
+    in
+    let ranked = consts @ nonconsts in
+    let is_cons (cons : cons) t = Formula.mk_atom @@ T_dt.mk_is_cons dt cons.name t in
+    let def =
+      List.fold_right
+        (List.mapi ranked ~f:(fun k cons -> (List.take ranked k, cons)))
+        ~init:(T_int.zero ())
+        ~f:(fun (below, cons) acc ->
+          let same =
+            lex_cmp
+            @@ List.map (sels_of_cons cons) ~f:(fun sel ->
+                cmp_term (sort_of_sel dt sel)
+                  (T_dt.mk_sel dt (name_of_sel sel) x)
+                  (T_dt.mk_sel dt (name_of_sel sel) y))
+          in
+          T_bool.ifte (is_cons cons x)
+            (T_bool.ifte (is_cons cons y) same
+               (T_bool.ifte
+                  (Formula.or_of @@ List.map below ~f:(fun c -> is_cons c y))
+                  (T_int.one ()) (T_int.from_int (-1))))
+            acc)
+    in
+    (cmp_fun_var_of dt, (params, T_int.SInt, def, true, Formula.mk_true ()))
+
+  (* one constant constructor and one non-constant constructor whose only
+     argument is of the datatype itself, as [type nat = Z | S of nat]: the
+     values are [S^n Z], ordered as [n], and [size_fun_of] gives [S^n Z] the
+     size [n + 1], so comparing sizes is comparing values *)
+  let is_peano dt =
+    is_dt dt
+    && List.is_empty (params_of dt)
+    &&
+    match
+      List.partition_tf (conses_of dt) ~f:(sels_of_cons >> List.is_empty)
+    with
+    | [ _ ], [ cons ] -> (
+        match sels_of_cons cons with
+        | [ sel ] -> (
+            match sort_of_sel dt sel with
+            | T_dt.SDT dt' -> String.equal (name_of dt') (name_of dt)
+            | _ -> false)
+        | _ -> false)
+    | _ -> false
 
   (** Datatypes *)
 
@@ -16605,7 +17634,7 @@ and TermSubst : (Type.TermSubstType with type term := Term.t) = struct
       (* ToDo : check whether args match sorts *)
       Map.Poly.of_alist_exn @@ List.zip_exn (List.map senv ~f:fst) args
     with e ->
-      printf "name: %s #senv: %d #args: %d" name (List.length senv)
+      eprintf "name: %s #senv: %d #args: %d" name (List.length senv)
         (List.length args);
       raise e
 end
@@ -16969,9 +17998,48 @@ and DTEnv :
      on [dt] alone, so an occurrence physically equal to one already collected
      (the reader shares a datatype's value between the terms of its sort) is
      skipped without recomputing its key; the recently collected ones are kept
-     in a short list searched by physical equality. *)
+     in a short list searched by physical equality.
+     A compound term met again is skipped once the walk has met
+     [share_after] compound terms: the walk only adds entries to the map, a
+     term's entries depend on the term alone, and an entry once added is never
+     replaced, so a second walk of a term physically the same as one walked
+     finds every one of its entries present and equal and adds nothing; nor
+     can it raise, since the first walk of it did not.  So the map and any
+     failure are those of the full walk.  Why: a formula built by
+     substitution shares its arguments' terms and is a tree exponentially
+     larger than its graph of values, and the walk walked the tree.
+     Walked terms are keyed by physical identity and hashed by address, so a
+     lookup costs a constant; a term the collector moved is only walked again.
+     A structural key ([Stdlib.compare], a hash of the first nodes met
+     breadth first) put the subterms of one deep chain -- distinct terms that
+     agree near their roots -- into one bucket and compared down the chain at
+     every probe: on a termination input this collection took 87 s of a
+     ranking test against 0.12 s without the table. *)
+  let share_after = 2048
+
+  module ShareTbl = Stdlib.Hashtbl.Make (struct
+    type t = Term.t
+
+    let equal = Stdlib.( == )
+    let hash = Common.Ext.Hashtbl.phys_hash
+  end)
+
   let of_formulas phis =
     let acc = ref Map.Poly.empty in
+    let compound = ref 0 in
+    let walked = ShareTbl.create 0 in
+    (* [true] when [t] was walked already (and is now marked walked);
+       [false] when it must be walked: before [share_after] compound terms,
+       or the first time this value is met *)
+    let seen_term t =
+      incr compound;
+      !compound > share_after
+      &&
+      if ShareTbl.mem walked t then true
+      else (
+        ShareTbl.replace walked t ();
+        false)
+    in
     let recent = Array.create ~len:32 None in
     let next = ref 0 in
     let seen dt =
@@ -17007,7 +18075,13 @@ and DTEnv :
       | T_tuple.STuple elems | T_dt.SUS (_, elems) -> sorts elems
       | _ -> ()
     and sorts l = List.iter l ~f:sort in
-    let rec term = function
+    let rec term t =
+      match t with
+      | (Term.FunApp (_, _ :: _, _) | Term.FunApp (T_bool.Formula _, [], _))
+        when seen_term t ->
+          ()
+      | _ -> term_node t
+    and term_node = function
       | Term.Var (_, s, _) -> sort s
       | Term.FunApp (T_dt.DTSel (_, dt, ret_sort), ts, _) ->
           sort (T_dt.SDT dt);
@@ -17204,7 +18278,8 @@ module FunValue = struct
      replaced first.  A function name is a global symbol and no binder of this
      tree binds one, so entering binders is safe here; the only terms
      introduced are the value's own, whose free variables are the parameters
-     [apply] replaces. *)
+     [apply] replaces and a model's elements of uninterpreted sorts, constants
+     named [<sort>!val!<k>] by the solver that no binder of a problem binds. *)
   let rewrite_app vals t =
     if Term.is_fvar_app t then
       let f, _, _, args, _ = Term.let_fvar_app t in
@@ -17525,9 +18600,26 @@ let get_dtenv () = Atomic.get ref_dtenv
    Failing to take it costs whatever that pass would have found and cannot cost
    correctness, so the caller's decline must be its "concluded nothing" answer
    and never its "refuted" one. *)
-let env_bracket = Atomic.make false
-let try_enter_env_bracket () = Atomic.compare_and_set env_bracket false true
-let leave_env_bracket () = Atomic.set env_bracket false
+type env_bracket_claim = unit ref
+
+let env_bracket : env_bracket_claim option Atomic.t = Atomic.make None (* global-ok: process-wide nonblocking ownership of process-global environments *)
+let make_env_bracket_claim () = ref ()
+
+let try_enter_env_bracket_claim claim =
+  Atomic.compare_and_set env_bracket None (Some claim)
+
+let leave_env_bracket_claim claim =
+  match Atomic.get env_bracket with
+  | Some owner as state when phys_equal owner claim ->
+      ignore (Atomic.compare_and_set env_bracket state None : bool)
+  | None | Some _ -> ()
+
+(* Compatibility for callers that only probe the bracket and release it in
+   the same synchronous scope.  Exception-safe scopes use a private claim. *)
+let synchronous_env_bracket_claim = make_env_bracket_claim ()
+let try_enter_env_bracket () =
+  try_enter_env_bracket_claim synchronous_env_bracket_claim
+let leave_env_bracket () = leave_env_bracket_claim synchronous_env_bracket_claim
 
 (* Blind overwrite: whatever another domain has registered is dropped.
    Parse/constraint-generation callers use this before solver domains exist.
@@ -17670,6 +18762,9 @@ let init_dtenv () =
 let _ = init_dtenv ()
 let ref_fenv = Atomic.make @@ FunEnv.mk_empty ()
 let get_fenv () = Atomic.get ref_fenv
+
+let () =
+  Atomic.set defined_fvar_lookup (fun x -> Map.Poly.mem (get_fenv ()) x)
 
 (* READING A MODEL: BY NAME AND SORT, NEVER BY NAME ALONE.
 
@@ -17838,19 +18933,22 @@ let model_subst ?(freshvar = false) ~target model =
   @@ remove_dontcare ~freshvar
   @@ model_restrict ~target model
 
-(* Blind overwrite, as [set_dtenv]: parse time only, [update_fenv] afterwards. *)
-let set_fenv = Atomic.set ref_fenv
+(* Blind overwrite, as [set_dtenv]: parse time only, [update_fenv] afterwards.
+   Defined heads are read directly from this immutable map, so replacing an
+   input also replaces the classification and no stale index survives. *)
+let set_fenv fenv =
+  Atomic.set ref_fenv fenv;
+  Atomic.incr defined_fvars_version
 
-(* same shape as [update_dtenv]: retry with compare-and-set.  Called 1-4
-   times per run, all at parse/constraint-generation time, so the loop is
-   never contended; [defined_fvars] is a plain Hash_set for the same reason.
-   Two entries of one name must agree, with one exception: entries that
-   differ only in the recorded property (the last component) keep the one
-   already registered.  A property is a fact proved about the definition, and
-   a pass may have strengthened it ([update_fenv_replacing]) before the input
-   is read again in the same process, which then registers the definition with
-   its original property; the definition is the same, so the stronger fact
-   still holds of it.  Any other disagreement raises, as before. *)
+(* Same shape as [update_dtenv]: retry with compare-and-set.  Names become
+   defined only when the complete environment merge succeeds.  Two entries of
+   one name must agree, with one exception: entries that differ only in the
+   recorded property (the last component) keep the one already registered.  A
+   property is a fact proved about the definition, and a pass may have
+   strengthened it ([update_fenv_replacing]) before the input is read again in
+   the same process, which then registers the definition with its original
+   property; the definition is the same, so the stronger fact still holds of
+   it.  Any other disagreement raises, as before. *)
 let merge_fenv_keeping_properties (fenv : FunEnv.t) (old : FunEnv.t) =
   Map.Poly.merge_skewed fenv old
     ~combine:(fun ~key:_ ((p1, s1, b1, r1, _) as d1) ((p2, s2, b2, r2, _) as d2) ->
@@ -17859,13 +18957,11 @@ let merge_fenv_keeping_properties (fenv : FunEnv.t) (old : FunEnv.t) =
       else failwith "force_merge")
 
 let rec update_fenv fenv =
-  Map.Poly.iteri fenv ~f:(fun ~key ~data:_ -> Hash_set.add defined_fvars key);
   let old = get_fenv () in
-  if
-    not
-      (Atomic.compare_and_set ref_fenv old
-         (merge_fenv_keeping_properties fenv old))
-  then update_fenv fenv
+  let merged = merge_fenv_keeping_properties fenv old in
+  if Atomic.compare_and_set ref_fenv old merged then
+    Atomic.incr defined_fvars_version
+  else update_fenv fenv
 
 let init_fenv () = set_fenv @@ FunEnv.mk_empty ()
 
@@ -17920,33 +19016,41 @@ let register_fenv_datatypes (fenv : FunEnv.t) =
 
 let rec update_fenv_replacing fenv =
   register_fenv_datatypes fenv;
-  Map.Poly.iteri fenv ~f:(fun ~key ~data:_ -> Hash_set.add defined_fvars key);
   let old = get_fenv () in
   let merged =
     Map.Poly.merge_skewed old fenv ~combine:(fun ~key:_ _ data -> data)
   in
-  if not (Atomic.compare_and_set ref_fenv old merged) then
-    update_fenv_replacing fenv
+  if Atomic.compare_and_set ref_fenv old merged then
+    Atomic.incr defined_fvars_version
+  else update_fenv_replacing fenv
 
 (* The termination measures an SMT-LIB input declares for its recursive
    definitions, by function name: [(define-fun-rec f (x...) S (! body
    :decreases m))] records [m], an [Int] term over [f]'s formals.  A measure is
    a claim the input makes, not a fact: a consumer that relies on it must prove
    that every recursive call decreases it under the call's path condition while
-   it is non-negative.  Written at parse time with a compare-and-set merge (a
-   re-reading registers the same entries again), read-only afterwards. *)
-let ref_declared_measures : (Ident.tvar, Term.t) Map.Poly.t Atomic.t =
-  Atomic.make Map.Poly.empty
+   it is non-negative.  Each top-level reading starts with an empty map; a
+   parsed constraint problem keeps that snapshot and reinstalls it while it is
+   solved.  Child domains inherit the snapshot of the solve that spawned them. *)
+let declared_measures_key :
+    (Ident.tvar, Term.t) Map.Poly.t Domain.DLS.key =
+  Domain.DLS.new_key ~split_from_parent:Fn.id (fun () -> Map.Poly.empty)
 
-let get_declared_measures () = Atomic.get ref_declared_measures
+let get_declared_measures () = Domain.DLS.get declared_measures_key
 
-let rec add_declared_measure name measure =
-  let old = Atomic.get ref_declared_measures in
-  if
-    not
-      (Atomic.compare_and_set ref_declared_measures old
-         (Map.Poly.set old ~key:name ~data:measure))
-  then add_declared_measure name measure
+let set_declared_measures measures =
+  Domain.DLS.set declared_measures_key measures
+
+let reset_declared_measures () = set_declared_measures Map.Poly.empty
+
+let with_declared_measures measures ~f =
+  let saved = get_declared_measures () in
+  set_declared_measures measures;
+  Common.Timer.protect ~finally:(fun () -> set_declared_measures saved) f
+
+let add_declared_measure name measure =
+  set_declared_measures
+    (Map.Poly.set (get_declared_measures ()) ~key:name ~data:measure)
 
 (* The lemmas an SMT-LIB input states about its recursive functions, each
    [forall ys. phi] stored as [(ys, phi)].  A user lemma is a CLAIM, never an

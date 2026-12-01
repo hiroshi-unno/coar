@@ -121,7 +121,7 @@ let run one_pass phis =
       (Set.Poly.of_list (List.map phis ~f:(fun phi -> (senv_of phi, phi))))
   in
   let param_logs = DR.init_param_logs_of (PCSP.Problem.senv_of pcsp) in
-  let res = DR.elim_pcsp_args param_logs pcsp in
+  let res = DR.elim_pcsp_args ~keep_sequences:false param_logs pcsp in
   let senv = PCSP.Problem.senv_of res in
   ( List.map (Set.to_list (PCSP.Problem.old_formulas_of res)) ~f:Formula.str_of,
     Logic.str_of_sort_env_map Logic.ExtTerm.str_of_sort senv,

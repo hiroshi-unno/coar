@@ -1,0 +1,4 @@
+Inv 2.0 1.0 <= 1.0
+s.t.
+Inv (x : real) (y : real) : real =mu
+  if x >= 1.0 then 0.5 * Inv (x - 1.0) y + 0.5 * Inv (x - 1.0) else y;

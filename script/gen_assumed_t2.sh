@@ -42,6 +42,7 @@ export LC_ALL=C
 what=${1:-}
 DEFAULT_FIELDS='"integers": ["Unbounded"], "regions": ["Unbounded_regions"], "hoist": ["Hoisted"], "tail_recursion": ["Accumulated"], "control_flow": ["Simplified"], "wrap_form": ["Wrap_modulo"]'
 IMAGE=${IMAGE:-}
+# GEN_CHECK_ONLY=1 (gen_termcomp_t2.sh's check mode, group by group) needs neither the submodule nor an image.
 L=$(mktemp -d "${TMPDIR:-/tmp}/assumed_t2.XXXXXX") || exit 1
 trap 'rm -rf "$L"' EXIT
 rc_all=0
@@ -51,7 +52,7 @@ case $what in
   termcomp)
     OUT=${2:-benchmarks/LTS/termination/term-comp_llvm2lts_assumed}
     SUB=benchmarks/upstream/term-comp
-    [ -d "$SUB/C" ] || { echo "gen_assumed_t2: no $SUB/C (git submodule update --init $SUB)" >&2; exit 1; }
+    [ -n "${GEN_CHECK_ONLY:-}" ] || [ -d "$SUB/C" ] || { echo "gen_assumed_t2: no $SUB/C (git submodule update --init $SUB)" >&2; exit 1; }
     for group in external_no_effect assumed_safe; do
       case $group in
         external_no_effect)
@@ -71,7 +72,7 @@ case $what in
         script/gen_termcomp_t2.sh "$OUT/$group"
       rc=$?; note $rc "group $group"
       [ $rc -eq 1 ] && exit 1
-      [ -n "$IMAGE" ] || IMAGE="coar_termcomp_t2:$(git rev-parse --short=10 HEAD)"
+      [ -n "$IMAGE" ] || [ -n "${GEN_CHECK_ONLY:-}" ] || IMAGE="coar_termcomp_t2:$(git rev-parse --short=10 HEAD)"
     done ;;
   fse2022)
     OUT=${2:-benchmarks/LTS/termination/fse2022_llvm2lts_floats_havoc}

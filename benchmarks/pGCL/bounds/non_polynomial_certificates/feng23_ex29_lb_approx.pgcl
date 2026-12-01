@@ -1,0 +1,48 @@
+# Source: S. Feng, M. Chen, H. Su, B. L. Kaminski, J.-P. Katoen, N. Zhan, "Lower Bounds for Possibly Divergent
+# Probabilistic Programs", OOPSLA 2023 (PACMPL 7, OOPSLA1, Article 99), https://doi.org/10.1145/3586051:
+# Example 29 (2-D discrete spiral), written by hand from the example as a pGCL program over the reals.
+# Program: x := 0; y := 0; flag := 0; while ((x - 1)^2 + (y - 1)^2 < 4) { { x := -1; y := -1 } [|x - 1|/4]
+#   { if (flag) { y := (3 - y)/2 } else { x := (3 - x)/2 }; flag := 1 - flag } }; post-expectation 1.
+# Translation: x and y are real (the updates halve), flag is 0 or 1 and `if (flag)` is `flag = 1`; the weight
+# |x - 1|/4 is written by cases on x >= 1 (pGCL has no absolute value), and -1 as 0 - 1.
+# Value: the program terminates only through the left branch; the example derives lower bounds by model checking
+# a strengthened loop.
+#
+# This file: the termination probability from (0, 0, 0), asked as a lower bound at 1/4, below the value (the
+# first iteration takes the left branch with probability |0 - 1|/4 = 1/4, and (-1, -1) is outside the circle).
+# Expected: valid.
+real x;
+real y;
+int flag;
+
+x := 0;
+y := 0;
+flag := 0;
+while ((x - 1) * (x - 1) + (y - 1) * (y - 1) < 4) {
+	if (x >= 1) {
+		{
+			x := 0 - 1;
+			y := 0 - 1;
+		}[(x - 1) / 4]{
+			if (flag = 1) {
+				y := (3 - y) / 2;
+			} else {
+				x := (3 - x) / 2;
+			}
+			flag := 1 - flag;
+		}
+	} else {
+		{
+			x := 0 - 1;
+			y := 0 - 1;
+		}[(1 - x) / 4]{
+			if (flag = 1) {
+				y := (3 - y) / 2;
+			} else {
+				x := (3 - x) / 2;
+			}
+			flag := 1 - flag;
+		}
+	}
+}
+?Ex[1] >= 1 / 4

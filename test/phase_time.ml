@@ -55,7 +55,7 @@ let race mode =
   match
     with_phase "fork" (fun () ->
         PCSatCommon.ParallelRace.start
-          ~report:(fun () -> report ~reason:"copy-answered")
+          ~reason:"copy-answered"
           (fun () ->
             busy 0.2;
             z3 (fun () -> busy 0.05);

@@ -1,0 +1,32 @@
+# A countdown with a restart counter:  x := s; k := K; while (x > 0 && k >= 0) { x := x - 1 [1/2] k := k - 1 },
+# with the success indicator [x = 0] at the end, from integer starts s >= 1, K >= 0 (s tasks, each attempt succeeds
+# with probability 1/2, a failure uses up one restart, at most K restarts).  One equation in two variables:
+# X(x, k) = 1/2 X(x - 1, k) + 1/2 X(x, k - 1) on x > 0, k >= 0, X(0, k) = 1, X(x, -1) = 0 for x > 0.
+# Exact value: at most K failures before s successes, X(s, K) = (1/2)^s sum_{i=0}^{K} C(s + i - 1, i) (1/2)^i,
+# a polynomial of degree K in s times (1/2)^s (K = 1: (1 + s/2)(1/2)^s; K = 2: (1 + 5s/8 + s^2/8)(1/2)^s).
+# The loop terminates almost surely (each iteration lowers x or k).
+# Templates: the value's polynomial factor has degree K at k = K, so over all k no polynomial times (1/2)^x is the
+# value; a pre-fixed point u = q_u(x, k) (1/2)^x with a polynomial q_u does not exist at all (u >= X, and
+# X(x, x) 2^x >= 2^(x-1) since at most x - 1 failures before x successes has probability 1/2).  The value as a lower
+# bound has a certificate per level of k (the restart count's levels k = 0, 1, ... each a one-variable piece in x,
+# eta' = q_k(x) (1/2)^x with q_k the value's factor at the levels the start reaches and 0 elsewhere, u = 1, an affine
+# ranking 2x + 2k + 2); exact desk check of the premises over the reals per level, and at every lattice state with
+# x <= 80, k <= 12.
+#
+# This file: start s = 3, K = 1 restarts.
+# Asked: the value as a lower bound, >= 5/16.
+# Proved by: the per-level certificate (the value itself at k = 0, 1).
+# Expected: valid.
+int x;
+int k;
+
+x := 3;
+k := 1;
+while ((x > 0) & (k >= 0)) {
+	{
+		x := x - 1;
+	}[(1.0 / 2.0)]{
+		k := k - 1;
+	}
+}
+?Ex [[x = 0]] >= (5.0 / 16.0)

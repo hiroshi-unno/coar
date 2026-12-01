@@ -1,0 +1,7 @@
+/* a ground law of a declared function decides an invariant: for every f with f[0] >= 5,
+   f[0] >= 1 holds at every step of counting up: valid.  Without the law the problem is
+   invalid (f[0] = 0).  Its twin law_function_ground_nu_invalid.hes asks f[0] >= 6. */
+declare-forall-fun (f: int ->> int) :law f[0] >= 5;
+forall (n: int). Inv n
+s.t.
+Inv (n: int): bool =nu f[0] >= 1 /\ Inv (n + 1);

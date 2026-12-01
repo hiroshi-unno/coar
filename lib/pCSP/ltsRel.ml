@@ -679,7 +679,7 @@ let unify_nondets ~(order : sort_env_list) qs =
    translator reads *)
 let translated_extensions = [ "c"; "i"; "ll"; "bc" ]
 
-(* [load_prog ?translate ~idx copy]: copy [idx] of [copy]'s transition system.
+(* [load_prog ?translate ?blocks ~idx copy]: copy [idx] of [copy]'s transition system.
 
    The transition system is first simplified as every LTS mode of this tool
    simplifies it ([LTS.Problem.simplify_by_mode], keeping the start and the
@@ -702,7 +702,8 @@ let is_translated file =
   | Some ext -> List.mem translated_extensions ext ~equal:String.equal
   | None -> false
 
-let load_prog ?translate ~idx (c : copy_spec) =
+let load_prog ?translate ?(blocks = LTS.Problem.Sequential) ~idx
+    (c : copy_spec) =
   let ((start, _, _, _, trans, _) as lts) =
     if is_translated c.file then
       let text =
@@ -717,13 +718,19 @@ let load_prog ?translate ~idx (c : copy_spec) =
                 refuse "copy %s: cannot translate %s: %s" c.cname c.file
                   (Error.to_string_hum e))
       in
-      match LTS.Parser.from_string ~integers:Ast.IntegerReading.Mathematical text with
+      match
+        LTS.Parser.from_string ~fold_wraps:false
+          ~integers:Ast.IntegerReading.Mathematical text
+      with
       | Ok lts -> of_translated ~cname:c.cname ~file:c.file lts
       | Error e ->
           refuse "copy %s: cannot read the translation of %s: %s" c.cname
             c.file (Error.to_string_hum e)
     else
-      match LTS.Parser.from_file ~integers:Ast.IntegerReading.Mathematical c.file with
+      match
+        LTS.Parser.from_file ~blocks ~fold_wraps:false
+          ~integers:Ast.IntegerReading.Mathematical c.file
+      with
       | Ok lts -> lts
       | Error e ->
           refuse "copy %s: cannot read %s: %s" c.cname c.file
@@ -2498,7 +2505,7 @@ let formula_of_sexp ~print (progs : prog array) sexp =
       (String.concat_map_set ~sep:", " unknown ~f:Ident.name_of_tvar);
   phi
 
-(* [clauses_of_file ~print ?prophecy ?projection ?translate filename]: the
+(* [clauses_of_file ~print ?prophecy ?projection ?translate ?blocks filename]: the
    constraints of the specification in [filename], with the names of the
    generated unknowns ([Inv], [Sch*], [FN_DB*], [FN_R*], [WF_R*]) in clause
    order.  [translate path] gives the T2 text of a copy written in C or LLVM
@@ -2506,12 +2513,13 @@ let formula_of_sexp ~print (progs : prog array) sexp =
    copy's state is cut down by [project] unless [projection] is false (the
    property is the same either way; only the unknowns' arities differ).  Refuses an
    unreadable or ill-formed specification or copy. *)
-let clauses_of_file ~print ?prophecy ?(projection = true) ?translate filename
-    =
+let clauses_of_file ~print ?prophecy ?(projection = true) ?translate
+    ?(blocks = LTS.Problem.Sequential) filename =
   let spec = spec_of_file filename in
   let progs =
     Array.of_list
-      (List.mapi spec.copies ~f:(fun i c -> load_prog ?translate ~idx:(i + 1) c))
+      (List.mapi spec.copies ~f:(fun i c ->
+           load_prog ?translate ~blocks ~idx:(i + 1) c))
   in
   (* pre and post are read over every variable of the copies, before the
      projection removes any *)

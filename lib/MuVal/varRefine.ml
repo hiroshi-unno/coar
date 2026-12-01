@@ -163,6 +163,21 @@ type clause = {
 
 exception Not_path of string
 
+(* Parameter names are shared between predicates in the concurrent encodings
+   this pass reads.  Their sorts must agree extensionally.  In particular,
+   an [SPoly] sort contains a [Set.Poly] comparator closure, so polymorphic
+   equality is partial on this otherwise ordinary comparison.  Structural
+   sort keys make the supported comparison exact; an unsupported extensible
+   sort is conservatively treated as different. *)
+let equal_sort s1 s2 =
+  phys_equal s1 s2
+  ||
+  try
+    Sexp.equal
+      (Datatype.structural_sort_key s1)
+      (Datatype.structural_sort_key s2)
+  with exn_ when not (Common.Timer.is_async exn_) -> false
+
 (* [default_value x s]: a value for a variable the model leaves free (any
    value does, the model holding for all of them): 0, false, or the dummy of
    the sort, which for an array is a constant array (main's array of thread
@@ -287,7 +302,7 @@ let abstract_path ?deadline ?question_ms ~id ~print (r : MuCLP.Problem.t) =
     let sorts = Hashtbl.Poly.create () in
     let note_sort (x, s) =
       match Hashtbl.Poly.find sorts x with
-      | Some s' when not (Stdlib.( = ) s s') ->
+      | Some s' when not (equal_sort s s') ->
           raise (Not_path ("two sorts for " ^ Ident.name_of_tvar x))
       | _ -> Hashtbl.Poly.set sorts ~key:x ~data:s
     in

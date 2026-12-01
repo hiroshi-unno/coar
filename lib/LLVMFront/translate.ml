@@ -135,6 +135,10 @@ type st = {
   mutable aux : aux option;
       (** while the body of a progress-rule predicate is built ([aux_kind]):
           which one; [None] for every other body *)
+  mutable ub_site : string;
+      (** the instruction being translated, as [Config.ub_events] labels a
+          guard of it: its operation (an opcode, or a called intrinsic's
+          name) and its source line and column *)
 }
 
 (* The progress rule's two predicate families (Config.progress_rule), one
@@ -539,6 +543,20 @@ let not_operand st v =
   | Some (a, c) when Z.equal c (Z.pred (pow2 (width st v))) -> Some a
   | _ -> None
 
+(* Whether [wrap_reduction = Unguarded_only] holds values as the
+   non-wrapping readings do: in [Wrap_unsigned], which reads both [nsw] and
+   [nuw] as guards (in [Wrap_all] it acts as [One_period_all]). *)
+let unguarded_only st =
+  st.config.Config.wrap_reduction = Config.Unguarded_only
+  && st.config.Config.int_reading = Config.Wrap_unsigned
+
+(* Under [unguarded_only], whether the [add], [sub] or [mul] [v] is reduced
+   into the unsigned range: it has neither flag, so no guard keeps its
+   result in range (C's unsigned arithmetic).  The other results keep the
+   holders of the non-wrapping readings. *)
+let unguarded_reduced st v =
+  unguarded_only st && not (Ir.has_nsw v || Ir.has_nuw v)
+
 (* [~wrap]: the reading is a wrapping one, which reduces every [add], [sub]
    and [mul] result into the unsigned range whatever its flags. *)
 let rec range_of st ?(wrap = false) seen v =
@@ -566,6 +584,8 @@ let rec range_of st ?(wrap = false) seen v =
         let seen = v :: seen in
         match op with
         | (Add | Sub | Mul | Load) when wrap ->
+            { signed = false; unsigned = true }
+        | (Add | Sub | Mul) when unguarded_reduced st v ->
             { signed = false; unsigned = true }
         | Add | Sub | Mul -> { signed = Ir.has_nsw v; unsigned = Ir.has_nuw v }
         | SDiv | SRem | SExt | AShr -> { signed = true; unsigned = false }
@@ -652,6 +672,8 @@ let rec interval_of st ?(wrap = false) ?(havoc = false) seen v =
                else signed_range (width st (Llvm.operand v 0)))
         | ZExt -> Some (unsigned_range (width st (Llvm.operand v 0)))
         | (Add | Sub | Mul | Load) when wrap -> Some (unsigned_range n)
+        | (Add | Sub | Mul) when unguarded_reduced st v ->
+            Some (unsigned_range n)
         | Add | Sub -> (
             match
               ( interval_of st ~wrap ~havoc seen (Llvm.operand v 0),
@@ -785,9 +807,13 @@ let reduces st =
   | Modulo | Wrap_unsigned | Wrap_all -> true
   | Mathematical | Termcomp -> false
 
+(* Whether every [add], [sub], [mul] result and every load is held reduced
+   into the unsigned range: the wrapping readings, unless [Unguarded_only]
+   reduces only the results [unguarded_reduced] names. *)
 let wraps st =
   match st.config.Config.int_reading with
-  | Wrap_unsigned | Wrap_all -> true
+  | Wrap_unsigned -> not (unguarded_only st)
+  | Wrap_all -> true
   | _ -> false
 
 let to_s st ~range n a k =
@@ -986,6 +1012,28 @@ let bind st env v t = { env with vals = IntMap.add (number st v) t env.vals }
 let note_stop st =
   match st.conc with Some c -> c.may_stop <- true | None -> ()
 
+(* [ub_event_guard st g rest]: [g /\ rest] with the failure written as the
+   labelled error event of the instruction being translated ([st.ub_site],
+   [Config.ub_events]): [(not g => E) /\ (g => rest)], equivalent to
+   [g /\ rest] because [E]'s body is [false] ([error_event_pred]).  A [g]
+   that is [false] (an [unreachable], a sanitizer trap) gives [E] alone. *)
+let ub_event_guard st g rest =
+  let event = atom (Atom.mk_pvar_app (error_event_pred st ("ub_" ^ st.ub_site)) [] []) in
+  if Formula.is_false g then event
+  else Formula.mk_and (Formula.mk_imply (Formula.mk_neg g) event) (Formula.mk_imply g rest)
+
+(* [ub_site_of instr]: [instr] as [Config.ub_events] labels a guard of it:
+   its opcode as the IR writes it (a call: the called function's name), its
+   outermost source line and column ([0_0] when it has none) *)
+let ub_site_of instr =
+  let op =
+    match Llvm.instr_opcode instr with
+    | Llvm.Opcode.Call -> Llvm.value_name (Ir.callee instr)
+    | op -> Ir.opcode_name op
+  in
+  let line, col = Option.value (Ir.outer_debug_loc instr) ~default:(0, 0) in
+  Printf.sprintf "%s_%d_%d" op line col
+
 let guarded st g rest =
   if Formula.is_true g then rest
   else
@@ -1000,6 +1048,8 @@ let guarded st g rest =
     | Stop_path ->
         note_stop st;
         Formula.mk_imply g rest
+    | Literal_c when st.config.Config.ub_events && Option.is_none st.conc ->
+        ub_event_guard st g rest
     | Literal_c -> Formula.mk_and g rest)
 
 (* Dropping the guard atoms that an enclosing branch test implies (switch
@@ -1427,6 +1477,99 @@ let on_signed_overflow st ~ok ~rest ~guard ~holder ~sort k r =
   if Formula.is_true ok || not (havocs st) then k guard r
   else overflow_choice st ~ok ~holder ~sort (fun () -> k rest r) (k rest)
 
+(* The dual range [-2^(n-1), 2^n - 1], as a closed interval: every holder
+   the translation computes or stores lies in it ([holder_premise]), the
+   premise on which to_S and to_U are already exact. *)
+let dual_interval n = (Z.neg (pow2 (n - 1)), Z.pred (pow2 n))
+
+(* An interval containing the holder of [v] (Int mode): [interval_of]'s, or
+   the dual range where it gives none. *)
+let holder_interval st n v =
+  match interval_of st ~wrap:(wraps st) ~havoc:(havocs st) [] v with
+  | Some iv -> iv
+  | None -> dual_interval n
+
+(* [t] reduced into the unsigned range [0, 2^n), the holder the wrapping
+   readings give every result of an [n]-bit [add], [sub], [mul] and [load],
+   through [k].  [iv]: a closed interval known to contain [t], or [None].
+   [site] names the operation for the census line.
+   Under [wrap_reduction] [Remainder] or [One_period] it is always
+   [erem t 2^n].  Under [One_period_all], with P = 2^n, the value is the
+   same function of [t] on
+   [iv], written without a remainder where [iv] allows (elementary: the
+   value given lies in [0, P) and differs from [t] by a multiple of P, and
+   [0, P) holds one member of each residue class):
+   - [iv] inside [0, P): [t] itself;
+   - inside [0, 2P): [t - P] when [t >= P], else [t];
+   - inside [-P, P): [t + P] when [t < 0], else [t];
+   - inside [-P, 2P): the second choice applied to the first's value, which
+     lies in [-P, P);
+   each choice written as [signedness_conversion] says.  Elsewhere the
+   remainder.  So the problem's meaning is unchanged, and an invariant over
+   linear terms that keeps a counter inside its range excludes the reducing
+   side. *)
+let split3 st neg high t p k =
+  (* the three cases of a value in [-P, 2P) as one split into three bodies,
+     counted as the two choices it stands for: [t + P] below 0, [t - P]
+     from P on, [t] between *)
+  st.splits <- st.splits + 2;
+  Formula.and_of
+    [
+      Formula.mk_imply neg (k (T_int.mk_add t (int_num p)));
+      Formula.mk_imply
+        (Formula.mk_and (Formula.mk_neg neg) (Formula.mk_neg high))
+        (k t);
+      Formula.mk_imply high (k (T_int.mk_sub t (int_num p)));
+    ]
+
+let wrap_reduced st ~site n iv t k =
+  let p = pow2 n in
+  let one_period =
+    match st.config.Config.wrap_reduction with
+    | Config.One_period_all | Config.Unguarded_only -> true
+    | Config.Remainder | Config.One_period -> false
+  in
+  let note kind =
+    if Sys.getenv_opt "LLVMFRONT_STATS" <> None then
+      Printf.eprintf "wrap reduction: %s i%d %s\n%!" site n kind
+  in
+  let above t k =
+    choose st st.config.Config.signedness_conversion
+      (atom (T_int.mk_geq t (int_num p)))
+      (T_int.mk_sub t (int_num p))
+      t k
+  in
+  let below t k =
+    choose st st.config.Config.signedness_conversion
+      (atom (T_int.mk_lt t (T_int.zero ())))
+      (T_int.mk_add t (int_num p))
+      t k
+  in
+  match iv with
+  | Some (l, h) when one_period && Z.geq l Z.zero && Z.lt h p ->
+      note "none";
+      k t
+  | Some (l, h) when one_period && Z.geq l Z.zero && Z.lt h (Z.add p p) ->
+      note "above";
+      above t k
+  | Some (l, h) when one_period && Z.geq l (Z.neg p) && Z.lt h p ->
+      note "below";
+      below t k
+  | Some (l, h) when one_period && Z.geq l (Z.neg p) && Z.lt h (Z.add p p) -> (
+      note "both";
+      let neg = atom (T_int.mk_lt t (T_int.zero ()))
+      and high = atom (T_int.mk_geq t (int_num p)) in
+      match
+        (st.config.Config.signedness_conversion, st.config.Config.split_limit)
+      with
+      | Config.Split, None -> split3 st neg high t p k
+      | Config.Split, Some limit when st.splits + 2 <= limit ->
+          split3 st neg high t p k
+      | _ -> above t (fun u -> below u k))
+  | _ ->
+      note "erem";
+      k (erem t p)
+
 let bitwise_int st instr a b (k : Formula.t -> Term.t -> Formula.t) =
   let at = instr in
   let n = width st instr in
@@ -1672,13 +1815,52 @@ let arith st env instr (k : Formula.t -> Term.t -> Formula.t) =
             if wraps st then
               (* the holders' result is congruent to C's modulo 2^N, and is
                  always reduced, so that the result's range is known to be
-                 the unsigned one *)
+                 the unsigned one; [iv] contains the holders' result, from
+                 the operands' holder intervals *)
               let t = mk a b in
+              let iv =
+                let l1, h1 = holder_interval st n x
+                and l2, h2 = holder_interval st n y in
+                match op with
+                | Add -> Some (Z.add l1 l2, Z.add h1 h2)
+                | Sub -> Some (Z.sub l1 h2, Z.sub h1 l2)
+                | Mul ->
+                    let c = [ Z.mul l1 l2; Z.mul l1 h2; Z.mul h1 l2; Z.mul h1 h2 ] in
+                    Some
+                      ( List.fold_left Z.min (List.hd c) c,
+                        List.fold_left Z.max (List.hd c) c )
+                | _ -> None
+              in
+              let site =
+                match op with Add -> "add" | Sub -> "sub" | _ -> "mul"
+              in
               wrap_flags st instr
                 ~signed:(fun k' -> signed_pair (fun a b -> k' (mk a b)))
                 ~unsigned:(fun k' -> unsigned_pair (fun a b -> k' (mk a b)))
                 (fun gs gu ->
-                  overflow ~holder:(wrapped_holder n) gs gu (erem t (pow2 n)))
+                  wrap_reduced st ~site n iv t (fun v ->
+                      overflow ~holder:(wrapped_holder n) gs gu v))
+            else if unguarded_reduced st instr then
+              (* C's wrapping arithmetic, from the holders: congruent to
+                 C's result modulo 2^N, reduced into the unsigned range *)
+              let t = mk a b in
+              let iv =
+                let l1, h1 = holder_interval st n x
+                and l2, h2 = holder_interval st n y in
+                match op with
+                | Add -> Some (Z.add l1 l2, Z.add h1 h2)
+                | Sub -> Some (Z.sub l1 h2, Z.sub h1 l2)
+                | Mul ->
+                    let c = [ Z.mul l1 l2; Z.mul l1 h2; Z.mul h1 l2; Z.mul h1 h2 ] in
+                    Some
+                      ( List.fold_left Z.min (List.hd c) c,
+                        List.fold_left Z.max (List.hd c) c )
+                | _ -> None
+              in
+              let site =
+                match op with Add -> "add" | Sub -> "sub" | _ -> "mul"
+              in
+              wrap_reduced st ~site n iv t (k fmla_true)
             else if Ir.has_nsw instr then
               signed_pair (fun a' b' ->
                   let r = mk a' b' in
@@ -4738,7 +4920,28 @@ and block_body st fns f role env i =
   in
   instructions st fns f role env i instrs
 
-and instructions st fns f role env i = function
+(* [instructions st fns f role env i instrs]: the translation of [instrs],
+   the rest of block [i] ([instructions_at]); with [Config.ub_events],
+   [st.ub_site] names the first of [instrs] while it is translated and is
+   restored on return.  Why the restoring: a guard is written after the rest
+   of its block, which its continuation translates first ([guarded st g
+   (continue ...)] evaluates [continue] before [guarded]), so without it a
+   guard read the site of the block's last instruction (an overflowing
+   [add] was labelled by the branch after it) *)
+and instructions st fns f role env i instrs =
+  if not st.config.Config.ub_events then
+    instructions_at st fns f role env i instrs
+  else begin
+    let saved = st.ub_site in
+    (match instrs with
+    | instr :: _ -> st.ub_site <- ub_site_of instr
+    | [] -> ());
+    let result = instructions_at st fns f role env i instrs in
+    st.ub_site <- saved;
+    result
+  end
+
+and instructions_at st fns f role env i = function
   | [] -> Outcome.stop (Internal_error "a block without a terminator")
   | instr :: _
     when match st.conc with
@@ -4830,11 +5033,13 @@ and instructions st fns f role env i = function
             (* the wrapping readings hold every value of a type as one in its
                unsigned range, an object's arbitrary contents included *)
             let n = width st instr in
-            let reduce t =
-              if st.mode = Int && wraps st && n > 1 then erem t (pow2 n) else t
-            in
+            (* the value read is a holder, in the dual range
+               ([holder_premise]) *)
             load st env at (Llvm.operand instr 0) n (fun t ->
-                continue (bind st env instr (reduce t))))
+                if st.mode = Int && wraps st && n > 1 then
+                  wrap_reduced st ~site:"load" n (Some (dual_interval n)) t
+                    (fun v -> continue (bind st env instr v))
+                else continue (bind st env instr t)))
       | Store ->
           let value = Llvm.operand instr 0 in
           let ty = Llvm.type_of value in
@@ -4926,6 +5131,9 @@ and instructions st fns f role env i = function
           | Stop_path ->
               note_stop st;
               fmla_true
+          | Literal_c
+            when st.config.Config.ub_events && Option.is_none st.conc ->
+              ub_event_guard st fmla_false fmla_true
           | Literal_c -> fmla_false)
       | Br -> (
           match Llvm.get_branch instr with
@@ -5166,7 +5374,11 @@ and call st fns f role env i instr rest =
               in
               let period = pow2 n in
               let one_period =
-                st.config.Config.wrap_reduction = Config.One_period
+                match st.config.Config.wrap_reduction with
+                | Config.One_period | Config.One_period_all
+                | Config.Unguarded_only ->
+                    true
+                | Config.Remainder -> false
               in
               (* the census of [One_period]: one line per reduction it
                  writes, under LLVMFRONT_STATS *)
@@ -5224,6 +5436,9 @@ and call st fns f role env i instr rest =
             let value = match st.mode with Bv -> a | Int -> erem a (pow2 n) in
             continue (bind st env instr value)
           end
+      | Reach_error _ when st.config.Config.ub_only_errors && Option.is_none st.conc ->
+          (* only the guarded undefined operations are violations *)
+          fmla_true
       | Reach_error label -> (
           match (st.conc, role, st.property, label) with
           | Some c, _, _, _ -> c.error
@@ -5327,15 +5542,28 @@ and call st fns f role env i instr rest =
                      termCOMP's holds an integer by its signed representative,
                      whatever the C type's signedness, so the signed range of
                      the width is exact; under termCOMP's a value is its
-                     holder, and the IR does not give the C type's signedness,
-                     so the bound is the union of both ranges of the width, an
-                     over-approximation: a NO resting on it is answered
-                     MAYBE *)
+                     holder, and the IR does not give the C type's signedness:
+                     where a companion compile's debug information names the
+                     result's C type as an integer of this width, that type's
+                     range is exact; otherwise the bound is the union of both
+                     ranges of the width, an over-approximation: a NO resting
+                     on it is answered MAYBE *)
                   match st.mode with
                   | Int when st.config.Config.int_reading <> Config.Termcomp ->
                       Formula.mk_and
                         (geq (Z.neg (pow2 (n - 1))))
                         (atom (T_int.mk_lt xt (half n)))
+                  | Int
+                    when st.config.Config.nondet_range = Config.Type_range
+                         && Scope.declared_result name = Some (true, n) ->
+                      Formula.mk_and
+                        (geq (Z.neg (pow2 (n - 1))))
+                        (atom (T_int.mk_lt xt (half n)))
+                  | Int
+                    when st.config.Config.nondet_range = Config.Type_range
+                         && Scope.declared_result name = Some (false, n) ->
+                      Formula.mk_and (geq Z.zero)
+                        (atom (T_int.mk_lt xt (int_num (pow2 n))))
                   | Int when st.config.Config.nondet_range = Config.Type_range ->
                       inexact st at
                         (Printf.sprintf
@@ -9444,6 +9672,7 @@ let prepare ~concurrent ~mode ~property ~(config : Config.t) llmodule =
       aggs = Hashtbl.create 8;
       loops = [];
       error_events = [];
+      ub_site = "";
       loop_kind = Predicate.Nu;
       aux = None;
       conc = None;

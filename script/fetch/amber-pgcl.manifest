@@ -1,5 +1,5 @@
-# amber-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-22 from two identical runs
-# on develop 0026d754b5 under Python 3.10.18 (the converter needs 3.8 or later; branch benchauto2-1122).
+# amber-pgcl: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of two runs under Python 3.10.18 (the converter needs 3.8 or later).
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/amber/benchmarks__ast__fair_in_limit_random_walk.pgcl	ab5af803a8b057a49571bf16418616afa6449aebb0c66fa7b146a2a8e6a6f545
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/amber/benchmarks__ast__gambling.pgcl	6c3e76b9dc7a2f0b05ebf2ba2e80161bb97c8a8fbb3efb18b18b05aa52aae446
 gen_probprog_pgcl.py	benchmarks/pGCL/bounds/amber/benchmarks__ast__symmetric_2d_rand_walk.pgcl	208a58a7408668fcd708480eff853f2c751c20296c2dfb2c5d6dd64e2cb85be0

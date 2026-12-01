@@ -1,8 +1,5 @@
 # outputs of script/gen_muclp_pbes.sh pbes-artifacts, pinned: name<TAB>sha256 of the .hes, or REFUSED or TOOLARGE
-# 2026-11-10 (task pbesall-1110): mCRL2 202607.0 outputs added; a name on several lines accepts each (mCRL2 prints some PBESs in another order of summands or variables from run to run)
-# 2026-11-10 (task pbeslist-1110): lists, sets over enumerations and map graphs translated; TXT_LIMIT 256 MiB
-# extended 2026-11-10: the outputs the extended translator and the releases of muclp-pbes-artifacts.versions add, and mCRL2 202607.0's further print orders seen
-# extended 2026-11-11: bke and ERTMS outputs added; further mCRL2 print orders of eight earlier outputs (their translation is byte-identical on the gate's texts)
+# a name on several lines accepts each output: mCRL2 prints some PBESs in another order of summands or variables from run to run, and every order seen with mCRL2 202607.0 is pinned
 advancing.marijke-lock.barrier_can_be_closed	REFUSED
 advancing.marijke-lock.command_gates_close	REFUSED
 advancing.marijke-lock.lock_emergency_to_red	REFUSED

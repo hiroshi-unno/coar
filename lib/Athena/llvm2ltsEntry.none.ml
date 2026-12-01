@@ -17,7 +17,7 @@ type answer =
   | Failed of string
 
 let translate ?unbounded_nondet:_ ?nondet_any:_ ?assume_exits:_ ?external_may_not_return:_
-    ?signed_overflow_stops:_ ?hoist:_ ?accumulator_recursion:_ ?simplifycfg:_
+    ?signed_overflow_stops:_ ?signed_overflow_arbitrary:_ ?hoist:_ ?accumulator_recursion:_ ?simplifycfg:_
     ?external_no_effect:_ ?floats_havoc:_ ?wrap_cases:_ ~data_model:_ ~mode:_ ~property:_ _ =
   Core.Or_error.error_string
     "Athena's LTS translation (llvm2lts, route Llvm2lts) was not built into \

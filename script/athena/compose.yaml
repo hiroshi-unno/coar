@@ -1,0 +1,31 @@
+# A long-running container of the SV-COMP image, in which script/athena/run.sh and batch.sh are run with
+# `docker exec` (script/athena/README.md).  The scripts and the benchmarks are this checkout's, mounted
+# read-only, so an edit to a script needs no rebuild; the tools (CoAR, clang, Frama-C, the wrapper) are
+# the image's.  Results go to ATHENA_RESULTS on the host, mounted at /root/coar/results.
+#
+#   ATHENA_IMAGE       the image (default athena:latest, which `build` makes from this checkout)
+#   ATHENA_RESULTS     the host directory for results; it must exist (default ~/athena_results)
+#   ATHENA_MEM_LIMIT   the memory of the whole container, every run in it together (default 16g)
+name: athena
+services:
+  solver:
+    build:
+      context: ../..
+      dockerfile: script/svcomp/Dockerfile
+    image: "${ATHENA_IMAGE:-athena:latest}"
+    tty: true
+    stdin_open: true
+    mem_limit: "${ATHENA_MEM_LIMIT:-16g}"
+    memswap_limit: "${ATHENA_MEM_LIMIT:-16g}"
+    volumes:
+      - type: bind
+        source: ../../script
+        target: /root/coar/script
+        read_only: true
+      - type: bind
+        source: ../../benchmarks
+        target: /root/coar/benchmarks
+        read_only: true
+      - type: bind
+        source: "${ATHENA_RESULTS:-${HOME}/athena_results}"
+        target: /root/coar/results

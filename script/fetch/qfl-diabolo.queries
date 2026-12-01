@@ -1,0 +1,56 @@
+# The bound asked of each Diabolo program (benchmarks/SGCL/bounds/diabolo/benchmarks, Zaiser, Murawski and Ong,
+# POPL 2025), which states none: script/gen_qhes_from_pgcl.sh --queries appends the line to the program before the
+# SGCL frontend reduces it.  PATH<TAB>QUERY, PATH relative to the submodule's benchmarks/.
+# A lower bound just below the value the program's `# true EV:` header states (the conditional expectation where the
+# program observes), else `>= 0.0` where the header states none, an undefined one, or 0; psi/beauquier-etal3 asks the
+# `expected value is >= 2.312` of its header, polar/geometric (header: infinite) 1.9 (the program returns `steps`,
+# geometric with mean 2), prodigy/random_walk (header: infinite) 1.0.  The bounds are the ones the hand-written
+# .qhes files of this set asked, except that a program with observe asks the conditional expectation the header
+# states, where the hand files asked it times the acceptance probability.  die_paradox and polar/random_walk_2d are not
+# listed: the SGCL reader refuses them.
+asym_rw.sgcl	?Ex[C] >= 0.0
+coupon-collector.sgcl	?Ex[count] >= 0.0
+geo.sgcl	?Ex[Y] >= 0.0
+herman.sgcl	?Ex[count] >= 0.0
+ours/1d-asym-rw.sgcl	?Ex[n] >= 1.9
+ours/2d-asym-rw.sgcl	?Ex[n] >= 0.0
+ours/3d-asym-rw.sgcl	?Ex[n] >= 0.0
+ours/asym-rw-conditioning.sgcl	?Ex[start] >= 2.4
+ours/coupon-collector5.sgcl	?Ex[count] >= 11.4
+ours/double-geo.sgcl	?Ex[Y] >= 1.9
+ours/geometric.sgcl	?Ex[X] >= 0.9
+ours/grid.sgcl	?Ex[Y] >= 2.7
+ours/herman5.sgcl	?Ex[count] >= 0.0
+ours/imprecise_tails.sgcl	?Ex[Y] >= 0.0
+ours/israeli-jalfon4.sgcl	?Ex[count] >= 0.0
+ours/nested.sgcl	?Ex[c] >= 0.0
+ours/sub-geom.sgcl	?Ex[X] >= 0.66
+ours/sum-geos.sgcl	?Ex[Y] >= 7.9
+polar/c4B_t303.sgcl	?Ex[x] >= 0.17
+polar/coupon_collector2.sgcl	?Ex[runtime] >= 1.9
+polar/fair_biased_coin.sgcl	?Ex[x] >= 0.49
+polar/geometric.sgcl	?Ex[steps] >= 1.9
+polar/las_vegas_search.sgcl	?Ex[attempts] >= 19.9
+polar/linear01.sgcl	?Ex[x] >= 0.37
+polar/rabin.sgcl	?Ex[i] >= 0.0
+polar/simple_loop.sgcl	?Ex[x] >= 1.29
+prodigy/bit_flip_conditioning.sgcl	?Ex[i] >= 1.25
+prodigy/brp_obs.sgcl	?Ex[f] >= 0.00000000049
+prodigy/condand.sgcl	?Ex[n] >= 0.74
+prodigy/dep_bern.sgcl	?Ex[m] >= 0.49
+prodigy/endless_conditioning.sgcl	?Ex[x] >= 0.0
+prodigy/geometric.sgcl	?Ex[c] >= 1.9
+prodigy/ky_die.sgcl	?Ex[die] >= 3.4
+prodigy/n_geometric.sgcl	?Ex[c] >= 0.9
+prodigy/nested_while.sgcl	?Ex[c] >= 0.0
+prodigy/random_walk.sgcl	?Ex[c] >= 1.0
+prodigy/trivial_iid.sgcl	?Ex[m] >= 3.4
+psi/beauquier-etal3.sgcl	?Ex[count] >= 2.312
+psi/cav-example7.sgcl	?Ex[count] >= 10.4
+psi/dieCond.sgcl	?Ex[throws] >= 1.4
+psi/ex3.sgcl	?Ex[b] >= 0.66
+psi/ex4.sgcl	?Ex[c1] >= 0.66
+psi/fourcards.sgcl	?Ex[answer] >= 0.26
+psi/herman3.sgcl	?Ex[count] >= 1.33
+psi/israeli-jalfon3.sgcl	?Ex[count] >= 0.66
+psi/israeli-jalfon5.sgcl	?Ex[count] >= 0.0

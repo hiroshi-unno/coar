@@ -1,0 +1,14 @@
+/* After Chatterjee, Novotny and Zikelic, Stochastic Invariants for Probabilistic Termination, POPL 2017,
+   https://doi.org/10.1145/3009837.3009873 (read as arXiv 1611.01063), Section 8, Fig. 5 and Table 1.
+   Fig. 5 (Example 1): while x >= 0, if x <= 1000 then x - 2 or x + 1 with probability 1/2 each, else x - 1 or
+   x + 2; PI is x <= 1000 at the first branching, so the bad event is reaching it with x > 1000.
+   Value at the start, exact: g(100)/g(1001) = 5.036585e-189, where g(-2) = g(-1) = 0, g(0) = 1 and
+   g(x + 1) = 2 g(x) - g(x - 2), the equation at x solved for V(x + 1) with V(-2) = V(-1) = 0, scaled so that
+   V(1001) = 1 (only integers are reachable from an integer start; above 1000 the first state is 1001).
+   Asked: the exact value g(100)/g(1001): valid with equality. */
+V 100.0 <= 375130134051724020819.0 / 74481054627035840084220704995407975228918282635954939758194543360134180547622226130008627040961586384763774133471485810703744617260707604396565089861528811408667098302548089354808457077619806995581517417167063.0
+s.t.
+V (x : real) : real =mu
+  if x < 0.0 then 0.0
+  else if x > 1000.0 then 1.0
+  else 0.5 * V (x - 2.0) + 0.5 * V (x + 1.0);

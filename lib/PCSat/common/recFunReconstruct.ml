@@ -90,6 +90,41 @@
    takes its least solution, so an unknown whose eligibility needed either
    relaxation is never put in its unknown's place.
 
+   OTHER UNKNOWNS DROPPED ([~drop_other_unknowns:true]).  Meant for the
+   problem predicate elimination leaves, where a function's result unknown
+   is guarded in each of its defining clauses by its own precondition
+   unknown ([pre(n) /\ n > 0 /\ sum(n - 1, r) => sum(n, n + r)]) or by a
+   caller's context, so that no unknown is eligible above.  Here:
+     - a clause whose only head atom is [rho] is a defining clause whatever
+       other unknowns its body applies; their atoms are dropped from it, and
+       with them every variable that occurred only there (the atoms of known
+       reconstructions are first read as calls when [~compositions:true]);
+     - a clause with [rho] in the body only is a negative clause whatever
+       its head.
+   ASSUMES nothing of the problem beyond what the plain case assumes.
+   GUARANTEES: every function added passes the plain case's checks on the
+   clauses so weakened (exclusive guards, a decreasing measure, every
+   function it applies total), so it is a total function and its
+   [define-fun-rec] is consistent: sound vocabulary whatever any unknown's
+   solution is.  It need not be [rho]'s least solution (a dropped atom
+   restricted where a clause applies, so the weakened clauses can define
+   more, and a definition total only under a dropped precondition is
+   refused for want of a measure), so nothing is replaced, every
+   reconstruction is vocabulary only, and the verdict still rests on the
+   candidate check against the clauses as given.  PRESERVES the problem's
+   clauses and signature: only the function environment (the problem's and
+   the process's) and the vocabulary grow.  The lemmas are proved for the
+   functions this pass adds only, the pass before it having proved those
+   of the functions the environment already had.  A non-recursive definition
+   and a constant-step integer recursion (Presburger-definable) are not added
+   ([post_elim_shape] says why), since their applications express nothing
+   a candidate over the clauses' terms cannot and cost the rest of the run;
+   nor is a repeated-addition recursion, whose facts are nonlinear and need
+   an induction the candidate check cannot do -- unless the closed-form
+   lemmas are on with [~keep_covered:true], when one over integers is kept
+   if the closed forms proved for it cover its domain (KEPT WHEN COVERED at
+   [reconstruct]).
+
    WHY TOTALITY.  A [define-fun-rec] is read by the solver as the equation
    [forall x. f(x) = body]; for a non-terminating "definition" that equation
    may have many solutions or none, and an inconsistent one makes every query
@@ -152,6 +187,11 @@ let kill_ms = 5000
 
 (* The number of validity questions asked; read by a property check. *)
 let questions = Atomic.make 0
+
+(* [questions] and the global fresh stamp when the last lemma step finished
+   stage 1 of every function; read by a property check, which compares them
+   with and without the closed-form stage. *)
+let stage1_end = Atomic.make (0, 0) (* global-ok: a diagnostic snapshot read only by a test, never by solving *)
 
 (* Whether a question that binds a sequence (or another sort Z3 has no
    complete quantifier support for) under a quantifier is refused rather than
@@ -333,93 +373,14 @@ let applied_functions (fenv : FunEnv.t) t =
 (* ---------------------------------------------------------------------- *)
 (* Totality                                                                *)
 
-type component =
-  | Struct of int  (** the size of the datatype argument at this position *)
-  | Nat of Term.t  (** [max(e, 0)] for an integer term over the formals *)
-
-let str_of_component = function
-  | Struct i -> sprintf "size(#%d)" i
-  | Nat e -> sprintf "nat(%s)" (Term.str_of e)
-
-let components (formals : sort_env_list) =
-  let vars = List.mapi formals ~f:(fun i (x, s) -> (i, Term.mk_var x s, s)) in
-  let structs =
-    List.filter_map vars ~f:(fun (i, _, s) ->
-        (* the subterm order is well-founded on finite trees only: every
-           datatype the argument's values can contain must be inductive *)
-        if SubtermOrder.inductive_closure_sort s then Some (Struct i) else None)
-  in
-  let ints =
-    List.filter_map vars ~f:(fun (_, v, s) ->
-        if Term.is_int_sort s then Some v else None)
-  in
-  let lens =
-    List.filter_map vars ~f:(fun (_, v, s) ->
-        if T_seq.is_sseq s then
-          Some (Nat (T_seq.mk_len (T_seq.elem_sort_of s) v))
-        else None)
-  in
-  let diffs =
-    List.concat_map ints ~f:(fun a ->
-        List.filter_map ints ~f:(fun b ->
-            if Stdlib.( = ) a b then None else Some (Nat (T_int.mk_sub b a))))
-  in
-  structs @ lens
-  @ List.concat_map ints ~f:(fun v -> [ Nat v; Nat (T_int.mk_neg v) ])
-  @ diffs
-
-let nat t =
-  T_bool.ifte
-    (Formula.mk_atom (T_int.mk_geq t (T_int.zero ())))
-    t (T_int.zero ())
-
-(* [strict] and [non-strict] decrease of one component from the formals to
-   [args], as formulas *)
-let decrease (formals : sort_env_list) args comp =
-  match comp with
-  | Struct i ->
-      let x, s = List.nth_exn formals i in
-      let a = List.nth_exn args i in
-      let strict = SubtermOrder.strict_decrease x a in
-      (strict, Formula.or_of [ Formula.eq a (Term.mk_var x s); strict ])
-  | Nat e ->
-      let sub =
-        Map.Poly.of_alist_exn
-        @@ List.map2_exn formals args ~f:(fun (x, _) a -> (x, a))
-      in
-      let before = nat e and after = nat (Term.subst sub e) in
-      ( Formula.mk_atom (T_int.mk_lt after before),
-        Formula.mk_atom (T_int.mk_leq after before) )
-
-let lex_decrease formals args = function
-  | [ c ] -> fst (decrease formals args c)
-  | [ c1; c2 ] ->
-      let s1, n1 = decrease formals args c1 in
-      let s2, _ = decrease formals args c2 in
-      Formula.or_of [ s1; Formula.and_of [ n1; s2 ] ]
-  | _ -> assert false
-
-let max_orders = 48
-
 (* A lexicographic measure under which every call decreases, if one is
-   found; [Some []] when there is no call. *)
+   found; [Some []] when there is no call.  The search is
+   [TotalityMeasure.find], the one the Z3 interface's totality certificate
+   also tries, so a function proved total here is certified there by the
+   same measure. *)
 let find_measure ~fenv (formals : sort_env_list)
     (calls : (Formula.t * Term.t list) list) =
-  if List.is_empty calls then Some []
-  else
-    let comps = components formals in
-    let singles = List.map comps ~f:(fun c -> [ c ]) in
-    let pairs =
-      List.concat_map comps ~f:(fun a ->
-          List.filter_map comps ~f:(fun b ->
-              if Stdlib.( = ) a b then None else Some [ a; b ]))
-    in
-    List.find
-      (List.take (singles @ pairs) max_orders)
-      ~f:(fun order ->
-        List.for_all calls ~f:(fun (path, args) ->
-            valid ~fenv
-              (Formula.mk_imply path (lex_decrease formals args order))))
+  TotalityMeasure.find ~valid:(valid ~fenv) formals calls
 
 (* ---------------------------------------------------------------------- *)
 (* Eligibility and normalisation                                           *)
@@ -465,13 +426,21 @@ type role = Defining | Negative | Unrelated
    ineligible.  With [~compose:true] (COMPOSITIONS at the top): an unknown of
    [known] is not another unknown in a clause with [rho] in the head, and a
    clause with [rho] in the body and another unknown in the head is a
-   negative clause *)
-let role_of ?(compose = false) ?(known = Set.Poly.empty) ~markers rho
-    ((_, ps, ns, phi) : ClauseOld.t) =
+   negative clause.  With [~drop_others:true] (OTHER UNKNOWNS DROPPED at the
+   top): a clause whose only head atom is [rho] is a defining clause
+   whatever other unknowns its body applies (their atoms are dropped by
+   [try_reconstruct]), and a clause with [rho] in the body only is a
+   negative clause whatever its head *)
+let role_of ?(compose = false) ?(drop_others = false) ?(known = Set.Poly.empty)
+    ~markers rho ((_, ps, ns, phi) : ClauseOld.t) =
   let is_rho a = Option.equal Ident.pvar_equal (pvar_of_atom a) (Some rho) in
   let in_head = Set.exists ps ~f:is_rho and in_body = Set.exists ns ~f:is_rho in
   if Set.mem (Formula.pvs_of phi) rho then refuse "occurs in a pure part"
   else if not (in_head || in_body) then Unrelated
+  else if drop_others then
+    if not in_head then Negative
+    else if Set.length ps = 1 then Defining
+    else refuse "a clause with it in the head has another head atom"
   else
     let others =
       Set.filter (atom_pvars ps ns) ~f:(fun p ->
@@ -509,7 +478,16 @@ let dnf ~cap phi =
   let cubes = go phi in
   if List.length cubes > cap then refuse "too many cubes" else cubes
 
-(* a Boolean literal read as an equation where it is one *)
+(* a Boolean literal read as an equation where it is one.  A negated
+   disequality [not (a != b)] is the equation [a = b]: [Formula.nnf_of] keeps
+   a negated atom as it is, so the negation of a pure part written with [!=]
+   (as the clausal form of a negation normal form writes it) reaches here in
+   that shape, and without this case a head's result variable defined only
+   by such a literal was left unsolved and the predicate refused.  Under
+   [COAR_RECON_TRACE] each use of that case prints one stderr line, which is
+   how the files it acts on are counted *)
+let trace_negated_diseq = Option.is_some (Sys.getenv "COAR_RECON_TRACE")
+
 let equation_of_literal lit =
   let bool_const t = T_bool.is_true t || T_bool.is_false t in
   let flip t =
@@ -517,6 +495,13 @@ let equation_of_literal lit =
   in
   match lit with
   | Formula.Atom (Atom.App (Predicate.Psym T_bool.Eq, [ a; b ], _), _) ->
+      Some (a, b)
+  | Formula.UnaryOp
+      ( Formula.Not,
+        Formula.Atom (Atom.App (Predicate.Psym T_bool.Neq, [ a; b ], _), _),
+        _ ) ->
+      if trace_negated_diseq then
+        eprintf "[recon] negated disequality read as an equation\n%!";
       Some (a, b)
   | Formula.UnaryOp
       ( Formula.Not,
@@ -541,7 +526,7 @@ let equation_of_literal lit =
 (* The branches of one defining clause over [formals] (one per cube of its
    guard), or [Refuse]. *)
 let normalise ?(result_guards = false) ~formals
-    ((uni_senv, ps, ns, phi) : ClauseOld.t) =
+    (((uni_senv, ps, ns, phi) as clause) : ClauseOld.t) =
   let head = Set.choose_exn ps in
   let hargs = args_of_atom head in
   let us, t = (List.drop_last_exn hargs, List.last_exn hargs) in
@@ -663,14 +648,30 @@ let normalise ?(result_guards = false) ~formals
       loop ();
       if !contradiction then None
       else
+        (* under [COAR_RECON_TRACE], the refusal also names the variables
+           left over, the term they occur in and the clause, so that the
+           equation the normalisation could not solve can be read *)
+        let unresolved t =
+          if Option.is_some (Sys.getenv "COAR_RECON_TRACE") then
+            eprintf
+              "[recon] not eliminated: %s in %s; formals %s; clause %s\n%!"
+              (String.concat_map_set ~sep:","
+                 (Set.filter (Term.tvs_of t) ~f:(fun v ->
+                      not (Set.mem known0 v)))
+                 ~f:Ident.name_of_tvar)
+              (Term.str_of t)
+              (String.concat_map_list ~sep:"," formals ~f:(fun (x, _) -> Ident.name_of_tvar x))
+              (ClauseOld.str_of clause);
+          refuse "a variable could not be eliminated"
+        in
         let close t =
           let t = apply t in
-          if resolved t then t else refuse "a variable could not be eliminated"
+          if resolved t then t else unresolved t
         in
         let close_fml phi =
           let phi = Formula.subst !defs phi in
           if Evaluator.known_function_body_is_closed known_params (T_bool.of_formula phi)
-          then phi else refuse "a variable could not be eliminated"
+          then phi else unresolved (T_bool.of_formula phi)
         in
         let guard =
           Formula.and_of
@@ -1314,16 +1315,95 @@ let user_candidates ?(print = fun (_ : string lazy_t) -> ()) ~fenv ~total f
                    (Ident.name_of_tvar f) why));
             None)
 
-(* The largest jointly inductive subset of the candidates of a total [f]:
-   the built-in candidates when [builtin], and [user]'s candidates (each
-   paired with the lemma it came from) given the value variable.  A user
-   candidate that is not kept is reported through [print]; one that is kept
-   is in the result like any other. *)
-let prove_lemmas ?(print = fun (_ : string lazy_t) -> ()) ?(builtin = true)
-    ?(user = fun _ -> []) ~(fenv : FunEnv.t) f =
+(* Whether a body's recursive calls are of the shape whose closed form the
+   polynomial guess can find: no call inside another call's arguments, no
+   call's value in a guard, and every branch value of the top-level
+   conditionals either free of calls or a sum in which exactly one call's
+   value occurs once, with coefficient 1.  A cost filter, not a soundness
+   condition (a candidate is recorded only once proved): a product of calls,
+   a call under [2 *] or two calls in one value has no polynomial closed form
+   in general, and two calls also make the ground evaluation the guess relies
+   on exponential, since unfolding does not memoise. *)
+let closed_form_eligible calls abstracted =
+  let rs = List.map calls ~f:(fun c -> c.r) in
+  let mentions t = List.filter rs ~f:(tvs_mem t) in
+  let rec coeff_one r t =
+    match t with
+    | Term.Var (x, _, _) -> Ident.tvar_equal x r
+    | Term.FunApp (T_int.Add, [ a; b ], _) ->
+        (coeff_one r a && not (tvs_mem b r))
+        || ((not (tvs_mem a r)) && coeff_one r b)
+    | Term.FunApp (T_int.Sub, [ a; b ], _) ->
+        coeff_one r a && not (tvs_mem b r)
+    | _ -> false
+  in
+  let rec branches t =
+    match t with
+    | Term.FunApp (T_bool.IfThenElse, [ c; a; b ], _) ->
+        List.is_empty (mentions c) && branches a && branches b
+    | _ -> (
+        match mentions t with [] -> true | [ r ] -> coeff_one r t | _ -> false)
+  in
+  List.for_all calls ~f:(fun c ->
+      List.for_all c.args ~f:(fun a -> List.is_empty (mentions a)))
+  && branches abstracted
+
+(* The state stage 1 of [prove_lemmas] hands to stage 2 for one function. *)
+type lemma_state = {
+  ls_f : Ident.tvar;
+  ls_formals : sort_env_list;
+  ls_sret : Sort.t;
+  ls_calls : call list;
+  ls_abstracted : Term.t;
+  ls_v : Ident.tvar;
+  ls_kept : Formula.t list;  (** stage 1's jointly inductive subset *)
+}
+
+let inst_of { ls_formals; ls_v; _ } inv args value =
+  Formula.subst
+    (Map.Poly.of_alist_exn
+       ((ls_v, value)
+       :: List.map2_exn ls_formals args ~f:(fun (x, _) a -> (x, a))))
+    inv
+
+(* The largest subset [kept] of [cands] such that every member holds of the
+   body whenever every member of [base @ kept] holds at each call's
+   arguments for that call's value: the induction over the measure that
+   showed [f] total, asked as one validity question per candidate and round.
+   [base] are hypotheses only, never asked about; a member of [cands] that is
+   dropped once is never asked about again. *)
+let inductive_subset ~(fenv : FunEnv.t) st ~base cands =
+  let self_args = List.map st.ls_formals ~f:(fun (x, s) -> Term.mk_var x s) in
+  (* the body without [f]: the questions must not declare it *)
+  let fenv' = Map.Poly.remove fenv st.ls_f in
+  let rec fix cur =
+    let hyp =
+      Formula.and_of
+      @@ List.map st.ls_calls ~f:(fun c ->
+          Formula.mk_imply c.path
+            (Formula.and_of
+               (List.map (base @ cur) ~f:(fun inv ->
+                    inst_of st inv c.args (Term.mk_var c.r st.ls_sret)))))
+    in
+    let kept =
+      List.filter cur ~f:(fun inv ->
+          valid ~fenv:fenv'
+            (Formula.mk_imply hyp (inst_of st inv self_args st.ls_abstracted)))
+    in
+    if List.length kept = List.length cur then cur else fix kept
+  in
+  if List.is_empty cands then [] else fix cands
+
+(* Stage 1 of [prove_lemmas]: the largest jointly inductive subset of the
+   built-in candidates when [builtin] and [user]'s candidates (each paired
+   with the lemma it came from) given the value variable.  A user candidate
+   that is not kept is reported through [print].  [None] when a call sits
+   where its condition cannot be read. *)
+let prove_lemmas_stage1 ?(print = fun (_ : string lazy_t) -> ())
+    ?(builtin = true) ?(user = fun _ -> []) ~(fenv : FunEnv.t) f =
   let formals, sret, body, _, _ = Map.Poly.find_exn fenv f in
   match calls_of_body ~f ~sret body with
-  | exception Refuse _ -> []
+  | exception Refuse _ -> None
   | calls, abstracted ->
       let v = Ident.mk_fresh_tvar () in
       let vterm = Term.mk_var v sret in
@@ -1339,33 +1419,18 @@ let prove_lemmas ?(print = fun (_ : string lazy_t) -> ()) ?(builtin = true)
                else c :: acc)
         |> List.rev
       in
-      let inst inv args value =
-        Formula.subst
-          (Map.Poly.of_alist_exn
-             ((v, value)
-             :: List.map2_exn formals args ~f:(fun (x, _) a -> (x, a))))
-          inv
+      let st =
+        {
+          ls_f = f;
+          ls_formals = formals;
+          ls_sret = sret;
+          ls_calls = calls;
+          ls_abstracted = abstracted;
+          ls_v = v;
+          ls_kept = [];
+        }
       in
-      let self_args = List.map formals ~f:(fun (x, s) -> Term.mk_var x s) in
-      (* the body without [f]: the questions must not declare it *)
-      let fenv' = Map.Poly.remove fenv f in
-      let rec fix cur =
-        let hyp =
-          Formula.and_of
-          @@ List.map calls ~f:(fun c ->
-              Formula.mk_imply c.path
-                (Formula.and_of
-                   (List.map cur ~f:(fun inv ->
-                        inst inv c.args (Term.mk_var c.r sret)))))
-        in
-        let kept =
-          List.filter cur ~f:(fun inv ->
-              valid ~fenv:fenv'
-                (Formula.mk_imply hyp (inst inv self_args abstracted)))
-        in
-        if List.length kept = List.length cur then cur else fix kept
-      in
-      let kept = if List.is_empty cands then [] else fix cands in
+      let kept = inductive_subset ~fenv st ~base:[] cands in
       List.iter user ~f:(fun (src, inv) ->
           let proved =
             List.exists kept ~f:(fun k ->
@@ -1376,14 +1441,96 @@ let prove_lemmas ?(print = fun (_ : string lazy_t) -> ()) ?(builtin = true)
               (sprintf "[recon] user lemma %s %s for %s" (Formula.str_of src)
                  (if proved then "proved" else "not proved (ignored)")
                  (Ident.name_of_tvar f))));
-      if List.is_empty kept then []
-      else
-        let sargs = List.map formals ~f:snd in
-        let at args =
-          List.map kept ~f:(fun inv ->
-              inst inv args (Term.mk_fvar_app f sargs sret args))
-        in
-        at self_args @ List.concat_map calls ~f:(fun c -> at c.orig_args)
+      Some { st with ls_kept = kept }
+
+(* Stage 2 of [prove_lemmas]: with [closed_form], the closed-form candidates
+   of [RecFunClosedForm.candidates] for an eligible [f]
+   ([closed_form_eligible], and [f] applying no other function), proved by
+   the same induction with stage 1's lemmas as further hypotheses (never
+   asked about again), the proved ones reduced by [RecFunClosedForm.subsumed];
+   then stage 1's and stage 2's lemmas instantiated at [f]'s own formals and
+   at each call's arguments as written.  Sound whatever the candidates are:
+   the union satisfies the induction's condition, since a stage-1 member's
+   question had a weaker hypothesis.  Stage 2 draws no fresh name, so it can
+   run after every function's stage 1 without moving any stage-1 question.
+   [on_closed_form] is given the candidates and the recorded ones (read by a
+   property check). *)
+let prove_lemmas_stage2 ?(print = fun (_ : string lazy_t) -> ())
+    ?(on_closed_form = fun ~candidates:_ ~recorded:_ -> ()) ?closed_form
+    ~(fenv : FunEnv.t) st =
+  let f = st.ls_f in
+  let kept2 =
+    match closed_form with
+    | None -> []
+    | Some bounds ->
+        let _, _, body, _, _ = Map.Poly.find_exn fenv f in
+        if
+          (not (Set.is_empty (reached_others fenv f body)))
+          || not (closed_form_eligible st.ls_calls st.ls_abstracted)
+        then []
+        else
+          let stats = RecFunClosedForm.{ regions = 0; fitted = 0 } in
+          let cands = RecFunClosedForm.candidates ~stats ~bounds ~fenv f in
+          let vterm = Term.mk_var st.ls_v st.ls_sret in
+          let pairs =
+            List.filter_map cands ~f:(fun c ->
+                let phi =
+                  RecFunClosedForm.to_formula ~formals:st.ls_formals vterm c
+                in
+                if
+                  List.exists st.ls_kept ~f:(fun k ->
+                      try Stdlib.(k = phi) with Invalid_argument _ -> false)
+                then None
+                else Some (c, phi))
+          in
+          List.iter pairs ~f:(fun _ ->
+              Common.PhaseTime.event "recon-closed-form-candidate");
+          let proved =
+            inductive_subset ~fenv st ~base:st.ls_kept (List.map pairs ~f:snd)
+          in
+          let proved_cands =
+            List.filter_map pairs ~f:(fun (c, phi) ->
+                if List.exists proved ~f:(phys_equal phi) then Some c else None)
+          in
+          let recorded = RecFunClosedForm.subsumed proved_cands in
+          on_closed_form ~candidates:(List.map pairs ~f:fst) ~recorded;
+          List.iter recorded ~f:(fun _ ->
+              Common.PhaseTime.event "recon-closed-form-proved");
+          print
+            (lazy
+              (sprintf
+                 "[recon] closed form for %s: regions %d fitted %d candidates \
+                  %d proved %d recorded %d%s"
+                 (Ident.name_of_tvar f) stats.regions stats.fitted
+                 (List.length pairs) (List.length proved_cands)
+                 (List.length recorded)
+                 (String.concat_map_list recorded ~f:(fun c ->
+                      "; "
+                      ^ RecFunClosedForm.str_of ~formals:st.ls_formals c))));
+          List.map recorded
+            ~f:(RecFunClosedForm.to_formula ~formals:st.ls_formals vterm)
+  in
+  let kept = st.ls_kept @ kept2 in
+  if List.is_empty kept then []
+  else
+    let sargs = List.map st.ls_formals ~f:snd in
+    let self_args = List.map st.ls_formals ~f:(fun (x, s) -> Term.mk_var x s) in
+    let at args =
+      List.map kept ~f:(fun inv ->
+          inst_of st inv args (Term.mk_fvar_app f sargs st.ls_sret args))
+    in
+    at self_args @ List.concat_map st.ls_calls ~f:(fun c -> at c.orig_args)
+
+(* The lemmas of a total [f]: stage 1 ([prove_lemmas_stage1]) then stage 2
+   ([prove_lemmas_stage2]), instantiated at [f]'s formals and at each call's
+   arguments.  For one function alone; the pass runs every function's stage 1
+   before any stage 2, so that a stage-2 question never precedes another
+   function's stage-1 questions. *)
+let prove_lemmas ?(print = fun (_ : string lazy_t) -> ()) ?(builtin = true)
+    ?(user = fun _ -> []) ?on_closed_form ?closed_form ~(fenv : FunEnv.t) f =
+  match prove_lemmas_stage1 ~print ~builtin ~user ~fenv f with
+  | None -> []
+  | Some st -> prove_lemmas_stage2 ~print ?on_closed_form ?closed_form ~fenv st
 
 (* [prop] (the existing property of [f], [forall formals. phi] or [true])
    with [extra] conjoined, as one universal over [formals] *)
@@ -1458,8 +1605,8 @@ let inline_known (known : reconstructed list)
     else (uni_senv, ps, Set.Poly.of_list ns', Formula.or_of (phi :: extra))
 
 let try_reconstruct ?(result_guards = false) ?(compose = false)
-    ?(known = []) ~fenv ~total pcsp (clauses : ClauseOld.t list) ~markers rho
-    =
+    ?(drop_others = false) ?(known = []) ~fenv ~total pcsp
+    (clauses : ClauseOld.t list) ~markers rho =
   let tv = Ident.pvar_to_tvar rho in
   let sort = Map.Poly.find_exn (PCSP.Problem.senv_of pcsp) tv in
   let sorts = List.map (Logic.Sort.args_of sort) ~f:Logic.ExtTerm.to_old_sort in
@@ -1473,11 +1620,24 @@ let try_reconstruct ?(result_guards = false) ?(compose = false)
   let known_pvars = Set.Poly.of_list (List.map known ~f:(fun r -> r.pvar)) in
   let roles =
     List.map clauses ~f:(fun c ->
-        (role_of ~compose ~known:known_pvars ~markers rho c, c))
+        (role_of ~compose ~drop_others ~known:known_pvars ~markers rho c, c))
+  in
+  (* [~drop_others:true]: the body atoms of unknowns other than [rho] that
+     [inline_known] left are dropped, so the clause read is implied by the
+     clause given (a weaker premise); a variable that occurred only in a
+     dropped atom occurs nowhere in the clause read *)
+  let drop_other_atoms ((uni_senv, ps, ns, phi) : ClauseOld.t) : ClauseOld.t =
+    if not drop_others then (uni_senv, ps, ns, phi)
+    else
+      let ns =
+        Set.filter ns ~f:(fun a ->
+            Option.equal Ident.pvar_equal (pvar_of_atom a) (Some rho))
+      in
+      (uni_senv, ps, ns, phi)
   in
   let defining =
     List.filter_map roles ~f:(function
-      | Defining, c -> Some (inline_known known c)
+      | Defining, c -> Some (drop_other_atoms (inline_known known c))
       | _ -> None)
   in
   if List.is_empty defining then refuse "no defining clause";
@@ -1745,7 +1905,198 @@ let equal_existing ~(fenv : FunEnv.t) ~total (r : reconstructed) =
            let fenv' = Map.Poly.remove (Map.Poly.remove fenv g) r.fname in
            if valid ~fenv:fenv' (Formula.eq lhs rhs) then Some g else None)
 
+(* [post_elim_shape r]: the shape for which the pass with
+   [~drop_other_unknowns:true] does not add [r]'s function, or [None] when it
+   adds it ([post_elim_refusal] says the same in words).  That pass offers its
+   functions as vocabulary only, so leaving one out is sound and cannot change
+   a verdict's correctness, only which candidates are expressible.  Two shapes
+   are left out because their applications express nothing a candidate over
+   the clauses' own terms cannot, while they cost the rest of the run:
+   - NOT RECURSIVE: no branch calls the function.  Its body is a case split
+     whose guards and values are terms of its defining clauses' constraints,
+     so every application equals a term of the theory and states no inductive
+     fact.  The template applies every function of the environment to every
+     tuple of the reached terms of its argument sorts, so a non-recursive
+     definition read off the transition clauses of a whole program state (14
+     or 15 arguments) made the vocabulary grow past a 6 GB memory cap within a
+     minute on an input answered in 8 s without it.
+   - CONSTANT-STEP INTEGER RECURSION: every formal and the result are integers
+     or Booleans, exactly one branch is recursive and it has one call, whose
+     argument at each integer position is that formal plus a constant and at
+     each Boolean position that formal itself, the recursive branch returns
+     the call's value plus a constant (or the call, for a Boolean result),
+     the other branches return an affine term of the formals (or a Boolean
+     formal or constant), and no guard mentions a function, a call's result
+     or a product of two non-constant terms.  Such a function's graph is
+     Presburger-definable: [y = f(x)] iff some [k >= 0] has the recursive
+     guard at [x + j*c] for every [j < k], a base guard at [x + k*c], and
+     [y = b(x + k*c) + k*d] -- a formula of linear arithmetic, the bounded
+     quantifier over [j] included.  The function therefore adds no
+     expressiveness beyond linear arithmetic, while every candidate that
+     mentions it asks the validity checker an inductive question about a
+     recursive definition (the accumulator function [g(x, a) = if x <= 0
+     then a else g(x - 1, a + 2)] of an input answered in about 1 s without
+     it left 18 of 188 candidate checks at their per-query timeout and the
+     run unanswered at 120 s).
+   - REPEATED ADDITION: the constant-step shape above with an integer result,
+     except that there may be several recursive branches (the defining
+     clauses' guards are split into disjuncts, so one source branch often
+     becomes three), each with one call at constant-step arguments, each
+     returning the call's value plus a constant or plus a formal [x] that the
+     call passes unchanged (and a constant), and at least one of the latter,
+     as in [mult(x, y) = if y = 0 then 0 else x + mult(x, y - 1)].  Its value
+     is a base value plus a sum of [k] such increments, [k] the number of
+     unfoldings: with one recursive branch [b(x + k*c) + k*(x_i + d)], the
+     Presburger formula above with one product of the iteration count and a
+     formal, so it is multiplication in disguise.
+     Every fact about it a candidate could use ([n <= mult(n, n)], monotonicity
+     in either argument) is a nonlinear property that holds only by induction
+     on the recursion; the validity checker cannot prove it from the
+     definition's equation, so every candidate that mentions the function
+     leaves its clause questions at the quantified per-query timeout and
+     undecided.  Withholding it is exact in the sense that matters: it
+     removes vocabulary only, which is sound by the first sentence, and the
+     vocabulary removed is usable only with a closed-form lemma ([mult(x, y)
+     = x * y]).  (Three inputs answered within 2 s without it took 11 s,
+     19-23 s and 34-41 s with it, each falling to the resolution refuter
+     after its validation rounds came back undecided.)  The pass supplies
+     such lemmas only with [~closed_form] and [~keep_covered:true], and then
+     keeps this shape when its proved closed forms cover the domain (see
+     [reconstruct]); the other two shapes are refused regardless, since a
+     closed form adds nothing to a function already definable in linear
+     arithmetic.
+   ASSUMES [r] is the record [try_reconstruct] returned for this pass.
+   GUARANTEES [None] for every function a branch of which calls it at a
+   non-translated argument, returns more than the call plus a constant or
+   plus a formal the call leaves unchanged, or has an argument or result sort
+   other than integer or Boolean: every recursion over a datatype, a sequence
+   or an array, and every integer recursion whose increment depends on an
+   argument the call changes ([sum(n) = n + sum(n - 1)]), is kept. *)
+type post_elim_shape = Not_recursive | Constant_step | Repeated_addition
+
+let str_of_post_elim_shape = function
+  | Not_recursive -> "not recursive"
+  | Constant_step -> "a constant-step integer recursion (Presburger-definable)"
+  | Repeated_addition ->
+      "a repeated-addition recursion (multiplication; nonlinear facts)"
+
+let post_elim_shape (r : reconstructed) =
+  let int_or_bool s = Term.is_int_sort s || Term.is_bool_sort s in
+  let formals = Set.Poly.of_list (List.map r.formals ~f:fst) in
+  let no_apps t = Set.is_empty (Term.fvar_apps_of t) in
+  let ground t = Set.is_empty (Term.tvs_of t) in
+  (* [t] is an affine integer term over [vs] *)
+  let affine_over vs t =
+    AffineTerm.is_affine t
+    && Set.is_subset (Term.tvs_of t) ~of_:vs
+    && (let products_linear = ref true in
+        Term.iter_term t ~f:(function
+          | Term.FunApp (T_int.Mul, [ a; b ], _)
+            when not (ground a || ground b) ->
+              products_linear := false
+          | _ -> ());
+        !products_linear)
+  in
+  (* [t] is [v + c] for a constant [c] *)
+  let shift_of v t =
+    affine_over (Set.Poly.singleton v) t
+    &&
+    match AffineTerm.exact_coeff_of v T_int.SInt t with
+    | Some (Value.Int c) -> Z.equal c Z.one
+    | _ -> false
+  in
+  let bool_var_or_const vs t =
+    match t with
+    | Term.Var (v, _, _) -> Set.mem vs v
+    | _ -> ground t && no_apps t
+  in
+  let linear_guard (b : branch) =
+    Set.is_empty (Formula.fvar_apps_of b.guard)
+    && Set.is_subset (Formula.tvs_of b.guard) ~of_:formals
+    &&
+    let ok = ref true in
+    Formula.iter_term b.guard ~f:(function
+      | Term.FunApp (T_int.Mul, [ a; c ], _) when not (ground a || ground c)
+        ->
+          ok := false
+      | Term.FunApp ((T_int.Div _ | T_int.Rem _), [ _; c ], _)
+        when not (ground c) ->
+          ok := false
+      | Term.FunApp (T_int.Power, _, _) -> ok := false
+      | _ -> ());
+    !ok
+  in
+  let calls_self (b : branch) = not (List.is_empty b.calls) in
+  let is_var x = function
+    | Term.Var (x', _, _) -> Ident.tvar_equal x x'
+    | _ -> false
+  in
+  (* recursive branches ([~single:true]: exactly one) each with one call at
+     constant-step arguments, linear guards and affine base values;
+     [step_ok y args result] judges a recursive branch's result, [y] naming
+     the call's value *)
+  let one_step_recursion ~single ~step_ok =
+    List.for_all r.formals ~f:(fun (_, s) -> int_or_bool s)
+    && int_or_bool r.sret
+    && ((not single) || List.count r.branches ~f:calls_self = 1)
+    && List.for_all r.branches ~f:(fun b ->
+           linear_guard b
+           &&
+           match b.calls with
+           | [] ->
+               if Term.is_int_sort r.sret then affine_over formals b.result
+               else bool_var_or_const formals b.result
+           | [ (y, args) ] ->
+               List.length args = List.length r.formals
+               && List.for_all2_exn r.formals args ~f:(fun (x, s) a ->
+                      if Term.is_int_sort s then shift_of x a else is_var x a)
+               && step_ok y args b.result
+           | _ -> false)
+  in
+  let unit_coeff v t =
+    match AffineTerm.exact_coeff_of v T_int.SInt t with
+    | Some (Value.Int c) -> Z.equal c Z.one
+    | _ -> false
+  in
+  (* the call's value plus a formal the call passes unchanged (and a
+     constant) *)
+  let adds_formal y args result =
+    List.exists2_exn r.formals args ~f:(fun (x, s) a ->
+        Term.is_int_sort s && is_var x a
+        && affine_over (Set.Poly.of_list [ x; y ]) result
+        && unit_coeff x result && unit_coeff y result)
+  in
+  if not (List.exists r.branches ~f:calls_self) then Some Not_recursive
+  else if
+    one_step_recursion ~single:true ~step_ok:(fun y _ result ->
+        if Term.is_int_sort r.sret then shift_of y result else is_var y result)
+  then Some Constant_step
+  else if
+    Term.is_int_sort r.sret
+    && one_step_recursion ~single:false ~step_ok:(fun y args result ->
+           shift_of y result || adds_formal y args result)
+    && List.exists r.branches ~f:(fun b ->
+           match b.calls with
+           | [ (y, args) ] -> adds_formal y args b.result
+           | _ -> false)
+  then Some Repeated_addition
+  else None
+
+let post_elim_refusal r = Option.map (post_elim_shape r) ~f:str_of_post_elim_shape
+
 (* [reconstruct ~replace ~lemmas pcsp]: the pass stated at the top.
+
+   KEPT WHEN COVERED.  With [~drop_other_unknowns:true], [~closed_form] and
+   [~keep_covered:true], a record refused only as a repeated-addition
+   recursion whose formals are all integers is held pending instead: during
+   the reconstruction attempts it is in neither the environment nor the
+   known functions, so no other reconstruction composes with it and none is
+   matched equal to it; at the lemma step it joins the environment, and it
+   stays only when the regions of its proved closed-form lemmas cover every
+   integer tuple (one linear validity question), being removed otherwise
+   before any property is registered or any environment published, and
+   reported refused.  GUARANTEES no kept function applies a removed one.
+   With any of the three off, the refusal is as before.
 
    [~names_apart:true] runs it with its fresh names drawn apart from the
    process: every unprefixed term-variable draw is [Ident]'s replay under a
@@ -1763,15 +2114,17 @@ let equal_existing ~(fenv : FunEnv.t) ~total (r : reconstructed) =
    moved (0 on the inputs tried). *)
 let rec reconstruct ?(print = fun (_ : string lazy_t) -> ())
     ?(names_apart = false) ?(user_lemmas = false) ?(reuse_equal = false)
-    ?(result_guards = false) ?(compositions = false) ~functions ~replace
-    ~lemmas pcsp =
+    ?(result_guards = false) ?(compositions = false)
+    ?(drop_other_unknowns = false) ?closed_form ?(keep_covered = false)
+    ~functions ~replace ~lemmas pcsp =
   if names_apart && not (Ident.replaying_fresh_names ()) then (
     let before = Ident.fresh_stamp () in
     let scope = sprintf "#recfun%dr" (Atomic.fetch_and_add scope_count 1) in
     let out =
       Ident.with_replayed_fresh_names ~scope (fun () ->
           reconstruct ~print ~names_apart:false ~user_lemmas ~reuse_equal
-            ~result_guards ~compositions ~functions ~replace ~lemmas pcsp)
+            ~result_guards ~compositions ~drop_other_unknowns ?closed_form
+            ~keep_covered ~functions ~replace ~lemmas pcsp)
     in
     if trace then
       eprintf "[recon] names apart: global fresh stamp moved by %d\n%!"
@@ -1779,10 +2132,15 @@ let rec reconstruct ?(print = fun (_ : string lazy_t) -> ())
     out)
   else
     reconstruct_aux ~print ~user_lemmas ~reuse_equal ~result_guards
-      ~compositions ~functions ~replace ~lemmas pcsp
+      ~compositions ~drop_other_unknowns ~closed_form ~keep_covered ~functions
+      ~replace ~lemmas pcsp
 
 and reconstruct_aux ~print ~user_lemmas ~reuse_equal ~result_guards
-    ~compositions ~functions ~replace ~lemmas pcsp =
+    ~compositions ~drop_other_unknowns ~closed_form ~keep_covered ~functions
+    ~replace ~lemmas pcsp =
+  (* [~drop_other_unknowns:true]: every reconstruction is vocabulary only
+     (OTHER UNKNOWNS DROPPED at the top), so nothing is replaced *)
+  let replace = replace && not drop_other_unknowns in
   let print l =
     print l;
     if trace then eprintf "%s\n%!" (Lazy.force l)
@@ -1813,7 +2171,9 @@ and reconstruct_aux ~print ~user_lemmas ~reuse_equal ~result_guards
   let markers = lazy (goal_markers (Lazy.force clauses) senv) in
   let decided =
     if not functions then Some []
-    else if precheck_off then None
+    else if precheck_off || drop_other_unknowns then
+      (* the pre-check decides by the roles without the relaxation *)
+      None
     else
       let started = Core_unix.gettimeofday () in
       let decided =
@@ -1842,6 +2202,15 @@ and reconstruct_aux ~print ~user_lemmas ~reuse_equal ~result_guards
   let fenv = ref fenv0 and recon_total = ref Set.Poly.empty in
   let total () = Set.union (Lazy.force input_total) !recon_total in
   let recon = ref [] and refused = ref [] and aliased = ref [] in
+  (* [keep_covered] (after elimination, with the closed form): the
+     repeated-addition records kept aside until the lemma step decides them
+     (KEPT WHEN COVERED at [reconstruct]); while pending a record is in
+     neither [fenv] nor [recon], so no attempt composes with it ([known]) and
+     no record is matched against it ([equal_existing]) *)
+  let pending = ref [] in
+  let keep_pending =
+    drop_other_unknowns && keep_covered && Option.is_some closed_form
+  in
   (* [compositions]: the unknowns whose eligibility needed the relaxed roles
      (COMPOSITIONS at the top); their reconstructions are vocabulary only *)
   let relaxed = ref Set.Poly.empty in
@@ -1855,9 +2224,33 @@ and reconstruct_aux ~print ~user_lemmas ~reuse_equal ~result_guards
   let attempt rho =
       match
         try_reconstruct ~result_guards ~compose:compositions
+          ~drop_others:drop_other_unknowns
           ~known:(!recon @ !aliased) ~fenv:!fenv ~total pcsp
           (Lazy.force clauses) ~markers:(Lazy.force markers) rho
       with
+      | r when drop_other_unknowns && Option.is_some (post_elim_shape r) -> (
+          match Option.value_exn (post_elim_shape r) with
+          | Repeated_addition
+            when keep_pending
+                 && List.for_all r.formals ~f:(fun (_, s) ->
+                        Term.is_int_sort s) ->
+              print
+                (lazy
+                  (sprintf
+                     "[recon] %s reconstructed as %s = %s, pending: a \
+                      repeated-addition recursion, kept if its closed forms \
+                      cover its domain"
+                     (Ident.name_of_pvar rho)
+                     (Ident.name_of_tvar r.fname)
+                     (Term.str_of r.body)));
+              pending := r :: !pending
+          | shape ->
+              let why = str_of_post_elim_shape shape in
+              print
+                (lazy
+                  (sprintf "[recon] %s refused: %s" (Ident.name_of_pvar rho)
+                     why));
+              refused := (rho, why) :: !refused)
       | r -> (
           match
             if reuse_equal then equal_existing ~fenv:!fenv ~total r else None
@@ -1967,16 +2360,34 @@ and reconstruct_aux ~print ~user_lemmas ~reuse_equal ~result_guards
   let user_lemmas =
     user_lemmas && not (List.is_empty (get_user_lemmas ()))
   in
-  let total = if lemmas || user_lemmas then total () else !recon_total in
+  (* [~drop_other_unknowns:true] runs after a pass that already proved the
+     lemmas of the functions the environment had: only the functions this
+     pass adds are given lemmas *)
+  (* the lemma step runs when any source of lemmas is on: the built-in
+     candidates, the input's lemmas or the closed-form guess *)
+  let any_lemmas = lemmas || user_lemmas || Option.is_some closed_form in
+  (* the pending records join the environment for the lemma step only: their
+     closed forms are proved there like any added function's *)
+  let pending = List.rev !pending in
+  List.iter pending ~f:(fun r ->
+      fenv :=
+        Map.Poly.set !fenv ~key:r.fname
+          ~data:(r.formals, r.sret, r.body, true, Formula.mk_true ());
+      recon_total := Set.add !recon_total r.fname);
+  let total =
+    if any_lemmas && not drop_other_unknowns then total ()
+    else !recon_total
+  in
   let recon = List.rev !recon and aliased = List.rev !aliased in
   (* Retain factory size entries verbatim. Extending their properties loses
      the factory certificate and needlessly ties them to a proof-registration
      snapshot. Match full entries, not the SizeOf_ spelling of a user function. *)
   let generated_sizes =
-    if not (lemmas || user_lemmas) then Set.Poly.empty
+    if not any_lemmas then Set.Poly.empty
     else
       Map.Poly.data (get_dtenv ())
       |> List.filter ~f:(Fn.non Datatype.is_poly)
+      |> Datatype.with_reached_instances
       |> List.map ~f:Datatype.size_fun_of
       |> Map.Poly.of_alist_multi
       |> Map.Poly.filteri ~f:(fun ~key:f ~data:expected ->
@@ -1987,37 +2398,106 @@ and reconstruct_aux ~print ~user_lemmas ~reuse_equal ~result_guards
                   with Invalid_argument _ -> false))
       |> Map.key_set
   in
-  (* lemmas for total user/reconstructed functions, preserving factory sizes *)
-  let lemma_list =
-    if not (lemmas || user_lemmas) then []
-    else
-      List.filter_map (Set.to_list (Set.diff total generated_sizes)) ~f:(fun f ->
-          let user v =
-            if not user_lemmas then []
-            else
-              let formals, _, _, _, _ = Map.Poly.find_exn !fenv f in
-              user_candidates ~print ~fenv:!fenv ~total f formals v
-          in
-          let has_user =
-            user_lemmas
-            && List.exists (get_user_lemmas ()) ~f:(fun (_, phi) ->
-                Set.exists (Formula.fvar_apps_of phi) ~f:(function
-                  | Term.FunApp (FVar (g, _, _), _, _) -> Ident.tvar_equal g f
-                  | _ -> false))
-          in
-          if not (lemmas || has_user) then None
-          else
-          match
-            prove_lemmas ~print ~builtin:true ~user ~fenv:!fenv f
-          with
-          | [] -> None
-          | invs ->
-              print
-                (lazy
-                  (sprintf "[recon] lemmas for %s: %s" (Ident.name_of_tvar f)
-                     (String.concat_map_list ~sep:"; " invs ~f:Formula.str_of)));
-              Some (f, invs))
+  (* lemmas for total user/reconstructed functions, preserving factory sizes:
+     stage 1 (built-in and user candidates) for every function before any
+     function's stage 2 (closed forms), so that no stage-2 question draws
+     names or gives Z3 terms ahead of another function's stage 1, which then
+     asks exactly the questions it asks without closed forms.  Without the
+     closed form, each function's lemmas are instantiated right after its
+     stage 1, the order this pass has always had, so that even a
+     substitution's renaming draws names as it did. *)
+  let closed_forms = ref [] in
+  let finish st =
+    let on_closed_form ~candidates:_ ~recorded =
+      closed_forms := (st.ls_f, recorded) :: !closed_forms
+    in
+    match
+      prove_lemmas_stage2 ~print ~on_closed_form ?closed_form ~fenv:!fenv st
+    with
+    | [] -> None
+    | invs ->
+        print
+          (lazy
+            (sprintf "[recon] lemmas for %s: %s" (Ident.name_of_tvar st.ls_f)
+               (String.concat_map_list ~sep:"; " invs ~f:Formula.str_of)));
+        Some (st.ls_f, invs)
   in
+  let lemma_list =
+    if not any_lemmas then []
+    else
+      let stage1 =
+        List.filter_map (Set.to_list (Set.diff total generated_sizes))
+          ~f:(fun f ->
+            let user v =
+              if not user_lemmas then []
+              else
+                let formals, _, _, _, _ = Map.Poly.find_exn !fenv f in
+                user_candidates ~print ~fenv:!fenv ~total f formals v
+            in
+            let has_user =
+              user_lemmas
+              && List.exists (get_user_lemmas ()) ~f:(fun (_, phi) ->
+                  Set.exists (Formula.fvar_apps_of phi) ~f:(function
+                    | Term.FunApp (FVar (g, _, _), _, _) ->
+                        Ident.tvar_equal g f
+                    | _ -> false))
+            in
+            if not (lemmas || has_user || Option.is_some closed_form) then
+              None
+            else
+              (* the built-in candidates come with a user lemma whether or
+                 not [lemmas] is on (they are what makes most user lemmas
+                 inductive); with only the closed form on, none *)
+              match
+                prove_lemmas_stage1 ~print ~builtin:(lemmas || has_user) ~user
+                  ~fenv:!fenv f
+              with
+              | None -> None
+              | Some st when Option.is_none closed_form -> Some (`Done (finish st))
+              | Some st -> Some (`Stage1 st))
+      in
+      Atomic.set stage1_end (Atomic.get questions, Ident.fresh_stamp ());
+      List.filter_map stage1 ~f:(function
+        | `Done r -> r
+        | `Stage1 st -> finish st)
+  in
+  (* a pending record stays when its recorded closed forms' regions cover
+     every integer tuple (one linear validity question): then every
+     application of it equals a polynomial of its arguments on some region,
+     so a candidate mentioning it can be validated without induction.
+     Otherwise it is removed before anything is registered or published, and
+     reported as refused.  Keeping or removing it is sound either way: the
+     pass's functions are vocabulary only *)
+  let covered, uncovered =
+    List.partition_tf pending ~f:(fun r ->
+        match List.Assoc.find !closed_forms ~equal:Ident.tvar_equal r.fname with
+        | None | Some [] -> false
+        | Some recorded ->
+            valid ~fenv:!fenv
+              (Formula.or_of
+                 (List.map recorded
+                    ~f:(RecFunClosedForm.region_formula ~formals:r.formals))))
+  in
+  List.iter covered ~f:(fun r ->
+      print
+        (lazy
+          (sprintf
+             "[recon] %s kept: a repeated-addition recursion covered by its \
+              closed forms"
+             (Ident.name_of_pvar r.pvar))));
+  List.iter uncovered ~f:(fun r ->
+      let why = "a repeated-addition recursion with no covering closed form" in
+      print
+        (lazy
+          (sprintf "[recon] %s refused: %s" (Ident.name_of_pvar r.pvar) why));
+      refused := (r.pvar, why) :: !refused;
+      fenv := Map.Poly.remove !fenv r.fname;
+      recon_total := Set.remove !recon_total r.fname);
+  let lemma_list =
+    List.filter lemma_list ~f:(fun (f, _) ->
+        not (List.exists uncovered ~f:(fun r -> Ident.tvar_equal r.fname f)))
+  in
+  let recon = recon @ covered in
   let previous_context_is_total =
     let previous = !fenv in
     lazy (Z3Smt.Z3interface.has_total_defining_context ~id:None previous)

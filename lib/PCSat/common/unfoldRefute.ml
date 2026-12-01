@@ -56,7 +56,16 @@ open Common.Combinator
    derivation deeper than [d] levels is not found.  A step with two body atoms
    doubles the formula per level, so [L_d] has about [2^d] copies of the facts
    and covers derivations of up to [2^(d-1)] facts chained by such a step.
-   Steps through other unknowns (mutual recursion) are not unfolded. *)
+   Steps through other unknowns (mutual recursion) are not unfolded.
+
+   Size.  Written as above, every step of [L_{i+1}] holds its own copy of
+   [L_i], so with [n] single-atom steps a level is about [n] times the one
+   below.  A level can instead name [L_i] once at fresh arguments [z] and
+   equate them with each step's body arguments,
+   [L_1(x) \/ exists z. L_i(z) /\ \/_steps exists y. not phi /\ x = h /\ z = a],
+   which is equivalent (the existential distributes over the disjunction and
+   the one-point rule gives back each step's copy) and adds a constant per
+   level ([levels_with_depth ~sharing]). *)
 
 (** the clause's pure part mentions no unknown, as an applied predicate or as a
     term variable *)
@@ -506,6 +515,15 @@ let counter_depth facts steps =
             | _ -> None)
       |> List.min_elt ~compare:Int.compare
 
+(** How a level of an unfolding holds the level below it: [Tree], a copy of
+    it in every step, so that a level with [n] single-atom steps is about [n]
+    times the one below; [Shared], one copy per body position, named by fresh
+    argument tuples, so that with single-atom steps a level adds a constant
+    to the one below; [Shared_over_size], the tree unless one of its levels is
+    over the size bound, then shared.  Both forms of a level are equivalent in
+    every model ([levels_with_depth]). *)
+type sharing = Tree | Shared_over_size | Shared
+
 (** The levels [L_1 .. L_depth] of the unfolding of every unknown with at
     least one fact, as [(params, levels, depth)] with [levels] shallowest
     first; [max_copies] bounds the number of copies of the facts a level may
@@ -527,10 +545,20 @@ let counter_depth facts steps =
     alone, without [L_1] beside them.  [D_i] implies [L_i], so it implies the
     unknown in every solution of its facts and steps, and resolving with it is
     sound for the same reason; the point is that a level is then one
-    derivation shape rather than a disjunction of all shapes up to [i]. *)
+    derivation shape rather than a disjunction of all shapes up to [i].
+
+    [sharing] chooses how a level holds the level below ([sharing]): copied
+    into every step ([Tree], the default), named once per body position
+    ([Shared]), or copied unless some level of the copied form is over
+    [max_size], in which case every level of that unknown is built named
+    ([Shared_over_size]).  The two forms of a level are equivalent in every
+    model (see [shared_level] below), so the choice changes the size of the
+    formulas and never what a resolvent means; [max_size] is read on the form
+    built, and [max_copies] counts the copied form's copies in both, so the
+    depth is the same. *)
 let levels_with_depth ?(print = fun _ -> ()) ?max_size ?counter_cap
     ?(solve_linear = false) ?(keep_fitting = false) ?(exact = false) ?is_fn
-    ~linear ~depth
+    ?(sharing = Tree) ~linear ~depth
     ~max_copies unknowns (clauses : ClauseOld.t list) =
   let avoid = clauses_scope_names clauses in
   let fresh = fresh_avoiding avoid in
@@ -605,77 +633,172 @@ let levels_with_depth ?(print = fun _ -> ()) ?max_size ?counter_cap
           @@ List.map2_exn (List.map xs ~f:fst) ts ~f:(fun x t -> (x, t)))
           l
       in
-      (* [acc]: the levels below [l], deepest first *)
-      let rec go i copies acc l =
+      (* the step renamed for one level: each level renames the step's
+         variables, so that no binder of a lower level is captured; [None]
+         where the renaming is not safe, and the step is then left out of the
+         level (which only weakens it) *)
+      let renamed (h, bodies, vs, phi) =
+        let step_terms = T_bool.of_formula phi :: List.concat (h :: bodies) in
+        let background_heads = Set.Poly.union_list
+          (List.map step_terms ~f:(fun term ->
+             (Evaluator.scalar_substitution_scope_of term).function_heads)) in
+        let ren =
+          Map.Poly.of_alist_exn
+          @@ List.map
+               (Set.to_list
+               @@ Set.diff (Set.Poly.union_list
+                    (Formula.tvs_of phi
+                    :: List.map (h :: bodies)
+                         ~f:
+                           (Set.Poly.union_list
+                          <<< List.map ~f:Term.tvs_of))) background_heads)
+               ~f:(fun x -> (x, fresh ()))
+        in
+        (* Keep independent predicate heads fixed too. The
+           refreshed scalar domain is disjoint from FVar heads. *)
+        let env = Set.Poly.union_list
+          (Formula.term_sort_env_of phi
+           :: List.map (h :: bodies) ~f:(fun args ->
+                Set.Poly.union_list (List.map args ~f:Term.term_sort_env_of))) in
+        let sub = Map.Poly.mapi ren ~f:(fun ~key ~data ->
+            let sort = snd (Set.find_exn env ~f:(fun (name, _) ->
+                Ident.tvar_equal name key)) in
+            Term.mk_var data sort) in
+        if not (Evaluator.scalar_substitution_is_safe sub phi
+          && List.for_all (h :: bodies) ~f:(List.for_all ~f:(fun term ->
+               Evaluator.scalar_substitution_is_safe_in_scope
+                 (Evaluator.scalar_substitution_scope_of term) sub)))
+        then None
+        else
+        let h = List.map h ~f:(Term.subst sub) in
+        let bodies =
+          List.map bodies ~f:(List.map ~f:(Term.subst sub))
+        in
+        let phi = Formula.subst sub phi in
+        (* the functional results, renamed with the step: each
+           occurs in [bodies], so [ren] renamed it *)
+        let univ =
+          List.map vs ~f:(fun (v, s) ->
+              match Map.Poly.find sub v with
+              | Some (Term.Var (v', _, _)) -> (v', s)
+              | _ -> (v, s))
+        in
+        Some (h, bodies, univ, phi)
+      in
+      (* the step's disjunct with the level below substituted at its body
+         atoms: [exists y. not phi /\ x = h /\ /\_j l(a_j)] *)
+      let substituted l (h, bodies, univ, phi) =
+        close_exists ~solve_linear ~univ
+          ~l:(fun j ts -> if linear && j > 0 then at level1 ts else at l ts)
+          xs
+          (Evaluator.simplify_neg phi :: eqs xs h)
+          bodies
+      in
+      (* the next level as a tree: every step holds its own copy of [l] *)
+      let tree_level l =
+        Formula.or_of
+        @@ (if exact then Fn.id else List.cons level1)
+        @@ List.filter_map steps ~f:(Option.map ~f:(substituted l) <<< renamed)
+      in
+      (* The next level with [l] named once per body position instead of
+         copied into every step.  The steps that unfold [k] body atoms through
+         [l] (the first one under [linear], all of them otherwise) share
+         fresh argument tuples [z_1 .. z_k]:
+
+           exists z_1 .. z_k. /\_j l(z_j) /\
+             \/_steps exists y. not phi /\ x = h /\ /\_j z_j = a_j /\ R
+
+         where [R] is what [substituted] puts at the other body atoms (the
+         first level, under [linear]).  Equivalent to [tree_level l] in every
+         model: the existential over the [z_j] distributes over the
+         disjunction, and in each disjunct the one-point rule
+         [exists z. z = a /\ l(z) <=> l(a)] gives back the step's own copy
+         ([z] fresh, so it occurs in no [a], [h], [phi] or [R]).  A level then
+         holds [l] once per body position rather than once per step, so with
+         single-atom steps its size grows by a constant per level instead of
+         by the number of steps as a factor.  A step reading functional
+         results universally ([univ]) keeps its substituted copy: its body
+         atoms sit under a universal over those results, through which the
+         arguments cannot be named outside. *)
+      let shared_level l =
+        let own, fn_steps =
+          List.partition_tf (List.filter_map steps ~f:renamed)
+            ~f:(fun (_, _, univ, _) -> List.is_empty univ)
+        in
+        let width bodies = if linear then 1 else List.length bodies in
+        let groups =
+          List.map
+            (List.dedup_and_sort ~compare:Int.compare
+               (List.map own ~f:(fun (_, bodies, _, _) -> width bodies)))
+            ~f:(fun k ->
+              (k, List.filter own ~f:(fun (_, bodies, _, _) -> width bodies = k)))
+        in
+        let named =
+          List.map groups ~f:(fun (k, sts) ->
+              let zs =
+                List.init k ~f:(fun _ ->
+                    List.map xs ~f:(fun (_, sort) -> (fresh (), sort)))
+              in
+              let params = xs @ List.concat zs in
+              Formula.exists (List.concat zs)
+              @@ Formula.and_of
+                   (List.map zs ~f:(fun z -> at l (Term.of_sort_env z))
+                   @ [
+                       Formula.or_of
+                       @@ List.map sts ~f:(fun (h, bodies, _, phi) ->
+                              let through, rest = List.split_n bodies k in
+                              close_exists ~solve_linear
+                                ~l:(fun _ ts -> at level1 ts)
+                                params
+                                (Evaluator.simplify_neg phi :: eqs xs h
+                                @ List.concat (List.map2_exn zs through ~f:eqs))
+                                rest);
+                     ]))
+        in
+        Formula.or_of
+          ((if exact then [] else [ level1 ])
+          @ named
+          @ List.map fn_steps ~f:(substituted l))
+      in
+      (* [acc]: the levels below [l], deepest first.  [copies] counts the
+         copies of the first level the tree form holds whichever form is
+         built, so the levels reached, and the depth, are the tree form's
+         unless its size stopped it *)
+      let rec go ~shared i copies acc l =
         if exceeds max_size l then raise (Too_large (i, acc));
         let acc = l :: acc in
         let next_copies = 1 + (copies_per_level * copies) in
         if i >= depth || List.is_empty steps || next_copies > max_copies then
           acc
         else
-          let l' =
-            Formula.or_of
-            @@ (if exact then Fn.id else List.cons level1)
-            @@ List.filter_map steps ~f:(fun (h, bodies, vs, phi) ->
-                   (* each level renames the step's variables, so that no
-                      binder of a lower level is captured *)
-                   let step_terms = T_bool.of_formula phi :: List.concat (h :: bodies) in
-                   let background_heads = Set.Poly.union_list
-                     (List.map step_terms ~f:(fun term ->
-                        (Evaluator.scalar_substitution_scope_of term).function_heads)) in
-                   let ren =
-                     Map.Poly.of_alist_exn
-                     @@ List.map
-                          (Set.to_list
-                          @@ Set.diff (Set.Poly.union_list
-                               (Formula.tvs_of phi
-                               :: List.map (h :: bodies)
-                                    ~f:
-                                      (Set.Poly.union_list
-                                     <<< List.map ~f:Term.tvs_of))) background_heads)
-                          ~f:(fun x -> (x, fresh ()))
-                   in
-                   (* Keep independent predicate heads fixed too. The
-                      refreshed scalar domain is disjoint from FVar heads. *)
-                   let env = Set.Poly.union_list
-                     (Formula.term_sort_env_of phi
-                      :: List.map (h :: bodies) ~f:(fun args ->
-                           Set.Poly.union_list (List.map args ~f:Term.term_sort_env_of))) in
-                   let sub = Map.Poly.mapi ren ~f:(fun ~key ~data ->
-                       let sort = snd (Set.find_exn env ~f:(fun (name, _) ->
-                           Ident.tvar_equal name key)) in
-                       Term.mk_var data sort) in
-                   if not (Evaluator.scalar_substitution_is_safe sub phi
-                     && List.for_all (h :: bodies) ~f:(List.for_all ~f:(fun term ->
-                          Evaluator.scalar_substitution_is_safe_in_scope
-                            (Evaluator.scalar_substitution_scope_of term) sub)))
-                   then None
-                   else
-                   let h = List.map h ~f:(Term.subst sub) in
-                   let bodies =
-                     List.map bodies ~f:(List.map ~f:(Term.subst sub))
-                   in
-                   let phi = Formula.subst sub phi in
-                   (* the functional results, renamed with the step: each
-                      occurs in [bodies], so [ren] renamed it *)
-                   let univ =
-                     List.map vs ~f:(fun (v, s) ->
-                         match Map.Poly.find sub v with
-                         | Some (Term.Var (v', _, _)) -> (v', s)
-                         | _ -> (v, s))
-                   in
-                   Some (close_exists ~solve_linear ~univ
-                     ~l:(fun j ts ->
-                       if linear && j > 0 then at level1 ts else at l ts)
-                     xs
-                     (Evaluator.simplify_neg phi :: eqs xs h)
-                     bodies))
-          in
-          go (i + 1) next_copies acc l'
+          let l' = if shared then shared_level l else tree_level l in
+          go ~shared (i + 1) next_copies acc l'
       in
-      match go 1 1 [] level1 with
-      | acc -> Some (xs, List.rev acc, depth)
-      | exception Too_large (i, acc) ->
+      let built ~shared =
+        match go ~shared 1 1 [] level1 with
+        | acc -> Ok acc
+        | exception Too_large (i, acc) -> Error (i, acc)
+      in
+      let result =
+        match sharing with
+        | Tree -> built ~shared:false
+        | Shared -> built ~shared:true
+        | Shared_over_size -> (
+            match built ~shared:false with
+            | Error (i, _) when i > 1 ->
+                print
+                @@ lazy
+                     (sprintf
+                        "[unfold-refute] %s: level %d is larger than the size \
+                         bound as a tree; the levels are built shared"
+                        (Ident.name_of_pvar p) i);
+                Common.PhaseTime.event_here "unfold-refute/shared-levels";
+                built ~shared:true
+            | r -> r)
+      in
+      match result with
+      | Ok acc -> Some (xs, List.rev acc, depth)
+      | Error (i, acc) ->
           if keep_fitting && not (List.is_empty acc) then (
             print
             @@ lazy
@@ -698,9 +821,9 @@ let levels_with_depth ?(print = fun _ -> ()) ?max_size ?counter_cap
     [keep_fitting] an unknown one of whose levels is over [max_size] gets
     none. *)
 let unfoldings_with_depth ?print ?max_size ?counter_cap ?solve_linear ?is_fn
-    ~linear ~depth ~max_copies unknowns clauses =
-  levels_with_depth ?print ?max_size ?counter_cap ?solve_linear ?is_fn ~linear
-    ~depth ~max_copies unknowns clauses
+    ?sharing ~linear ~depth ~max_copies unknowns clauses =
+  levels_with_depth ?print ?max_size ?counter_cap ?solve_linear ?is_fn
+    ?sharing ~linear ~depth ~max_copies unknowns clauses
   |> Map.Poly.map ~f:(fun (xs, levels, d) -> (xs, List.last_exn levels, d))
 
 (** [unfoldings_with_depth] without the depth each unknown was unfolded to *)
@@ -901,14 +1024,29 @@ let ask_uniform ?(print = fun _ -> ()) ?rlimit ~ms ~id (psi : Formula.t) =
   | Some true -> `Invalid []
   | _ -> `Unknown "not refuted for every reading of the skolem symbols"
 
+(** [answer_label res] is how a trace line names [ask]'s answer about a
+    resolvent: "valid", "invalid", or "undecided (<reason>)".  [ask_forked]
+    and [ask_in_process] read only [`Invalid] and hand a [`Valid] answer back
+    as [`Unknown "valid"], so that answer is named "valid" here too: printed
+    as "undecided" it reads as a question the solver could not decide, when
+    the resolvent is valid and the refutation needs a deeper level.  A trace
+    label only; no caller reads it. *)
+let answer_label = function
+  | `Valid | `Unknown "valid" -> "valid"
+  | `Invalid _ -> "invalid"
+  | `Unknown why -> "undecided (" ^ why ^ ")"
+  | `Timeout -> "undecided (timeout)"
+  | _ -> "undecided"
+
 (** the first [(i, formula, model)] for which [ask] answers [`Invalid model]
     about the [i]-th resolvent, asking nothing once [expired ()] and nothing
-    about a resolvent of more than [max_size] nodes *)
+    about a resolvent of more than [max_size] nodes; [sharing] is
+    [levels_with_depth]'s *)
 let refute ?(print = fun _ -> ()) ?max_size ?counter_cap ?solve_linear ?is_fn
-    ~linear ~depth ~max_copies ~expired ~ask unknowns clauses =
+    ?sharing ~linear ~depth ~max_copies ~expired ~ask unknowns clauses =
   let unf =
     unfoldings_with_depth ~print ?max_size ?counter_cap ?solve_linear ?is_fn
-      ~linear ~depth ~max_copies unknowns clauses
+      ?sharing ~linear ~depth ~max_copies unknowns clauses
   in
   (* a resolvent over an unknown whose depth a counter raised may be larger
      by the same factor *)
@@ -950,10 +1088,7 @@ let refute ?(print = fun _ -> ()) ?max_size ?counter_cap ?solve_linear ?is_fn
                  (sprintf
                     "[unfold-refute] resolvent %d (%d chars): %s in %.2f s" i
                     (String.length (Formula.str_of phi))
-                    (match res with
-                    | `Valid -> "valid"
-                    | `Invalid _ -> "invalid"
-                    | _ -> "undecided")
+                    (answer_label res)
                     (Common.Clock.now_s () -. started));
             match res with `Invalid model -> Some (i, phi, model) | _ -> None))
     )
@@ -1043,10 +1178,7 @@ let refute_fitting ?(print = fun _ -> ()) ?max_size ?solve_linear ?is_fn
                          %.2f s"
                         i k
                         (size_up_to Int.max_value phi)
-                        (match res with
-                        | `Valid -> "valid"
-                        | `Invalid _ -> "invalid"
-                        | _ -> "undecided")
+                        (answer_label res)
                         (Common.Clock.now_s () -. started));
                 match res with
                 | `Invalid model -> Some (i, phi, model)
@@ -1118,10 +1250,7 @@ let refute_exact_levels ?(print = fun _ -> ()) ?max_size ?solve_linear ?is_fn
                              nodes): %s in %.2f s"
                             k i
                             (size_up_to Int.max_value phi)
-                            (match res with
-                            | `Valid -> "valid"
-                            | `Invalid _ -> "invalid"
-                            | _ -> "undecided")
+                            (answer_label res)
                             (Common.Clock.now_s () -. started));
                     match res with
                     | `Invalid model -> Some (i, phi, model)
@@ -1151,6 +1280,14 @@ let literal_pinned_negation pins phi =
      @@ Evaluator.rewrite_seq_read_over_concat (Formula.subst sub phi))
      :: List.map defs ~f:(fun (s, se, t) ->
          Formula.eq (Term.mk_var s (T_seq.SSeq se)) t)
+
+(* whether [phi] mentions a sort variable, in a binder's or a free variable's
+   sort at any depth ([Seq a], [Array a b], ...); one reached only through a
+   term's own sort can be missed, which only leaves a question unasked *)
+let mentions_sort_variable phi =
+  (not (Set.is_empty (Formula.svs_of phi)))
+  || Set.exists (Formula.term_sort_env_of phi) ~f:(fun (_, s) ->
+         not (Set.is_empty (Term.svs_of_sort s)))
 
 (** the form of a resolvent [ask] asks about: negation normal form, positive
     universals made free, sequence reads split (see [ask]) *)
@@ -1285,10 +1422,35 @@ let ask ?(print = fun _ -> ()) ?step_ms ?guess_ms ?(hoist = false)
     Z3Smt.Z3interface.check_valid ~timeout ~fresh_solver:fresh_native
       ~id fenv phi
   in
+  (* where the pinned negation mentions a sort variable, it is asked first
+     with every sort variable a one-element enumeration
+     ([Z3interface.with_finite_sort_variables 1], in a context of its own as
+     [sat] always asks), and as it stands only when that is not [sat].
+     Exact: a sort variable is universal over every non-empty carrier, one
+     element included, so a model in which each has one element is a model
+     of the theory and a countermodel of [phi] there refutes [phi]; [unsat]
+     or [unknown] under the encoding says nothing of larger carriers and is
+     not read.  A carrier bound such as "at least two elements" is a premise
+     of the clauses, hence a conjunct of the negation, and excludes such a
+     model itself.  Why: on a DQ input whose resolvent quantifies over sort
+     variables, datatypes over them and integers, Z3 5.1.0 decided the
+     pinned negation fast or not at all depending on its search's draw (a
+     seed), and with one-element sort variables it answered [sat] in under
+     half a second on most draws, in either order of the constructors. *)
   let pinned pins () =
-    match sat (literal_pinned_negation pins phi) with
+    let psi = literal_pinned_negation pins phi in
+    let singleton =
+      if not (mentions_sort_variable psi) then None
+      else (
+        stage "asking with one-element sort variables";
+        Z3Smt.Z3interface.with_finite_sort_variables 1 (fun () -> sat psi))
+    in
+    match singleton with
     | Some model -> `Invalid model
-    | None -> `Unknown "no countermodel at the guessed lengths"
+    | None -> (
+        match sat psi with
+        | Some model -> `Invalid model
+        | None -> `Unknown "no countermodel at the guessed lengths")
   in
   match SeqPin.length_guess_query [ phi ] with
   | None ->
@@ -1449,6 +1611,49 @@ let ask_forked ?print ?step_ms ?guess_ms ?hoist ?guess_retries
   | Some `I -> `Invalid []
   | Some `T | None -> `Timeout
   | Some (`K r) -> `Unknown r
+
+(** [ask_in_process ~ms ~id phi] is [ask ~timeout:(Some ms) ~id phi] asked in
+    this process, with no forked copy at any stage ([step_ms] and [guess_ms]
+    absent), for a caller that cannot fork: another domain is running, and
+    OCaml refuses a fork then.
+
+    A resolvent whose shape the solver may not return on is not asked:
+    [Z3interface.may_ignore_timeout_quantifier_free] (a binder of a sort the
+    solver does not bound, a quantifier anywhere in a question that reads a
+    sequence, or a sequence read at all) answers [`Unknown] at once.  Those are
+    the shapes on which Z3 has been seen to ignore its own timeout and grow
+    without bound in process, so that nothing but a kill ends the question;
+    every other shape -- quantified integer, array and datatype questions
+    included -- is asked with Z3's timeout as its bound, which is how every
+    other in-process question of the solver is bounded.
+
+    Contract: [`Invalid model] only if [ask] answered [`Invalid model], whose
+    model falsifies [phi] (the reading [ask] gives); every other outcome
+    ([`Valid], a refused shape, a timeout, an exception that is not an
+    asynchronous one) is [`Unknown _] or [`Timeout], which a caller reading
+    only [`Invalid] reads as "not refuted".  So a refutation found here is one
+    [ask_forked] would have found with the same question, and a refutation
+    lost is one whose question was refused by shape or not decided within
+    [ms]. *)
+let ask_in_process ?print ?hoist ?fresh_native ~ms ~id phi =
+  if Z3Smt.Z3interface.may_ignore_timeout_quantifier_free phi then (
+    Option.iter print ~f:(fun p ->
+        p
+        @@ lazy
+             "[unfold-refute] question: a shape the solver may not return on, \
+              not asked in process");
+    `Unknown "a shape the solver may not return on, not asked in process")
+  else
+    match
+      ask ?print ?hoist ?fresh_native ~timeout:(Some ms) ~id phi
+    with
+    | `Invalid model -> `Invalid model
+    | `Timeout -> `Timeout
+    | `Unknown r -> `Unknown r
+    | `Valid -> `Unknown "valid"
+    | `Sat _ | `Unsat -> `Unknown "unexpected answer"
+    | exception exn_ when not (Common.Timer.is_async exn_) ->
+        `Unknown ("raised " ^ Exn.to_string exn_)
 
 (* A census of where forward evaluation could replace the solver, decided
    nothing by: which unfoldings, and which goal resolvents, are built from

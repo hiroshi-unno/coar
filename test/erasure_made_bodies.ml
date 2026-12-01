@@ -49,7 +49,7 @@ let check name b =
   if not b then printf "FAIL %s\n%!" name
 
 module O = MuCLP.Optimizer.Make (struct
-  let config = MuCLP.Optimizer.Config.{ enable = true; quantifier_erasure = No_erasure; elim_irrelevant_args = false; inline_cycle_passthrough = No_passthrough; passthrough_growth_bound = None; passthrough_size_cap = None; one_point_quantifiers = false; one_point_split = false; one_point_split_factor = false; one_point_linear_real = false; one_point_linear_real_atomic = false; verbose = false }
+  let config = MuCLP.Optimizer.Config.{ enable = true; quantifier_erasure = No_erasure; elim_irrelevant_args = false; erase_determined_args = false; inline_cycle_passthrough = No_passthrough; passthrough_growth_bound = None; passthrough_size_cap = None; one_point_quantifiers = false; one_point_split = false; one_point_split_factor = false; one_point_linear_real = false; one_point_linear_real_atomic = false; topbot_exact_qe = false; verbose = false }
 end)
 
 (* The erasure alone (the configuration record is not read by it), with its report. *)

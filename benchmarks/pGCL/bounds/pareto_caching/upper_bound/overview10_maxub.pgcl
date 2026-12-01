@@ -1,0 +1,12 @@
+# A query with one bound per post-condition, written in-house from Kazuki Watanabe's hand-written QFL problem
+# upper_bound/overview10_maxub by its structure: one loop, a tick for each constant reward, a nondeterministic
+# choice for max (min against a lower bound), a diverging branch for missing probability mass, and the
+# post-expectation and the bound as vectors (one query per index, as the QFL problem's lists are read).
+real x;
+
+x := 4;
+while (x >= 2) {
+	{ tick(20); { x := x - 2 } [1/2] { x := x - 1 } } [] { tick(1); { x := x - 1 } [7/10] { x := x + 1 } }
+}
+
+?Ert[(0, [x > 0] * 60, [x > 0] * 12, [x > 0] * 24, [x > 0] * 36, [x > 0] * 48, [x > 0] * 72, [x > 0] * 84, [x > 0] * 96, [x > 0] * 108)] <= (50, 105, 123/2, 155/2, 167/2, 189/2, 235/2, 259/2, 283/2, 307/2)

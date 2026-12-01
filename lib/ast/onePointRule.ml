@@ -28,6 +28,18 @@
      compound [1 - x2 - .. - xn] into every predicate argument [x1] stood
      in, and a strategy-based solver's checks over such arguments were seen
      to be undecided where the equation, kept, was not;
+   - [Isolated_translation]: [Isolated], admitted when the solution, read as
+     a linear sum, is a single variable with coefficient 1 plus a constant
+     (a translation [y + c], [c] possibly zero), or a constant; again the
+     term substituted is the one [Isolated] gives.  It reads everything
+     [Isolated_atomic] reads and also a move [v' = v + 1], while a sum
+     constraint ([x1 = 1 - x2 - ..], coefficient -1) and a scaled solution
+     ([z = 2 * x]) are still kept.  A translation puts one variable, not a
+     sum of several, into each argument it is substituted in, so the
+     compound arguments [Isolated_atomic] avoids do not arise; a game
+     generator writes a coordinate's move as such a translation beside its
+     unchanged coordinates, and reading only the latter left the moving
+     coordinates a quantified choice of a disjunction of equations;
    - [Collected]: at the integers, the coefficients of [x] collected over
      sums, differences and products by a constant add up to 1 or -1
      ([ArrayPointwise.solve_for]), so again no division is made; a
@@ -49,7 +61,13 @@ open Common.Ext
 open LogicOld
 
 (* how a literal is read as an equation for a variable of a given sort *)
-type rule = Off | Literal | Isolated | Isolated_atomic | Collected
+type rule =
+  | Off
+  | Literal
+  | Isolated
+  | Isolated_atomic
+  | Isolated_translation
+  | Collected
 
 type policy = {
   int_rule : rule;  (** for a variable of sort [Int] *)
@@ -105,12 +123,14 @@ let solve_isolated x l r =
 
 (* [Some e] when [solve_isolated x l r] is [Some e] and [e], read as a
    linear sum, is one variable with coefficient 1 and no constant, or has
-   no variable (a constant).  The term substituted is [e] itself, as
-   [Isolated] gives it, so the equivalence rests on [solve_isolated] alone;
-   the linear reading only decides admission, and a reading that fails
-   (a term that is not a linear sum at its sort) admits [e] only when it is
-   a variable or has no free variable. *)
-let solve_isolated_atomic x l r =
+   no variable (a constant); with [~translation:true], one variable with
+   coefficient 1 and any constant ([y + c]), or a constant.  The term
+   substituted is [e] itself, as [Isolated] gives it, so the equivalence
+   rests on [solve_isolated] alone; the linear reading only decides
+   admission, and a reading that fails (a term that is not a linear sum at
+   its sort) admits [e] only when it is a variable or has no free
+   variable. *)
+let solve_isolated_admitted ~translation x l r =
   match solve_isolated x l r with
   | None -> None
   | Some (Term.Var _) as res -> res
@@ -144,7 +164,14 @@ let solve_isolated_atomic x l r =
           with
           | [] | [ (None, _) ] -> res
           | [ (Some (Term.Var _), c) ] when is_one c -> res
+          | [ (Some (Term.Var _), c); (None, _) ]
+          | [ (None, _); (Some (Term.Var _), c) ]
+            when translation && is_one c ->
+              res
           | _ -> None))
+
+let solve_isolated_atomic = solve_isolated_admitted ~translation:false
+let solve_isolated_translation = solve_isolated_admitted ~translation:true
 
 (* [Some e] when the integer equation [l = r] solves as [x = e] with the
    collected coefficient of [x] equal to 1 or -1 *)
@@ -164,6 +191,7 @@ let solver_of policy sort =
   | Literal -> Some solve_literal
   | Isolated -> Some solve_isolated
   | Isolated_atomic -> Some solve_isolated_atomic
+  | Isolated_translation -> Some solve_isolated_translation
   | Collected -> Some solve_collected
 
 (* [recognise policy polarity (x, sort) lit]: [Some t] when [lit], read

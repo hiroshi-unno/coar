@@ -1,0 +1,9 @@
+// The body max(Inv 0, 1) - max(Inv 0, 0) is 1 - w for the weight w in [0, 1] that Post gives Inv 0: it falls as w
+// grows, so a pre-fixpoint does not bound the least fixpoint and the query is refused.  Each of the two maxima,
+// read alone, is nondecreasing, and the two cancel when the same argument of each is selected.
+dist (Inv 1.0) ensures (x1 : real) -> (x1 <= 0.5)
+s.t.
+Inv (x : real) : real =mu
+  if x >= 1.0 then max (Inv (x - 1.0)) 1.0 - max (Inv (x - 1.0)) 0.0
+  else Post x;
+Post (x : real) : real =mu if x < 1.0 then @1 else 0.0;

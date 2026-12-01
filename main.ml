@@ -25,17 +25,50 @@ let problem =
                   (List.concat_map ProblemKind.table ~f:(fun (_, _, ns) -> ns)))))
 
 (* The configuration a run without [-c] solves with depends on the problem
-   class.  Contract: [default_config_file p] is [portfolio_default_config_file]
-   (MuVal with the parity-progress-measure reduction for 10 s, then MuStrat for
-   60 s, then MuVal with that reduction again to the end of the run) exactly
-   for muCLP validity ([PMuCLP]) and integer-transition-system termination
-   ([PPLTSTerm]), [quantitative_default_config_file] exactly for QFL validity
-   ([PQFL]), pGCL verification ([PPGCL]) and SGCL verification ([PSGCL]),
-   [constraint_default_config_file] (PCSat) exactly for the predicate
-   constraint classes ([PPCSP], which [-p chc] and [-p pcsp] both name) and
-   SyGuS ([PSyGuS]), and [fallback_default_config_file]
-   (MuVal) for every other [p], whether or not MuVal accepts it (an unaccepted pairing is refused
-   afterwards, as with an explicit [-c]).  The list is explicit rather than
+   class.  Contract: [default_config_file p] is
+   - [portfolio_default_config_file] (MuVal with the parity-progress-measure
+     reduction for 10 s, then MuStrat for 60 s, then MuVal with that reduction
+     again to the end of the run) exactly for muCLP validity ([PMuCLP]) and
+     integer-transition-system termination ([PPLTSTerm]);
+   - [quantitative_default_config_file] exactly for QFL validity ([PQFL]),
+     pGCL verification ([PPGCL]) and SGCL verification ([PSGCL]);
+   - [pqe_default_config_file] exactly for [PPQE];
+   - [constraint_default_config_file] (PCSat) exactly for the predicate
+     constraint classes ([PPCSP], which [-p chc], [-p pcsp] and the other
+     names of that class all name), SyGuS ([PSyGuS]) and relational
+     verification of transition systems ([PLTSRel]);
+   - ["./config/solver/homcsat.json"] (HOMCSat, which runs HorSat2) exactly
+     for [PSAT], [PDQSAT] and [PHOSAT];
+   - ["./config/solver/mucyc.json"] (MuCyc) exactly for quantified SMT
+     ([PSMT]) and BTOR2 ([PBTOR2]);
+   - ["./config/solver/trecs.json"] (TRecS) exactly for [PHOMC];
+   - ["./config/solver/optpcsat_nc_pcsat_improver.json"] (OptPCSat with no
+     side condition and PCSat as the improver) exactly for [PCHCMax];
+   - ["./config/solver/rcaml.json"] (RCaml) exactly for [POCaml];
+   - ["./config/solver/muval_hfl.json"] (MuVal^HFL) exactly for [PHFL];
+   - ["./config/solver/muval_qhfl.json"] (MuVal^QHFL) exactly for [PQHFL];
+   - ["./config/solver/athena.json"] (Athena at its code defaults) exactly
+     for the C classes [PCTerm], [PCSafe], [PCMemSafe], [PCTermMemSafe],
+     [PCNoOverflow], [PCMemCleanup] and [PCNoDataRace];
+   - ["./config/solver/printer.json"] exactly for [PXMLType], which nothing
+     but the printer accepts;
+   - [muval_default_config_file] (MuVal) for every other class: [PMuCLPInter],
+     [PCLTL], [PCCTL], the LTS classes other than [PLTSRel], [PPLTSNTerm]
+     and the LLVM classes.
+   Every one of these pairs is one [Solver.supports] accepts, so a run
+   without [-c] is never refused for its pairing; the match below names every
+   class, so a new one does not compile until it is given a default.  A
+   default other than the measured ones above is the configuration the
+   README's routing table names for the class (its first, when it names
+   several; the plain twin when it names a [dbg_] one).  [PHFL] gets
+   MuVal^HFL rather than MuVal because MuVal reads an HES only at order 1 (as
+   a muCLP) and refuses a higher order by name, while MuVal^HFL takes every
+   order: that file sends an order-1 system to MuVal at [muval.json] (its
+   [order1_backend]) and a higher order to RCaml's typing, so it answers
+   every order-1 input MuVal answers -- RCaml alone refuses alternation and an
+   existential under a greatest fixpoint, and leaves some order-1 inputs
+   unknown that MuVal decides.
+   The portfolio's list is explicit rather than
    "every class both stages accept" because those two are the classes the
    portfolio was measured on: on one binary at 300 s it answered 200 of 202
    muCLP inputs and 1170 of 1222 termination inputs, against 195 and 1154 for
@@ -50,7 +83,7 @@ let problem =
 let portfolio_default_config_file =
   "./config/solver/portfolio_muval_ppm_mustrat_muval_ppm.json"
 
-let fallback_default_config_file = "./config/solver/muval.json"
+let muval_default_config_file = "./config/solver/muval.json"
 
 (* The default for the predicate constraint classes and SyGuS: PCSat, which
    solves the clauses as given.  MuVal, the default these classes had before,
@@ -99,7 +132,36 @@ let default_config_file = function
   | PPQE -> pqe_default_config_file
   | PQFL | PPGCL | PSGCL -> quantitative_default_config_file
   | PPCSP | PSyGuS | PLTSRel -> constraint_default_config_file
-  | _ -> fallback_default_config_file
+  | PSAT | PDQSAT | PHOSAT -> "./config/solver/homcsat.json"
+  | PSMT | PBTOR2 -> "./config/solver/mucyc.json"
+  | PHOMC -> "./config/solver/trecs.json"
+  | PCHCMax -> "./config/solver/optpcsat_nc_pcsat_improver.json"
+  | POCaml -> "./config/solver/rcaml.json"
+  | PHFL -> "./config/solver/muval_hfl.json"
+  | PQHFL -> "./config/solver/muval_qhfl.json"
+  | PCTerm | PCSafe | PCMemSafe | PCTermMemSafe | PCNoOverflow | PCMemCleanup
+  | PCNoDataRace ->
+      "./config/solver/athena.json"
+  | PXMLType -> "./config/solver/printer.json"
+  | PMuCLPInter | PCLTL | PCCTL | PLTSSafe | PLTSNSafe | PLTSTerm | PLTSNTerm
+  | PLTSBuchi | PLTSExBuchi | PLTSMuCal | PLTSTermInter | PPLTSNTerm | PLLVMSafe
+  | PLLVMTerm | PLLVMConc ->
+      muval_default_config_file
+
+(* the [-c] help line: each default with the classes it serves, in the order
+   of [ProblemKind.table], computed from [default_config_file] so that the
+   two cannot disagree *)
+let default_config_help () =
+  List.fold ProblemKind.all ~init:[] ~f:(fun cfgs p ->
+      let cfg = default_config_file p in
+      if List.mem cfgs cfg ~equal:String.equal then cfgs else cfgs @ [ cfg ])
+  |> List.map ~f:(fun cfg ->
+      List.filter_map ProblemKind.all ~f:(fun p ->
+          if String.equal (default_config_file p) cfg then
+            Some (ProblemKind.name_of p)
+          else None)
+      |> String.concat ~sep:", " |> sprintf "%s for %s" cfg)
+  |> String.concat ~sep:"; "
 
 let cmd =
   Command.basic_spec ~summary:"CoAR: Collection of Automated Reasoners"
@@ -108,13 +170,8 @@ let cmd =
       +> anon ("filename" %: string)
       +> flag "--config" (optional string) ~aliases:[ "-c" ]
            ~doc:
-             (sprintf
-                "<config> specify solver configuration file (default: %s for \
-                 muclp and pltsterm, %s for qfl, pgcl and sgcl, %s for chc, \
-                 pcsp and sygus, %s for pqe, %s otherwise)"
-                portfolio_default_config_file quantitative_default_config_file
-                constraint_default_config_file pqe_default_config_file
-                fallback_default_config_file)
+             (sprintf "<config> specify solver configuration file (default: %s)"
+                (default_config_help ()))
       +> flag "--problem"
            (optional_with_default (Or_error.return PMuCLP) problem)
            ~aliases:[ "-p" ]
@@ -479,9 +536,11 @@ let load_qfl ~print filename =
   | Some "qhes" -> QFL.Util.from_file ~print filename
   | _ -> wrong_extension ~expected:["qhes"] filename
 
-let load_pgcl ~print filename =
+(* the programs of a pGCL file, one per query (per index of a query with
+   vectors), grouped as [PGCL.Util.groups_from_file] groups them *)
+let load_pgcl_groups ~print filename =
   match snd (Filename.split_extension filename) with
-  | Some "pgcl" -> PGCL.Util.from_file ~print filename
+  | Some "pgcl" -> PGCL.Util.groups_from_file ~print filename
   | _ -> wrong_extension ~expected:["pgcl"] filename
 
 let load_sgcl ~print filename =
@@ -499,10 +558,10 @@ let load_cctl ~print ~semantics filename =
   | Some "c" -> C.Parser.from_cctl_file_with ~print ~semantics filename
   | _ -> wrong_extension ~expected:["c"] filename
 
-let load_lts ?division ~integers filename =
+let load_lts ?division ~blocks ~integers filename =
   match snd (Filename.split_extension filename) with
   | Some "t2" ->
-      Result.bind (LTS.Parser.from_file ?division ~integers filename)
+      Result.bind (LTS.Parser.from_file ?division ~blocks ~integers filename)
         ~f:(fun ((start, _, _, _, trans, _) as lts) ->
           (* A file with neither a START line nor a transition (an empty
              file, or one holding only comments) has no runs, so every mode
@@ -578,11 +637,11 @@ let rel_translate path =
    (or C programs and LLVM IR, through [rel_translate]) and the relation
    between their runs; [PCSP.LtsRel] reads it and generates the constraint
    problem. *)
-let load_rel ~print ~prophecy ~projection filename =
+let load_rel ~print ~blocks ~prophecy ~projection filename =
   match snd (Filename.split_extension filename) with
   | Some "rel" ->
       Ok
-        (PCSP.LtsRel.clauses_of_file ~print ~prophecy ~projection
+        (PCSP.LtsRel.clauses_of_file ~print ~blocks ~prophecy ~projection
            ~translate:rel_translate filename)
   | _ -> wrong_extension ~expected:["rel"] filename
 
@@ -591,7 +650,8 @@ let load_rel ~print ~prophecy ~projection filename =
    first two to a muCLP problem ([MuCLP.LtsMuCal]) and the last two to a
    transition system with a Buechi set, through an automaton product for
    LTL. *)
-let load_mucal ~print ~division ~route ~semantics filename =
+let load_mucal ~print ~blocks ~division ~route ~frozen_invariants ~semantics
+    filename =
   match snd (Filename.split_extension filename) with
   | Some "mucal" ->
       (* a program in C or LLVM IR: llvm2lts's translation, with every global
@@ -604,7 +664,8 @@ let load_mucal ~print ~division ~route ~semantics filename =
         PCSP.LtsRel.of_translated ~cname:"program" ~file:path lts
       in
       Ok
-        (C.LtsLtl.problem_of_file ~print ~division ~route ~semantics
+        (C.LtsLtl.problem_of_file ~print ~blocks ~division ~route
+           ~frozen_invariants ~semantics
            ~translate filename)
   | _ -> wrong_extension ~expected:["mucal"] filename
 
@@ -744,21 +805,20 @@ let main filename solver problem verbose btor2_witness c_data_model () =
         let config = cfg
       end in
       let module Solver = Solver.Make (Config) in
-      (* the frontend's choices the configuration states; the two the
-         readers take from process-wide state are set here, before any file
-         is read: every T2 file the user names (the input itself, or the
-         program of a .mucal or .rel specification) is read with the block
-         reading, and every C program with the range of wide
-         nondeterministic values *)
+      (* The frontend's choices the configuration states.  Every T2 file the
+         user names (the input itself, or the program of a .mucal or .rel
+         specification) receives [block_reading] explicitly; every C program
+         uses the process-wide range choice for wide nondeterministic values. *)
       let frontend = Solver.frontend () in
       C.CSyntax.bound_wide_nondets :=
         (match frontend.c_wide_nondets with
         | Width_bounded -> true
         | Sign_bounded -> false);
-      LTS.Problem.file_block_reading :=
+      let block_reading =
         (match frontend.t2_block_reading with
         | Simultaneous -> LTS.Problem.Simultaneous
-        | Sequential -> LTS.Problem.Sequential);
+        | Sequential -> LTS.Problem.Sequential)
+      in
       let omega_translation =
         match frontend.omega_translation with
         | Syntactic -> PGCL.Util.Syntactic
@@ -773,7 +833,7 @@ let main filename solver problem verbose btor2_witness c_data_model () =
       (* the T2 reader's reading of [/] in LTL-VerP's dialect is the
          backend configuration's choice *)
       let load_lts =
-        load_lts ~division:(Solver.lts_division ())
+        load_lts ~blocks:block_reading ~division:(Solver.lts_division ())
       in
       (* and its reading of the integers, the configuration's [t2_integers] *)
       let lts_reading () = Solver.lts_integers () in
@@ -914,12 +974,12 @@ let main filename solver problem verbose btor2_witness c_data_model () =
       | PQFL -> load_qfl ~print:Debug.print filename >>= Solver.solve_qfl
       | PPGCL when (match cfg with CoAR.Solver.Config.Printer _ -> true | _ -> false) ->
           (* the QFL problem the program reduces to, in the syntax of [-p qfl] *)
-          load_pgcl ~print:Debug.print filename >>= fun programs ->
-          (* one problem per query of the file, in order *)
+          load_pgcl_groups ~print:Debug.print filename >>= fun groups ->
+          (* one problem per query of the file (per index of a query with
+             vectors), in order *)
           let printed =
-            List.map programs
-              ~f:(PGCL.Util.printable_problem_of ~omega_translation ~omega_mode
-                    ~print:Debug.print)
+            PGCL.Util.printable_problems_of ~omega_translation ~omega_mode
+              ~print:Debug.print groups
           in
           Solver.solve_qfl
             ?header:(Option.bind (List.hd printed) ~f:snd)
@@ -928,16 +988,14 @@ let main filename solver problem verbose btor2_witness c_data_model () =
           (* A progress note, so it goes with the frontend diagnostics: stdout carries the
              answers only, and a runner reads the verdict from its first line. *)
           Debug.print @@ lazy "Solving pGCL...";
-          load_pgcl ~print:Debug.print filename >>= fun programs ->
+          load_pgcl_groups ~print:Debug.print filename >>= fun groups ->
           (* a file may ask several bounds of one program: the reader returns
              one program per query, in order, and each is answered on its own
              line; the first query that is not a bound query ends the run as
              before *)
           let problems =
-            List.map programs ~f:(fun p ->
-                (p,
-                  PGCL.Util.problem_of ~omega_translation ~omega_mode
-                    ~print:Debug.print p))
+            PGCL.Util.problems_of ~omega_translation ~omega_mode
+              ~print:Debug.print groups
           in
           match
             List.find problems ~f:(fun (_, problem) -> Option.is_none problem)
@@ -1015,8 +1073,10 @@ let main filename solver problem verbose btor2_witness c_data_model () =
           Solver.solve_lts ~print:Debug.print (lts, LTS.Problem.ExBuchi)
       | PLTSMuCal -> (
           integers_only "temporal verification (-p ltsmucal)" >>= fun () ->
-          load_mucal ~print:Debug.print ~division:(Solver.lts_division ())
+          load_mucal ~print:Debug.print ~blocks:block_reading
+            ~division:(Solver.lts_division ())
             ~route:(Solver.automaton_route ())
+            ~frozen_invariants:(Solver.frozen_location_invariants ())
             ~semantics:(Solver.temporal_semantics ())
             filename
           >>= function
@@ -1035,7 +1095,7 @@ let main filename solver problem verbose btor2_witness c_data_model () =
                    lts))
       | PLTSRel -> (
           integers_only "relational verification (-p ltsrel)" >>= fun () ->
-          load_rel ~print:Debug.print
+          load_rel ~print:Debug.print ~blocks:block_reading
             ~prophecy:
               (match frontend.rel_choice with
               | With_prophecy -> true

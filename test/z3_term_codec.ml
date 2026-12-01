@@ -2705,8 +2705,10 @@ let datatype_field_model_cases () =
           report
             (sprintf "field model: pooled query %d keeps both bindings" run)
             pass ""));
-  (* InSel is the supported recursive reference. An explicit cyclic Sel
-     graph must be refused without an unbounded dependency walk. *)
+  (* An explicit Sel back to its own datatype is a recursive reference like
+     an InSel: the declaration groups the datatypes that reach each other and
+     declares them in one call, so the walk ends and the self reference is a
+     local index (an unbounded dependency walk was the earlier failure). *)
   let rec cyclic : Datatype.t =
     {
       name = "FieldCycle";
@@ -2722,17 +2724,21 @@ let datatype_field_model_cases () =
                   name = "field_cycle";
                   sels = [ Datatype.Sel ("cycle", T_dt.SDT cyclic) ];
                 };
+                (* a base constructor: without one Z3 rejects the
+                   declaration as not well-founded, which says nothing about
+                   the dependency walk *)
+                { name = "field_cycle_end"; sels = [] };
               ];
           };
         ];
     }
   in
-  report "field model: cyclic explicit field dependency is refused"
-    (match guard (fun () -> ZI.update_z3env ctx Set.Poly.empty cyclic) with
-    | Error msg ->
-        String.is_substring msg ~substring:"cyclic datatype field dependency"
-    | Ok _ -> false)
-    ""
+  let result = guard (fun () -> ZI.update_z3env ctx Set.Poly.empty cyclic) in
+  report "field model: cyclic explicit field dependency is declared"
+    (match result with Error _ -> false | Ok env -> Set.length env = 1)
+    (match result with
+    | Error msg -> "raised " ^ msg
+    | Ok env -> sprintf "%d declarations" (Set.length env))
 
 (* Native query predicates are absent from the caller's penv. Test the
    decoder directly; the end-to-end MuStrat game is unstable at the smoke cap. *)

@@ -1,0 +1,18 @@
+/* A two-bucket Cinderella game written the way issy encodes the GenSys games
+   (Samuel, D'Souza, Komondoor, ASE 2023): Cinderella's move is an existential
+   over the next state, one binder per coordinate, whose body is
+   ((move 1 \/ move 2) /\ next) \/ (stay /\ next'), so the equations fixing the
+   bound variables sit one disjunction below the body in the first operand.
+   The optimizer's one-point split must distribute the existential through
+   both levels and remove every bound variable; with only the first level read
+   it kept the existential, and a strategy-based solver had to synthesise the
+   two coordinates as real-valued functions.
+   Stepmother pours 0.5 split freely over buckets a and b; Cinderella empties
+   one bucket, or stays (the buckets swapped).  Emptying the fuller bucket
+   keeps one bucket empty and the other at most 0.5 before each pour, so no
+   bucket exceeds 1.
+   expected: valid */
+Pour (0.0) (0.0)
+s.t.
+Pour (a: real) (b: real): bool =nu forall (d: real). d < 0.0 \/ d > 0.5 \/ Check (a + d) (b + 0.5 - d);
+Check (a: real) (b: real): bool =nu a <= 1.0 /\ b <= 1.0 /\ (exists (q1: real). exists (q2: real). (((q1 = 0.0 /\ q2 = b) \/ (q1 = a /\ q2 = 0.0)) /\ Pour q1 q2) \/ (q1 = a /\ q2 = b /\ Pour q2 q1));

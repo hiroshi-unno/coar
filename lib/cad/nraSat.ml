@@ -334,6 +334,114 @@ let limited_solver ctx rlimit =
   Z3.Solver.reset s;
   s
 
+(* SMT-core attempt (off unless set, see [set_smt_work]): with [Some w], a
+   query without a resource budget ([sat] with no [rlimit]) is first asked of
+   Z3's [smt] tactic -- its CDCL(T) core with the nonlinear arithmetic solver
+   -- within Z3's resource limit [w], before the attempts above.  Why: on
+   queries of the stochastic Horn search's violation step (5 to 20 variables,
+   up to 5,000 atoms, one large disjunction), the Z3 5.1.0 command line
+   answered five of six such queries by the [smt] tactic alone in 0.2 to
+   18.5 s, while the nlsat attempts took about 50 s or did not end within
+   600 s; Z3's own QF_NRA strategy often reached its answer only in its
+   last step, which is that SMT core, after wall-clock-cut nlsat steps.
+   Exactness is that of the other attempts: [Sat] is returned only after the
+   exact re-check below; a model that cannot be read back exactly or fails
+   the re-check, an exhausted limit and any [unknown] move on to the
+   attempts above, which end with an unbounded one; [Unsat] is Z3's
+   refutation of a quantifier-free real formula, the same evidence as the
+   nlsat attempts' [Unsat] and as [incr_check]'s.  A resource limit, not
+   seconds, so the attempt's outcome does not depend on the machine's
+   load.  The limit does not bound all of the attempt's time: on a query of
+   7 variables and 640 atoms that this attempt answers in 0.01-0.4 s, one
+   check ran 160 s while Z3's resource count rose by 67,000 of the
+   2,000,000 allowed, deterministically, when the context had built one
+   more term before the call; a new solver did not change it, a new
+   context did.  So an attempt can hold a caller for minutes without its
+   limit running out. *)
+let smt_work_key : int option ref Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> ref None)
+
+let set_smt_work w = Domain.DLS.get smt_work_key := w
+
+let smt_solvers_key : (int, Z3.Solver.solver) Hashtbl.t Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> Hashtbl.create 2)
+
+(* the [smt] tactic's solver under resource limit [w], one per domain and
+   limit, emptied before each query like the attempts' solvers *)
+let smt_solver ctx w =
+  let tbl = Domain.DLS.get smt_solvers_key in
+  let s =
+    match Hashtbl.find_opt tbl w with
+    | Some s -> s
+    | None ->
+        let s = Z3.Solver.mk_solver_t ctx (Z3.Tactic.mk_tactic ctx "smt") in
+        let ps = Z3.Params.mk_params ctx in
+        Z3.Params.add_int ps (Z3.Symbol.mk_string ctx "rlimit") w;
+        Z3.Solver.set_parameters s ps;
+        Hashtbl.replace tbl w s;
+        s
+  in
+  Z3.Solver.reset s;
+  s
+
+(* [read_model ctx solver ~nvars f]: the model of a satisfiable [check] read
+   back exactly and re-checked against [f]: [Some m] only when
+   [Formula.eval_at m f] holds; [Unknown] when there is no model, a value
+   cannot be read back, or the re-check fails *)
+let read_model ctx solver ~nvars f =
+  match Z3.Solver.get_model solver with
+  | None -> raise (Unknown "Z3 gave no model")
+  | Some model ->
+      let m =
+        Array.init nvars (fun i ->
+            match Z3.Model.eval model (var ctx i) true with
+            | Some e -> ran_of_value ctx e
+            | None -> Ran.of_q Q.zero)
+      in
+      if Formula.eval_at m f then m
+      else raise (Unknown "Z3's model fails the exact re-check")
+
+(* counts of the SMT-core attempts that answered and of those passed on to
+   the nlsat attempts: statistics only, never read by a decision *)
+let smt_answered = Atomic.make 0 (* global-ok: per-process statistics, atomic, never read by a decision *)
+let smt_passed = Atomic.make 0 (* global-ok: per-process statistics, atomic, never read by a decision *)
+
+(* [smt_attempt ctx e ~nvars f]: [Some r] when the SMT-core attempt decides
+   [f] (whose Z3 term is [e]) exactly, [None] when the query goes on to the
+   nlsat attempts *)
+let smt_attempt ctx e ~nvars f =
+  match !(Domain.DLS.get smt_work_key) with
+  | None -> None
+  | Some w ->
+      let solver = smt_solver ctx w in
+      Z3.Solver.add solver [ e ];
+      let t0 = Sys.time () in
+      let r = Z3.Solver.check solver [] in
+      (match trace_min with
+      | Some mn when Sys.time () -. t0 >= mn ->
+          prerr_endline
+            (Printf.sprintf "[nrasat] smt attempt %s %.2fs rlimit=%s vars=%d"
+               (match r with
+               | Z3.Solver.SATISFIABLE -> "sat"
+               | Z3.Solver.UNSATISFIABLE -> "unsat"
+               | Z3.Solver.UNKNOWN ->
+                   "unknown:" ^ Z3.Solver.get_reason_unknown solver)
+               (Sys.time () -. t0)
+               (stat_of solver "rlimit count")
+               nvars)
+      | _ -> ());
+      let answer =
+        match r with
+        | Z3.Solver.UNSATISFIABLE -> Some Unsat
+        | Z3.Solver.UNKNOWN -> None
+        | Z3.Solver.SATISFIABLE -> (
+            match read_model ctx solver ~nvars f with
+            | m -> Some (Sat m)
+            | exception Unknown _ -> None)
+      in
+      Atomic.incr (if Option.is_some answer then smt_answered else smt_passed);
+      answer
+
 (* [sat ?rlimit ~nvars f]: see the header.  With [rlimit], one attempt of
    Z3's QF_NRA strategy within that resource limit (Z3's count of its own
    work, algebraic-number arithmetic included, so independent of the
@@ -342,7 +450,9 @@ let limited_solver ctx rlimit =
    restarts' conflict budget: a query whose cost is the root isolation of
    algebraic numbers makes few conflicts, each of them slow; one such query
    of 260 kB over 5 variables did not end in 200 s in-process, and the
-   Z3 5.1.0 command line answered unknown at rlimit 5,000,000 in 2.5 s. *)
+   Z3 5.1.0 command line answered unknown at rlimit 5,000,000 in 2.5 s.
+   Without [rlimit], the SMT-core attempt (when [set_smt_work] set one) comes
+   before the attempts and answers only when it decides exactly. *)
 let sat ?rlimit ~nvars (f : Formula.t) =
   let ctx = Domain.DLS.get ctx_key in
   let e = expr_of_formula ctx f in
@@ -371,31 +481,26 @@ let sat ?rlimit ~nvars (f : Formula.t) =
     | Z3.Solver.UNKNOWN when k <= budgeted_attempts -> attempt (k + 1)
     | r -> (solver, r)
   in
-  let solver, r =
-    match rlimit with
-    | None -> attempt 0
-    | Some l ->
-        let solver = limited_solver ctx l in
-        Z3.Solver.add solver [ e ];
-        (solver, Z3.Solver.check solver [])
+  let decide () =
+    let solver, r =
+      match rlimit with
+      | None -> attempt 0
+      | Some l ->
+          let solver = limited_solver ctx l in
+          Z3.Solver.add solver [ e ];
+          (solver, Z3.Solver.check solver [])
+    in
+    match r with
+    | Z3.Solver.UNSATISFIABLE -> Unsat
+    | Z3.Solver.UNKNOWN ->
+        raise
+          (Unknown
+             ("Z3 answered unknown: " ^ Z3.Solver.get_reason_unknown solver))
+    | Z3.Solver.SATISFIABLE -> Sat (read_model ctx solver ~nvars f)
   in
-  match r with
-  | Z3.Solver.UNSATISFIABLE -> Unsat
-  | Z3.Solver.UNKNOWN ->
-      raise
-        (Unknown ("Z3 answered unknown: " ^ Z3.Solver.get_reason_unknown solver))
-  | Z3.Solver.SATISFIABLE -> (
-      match Z3.Solver.get_model solver with
-      | None -> raise (Unknown "Z3 gave no model")
-      | Some model ->
-          let m =
-            Array.init nvars (fun i ->
-                match Z3.Model.eval model (var ctx i) true with
-                | Some e -> ran_of_value ctx e
-                | None -> Ran.of_q Q.zero)
-          in
-          if Formula.eval_at m f then Sat m
-          else raise (Unknown "Z3's model fails the exact re-check"))
+  match if Option.is_none rlimit then smt_attempt ctx e ~nvars f else None with
+  | Some r -> r
+  | None -> decide ()
 
 (* [pin x a]: a quantifier-free formula whose only solution in variable [x]
    is the real algebraic number [a]: [x = q] for a rational, and otherwise

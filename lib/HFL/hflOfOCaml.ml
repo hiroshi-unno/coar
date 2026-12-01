@@ -198,13 +198,15 @@ let of_structure (str : P.structure) =
   | [] -> refuse "no equations"
   | _ -> refuse "more than one recursive group"
 
+let parse_implementation_with parse_impl lexbuf filename =
+  try parse_impl lexbuf
+  with exn when not (Common.Timer.is_async exn) ->
+    refuse "%s: OCaml syntax error (%s)" filename (Exn.to_string exn)
+
 let parse ?(filename = "") text =
   let lexbuf = Lexing.from_string text in
   Lexing.set_filename lexbuf filename;
-  let str =
-    try Parse.implementation lexbuf
-    with exn -> refuse "%s: OCaml syntax error (%s)" filename (Exn.to_string exn)
-  in
+  let str = parse_implementation_with Parse.implementation lexbuf filename in
   let hes = of_structure str in
   try HflTyping.infer hes
   with HflTyping.Error msg -> refuse "%s: %s" filename msg

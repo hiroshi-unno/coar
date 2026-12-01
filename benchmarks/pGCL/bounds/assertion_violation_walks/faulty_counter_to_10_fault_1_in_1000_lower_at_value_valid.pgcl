@@ -1,0 +1,35 @@
+# Source: A. Abate, A. Edwards, M. Giacobbe, H. Punchihewa, D. Roy, "Quantitative Verification with Neural
+# Networks", LMCS 22(2:4), 2026, doi:10.46298/lmcs-22(2:4)2026: Listing 1 (faulty loop) (p. 4:21), Table 1 (p. 4:17), written by hand
+# from the listing as an integer pGCL program (see README.md in this directory).
+# Translation: `while G do assert (A); body od` is `while (G & A) { body }`, and the probability that the assertion
+# fails is the expectation of [G & not A] when that loop exits; `p ~ Bernoulli(r); if p == 1 then S else T` is the
+# probabilistic choice {S}[r]{T}.
+# Listing: error = 0; i = 0; while i < 10 do assert (error == 0); p ~ Bernoulli(0.999);
+#   if p == 1 then q ~ Bernoulli(0.5); if q == 1 then i += 1 fi else error = 1 fi od.
+# Value: the probability that the assertion fails.  A fault leaves i < 10, so the next iteration fails the
+# assertion (error is 0 or 1, so `not (error == 0)` is error = 1); with error = 0 the probability is P(i) = 0 for
+# i >= 10, else 1/1000 + 999/1000 (1/2 P(i + 1) + 1/2 P(i)).  Each level is left by an increment before a fault
+# with probability 999/1001, so P(0) = 1 - (999/1001)^10 = 20000240000504000240000020000/1010045120210252210120045010001 ~ 0.019801.
+# The paper's printed upper bounds for this row (0.0181, 0.0195, 0.0184) are below this value of the program AS
+# LISTED; the article, its arXiv version and its CONCUR 2023 version link no artifact that would say whether the
+# program the authors ran differs from the listing.
+#
+# This file: asked a lower bound at the exact value, >= the rational in the query.
+# Expected: valid.
+int error;
+int i;
+
+error := 0;
+i := 0;
+while ((i < 10) & (error = 0)) {
+	{
+		{
+			i := i + 1;
+		}[(1.0 / 2.0)]{
+			skip;
+		}
+	}[(999.0 / 1000.0)]{
+		error := 1;
+	}
+}
+?Ex [[(i < 10) & (error = 1)]] >= (20000240000504000240000020000.0 / 1010045120210252210120045010001.0)

@@ -1,5 +1,5 @@
-# qvbs-dtmc-qhes: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); pinned 2026-11-23 from three identical
-# runs (two converter versions of branch benchauto3-1123 and the converter of develop 8005264e9c, per family) under Python 3.10.18.
+# qvbs-dtmc-qhes: every file script/fetch/convert.sh writes for this entry (converter, path, sha256); the same bytes
+# came out of three runs under Python 3.10.18.
 gen_qvbs_dtmc_qhes.py	benchmarks/QFL/bounds/qvbs-dtmc/brp_MAX2_N16_p1_lb_valid.qhes	741475caa7500218edc8de88c157e814d620d9fad8e8f586b614e54383d14b3c
 gen_qvbs_dtmc_qhes.py	benchmarks/QFL/bounds/qvbs-dtmc/brp_MAX2_N16_p1_ub_valid.qhes	1ae721a4890e7a8395255d5d95862525385fd7f2f494a5729e4d4710c914ac3c
 gen_qvbs_dtmc_qhes.py	benchmarks/QFL/bounds/qvbs-dtmc/brp_MAX2_N16_p2_lb_valid.qhes	8fb6e8ec2c03db6b61fd536a1c6bbfefb412c36595381d2a017b980497134abb

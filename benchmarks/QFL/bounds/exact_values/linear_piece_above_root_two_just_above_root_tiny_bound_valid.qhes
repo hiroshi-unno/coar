@@ -1,0 +1,11 @@
+/* A draw z on [1, 2]; when z^2 >= 2 and z <= x a second draw w on [0, 1] succeeds iff z + w <= x, so the value is the
+   integral over z of the piece x - z on the sector sqrt 2 <= z <= x (for x in [sqrt 2, 2]):
+   P(x) = (x - sqrt 2)^2 / 2.  At x = 1.4142135624, which is 2.7e-11 above sqrt 2, P is about 3.6e-22, so the bound
+   1e-20 holds.  The sector's lower end sqrt 2 is irrational: an integration that replaces it by a rational just above
+   it, checked only at one sample point of the cell sqrt 2 < x < 2, integrates the piece's polynomial from that
+   rational down to x where x lies below it, and reads a value near (r0 - x)^2 / 2, far above 1e-20, as a lower bound.
+   The siblings linear_piece_above_root_two_at_nineteen_tenths_*.qhes ask at x = 1.9, away from the root. */
+P 1.4142135624 <= 0.00000000000000000001
+s.t.
+P (x : real) : real =mu
+  rnd z in [1.0, 2.0]. if z * z >= 2.0 and z <= x then (rnd w in [0.0, 1.0]. if z + w <= x then 1.0 else 0.0) else 0.0;

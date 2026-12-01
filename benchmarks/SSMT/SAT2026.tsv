@@ -10,8 +10,7 @@
 #   logic            the logic directory under benchmarks/SSMT/
 #   value            the formula's probability; `exact` = derived exactly by hand; `computed` = the A<c> games:
 #                    value at x = 0 an exact lower bound by hand, the value itself computed exactly by MuCyc's
-#                    CAD elimination engine (commit e8e6eaf2d2, 2026-11-07), equal to that
-#                    bound; they were numeric (grid) estimates until then
+#                    CAD elimination engine, equal to that bound
 #   expected         the answer of -p smt with MuCyc's default threshold 1/2: sat iff value > 1/2 (strict);
 #                    `unsat (boundary)` where the value is exactly 1/2, a sampling answer there being a draw;
 #   threshold_sat    the file asking at a hundredth below the value (expected sat), or -

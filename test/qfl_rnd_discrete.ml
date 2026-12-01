@@ -8,7 +8,7 @@
    side as a function of the function variables.
 
    Checked here, with no solver run:
-   1. on the ten in-house files of benchmarks/QFL/stochastic_horn whose draws
+   1. on the ten in-house files of benchmarks/QFL/bounds/exact_values whose draws
       are all discrete, against their weighted twins in test/qfl_rnd_discrete/
       (the same equations written by hand as weighted sums): after the rewrite
       no binder is left, and every equation's body and the query's bound
@@ -53,7 +53,7 @@ let names =
     "unbounded_walk_reach_zero_one_third_valid";
   ]
 
-let original n = "benchmarks/QFL/stochastic_horn/" ^ n ^ ".qhes"
+let original n = "benchmarks/QFL/bounds/exact_values/" ^ n ^ ".qhes"
 let twin n = "test/qfl_rnd_discrete/" ^ n ^ ".qhes"
 let failures = ref 0
 let checks = ref 0

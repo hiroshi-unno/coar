@@ -201,6 +201,136 @@ let verify step llmodule =
       Outcome.stop
         (Internal_error (Printf.sprintf "after %s: %s" step (String.trim message)))
 
+(* -- 2a. An arbitrary value for a left shift clang's check rejects ----- *)
+
+(* The handler number clang 19 gives the shift checks (ShiftOutOfBounds) in
+   [llvm.ubsantrap(i8 N)] *)
+let shift_trap_handler = 20L
+
+let is_shift_trap instr =
+  calls_named "llvm.ubsantrap" instr
+  && Llvm.int64_of_const (Llvm.operand instr 0) = Some shift_trap_handler
+
+(* The non-debug instructions of [block], in order. *)
+let block_instrs block =
+  List.filter
+    (fun i -> not (is_debug_call i))
+    (Llvm.fold_right_instrs (fun i acc -> i :: acc) block [])
+
+let users v = Llvm.fold_left_uses (fun acc use -> Llvm.user use :: acc) [] v
+
+(* For the reading in which an overflowing signed operation yields an
+   arbitrary value of its type (--signed-overflow=arbitrary), the left
+   shift.  A C left shift carries no [nsw], so the translation cannot see
+   its overflow; the input is compiled with clang's
+   [-fsanitize=shift-base -fsanitize-trap=shift-base], whose check of a
+   signed left shift branches to a block holding only
+   [llvm.ubsantrap(i8 20)] and [unreachable] when the shifted value is
+   negative or a bit would reach or pass the sign bit (C11 makes both
+   undefined), and otherwise to the block that starts with the checked
+   [shl].  Each such check is rewritten so that the shift yields an
+   arbitrary value of its type where the check fails:
+
+     P: br i1 %ok, label %S, label %T      P: br label %S
+     S: %r = shl iN %a, %b            ==>  S: %r = shl iN %a, %b
+                                              %h = call iN @__VERIFIER_nondet_sN()
+                                              %r2 = select i1 %ok, iN %r, iN %h
+
+   every other use of [%r] reading [%r2], and the trap block deleted.  The
+   translation reads the call as a fresh value of the signed N-bit type,
+   held as the mode holds any value of that width.  The shift itself is
+   kept, so a shift by the width or more is still UB.  A negative shifted
+   value also fails the check, so it too yields an arbitrary value: C11
+   makes it undefined as well, and the direct LLVM translation reads it
+   the same way.
+   Contract: run before every other pass, on clang's -O0 output; a trap of
+   another check is left alone; a shift check whose shape is not this one
+   (a trap block with more than one predecessor, a successor with another
+   predecessor or not starting with [shl], a width other than 8, 16, 32 or
+   64, a module that defines [__VERIFIER_nondet_sN] itself) stops the
+   translation as unknown, never a silent stop.  Without the compiler's
+   check the input has no trap block and nothing changes. *)
+let havoc_rejected_shifts llmodule =
+  let ctx = Llvm.module_context llmodule in
+  let refuse fmt =
+    Printf.ksprintf
+      (fun m -> Outcome.stop (Unknown ("--signed-overflow=arbitrary: " ^ m)))
+      fmt
+  in
+  let nondet_function ty =
+    let n = Llvm.integer_bitwidth ty in
+    if not (List.mem n [ 8; 16; 32; 64 ]) then refuse "a left shift of i%d" n;
+    let name = Printf.sprintf "__VERIFIER_nondet_s%d" n in
+    match Llvm.lookup_function name llmodule with
+    | None -> Llvm.declare_function name (Llvm.function_type ty [||]) llmodule
+    | Some fn
+      when Llvm.is_declaration fn
+           &&
+           let rt = Llvm.return_type (Ir.global_value_type fn) in
+           Llvm.classify_type rt = Llvm.TypeKind.Integer
+           && Llvm.integer_bitwidth rt = n ->
+        fn
+    | Some _ -> refuse "the module defines %s itself" name
+  in
+  let rewrite trap_block =
+    match users (Llvm.value_of_block trap_block) with
+    | [ br ] when Llvm.is_conditional br ->
+        let cond = Llvm.condition br in
+        let s0 = Llvm.successor br 0 and s1 = Llvm.successor br 1 in
+        let ok_first, next =
+          if s1 == trap_block then (true, s0) else (false, s1)
+        in
+        if (not ok_first) && not (s0 == trap_block) then
+          refuse "a shift check not branching to its trap";
+        (match users (Llvm.value_of_block next) with
+        | [ only ] when only == br -> ()
+        | _ -> refuse "the block after a shift check has another predecessor");
+        let shl =
+          match block_instrs next with
+          | first :: _ when Llvm.instr_opcode first = Llvm.Opcode.Shl -> first
+          | _ -> refuse "the block after a shift check does not start with the shift"
+        in
+        let ty = Llvm.type_of shl in
+        let fn = nondet_function ty in
+        let builder = Llvm.builder ctx in
+        Llvm.position_builder (Llvm.instr_succ shl) builder;
+        (match Llvm.metadata shl (Llvm.mdkind_id ctx "dbg") with
+        | Some location -> Llvm.set_current_debug_location builder location
+        | None -> ());
+        let h = Llvm.build_call (Llvm.function_type ty [||]) fn [||] "shift_havoc" builder in
+        let chosen =
+          if ok_first then Llvm.build_select cond shl h "shift_value" builder
+          else Llvm.build_select cond h shl "shift_value" builder
+        in
+        Llvm.replace_all_uses_with shl chosen;
+        Llvm.set_operand chosen (if ok_first then 1 else 2) shl;
+        Llvm.position_builder (Llvm.instr_succ br) builder;
+        (match Llvm.metadata br (Llvm.mdkind_id ctx "dbg") with
+        | Some location -> Llvm.set_current_debug_location builder location
+        | None -> Llvm.clear_current_debug_location builder);
+        ignore (Llvm.build_br next builder);
+        Llvm.delete_instruction br;
+        Llvm.delete_block trap_block
+    | _ -> refuse "a shift trap block not reached by one conditional branch"
+  in
+  Llvm.iter_functions
+    (fun fn ->
+      if not (Llvm.is_declaration fn) then
+        let traps =
+          Llvm.fold_left_blocks
+            (fun acc block ->
+              match block_instrs block with
+              | [ call; unreachable ]
+                when is_shift_trap call
+                     && Llvm.instr_opcode unreachable = Llvm.Opcode.Unreachable ->
+                  block :: acc
+              | _ -> acc)
+            [] fn
+        in
+        List.iter rewrite traps)
+    llmodule;
+  verify "the arbitrary value of a rejected left shift" llmodule
+
 (* -- 3. Tail-call elimination ----------------------------------------- *)
 
 let rec skip_debug_calls (pos : (Llvm.llbasicblock, Llvm.llvalue) Llvm.llpos) =

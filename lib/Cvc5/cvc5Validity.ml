@@ -1,6 +1,11 @@
 open Core
 open Ast.LogicOld
 
+(* Failures local to the cvc5 adapter are declined.  Exceptions that terminate
+   the enclosing computation, including resource exhaustion and wrappers
+   carrying one, must reach its owner. *)
+let recoverable_failure e = not (Common.Timer.is_async e)
+
 (* A validity proof asked of cvc5 as a separate process, for a caller that
    reads only a proof.
 
@@ -321,21 +326,176 @@ let cvc5_text z3_text =
       Some (Buffer.contents buffer ^ "(check-sat)\n")
   with Invalid_argument _ -> None
 
+(* How one call of an external solver process ended, read so that a refused
+   or aborted call is seen as such rather than as "no answer".  The buckets:
+   - [Unsat], [Sat], [Unknown]: the first line of the output that is not a
+     positioned warning ([answer_lines] below) is that answer
+     ([Unsat] also needs a zero exit status, so a process that printed
+     [unsat] and then ended abnormally proves nothing, as before);
+   - [Timeout]: [timeout] ended it (status 124, or 137 after the SIGKILL that
+     follows its grace second -- a SIGKILL from elsewhere, such as a memory
+     cap, also gives 137 and is not told apart), or the solver reported its
+     own time limit ([timeout] from z3 [-T], [interrupted by timeout] from
+     cvc5 [--tlimit], which cvc5 1.4.2 prints before it aborts);
+   - [Parse_error]: an [(error ...)] answer naming a parse error, which is
+     text this tree wrote that the solver does not read;
+   - [Other_error]: any other [(error ...)] answer or unrecognised first line;
+   - [Crashed n]: the process ended by signal [n] other than a kill by the
+     clock (for example SIGABRT from a failed internal assertion);
+   - [No_output]: it exited 0 and printed nothing (a non-zero exit with no
+     output is an [Other_error]).
+   Counting these changes no answer: only [Unsat] passes, exactly when the
+   process exited 0 with [unsat] first, which is what was passed before. *)
+type outcome =
+  | Unsat
+  | Sat
+  | Unknown
+  | Timeout
+  | Parse_error
+  | Other_error
+  | Crashed of int
+  | No_output
+
+let outcome_name = function
+  | Unsat -> "unsat"
+  | Sat -> "sat"
+  | Unknown -> "unknown"
+  | Timeout -> "timeout"
+  | Parse_error -> "parse-error"
+  | Other_error -> "error"
+  | Crashed _ -> "crashed"
+  | No_output -> "none"
+
+let status_marker = "__coar_status="
+
+(* [run_with_status ~secs tool args]: the output lines (stderr merged) of
+   [timeout -k 1 secs tool args] and its exit status ([None] when the status
+   line was not read).  Run through a shell that prints the status, so a
+   non-zero status is a value and not an exception, and the output is kept
+   either way.  The status line is put on a line of its own even when the
+   output did not end with a newline. *)
+let run_with_status ~secs tool args =
+  let lines =
+    Common.Util.Command.sync_command "sh"
+      ([
+         "-c";
+         "timeout -k 1 \"$@\"; s=$?; printf '\\n" ^ status_marker ^ "%d\\n' \"$s\"";
+         "sh";
+         Int.to_string secs;
+         Common.Util.Command.resolve_tool tool;
+       ]
+      @ args)
+      []
+  in
+  let status = ref None in
+  let out =
+    List.filter_map lines ~f:(fun l ->
+        match String.substr_index l ~pattern:status_marker with
+        | None -> Some l
+        | Some i ->
+            status :=
+              Int.of_string_opt
+                (String.strip
+                   (String.drop_prefix l (i + String.length status_marker)));
+            if i = 0 then None else Some (String.prefix l i))
+  in
+  (* the separator line the status printing adds *)
+  let out =
+    match List.rev out with "" :: rest -> List.rev rest | _ -> out
+  in
+  (out, !status)
+
+(* [is_location_diagnostic l]: [l] has the shape [PATH:LINE.COLUMN: MESSAGE]
+   -- a path with no blank, then two decimal numbers -- which is how cvc5
+   prints a warning about a position of its input.  cvc5 1.4.2 prints four
+   such lines to standard error, before its answer, for a text with no
+   [(set-logic ...)] ("No set-logic command was given before this point.",
+   "cvc5 will make all theories available.", ...), and then answers the text
+   as under [(set-logic ALL)].  No answer line has this shape: [unsat], [sat],
+   [unknown], [timeout], an [(error "...")] (whose location, if any, is
+   inside the parenthesis), a model's S-expressions and a statistics line
+   [name = value] all fail it. *)
+let is_location_diagnostic l =
+  let is_number s = (not (String.is_empty s)) && String.for_all s ~f:Char.is_digit in
+  match String.substr_index l ~pattern:": " with
+  | None -> false
+  | Some i -> (
+      match String.rsplit2 (String.prefix l i) ~on:':' with
+      | Some (path, position)
+        when (not (String.is_empty path))
+             && not (String.exists path ~f:Char.is_whitespace) -> (
+          match String.lsplit2 position ~on:'.' with
+          | Some (line, column) -> is_number line && is_number column
+          | None -> false)
+      | _ -> false)
+
+(* [answer_lines lines]: [lines] without cvc5's positioned warnings
+   ([is_location_diagnostic]).  The output is read with standard error merged,
+   and a warning before the answer used to be taken for the answer: every call
+   on a text without [set-logic] was classified [Other_error], so its [unsat]
+   was never read.  Dropping a warning changes neither the question nor what
+   cvc5 decided, only where its answer is looked for. *)
+let answer_lines lines = List.filter lines ~f:(Fn.non is_location_diagnostic)
+
+(* [classify ~status lines]: the outcome of a call whose merged output was
+   [lines] and whose exit status was [status], read from the first line that
+   is not a positioned warning ([answer_lines]). *)
+let classify ~status lines =
+  let lines = answer_lines lines in
+  let first =
+    Option.value_map (List.hd lines) ~default:"" ~f:String.strip
+  in
+  let mentions s = List.exists lines ~f:(String.is_substring ~substring:s) in
+  match status with
+  | Some (124 | 137) -> Timeout
+  (* cvc5 1.4.2 ends a call that reaches its [--tlimit] by printing [cvc5
+     interrupted by timeout.] and aborting, exit status 134 (SIGABRT, with a
+     core where cores are on): a timeout, not a crash *)
+  | _ when mentions "interrupted by timeout" -> Timeout
+  | Some s when s > 128 -> Crashed (s - 128)
+  | _ -> (
+      match first with
+      | "unsat" when Option.equal Int.equal status (Some 0) -> Unsat
+      | "sat" -> Sat
+      | "unknown" -> Unknown
+      | "timeout" -> Timeout
+      | ""
+        when Option.equal Int.equal status (Some 0)
+             && List.for_all lines ~f:(fun l -> String.is_empty (String.strip l))
+        ->
+          No_output
+      | _ when String.is_prefix first ~prefix:"(error" ->
+          if String.is_substring (String.lowercase first) ~substring:"parse error"
+          then Parse_error
+          else Other_error
+      | _ -> Other_error)
+
+(* the first [n] lines of [lines] as one word for a record of [key=value]
+   fields: lines joined by [|], whitespace written [_] *)
+let excerpt ?(n = 3) lines =
+  String.prefix
+    (String.map
+       (String.concat ~sep:"|" (List.map (List.take lines n) ~f:String.strip))
+       ~f:(fun c -> if Char.is_whitespace c then '_' else c))
+    300
+
 (* An optional record of every call, read from the environment per call and off
    unless set; it changes no answer.  [COAR_CVC5_RETRY_LOG=<file>] appends one
    line per call to <file>:
      cvc5-retry site=<s> size=<n> ms=<budget> rlimit=<n|-> outcome=<o>
        wall_ms=<t> ru=<units|->
-   where [outcome] is cvc5's first answer line ([unsat], [sat], [unknown]),
-   [error] (failure to read an answer, including abnormal termination) or
-   [none] (no output), and [ru] is cvc5's own
+   where [outcome] is the call's [outcome_name] ([unsat], [sat], [unknown],
+   [timeout], [parse-error], [error], [crashed] or [none]; a crash also
+   records its signal and an error or a crash the first lines cvc5 printed),
+   and [ru] is cvc5's own
    count of the resource units it spent ([resource::resourceUnitsUsed], read
    from [--stats --stats-internal], which the record adds to the command line;
    a process killed by the wall clock prints none).  The units are what a
    resource limit ([--rlimit-per]) counts, so the record is what a budget in
    units, rather than in milliseconds, is chosen from.
-   The command helper does not expose the termination cause here: elapsed
-   time records duration and cannot distinguish a kill from a late error.
+   Each call also counts its outcome as the event
+   [cvc5-outcome/<site>/<outcome>] beside [cvc5-call/ladder], so a phase
+   report says how the calls ended, not only how many there were.
    [COAR_CVC5_RETRY_DUMP=<dir>] also writes each text asked to <dir>, so that a
    question can be asked again outside the run.  Both are read at each call
    (one lookup beside starting a process). *)
@@ -362,7 +522,7 @@ let append_log line =
       with e when not (Common.Timer.is_async e) -> ())
 
 (* [true] iff cvc5 run on [text] within [ms] milliseconds prints [unsat]
-   first; [trace] is given what it printed first (or why nothing was read).
+   first (after any positioned warning, [answer_lines]); [trace] is given what it printed first (or why nothing was read).
    [rlimit], when given, is also passed as [--rlimit-per]: cvc5 then stops
    after that many of its resource units and answers [unknown], a count that
    does not depend on the machine's load; [ms] stays as cvc5's time limit and
@@ -411,15 +571,16 @@ let unsat_within ?(trace = fun _ -> ()) ?rlimit ?(site = "ladder") ?size
       with e when not (Common.Timer.is_async e) -> ())
     ~f:(fun () ->
       Out_channel.write_all file ~data:text;
+      let counted outcome =
+        (* counted only: how the call ended; changes nothing *)
+        Common.PhaseTime.event_here
+          (sprintf "cvc5-outcome/%s/%s" site (outcome_name outcome))
+      in
       match
-        Common.Util.Command.sync_command "timeout"
-          ([
-             "-k";
-             "1";
-             Int.to_string (((ms + 999) / 1000) + 1);
-             Common.Util.Command.resolve_tool "cvc5";
-             sprintf "--tlimit=%d" ms;
-           ]
+        run_with_status
+          ~secs:(((ms + 999) / 1000) + 1)
+          "cvc5"
+          ([ sprintf "--tlimit=%d" ms ]
           @ List.filter extra_options ~f:(fun o ->
                 not (List.mem (options_for text) o ~equal:String.equal))
           @ options_for text
@@ -428,33 +589,38 @@ let unsat_within ?(trace = fun _ -> ()) ?rlimit ?(site = "ladder") ?size
               [ sprintf "--rlimit-per=%d" r ])
           @ (if logging then [ "--stats"; "--stats-internal" ] else [])
           @ [ file ])
-          []
       with
-      | lines -> (
-          (* the statistics, when asked for, go to the same stream and are not
-             an answer *)
-          match
-            List.filter lines ~f:(fun l -> not (logging && is_stats_line l))
-          with
+      | lines, status -> (
+          (* the statistics, when asked for, and cvc5's positioned warnings go
+             to the same stream and are not an answer; [trace] and so the
+             memo of [unsat_within_memo] read the answer's own first line *)
+          let answer =
+            answer_lines
+              (List.filter lines ~f:(fun l -> not (logging && is_stats_line l)))
+          in
+          let outcome = classify ~status answer in
+          counted outcome;
+          let detail =
+            match outcome with
+            | Crashed n -> sprintf " signal=%d first=%s" n (excerpt answer)
+            | Parse_error | Other_error -> sprintf " first=%s" (excerpt answer)
+            | _ -> ""
+          in
+          record (outcome_name outcome ^ detail) lines;
+          match answer with
           | first :: _ ->
-              let first = String.strip first in
-              trace (String.prefix first 200);
-              record
-                (match first with
-                | "unsat" | "sat" | "unknown" -> first
-                | _ -> "error")
-                lines;
-              String.equal first "unsat"
+              trace (String.prefix (String.strip first) 200);
+              (match outcome with Unsat -> true | _ -> false)
           | [] ->
               trace "no output";
-              record "none" lines;
               false)
-      | exception e when not (Common.Timer.is_interrupt e) ->
+      | exception e when recoverable_failure e ->
           let msg =
             match e with
             | Common.Util.Command.Shell_error out -> out
             | _ -> Exn.to_string e
           in
+          counted Other_error;
           trace ("no answer read: " ^ String.prefix (String.strip msg) 200);
           record "error" (String.split_lines msg);
           false)
@@ -630,6 +796,22 @@ let fp_bits_for_cvc5 phi =
         in
         Some (Formula.mk_imply (Formula.and_of hyps) phi')
 
+(* [for_cvc5 z3_text]: the text cvc5 is asked for [z3_text], a question in Z3's
+   own printing with no [check-sat] -- Z3's indexed spelling of a recursive
+   function's application made plain when [unindex_recursive_enabled ()]
+   ([unindex_recursive_text]), then the operator spellings and reserved names
+   adjusted ([cvc5_text]), which also appends [(check-sat)].  [None] when either
+   rewrite declines; the caller then does not ask.  Each rewrite asks the same
+   question, so an [unsat] of the result is an [unsat] of [z3_text].  Every
+   route that hands Z3's printing to cvc5 goes through here: a route that
+   skipped it gave cvc5 [((_ f 0) x)] for a recursive [f], which cvc5 refuses
+   at parse time ("Unknown indexed function"), so that route never read a
+   question mentioning a recursive function. *)
+let for_cvc5 z3_text =
+  if unindex_recursive_enabled () then
+    Option.bind (unindex_recursive_text z3_text) ~f:cvc5_text
+  else cvc5_text z3_text
+
 (* [prepared_text ~hoist_sorts ~id fenv phi]: the SMT-LIB text of the negation
    of [phi] that cvc5 is asked, or [None] when it cannot be written safely *)
 let prepared_text ?(trace = fun _ -> ()) ~hoist_sorts ~id fenv phi =
@@ -641,18 +823,14 @@ let prepared_text ?(trace = fun _ -> ()) ~hoist_sorts ~id fenv phi =
       match
         Z3Smt.Z3interface.elimination_query_text ~id fenv [ Formula.negate phi ]
       with
-      | exception e when not (Common.Timer.is_interrupt e) ->
+      | exception e when recoverable_failure e ->
           trace "not asked: the question could not be printed";
           None
       | z3_text -> (
           let z3_text =
             if hoist_sorts then hoist_sort_declarations z3_text else z3_text
           in
-          match
-            if unindex_recursive_enabled () then
-              Option.bind (unindex_recursive_text z3_text) ~f:cvc5_text
-            else cvc5_text z3_text
-          with
+          match for_cvc5 z3_text with
           | None ->
               trace "not asked: the text cannot be translated safely for cvc5";
               None
@@ -680,115 +858,253 @@ let valid_within ?(trace = fun _ -> ()) ?(hoist_sorts = false) ?rlimit ?site
    one-step ones), so a question with a floating-point symbol is given to both
    at once rather than to cvc5 after Z3 gives up.
 
-   [start_valid ~ms ~id fenv phi] writes the text [valid_within] would ask and
-   starts cvc5 on it as a process of its own, with [--tlimit=ms]; [None] when
-   no text can be written or cvc5 cannot be started.  [finish p] waits for it
+   [with_valid_race ~ms ~id fenv phi f] writes the text [valid_within] would
+   ask and starts cvc5 on it as a process of its own, with [--tlimit=ms]; it
+   calls [f None] when no text can be written or cvc5 cannot be started, and
+   otherwise calls [f (Some p)] while it owns the process.  [finish p] waits for it
    (killing it [ms] + 1000 ms after its start at the latest) and is [true]
    only when cvc5 printed [unsat] first, i.e. [phi] is proved valid; [cancel p]
-   kills it.  Each of [finish] and [cancel] removes the file and reaps the
-   process, and exactly one of them is called for each started proof.  As in
+   kills it.  [finish] and [cancel] are idempotent, and the scope cancels an
+   unfinished proof when [f] returns or raises.  As in
    [valid_within], a [sat] from cvc5 is never read: only a proof counts, so the
    race can turn an undecided native answer into a proof and change nothing
    else. *)
+type read_claim = { mutable proved : bool }
+type pending_state = Starting | Running | Reading of read_claim | Done of bool
+
 type pending = {
-  pid : Pid.t;
-  stdout : Core_unix.File_descr.t;
-  file : string;
+  mutable pid : Pid.t option;
+  mutable setup_fds : Core_unix.File_descr.t list;
+  query_file : string;
+  output_file : string;
   started : Time_ns.t;
   ms : int;
+  lock : Stdlib.Mutex.t;
+  mutable state : pending_state;
 }
 
 let race_started = Atomic.make 0 (* global-ok: a per-process event count, read by tests only *)
 let race_proved = Atomic.make 0 (* global-ok: a per-process event count, read by tests only *)
+let reading_claim_hook = Atomic.make (fun () -> ()) (* global-ok: process-wide deterministic test injection, inert in production *)
 
-let start_valid ~ms ~id fenv phi =
-  match prepared_text ~hoist_sorts:false ~id fenv phi with
-  | None -> None
-  | Some text -> (
-      let n = Atomic.fetch_and_add file_count 1 in
-      let file =
-        sprintf "temp_race_cvc5_p%d_%d.smt2"
-          (Pid.to_int @@ Core_unix.getpid ())
-          n
-      in
-      try
-        Out_channel.write_all file ~data:text;
-        let info =
-          Core_unix.create_process
-            ~prog:(Common.Util.Command.resolve_tool "cvc5")
-            ~args:
-              ([ sprintf "--tlimit=%d" ms ]
-              @ options_for text @ recursive_options text @ [ file ])
-        in
-        Core_unix.close info.stdin;
-        Core_unix.close info.stderr;
-        Atomic.incr race_started;
-        Common.PhaseTime.event_here "cvc5-call/fp-race";
-        Some
-          {
-            pid = info.pid;
-            stdout = info.stdout;
-            file;
-            started = Common.Clock.now_ns ();
-            ms;
-          }
-      with e when not (Common.Timer.is_async e) ->
-        (try Core_unix.unlink file
-         with e when not (Common.Timer.is_async e) -> ());
-        None)
+let control_signals =
+  [ Stdlib.Sys.sigalrm; Stdlib.Sys.sigvtalrm; Stdlib.Sys.sigint ]
 
-let reap p =
-  (try ignore (Core_unix.waitpid p.pid : Core_unix.Exit_or_signal.t)
-   with e when not (Common.Timer.is_async e) -> ());
-  (try Core_unix.close p.stdout
-   with e when not (Common.Timer.is_async e) -> ());
-  try Core_unix.unlink p.file with e when not (Common.Timer.is_async e) -> ()
+let with_control_signals_blocked f =
+  let old =
+    Caml_threads.Thread.sigmask Caml_unix.SIG_BLOCK control_signals
+  in
+  Exn.protect ~f ~finally:(fun () ->
+      ignore
+        (Caml_threads.Thread.sigmask Caml_unix.SIG_SETMASK old : int list))
+
+let unlink_quietly file =
+  try Core_unix.unlink file with Core_unix.Unix_error _ -> ()
+
+let cleanup_files p =
+  with_control_signals_blocked (fun () ->
+      List.iter p.setup_fds ~f:(fun fd ->
+          try Core_unix.close fd with Core_unix.Unix_error _ -> ());
+      p.setup_fds <- [];
+      unlink_quietly p.query_file;
+      unlink_quietly p.output_file)
+
+let rec waitpid_owned pid =
+  match Core_unix.waitpid pid with
+  | status -> status
+  | exception Core_unix.Unix_error (Caml_unix.EINTR, _, _) -> waitpid_owned pid
 
 let cancel p =
-  (try ignore (Signal_unix.send Signal.kill (`Pid p.pid) : [ `Ok | `No_such_process ])
-   with e when not (Common.Timer.is_async e) -> ());
-  reap p
+  let cleanup = ref false in
+  with_control_signals_blocked (fun () ->
+      let () =
+        Stdlib.Mutex.protect p.lock (fun () ->
+            match (p.state, p.pid) with
+            | Done _, _ | Reading _, _ -> ()
+            | Starting, _ ->
+                p.state <- Done false;
+                cleanup := true
+            | Running, None ->
+                p.state <- Done false;
+                cleanup := true
+            | Running, Some pid ->
+                (try
+                   ignore
+                     (Signal_unix.send Signal.kill (`Pid pid)
+                       : [ `Ok | `No_such_process ])
+                 with Core_unix.Unix_error _ -> ());
+                (try ignore (waitpid_owned pid : Core_unix.Exit_or_signal.t)
+                 with Core_unix.Unix_error _ -> ());
+                p.state <- Done false;
+                cleanup := true)
+      in
+      if !cleanup then cleanup_files p)
 
 let finish p =
   let deadline = Time_ns.add p.started (Time_ns.Span.of_int_ms (p.ms + 1000)) in
+  let claim = { proved = false } in
+  let publish_read_result () =
+    with_control_signals_blocked (fun () ->
+        let publish =
+          Stdlib.Mutex.protect p.lock (fun () ->
+              match p.state with
+              | Reading owner when phys_equal owner claim ->
+                  p.state <- Done claim.proved;
+                  true
+              | Starting | Running | Reading _ | Done _ -> false)
+        in
+        if publish && claim.proved then Atomic.incr race_proved)
+  in
+  let finish_reading () =
+    let owns =
+      with_control_signals_blocked (fun () ->
+          Stdlib.Mutex.protect p.lock (fun () ->
+              match p.state with
+              | Reading owner -> phys_equal owner claim
+              | Starting | Running | Done _ -> false))
+    in
+    if owns then
+      Common.Timer.protect ~finally:publish_read_result (fun () -> cleanup_files p)
+  in
   let rec wait () =
-    match Core_unix.wait_nohang (`Pid p.pid) with
-    | Some _ -> true
-    | None ->
-        if Time_ns.( > ) (Common.Clock.now_ns ()) deadline then false
+    let state =
+      with_control_signals_blocked (fun () ->
+          Stdlib.Mutex.protect p.lock (fun () ->
+              match (p.state, p.pid) with
+              | Done proved, _ -> `Done proved
+              | Reading _, _ -> `Reading
+              | Starting, _ -> `Done false
+              | Running, None ->
+                  p.state <- Done false;
+                  `Done false
+              | Running, Some pid -> (
+                  match Core_unix.wait_nohang (`Pid pid) with
+                  | Some _ ->
+                      p.state <- Reading claim;
+                      Atomic.get reading_claim_hook ();
+                      `Read
+                  | None -> `Wait
+                  | exception Core_unix.Unix_error (Caml_unix.ECHILD, _, _) ->
+                      p.state <- Done false;
+                      `Done false
+                  | exception Core_unix.Unix_error (Caml_unix.EINTR, _, _) ->
+                      `Wait)))
+    in
+    match state with
+    | `Done proved -> `Done proved
+    | `Read -> `Read
+    | `Reading ->
+        ignore (Core_unix.nanosleep 0.01 : float);
+        wait ()
+    | `Wait ->
+        if Time_ns.( > ) (Common.Clock.now_ns ()) deadline then `Timeout
         else (
           ignore (Core_unix.nanosleep 0.01 : float);
           wait ())
-    | exception e when not (Common.Timer.is_async e) -> true
   in
-  let exited =
-    try wait ()
-    with e ->
-      cancel p;
-      raise e
-  in
-  if not exited then (
-    cancel p;
-    false)
-  else
-    let out =
-      try
-        let buf = Bytes.create 4096 in
-        let n = Core_unix.read p.stdout ~buf in
-        Bytes.To_string.sub buf ~pos:0 ~len:n
-      with e when not (Common.Timer.is_async e) -> ""
-    in
-    (try Core_unix.close p.stdout
-     with e when not (Common.Timer.is_async e) -> ());
-    (try Core_unix.unlink p.file
-     with e when not (Common.Timer.is_async e) -> ());
-    let proved =
-      match String.split_lines out with
-      | first :: _ -> String.equal (String.strip first) "unsat"
-      | [] -> false
-    in
-    if proved then Atomic.incr race_proved;
-    proved
+  Common.Timer.protect ~finally:finish_reading (fun () ->
+      match wait () with
+      | `Done proved -> proved
+      | `Timeout ->
+          cancel p;
+          false
+      | `Read ->
+          let out =
+            try In_channel.read_all p.output_file
+            with e when not (Common.Timer.is_async e) -> ""
+          in
+          claim.proved <-
+            (match String.split_lines out with
+            | first :: _ -> String.equal (String.strip first) "unsat"
+            | [] -> false);
+          claim.proved)
+
+let with_valid_race ~ms ~id fenv phi f =
+  match prepared_text ~hoist_sorts:false ~id fenv phi with
+  | None -> f None
+  | Some text ->
+      let files = ref [] in
+      Common.Timer.protect
+        ~finally:(fun () -> List.iter !files ~f:unlink_quietly)
+      @@ fun () ->
+      let created =
+        try
+          let query_file =
+            Filename_unix.temp_file "coar_cvc5_race_" ".smt2"
+          in
+          files := query_file :: !files;
+          let output_file =
+            Filename_unix.temp_file "coar_cvc5_race_" ".out"
+          in
+          files := output_file :: !files;
+          Some (query_file, output_file)
+        with e when not (Common.Timer.is_async e) -> None
+      in
+      match created with
+      | None -> f None
+      | Some (query_file, output_file) ->
+      let p =
+        {
+          pid = None;
+          setup_fds = [];
+          query_file;
+          output_file;
+          started = Common.Clock.now_ns ();
+          ms;
+          lock = Stdlib.Mutex.create ();
+          state = Starting;
+        }
+      in
+      Common.Timer.protect ~finally:(fun () -> cancel p) @@ fun () ->
+      let started =
+        try
+          Out_channel.write_all query_file ~data:text;
+          let output_fd =
+            Core_unix.openfile output_file
+              ~mode:[ Core_unix.O_WRONLY; O_TRUNC ] ~perm:0o600
+          in
+          p.setup_fds <- [ output_fd ];
+          let error_fd =
+            Core_unix.openfile "/dev/null" ~mode:[ Core_unix.O_WRONLY ]
+          in
+          p.setup_fds <- error_fd :: p.setup_fds;
+          let input_fd =
+            Core_unix.openfile "/dev/null" ~mode:[ Core_unix.O_RDONLY ]
+          in
+          p.setup_fds <- input_fd :: p.setup_fds;
+          with_control_signals_blocked (fun () ->
+              let info =
+                Core_unix.create_process_with_fds
+                  ~prog:(Common.Util.Command.resolve_tool "cvc5")
+                  ~args:
+                    ([ sprintf "--tlimit=%d" ms ]
+                    @ options_for text @ recursive_options text @ [ query_file ])
+                  ~stdin:(Core_unix.Fd_spec.Use_this input_fd)
+                  ~stdout:(Core_unix.Fd_spec.Use_this output_fd)
+                  ~stderr:(Core_unix.Fd_spec.Use_this error_fd) ()
+              in
+              p.pid <- Some info.pid;
+              p.state <- Running;
+              Core_unix.close output_fd;
+              p.setup_fds <- [ input_fd; error_fd ];
+              Core_unix.close error_fd;
+              p.setup_fds <- [ input_fd ];
+              Core_unix.close input_fd;
+              p.setup_fds <- []);
+          true
+        with e ->
+          cancel p;
+          cleanup_files p;
+          if Common.Timer.is_async e then raise e else false
+      in
+      if not started then (
+        cancel p;
+        cleanup_files p;
+        f None)
+      else (
+        Atomic.incr race_started;
+        Common.PhaseTime.event_here "cvc5-call/fp-race";
+        f (Some p))
 
 (* The confirmer [Z3interface.certify_shared_native_result] asks before it
    reads Z3's native [unsat] on a question over sequences of sequences, where
@@ -1042,10 +1358,12 @@ let refute_by_checked_model ~ms ~id fenv phi =
                     let status, out =
                       List.partition_tf lines ~f:(String.is_prefix ~prefix:"__coar_status=")
                     in
-                    ( Some (String.concat ~sep:"\n" out),
+                    (* positioned warnings come first on the merged stream
+                       and are not the answer ([answer_lines]) *)
+                    ( Some (String.concat ~sep:"\n" (answer_lines out)),
                       Option.bind (List.hd status) ~f:(fun l ->
                           Int.of_string_opt (String.drop_prefix l 14)) )
-                  with e when not (Common.Timer.is_interrupt e) -> (None, None)
+                  with e when recoverable_failure e -> (None, None)
                 in
                 let started = Common.Clock.now_ns () in
                 match call ~mode:"--mbqi" ~ms with

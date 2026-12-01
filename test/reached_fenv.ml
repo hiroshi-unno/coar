@@ -22,7 +22,11 @@
  *     defined function, with two unused recursive definitions beside it,
  *     gets the verdicts its sat and unsat twins are named for (a function
  *     lost from a query would be uninterpreted there, and the sat twin would
- *     then fail in the models where it differs from its definition).
+ *     then fail in the models where it differs from its definition);
+ *   - [lambda_unsat_ignores_unreached_definitions]: a native unsat to a
+ *     question holding an array lambda, beside definitions it does not reach,
+ *     is read as a refutation only with the switch on, and never when the
+ *     question applies a defined function.
  *
  * Build and run from the repository root (configuration files are read by
  * relative path) with
@@ -129,6 +133,9 @@ let unit_tests () =
       {
         declare_reached_only = declare_reached_only_value;
         reached_first_validity = reached_first_validity_value;
+        kill_unreturning_under_binder = false;
+        drop_unreached_with_property = false;
+        lambda_unsat_ignores_unreached_definitions = false;
       }
   in
   set_switch true;
@@ -356,10 +363,67 @@ let census files =
             (if List.is_empty unreached then ""
              else " : " ^ String.concat ~sep:" " unreached))
 
+(* [Z3interface.lambda_refutation_reaches_no_definition] read through the
+   certificate of a native [unsat] (no solver is asked): a refutation of a
+   question holding an array lambda, beside a definition that is not stated
+   as an equation (it has a recorded property), is read as a refutation with
+   [lambda_unsat_ignores_unreached_definitions] on when the question applies
+   no defined function, and stays undecided when it applies one -- here a
+   recursive one -- or when the switch is off. *)
+let lambda_unsat_tests () =
+  with_file (loop "(= r (+ x 6))") @@ fun file ->
+  ignore (parse file : PCSP.Problem.t);
+  let fenv = get_fenv () in
+  let with_property (params, sret, body, flag, _) =
+    (params, sret, body, flag, Formula.geq (T_int.mk_add x (int 1)) x)
+  in
+  let inc_only =
+    Map.Poly.singleton (tvar "inc")
+      (with_property (Map.Poly.find_exn fenv (tvar "inc")))
+  in
+  let inc_twice =
+    Map.Poly.set inc_only ~key:(tvar "twice")
+      ~data:(Map.Poly.find_exn fenv (tvar "twice"))
+  in
+  let i = Term.mk_var (tvar "i") T_int.SInt in
+  let lam = T_array.mk_lambda (tvar "i", T_int.SInt) T_int.SInt (T_int.mk_add i (int 1)) in
+  let reads_lambda =
+    Formula.mk_neg
+      (Formula.eq (T_array.mk_select T_int.SInt T_int.SInt lam x) (T_int.mk_add x (int 1)))
+  in
+  let policy on =
+    Z3Smt.Z3interface.
+      {
+        declare_reached_only = false;
+        reached_first_validity = false;
+        kill_unreturning_under_binder = false;
+        drop_unreached_with_property = false;
+        lambda_unsat_ignores_unreached_definitions = on;
+      }
+  in
+  let certify on fenv phis =
+    Z3Smt.Z3interface.with_definition_query_policy (policy on) (fun () ->
+        answer
+          (Z3Smt.Z3interface.certify_shared_native_result_body
+             ~asked_sequence_free:false ~id:None fenv phis `Unsat))
+  in
+  check "lambda unsat, unreached definition with a property, switch off: undecided"
+    (String.equal (certify false inc_only [ reads_lambda ]) "unknown");
+  check "lambda unsat, unreached definition with a property, switch on: unsat"
+    (String.equal (certify true inc_only [ reads_lambda ]) "unsat");
+  check "lambda unsat applying a recursive definition, switch on: undecided"
+    (String.equal (certify true inc_twice [ reads_lambda; needs_def () ]) "unknown");
+  check "lambda unsat applying a non-recursive definition, switch on: undecided"
+    (String.equal
+       (certify true inc_only
+          [ reads_lambda; Formula.eq (app "inc" [ x ]) (T_int.mk_add x (int 1)) ])
+       "unknown")
+
 let () =
   match List.tl_exn (Array.to_list (Sys.get_argv ())) with
   | [] ->
       unit_tests ();
+      lambda_unsat_tests ();
       prune_tests ();
       verdict_tests ();
       printf "reached_fenv: %d ok, %d failed\n" !ok !bad;

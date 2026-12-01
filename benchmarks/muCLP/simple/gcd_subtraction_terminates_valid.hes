@@ -1,0 +1,11 @@
+/* Translated from the raw S-expression format of this repository's first MuVal inputs (2018-2019) by a
+   syntax-directed converter: the free variables of the query are universally quantified, each inline
+   fixpoint is a closed equation, and an enclosing fixpoint comes before the ones nested in its body.
+   The original's comments, written beside the S-expression and possibly abbreviating it:
+     forall n, m. n > 0 /\ m > 0 => gcd(x, y) terminates
+     forall n, m. n > 0 /\ m > 0 => F n mu
+     F(x,y) =mu y=0 \/ (x < y => F(y,x)) /\ (x>=y => F(x-y,y))
+   Verdict: VALID */
+forall (n: int) (m: int). (((n > 0) /\ (m > 0)) => (F n m))
+s.t.
+F (x: int) (y: int): bool =mu ((y = 0) \/ (((x < y) => (F y x)) /\ ((x >= y) => (F (x - y) y))));

@@ -57,7 +57,8 @@
         },
         "simplifier": {
             "truth_table_long_sequence_bound": 1000,
-            "truth_table_deep_unfolding_bound": 1000
+            "truth_table_deep_unfolding_bound": 1000,
+            "truth_table_fresh_quantified_pool": true
         },
         "recursive_functions": {
             "definitions": {
@@ -81,7 +82,13 @@
                         }
                     ]
                 }
-            ]
+            ],
+            "lemmas": {
+                "closed_form": [
+                    "Closed_form",
+                    {}
+                ]
+            }
         },
         "z3": {
             "seq_axiom_defined_functions": true

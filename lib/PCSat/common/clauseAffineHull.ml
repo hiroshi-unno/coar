@@ -48,7 +48,10 @@ open Ast.LogicOld
     reduced row echelon form with the coordinates in a fixed order (the reached
     scalars, then lengths, then the partial coordinates, then the constant), so
     that a length or an element is written as a combination of the others.
-    Nothing is certified: a question without an answer counts as no point, so
+    The total family's equalities are returned as they are; a partial
+    family's as [guard => equality], since its hull holds of the guard-true
+    points only, so every returned formula is defined (its value fixed by the
+    theories) at every point.  Nothing is certified: a question without an answer counts as no point, so
     a cut-off run (by the budget or a timeout) may return equalities the least
     solution violates.  They are offered as vocabulary only, and a candidate
     built from them is validated against the clauses like any other, so the
@@ -460,7 +463,20 @@ let analyze ~id ~fenv ~max_coords ~budget ?(relax_refused = false)
                               i < Array.length e - 1 && not (Z.equal z Z.zero))
                         in
                         if support = 0 then None
-                        else Some (support, eq_formula f.coords e)))
+                        else
+                          (* a partial family's hull is over the points at
+                             which its guard holds, so its equality is a fact
+                             of those points only: emitted bare it is false
+                             off the guard, where it also reads a term whose
+                             value no theory fixes ([seq.nth s 0] of an empty
+                             [s], a selector of another constructor), and a
+                             qualifier built from it is then model-dependent
+                             at an example outside the guard *)
+                          let eq = eq_formula f.coords e in
+                          Some
+                            ( support,
+                              if Formula.is_true f.guard then eq
+                              else Formula.mk_imply f.guard eq )))
             |> List.stable_sort ~compare:(fun (a, _) (b, _) ->
                    Int.compare (if a >= 2 then 0 else 1) (if b >= 2 then 0 else 1))
             |> List.map ~f:snd

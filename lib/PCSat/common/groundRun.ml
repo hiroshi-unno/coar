@@ -15,8 +15,12 @@ open Ast.LogicOld
    body argument that is a variable takes the tuple's value there; every
    further variable must be fixed by an equation [y = t] among the top-level
    conjuncts of [g] whose right-hand side is ground once the values found so
-   far are put in (closed under that rule); the guard, the body arguments that
-   are not variables and the head arguments are then evaluated.  An instance
+   far are put in, or by a body argument whose only variable not yet valued is
+   [y] and that is affine in it with a coefficient that makes the solution
+   unique (1 or -1 for an integer [y], any nonzero one for a real [y]; see
+   [solve_arg] in [instantiate]), the two closed together; the guard, the
+   body arguments that are not variables and the head arguments are then
+   evaluated.  An instance
    whose guard evaluates true, whose remaining body arguments evaluate to the
    tuple's values and whose head arguments evaluate to literals FIRES: a head
    atom gives a new tuple, and a goal gives a refutation.  Anything else --
@@ -301,8 +305,65 @@ let instantiate (r : rule) (vals : Term.t list list) : instance =
               | _ -> (env, (a, v) :: obl)))
     in
     let ground env t = Set.is_subset (Term.tvs_of t) ~of_:(Map.key_set env) in
+    (* a body argument [a] matched with the value [v] whose only variable not
+       yet valued is [y], with [a] affine in [y]: once the valued variables are
+       put in, [a] is [c * y + t'] with [t'] ground.  Bound here:
+       - [y] of sort Int and [c] = 1 or -1: [y = c * (v - t')], the only
+         integer solution of [c * y + t' = v];
+       - [y] of sort Real and any rational [c <> 0]: [y = (v - t') / c], the
+         only solution.
+       Left unbound: any other [c] for an integer [y] (where [c * y + t' = v]
+       has one solution or none), bit-vectors (wrapping arithmetic), an [a]
+       where [y] occurs under an operator [AffineTerm.exact_coeff_of] does not
+       read through (a product of two terms that both depend on [y], a
+       division, a conversion between sorts, an uninterpreted function), and
+       an [a] with two or more variables not yet valued; [t'] and the solution
+       must also evaluate to literals.  The obligation [a = v] stays in
+       [obligations] and is checked after evaluation like any other, and the
+       refutation's validity question includes it, so a binding the
+       evaluator got wrong is caught there; being the unique solution, the
+       binding loses no instance the bare-variable matching would have
+       fired.  Without it, a goal clause whose body argument is [-1 + x]
+       (what predicate elimination leaves after inlining an update) has
+       [x] unvalued at every instance and never fires. *)
+    let solve_arg env (a, v) =
+      match Set.to_list (Set.diff (Term.tvs_of a) (Map.key_set env)) with
+      | [ y ] -> (
+          match
+            List.find_map
+              (Set.to_list (Term.term_sort_env_of a))
+              ~f:(fun (y', s) -> if Ident.tvar_equal y y' then Some s else None)
+          with
+          | Some ((T_int.SInt | T_real.SReal) as sort) -> (
+              let a_env = Term.subst env a in
+              let rest () =
+                value
+                  (Term.subst (Map.Poly.singleton y (T_irb.zero_of sort)) a_env)
+              in
+              let rhs =
+                match AffineTerm.exact_coeff_of y sort a_env with
+                | Some (Value.Int c) when Z.(Compare.(c = one)) ->
+                    Option.map (rest ()) ~f:(fun t' -> T_int.mk_sub v t')
+                | Some (Value.Int c) when Z.(Compare.(c = minus_one)) ->
+                    Option.map (rest ()) ~f:(fun t' -> T_int.mk_sub t' v)
+                | Some (Value.Real c) when not Q.(equal c zero) ->
+                    Option.map (rest ()) ~f:(fun t' ->
+                        T_real.mk_rdiv (T_real.mk_rsub v t') (T_real.mk_real c))
+                | _ -> None
+              in
+              Option.bind rhs ~f:(fun rhs ->
+                  Option.map (value rhs) ~f:(fun w -> (y, w))))
+          | _ -> None)
+      | _ -> None
+    in
     let solve env conjs =
-      let rec loop env =
+      let rec loop env0 =
+        let env =
+          List.fold obligations ~init:env0 ~f:(fun env ob ->
+              match solve_arg env ob with
+              | Some (y, w) -> Map.Poly.set env ~key:y ~data:w
+              | None -> env)
+        in
         let env' =
           List.fold conjs ~init:env ~f:(fun env c ->
               if not (Formula.is_eq c) then env
@@ -327,7 +388,7 @@ let instantiate (r : rule) (vals : Term.t list list) : instance =
                 | Some (y, v) -> Map.Poly.set env ~key:y ~data:v
                 | None -> env)
         in
-        if Map.Poly.length env' = Map.Poly.length env then env else loop env'
+        if Map.Poly.length env' = Map.Poly.length env0 then env' else loop env'
       in
       loop env
     in

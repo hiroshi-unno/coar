@@ -201,7 +201,8 @@ module Memtrack_nonterminating = False (struct
   let help =
     "with -ptr2arr-mode memory-safety or memory-cleanup: also check \
      valid-memtrack where an execution that does not halt passes (every \
-     function's entry and every loop's head), when a nondeterministic choice \
+     loop's head, and the entry of every function on a cycle of the call \
+     graph or with a backward goto), when a nondeterministic choice \
      (the weak function __p2a_probe) says so; the execution then stops \
      (__p2a_stop, _Exit(0)) unless the check reports a violation (in \
      memory-cleanup, of valid-memcleanup)"
@@ -325,13 +326,17 @@ end)
 
 module Wrap_integers_kind = String (struct
   let option_name = "-ptr2arr-wrap-integers-kind"
-  let arg_name = "unsigned|all"
+  let arg_name = "unsigned|all|arbitrary"
   let default = "unsigned"
   let help =
     "with -ptr2arr-wrap-integers: unsigned: the unsigned operations wrap and \
      a signed one is assumed not to overflow; all: the signed +, - and * \
      wrap too (two's complement, as gcc -fwrapv), computed in the unsigned \
-     type of the same width and converted back"
+     type of the same width and converted back; arbitrary: the unsigned \
+     operations wrap, and a signed one whose exact result leaves its type's \
+     range (+, -, *, unary -, INT_MIN / -1 and INT_MIN % -1, a left shift \
+     of a negative value or past the sign bit) yields an arbitrary value of \
+     its type instead"
 end)
 
 module Integers = String (struct
@@ -371,6 +376,27 @@ module Check_overflow = False (struct
     "call reach_error() right before a signed integer operation whose \
      result is outside the range of its type (SV-COMP's no-overflow); the \
      input's own reach_error is renamed"
+end)
+
+module Check_overflow_lines = String (struct
+  let option_name = "-ptr2arr-check-overflow-lines"
+  let arg_name = "L1,L2,..."
+  let default = ""
+  let help =
+    "with -ptr2arr-check-overflow: check only the operations on these lines \
+     of the input; an overflow on any other line ends the execution \
+     (abort()) instead of reaching reach_error(), so a reachable \
+     reach_error() is an overflow on a listed line with none before it"
+end)
+
+module Drop_excess_arguments = False (struct
+  let option_name = "-ptr2arr-drop-excess-arguments"
+  let help =
+    "a call through a function pointer may also go to an address-taken \
+     function with fewer parameters whose type agrees on them: the extra \
+     arguments are dropped, as the common calling conventions do (undefined \
+     in C; lazy-cseq's sequentialised programs start threads written with \
+     no parameters this way)"
 end)
 
 module Union_report = False (struct

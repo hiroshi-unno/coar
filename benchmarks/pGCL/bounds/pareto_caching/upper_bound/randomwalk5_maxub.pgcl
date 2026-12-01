@@ -1,0 +1,12 @@
+# A query with one bound per post-condition, written in-house from Kazuki Watanabe's hand-written QFL problem
+# upper_bound/randomwalk5_maxub by its structure: one loop, a tick for each constant reward, a nondeterministic
+# choice for max (min against a lower bound), a diverging branch for missing probability mass, and the
+# post-expectation and the bound as vectors (one query per index, as the QFL problem's lists are read).
+real x;
+
+x := 4;
+while (x >= 2) {
+	{ tick(1); { x := x - 1 } [2/3] { x := x + 1 } } [] { x := 0 }
+}
+
+?Ert[(0, [x = 0] * 100, [x = 0] * 99 + [not (x = 0)] * ([x = 1] * 1), [x = 0] * 96 + [not (x = 0)] * ([x = 1] * 4), [x = 0] * 91 + [not (x = 0)] * ([x = 1] * 9))] <= (9, 106, 108, 108, 108)

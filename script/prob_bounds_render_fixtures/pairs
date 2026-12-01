@@ -1,0 +1,15 @@
+# script/prob_bounds_render.py's own fixtures (script/check_prob_bounds_render.sh): <name>.pgcl.qhes against <source>.qhes, one
+# source per query of the print, all in the Printer's syntax; the expected line of each is in expected.txt
+nu_mu_across nu_mu_across
+alias_across alias_across
+mu_not_zero mu_not_zero
+nu_not_zero nu_not_zero
+mu_zero_both mu_zero_both
+truth_only truth_only
+lift_fails_bound lift_fails_bound
+lift_meets_bound lift_meets_bound
+multi_split multi_split_lb multi_split_ub
+multi_cross multi_cross_1 multi_cross_2
+multi_shared multi_shared_lb multi_shared_ub
+vector_form vector_form_1 vector_form_2
+vector_length vector_form_1 vector_form_2

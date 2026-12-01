@@ -5,6 +5,75 @@ open PCSatCommon
 type parameter_update_type = ..
 type parameter_update_type += TimeOut | QualDep | Shape
 
+(* [BoundOfSingleTermAtoms l] labels, in place of [l], a template's
+   coefficient-bound constraint when some affine atom of the template chooses
+   its one term by a chain instead of summing a term per coefficient
+   ([Ast.LogicOld.T_irb.affine_exp_of ~single_term]).  The two forms are equal
+   only where that bound holds, so a question asked of the template means the
+   summed form only together with this constraint.  A caller that reads an
+   unsat core of such a question adds this constraint to every core naming
+   an example of the template's unknown ([with_atom_bounds] below says why the
+   result is still a core), and reads the label back as [l]
+   ([strip_atom_bound]): to the template it is its own [l]. *)
+type parameter_update_type += BoundOfSingleTermAtoms of parameter_update_type
+
+let strip_atom_bound = function BoundOfSingleTermAtoms l -> l | l -> l
+
+(* [with_atom_bounds ~keys ~atoms_in ~atoms_everywhere core]: [keys] is every
+   key of a question with the unknowns it is labelled with, [core] the keys of
+   an unsat core of it, [atoms_in k] whether the constraint of key [k] is one
+   where a template's atoms are instantiated (an example's constraint), and
+   [atoms_everywhere] whether a constraint asserted without a key (a
+   temporary example's) instantiates them too.  The result is [core] followed
+   by every other key labelled [BoundOfSingleTermAtoms _] for an unknown that
+   some key [k] of [core] with [atoms_in k] names -- for every such unknown
+   when [atoms_everywhere].
+
+   Pre: the affine atoms of an unknown that has a [BoundOfSingleTermAtoms]
+   key occur only in the constraints [atoms_in] accepts and in the unkeyed
+   ones; a key that [atoms_in] rejects (a bound on template parameters)
+   mentions no such atom.
+
+   Soundness: the result is still an unsat core of the question asked.  A
+   superset of an unsat set of assumptions is unsat, and every key added is an
+   assumption of that same question.  It is also a core of the question with
+   the summed atoms: the chain atoms that occur in the core's constraints are
+   those of the unknowns its example constraints name (by the precondition),
+   and with each of their coefficient bounds assumed every such chain atom
+   equals its summed form, so the two questions restricted to these
+   assumptions are equivalent formulas; an unknown no example of the core
+   names contributes no atom, so its encoding cannot matter.  Without the
+   addition a core could leave the bound out -- unsat only because a chain
+   keeps the first nonzero coefficient's term where the sum would add several
+   -- and would then blame assumptions that are not to blame for the summed
+   question, and fail to blame the bound that is.  Conversely a key that only
+   bounds an unknown's parameters (a constant or qualifier bound) does not
+   bring that unknown's atoms into the core, so it adds nothing: adding the
+   bound there would blame a coefficient bound the summed question has no
+   reason to blame.  No answer of the question changes: only which
+   assumptions a core names, i.e. which bounds the caller grows. *)
+let with_atom_bounds
+    ~(keys : (string * (Ident.tvar * parameter_update_type) list) list)
+    ~(atoms_in : string -> bool) ~(atoms_everywhere : bool)
+    (core : string list) =
+  let in_core = Set.Poly.of_list core in
+  let named =
+    List.fold keys ~init:Set.Poly.empty ~f:(fun acc (key, tvls) ->
+        if Set.mem in_core key && atoms_in key then
+          List.fold tvls ~init:acc ~f:(fun acc (tvar, _) -> Set.add acc tvar)
+        else acc)
+  in
+  core
+  @ List.filter_map keys ~f:(fun (key, tvls) ->
+        if
+          (not (Set.mem in_core key))
+          && List.exists tvls ~f:(function
+               | tvar, BoundOfSingleTermAtoms _ ->
+                   atoms_everywhere || Set.mem named tvar
+               | _ -> false)
+        then Some key
+        else None)
+
 (** [refuse_without_template f] is [f ()], except that a template generator's
     report that it has no template for the unknown -- a result sort its family
     has no form for, or a function into a universally quantified sort with no
@@ -47,9 +116,11 @@ module type Type = sig
       * bool (* use equality *)
       * bool (* only booleans *)
       * bool
-        (* no unsat core is asked of the question the template is used in,
-           and its coefficient bounds are asserted with it: the atoms may be
-           encoded for the bound ([Templ.gen_dnf ~single_term_atoms]) *))
+        (* the template's coefficient bounds are asserted with it in the
+           question it is used in, and an unsat core of that question is
+           extended by [with_atom_bounds]: the atoms may be encoded for the
+           bound ([Templ.gen_dnf ~single_term_atoms]), and the bound is then
+           labelled [BoundOfSingleTermAtoms] *))
       option ->
     HypSpace.hspace ->
     (parameter_update_type * Logic.term)
@@ -72,6 +143,13 @@ module type Type = sig
      whose shape can grow must answer again after every update, since growth
      can add a qualifier hole. *)
   val reads_generated_qualifiers : unit -> bool
+
+  (* [false] only when adding a qualifier to the hypothesis space leaves the
+     template generated at its present shape unchanged.  The unsat-core
+     learner keeps such a qualifier for a later, wider shape, but must not
+     count it as progress and immediately ask the identical candidate
+     question again.  [true] is always safe. *)
+  val reads_learned_qualifiers : unit -> bool
 
   (* the ranking-function certificate templates behind the last generated
      template, for kinds that have one; [None] otherwise.  A list of one for

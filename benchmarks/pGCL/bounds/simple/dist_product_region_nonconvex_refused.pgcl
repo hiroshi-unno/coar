@@ -1,0 +1,10 @@
+# A distribution query is proved by testing the vertices of a polytope of proved weighted bounds, which is sound only
+# for a convex region: p1 * p0 <= 1/8 holds at (1, 0) and (0, 1) and fails at their midpoint, so it is refused.
+real x;
+
+x := 4;
+while (x >= 3) {
+	{ { skip } [1/2] { { x := 0 } [1/4] { { x := 1 } [2/3] { x := 2 } } } } [] { { skip } [1/2] { { x := 0 } [1/2] { { x := 1 } [1/2] { x := 2 } } } }
+}
+
+?Dist[p1: x = 1, p0: x = 0] p1 * p0 <= 1/8

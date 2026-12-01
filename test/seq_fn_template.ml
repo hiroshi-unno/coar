@@ -93,7 +93,7 @@ let tf_params : Templ.fun_tfp =
 
 let tf_sub_params : Templ.fun_tfsp =
   { lbec = None; lbcc = None; beec = None; becc = None; bxec = false; bxcc = false;
-    spec = false; spcc = false }
+    spec = false; spcc = false; spmec = Templ.l1_box_min; spmcc = Templ.l1_box_min }
 
 let print _ = ()
 

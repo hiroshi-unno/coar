@@ -382,6 +382,87 @@ let old_formulas_of ?(full_clauses = true) = function
 let old_formula_of ?(full_clauses = true) pcsp =
   LogicOld.Formula.and_of @@ Set.to_list @@ old_formulas_of ~full_clauses pcsp
 
+(* [reads_open_term pcsp]: whether a formula of [pcsp] reads a value the
+   background theory leaves open -- a division or remainder whose divisor is
+   not a non-zero literal, a selector of a datatype with several constructors
+   not guarded by its own tester, a sequence read, an exponentiation, a
+   floating-point operation the standard leaves underspecified -- so that the
+   formula can be true in one model of the theory and false in another.
+   Contract: [false] means every formula of [pcsp] has, at each valuation of
+   its variables and unknowns, one truth value in every model, so a
+   refutation of [pcsp] -- an unsatisfiable answer, with or without a
+   derivation -- holds in every model.  [true] promises nothing; it
+   over-approximates: every formula counts, not only those a refutation
+   uses, a selector guarded only by an [ite] on its tester counts, and a
+   formula that cannot be converted counts.  An application of a defined
+   function ([FVar]) counts only with [~definitions:true], and then when the
+   body of a function applied (directly or through another applied body) in
+   [params.fenv] reads an open value, or when the function is applied but
+   not in [params.fenv]; with the default [false] such applications are not
+   counted, which is right only for a caller whose defined functions are
+   total and fixed by the theory (the strategy checks of the
+   strategy-synthesis solver apply only generated size functions of
+   datatypes, fixed by the constructor equations of their definition).
+   Why it is asked: a solver's [Unsat] says only that no interpretation of
+   the unknowns satisfies [pcsp] in every model at once, or that one model
+   admits none; once a value is open, each model may have its own
+   interpretation, so a caller that needs "in every model there is none"
+   (the side that answers for the negation of the query) must not read
+   [Unsat] that way when this holds.  Reads the stable clauses too. *)
+let reads_open_term ?(definitions = false) pcsp =
+  let applied = Hash_set.Poly.create () in
+  let open_at_root = function
+    | LogicOld.Term.FunApp
+        ((LogicOld.T_int.Div _ | LogicOld.T_int.Rem _ | LogicOld.T_real.RDiv),
+          [ _; b ],
+          _ ) ->
+        not (ClauseOld.nonzero_literal b)
+    (* an embedded formula's own terms are visited by the traversal *)
+    | LogicOld.Term.FunApp (LogicOld.FVar (f, _, _), _, _) ->
+        if definitions then Hash_set.add applied f;
+        false
+    | LogicOld.Term.FunApp (LogicOld.T_bool.Formula _, _, _) -> false
+    | LogicOld.Term.FunApp (sym, _, _) -> ClauseOld.theory_open_symbol sym
+    | _ -> false
+  in
+  let exi_senv = senv_of pcsp in
+  Set.exists (formulas_of pcsp) ~f:(fun (uni_senv, phi) ->
+      try
+        let phi =
+          ClauseOld.settle_guarded_selector_reads
+            (ExtTerm.to_old_fml exi_senv uni_senv phi)
+        in
+        let found = ref false in
+        LogicOld.Formula.iter_term phi ~f:(fun t ->
+            if (not !found) && open_at_root t then found := true);
+        !found
+      with exn when not (Common.Timer.is_async exn) -> true)
+  || definitions
+     &&
+     (* the bodies of the applied defined functions, closed under the
+        functions their bodies apply; each body is read once *)
+     let fenv = (params_of pcsp).Params.fenv in
+     let read = Hash_set.Poly.create () in
+     let rec body_reads () =
+       match
+         Hash_set.find applied ~f:(fun f -> not (Hash_set.mem read f))
+       with
+       | None -> false
+       | Some f -> (
+           Hash_set.add read f;
+           match Map.Poly.find fenv f with
+           | None -> true
+           | Some (_, _, body, _, _) ->
+               let found = ref false in
+               (try
+                  LogicOld.Term.iter_term body ~f:(fun t ->
+                      if (not !found) && open_at_root t then found := true)
+                with exn when not (Common.Timer.is_async exn) ->
+                  found := true);
+               !found || body_reads ())
+     in
+     body_reads ()
+
 let num_constrs pcsp = Set.length @@ formulas_of pcsp
 let num_pvars pcsp = Set.length @@ pvs_of pcsp
 let num_unknowns pcsp = Map.Poly.length @@ senv_of pcsp
@@ -715,16 +796,18 @@ let instantiate_quantified_premises ?(max_instances = 4) pcsp =
       ~f:
         (Set.Poly.map ~f:(fun (uni_senv, phi) ->
              let cand =
-               (* the terms the clause hands to its unknowns *)
-               Set.Poly.filter_map
-                 (fst @@ LogicOld.Formula.atoms_of phi)
-                 ~f:(function
-                   | LogicOld.Atom.App
-                       (LogicOld.Predicate.Var (pvar, _), args, _)
-                     when is_unknown pvar ->
-                       Some args
-                   | _ -> None)
-               |> Set.concat_map ~f:Set.Poly.of_list
+               (* The terms the clause hands to its unknowns.  Keep the
+                  atom/argument traversal order: a term can carry [SPoly], so
+                  putting it in [Set.Poly] follows that sort's comparator
+                  closure. *)
+               Set.to_list (fst @@ LogicOld.Formula.atoms_of phi)
+               |> List.concat_map ~f:(function
+                    | LogicOld.Atom.App
+                        (LogicOld.Predicate.Var (pvar, _), args, _)
+                      when is_unknown pvar ->
+                        args
+                    | _ -> [])
+               |> List.dedup_keep_last ~equal:Ast.Evaluator.equal_terms
              in
              let rec aux phi =
                match phi with
@@ -741,18 +824,23 @@ let instantiate_quantified_premises ?(max_instances = 4) pcsp =
                      List.fold bounds ~init:[ Map.Poly.empty ]
                        ~f:(fun subs (v, sort) ->
                          List.concat_map subs ~f:(fun sub ->
-                             Set.to_list cand
-                             |> List.filter_map ~f:(fun t ->
+                             List.filter_map cand ~f:(fun t ->
                                  if
-                                   Stdlib.(LogicOld.Term.sort_of t = sort)
+                                   Ast.Evaluator.equal_sorts
+                                     (LogicOld.Term.sort_of t) sort
                                    && (not @@ Set.mem (LogicOld.Term.tvs_of t) v)
                                  then Some (Map.Poly.set sub ~key:v ~data:t)
                                  else None)))
                      |> List.filter ~f:(Fn.non Map.Poly.is_empty)
                    in
                    let subs =
+                     (* A polymorphic map stores its comparator as a closure;
+                        compare bindings through the term equality instead of
+                        structurally comparing or sorting the maps. *)
                      List.take
-                       (List.dedup_and_sort ~compare:Stdlib.compare subs)
+                       (List.dedup_keep_last subs
+                          ~equal:
+                            (Map.Poly.equal Ast.Evaluator.equal_terms))
                        max_instances
                    in
                    if List.is_empty subs then phi
@@ -1426,6 +1514,41 @@ let to_cnf = function
       Cnf (ClauseSet.of_formulas params.senv phis, params)
   | cnf -> cnf
 
+(* The image of [to_cnf]'s clauses read by [BoolTerm.cnf_body_names_heads_of]
+   per formula (see there for why it is exact), with the ids put back to
+   names and a single head atom replaced by the unknown it applies. *)
+let cnf_body_names_heads_of = function
+  | Cnf _ -> None
+  | Raw (phis, params) -> (
+      let ids = Hashtbl.Poly.create () and names = Hashtbl.Poly.create () in
+      let id_of x =
+        match Hashtbl.find ids x with
+        | Some i -> i
+        | None ->
+            let i = Hashtbl.length ids in
+            Hashtbl.set ids ~key:x ~data:i;
+            Hashtbl.set names ~key:i ~data:x;
+            i
+      in
+      match
+        Option.all
+          (List.map (Set.to_list phis) ~f:(fun (uni_senv, phi) ->
+               BoolTerm.cnf_body_names_heads_of id_of params.Params.senv
+                 uni_senv phi))
+      with
+      | None -> None
+      | Some images ->
+          Some
+            (List.map
+               (Set.to_list (Set.Poly.union_list images))
+               ~f:(fun (ns, h) ->
+                 ( Set.Poly.of_list
+                     (List.map ns ~f:(Hashtbl.find_exn names)),
+                   match h with
+                   | `Zero -> `Zero
+                   | `Many -> `Many
+                   | `One a -> `One (Term.pvar_of_atom a) ))))
+
 (* Encode every disjunctive head by a choice witness, so that the problem is
    Horn in its heads and the choice is a functional unknown the solver must
    synthesise rather than a disjunction it reasons about.  A clause
@@ -1630,13 +1753,60 @@ let extend_sol sol sol' =
    printed, no solution is printed at all: the reason goes to stderr and the
    answer is the format's line for no answer, since a partial or
    foreign-named solution would be a wrong answer.  Without a signature (the
-   problem was not read from a SyGuS file), every entry is printed as a
-   predicate. *)
+   problem was not read from a SyGuS file), every entry is printed, after
+   closing its dependencies and checking that only its parameters remain
+   free: an entry whose body is Boolean as a predicate, any other as a term
+   of its body's sort.
+
+   Assumes: the solution's entries are closed lambda terms once
+   [close_subst] has run, or are refused here.  Guarantees: the result is
+   either one [define-fun] per printed entry, each mentioning only its own
+   parameters, the theory symbols and the sorts, constructors, selectors and
+   testers of the input's declarations, or the format's no-answer line with
+   the reason on stderr; a definition this printer cannot write (a sort or a
+   symbol it does not know, an open body, an unresolved template choice)
+   makes the whole answer the no-answer line, never a partial solution and
+   never an uncaught exception that would discard the verdict. *)
 let str_of_sygus_solution ?(signature : SyGuS.Printer.signature option)
     = function
   | Sat sol -> (
+      try
       match signature with
-      | None -> SyGuS.Printer.str_of_solution @@ CandSolOld.of_subst sol
+      | None ->
+          let closed = close_subst sol in
+          let definition_of (key, data) =
+            let params, body = ExtTerm.let_lam data in
+            if
+              not
+              @@ Set.is_subset (ExtTerm.fvs_of body)
+                   ~of_:(Set.Poly.of_list @@ List.map ~f:fst params)
+            then
+              failwith
+                (sprintf "the definition of %s mentions free variables"
+                   (Ident.name_of_tvar key));
+            (* the entry's own body says whether it is a predicate: a
+               function of another return sort (an unknown term, a nullary
+               constant) is printed as a term of that sort, as the signature
+               path does with the declared one.  The sort is read off the
+               body's spine: a quantified formula is Boolean, and the full
+               [sort_of] refuses a quantifier binder, which would discard a
+               closed answer whose predicate body quantifies *)
+            let rec ret_sort senv = function
+              | Bin ((Forall | Exists), _, _, _, _) -> BoolTerm.SBool
+              | Let (v, s, _, t2, _) ->
+                  ret_sort (Map.Poly.set senv ~key:v ~data:s) t2
+              | t -> ExtTerm.head_sort_of senv t
+            in
+            let ret = ret_sort (Map.Poly.of_alist_exn params) body in
+            if ExtTerm.is_bool_sort ret then
+              let Ident.Pvar x, (ps, phi) = CandSolOld.of_fundef (key, data) in
+              (Ident.Tvar x, ps, SyGuS.Printer.Pred phi)
+            else
+              let x, (ps, term) = CandSolOld.of_term_fundef (key, data) in
+              (x, ps, SyGuS.Printer.Fun (ExtTerm.to_old_sort ret, term))
+          in
+          SyGuS.Printer.str_of_definitions
+          @@ List.map ~f:definition_of @@ Map.Poly.to_alist closed
       | Some requested -> (
           let closed = close_subst sol in
           let definition_of (f, sort) =
@@ -1685,7 +1855,11 @@ let str_of_sygus_solution ?(signature : SyGuS.Printer.signature option)
               with exn_ when not (Common.Timer.is_async exn_) ->
                 prerr_endline
                   ("[SyGuS printing] no solution printed: " ^ Exn.to_string exn_);
-                SyGuS.Printer.str_of_unknown ())))
+                SyGuS.Printer.str_of_unknown ()))
+      with exn_ when not (Common.Timer.is_async exn_) ->
+        prerr_endline
+          ("[SyGuS printing] no solution printed: " ^ Exn.to_string exn_);
+        SyGuS.Printer.str_of_unknown ())
   | Unsat _ -> SyGuS.Printer.str_of_unsat ()
   | Unknown -> SyGuS.Printer.str_of_unknown ()
   | OutSpace pvs ->
@@ -2601,7 +2775,15 @@ let subst ?(bpvs = Set.Poly.empty) ?(elim = true) subst pcsp =
    nothing, being satisfiable by extension, so the totality-using [FN]
    mechanisms may act on it.  [P]'s definition is recorded among the
    eliminated ones, and the final answer composes it with [G]'s and [F]'s
-   solutions. *)
+   solutions.
+
+   The stable clauses are substituted in place and kept stable: [subst] reads
+   them into its result's formulas but returns its input's parameters, so
+   without this a stable clause applying a [Uniq] unknown would come back
+   unchanged beside its substituted copy, applying an unknown the result no
+   longer declares.  Today no route builds a problem with both (the
+   [Uniq] kind comes only from the SMT-LIB reader, which makes no stable
+   clause), so on every shipped input this changes nothing. *)
 let decompose_uniq pcsp =
   let kind_map = kind_map_of pcsp in
   let uniqs =
@@ -2636,15 +2818,691 @@ let decompose_uniq pcsp =
               ~data:(Sort.mk_fun (List.map (rest @ [ xj ]) ~f:snd @ [ BoolTerm.SBool ])),
             Map.Poly.set (Map.Poly.set kinds ~key:g ~data:Kind.Ord) ~key:f ~data:Kind.FN ))
     in
-    let pcsp' = subst ~elim:true defs pcsp in
+    let params0 = params_of pcsp in
+    let pcsp' =
+      subst ~elim:true defs
+        (update_params pcsp
+           { params0 with Params.stable_clauses = Set.Poly.empty })
+    in
     let params = params_of pcsp' in
+    let senv' = Map.force_merge params.Params.senv new_senv in
     update_params pcsp'
       {
         params with
-        Params.senv = Map.force_merge params.Params.senv new_senv;
+        Params.senv = senv';
         kind_map = Map.force_merge params.Params.kind_map new_kinds;
         sol_for_eliminated = Map.force_merge params.Params.sol_for_eliminated defs;
+        stable_clauses =
+          (if Set.is_empty params0.Params.stable_clauses then Set.Poly.empty
+           else
+             ClauseSet.of_formulas senv'
+             @@ Set.Poly.map
+                  (ClauseSet.to_formulas params0.Params.stable_clauses)
+                  ~f:(fun (uni_senv, phi) ->
+                    (* to negation normal form first: a negative occurrence
+                       becomes [not (G /\ F)], which the clausal-form reader
+                       would otherwise take for a pure literal *)
+                    (uni_senv, BoolTerm.nnf_of (subst_formula defs phi))));
       }
+
+(* [flip_atoms ren cl]: each atom of [cl] whose unknown [p] is a key of [ren]
+   moves to the other side as an atom of [ren(p)], with the same arguments;
+   the pure part and every other atom are unchanged, and the clause is
+   returned in canonical shape.  Under the reading [p(t)] iff [not ren(p)(t)]
+   every ground instance keeps its truth value, so this is the renaming of
+   unknowns to their complements on one clause, and with [ren] inverted it is
+   its inverse (the flip is an involution up to the names). *)
+let flip_atoms ren ((uni, ps, ns, phi) : Clause.t) : Clause.t =
+  if Map.Poly.is_empty ren then (uni, ps, ns, phi)
+  else
+    let in_ren a = Map.Poly.mem ren (Term.pvar_of_atom a) in
+    let rn a =
+      let p, args = Term.let_var_app a in
+      Term.mk_var_app (Map.Poly.find_exn ren p) args
+    in
+    let ps_r, ps_k = Set.partition_tf ps ~f:in_ren in
+    let ns_r, ns_k = Set.partition_tf ns ~f:in_ren in
+    Clause.canon
+      ( uni,
+        Set.union ps_k (Set.Poly.map ns_r ~f:rn),
+        Set.union ns_k (Set.Poly.map ps_r ~f:rn),
+        phi )
+
+(* [flip_nnf_atoms senv ren t]: [t] with every application [p(u)] of an
+   unknown [p] that is a key of [ren] (and not rebound by a binder or a
+   [let] around it) replaced by [not ren(p)(u')], except that a negated one
+   [not p(u)] becomes [ren(p)(u')]; [u'] is [u] with the same replacement.
+
+   Assumes: [senv] gives the sort of each key of [ren]; each [ren(p)] is a
+   name that occurs nowhere in [t] (a fresh one).  Raises
+   [Invalid_argument] when an unknown of [ren] occurs other than fully
+   applied (to the number of arguments its sort takes), where the
+   replacement would not be a term of the same sort.
+
+   Guarantees: the result is [t] with [p := fun x. not ren(p)(x)]
+   substituted and the double negation [not (not ren(p)(u'))] at each
+   negated atom removed, so under the reading [p(x)] iff [not ren(p)(x)]
+   it has the value of [t] in every interpretation.  It preserves negation
+   normal form: the only negation it creates sits on an atom of an unknown,
+   and the only one it removes is one that sat on an atom of an unknown.
+   It changes nothing else of [t]'s shape, so a clausal-form reader that
+   takes each application of an unknown, negated or not, for a literal,
+   reads on the result the clauses it reads on [t] with each literal of a
+   key [p] moved to the other polarity as a literal of [ren(p)].  Subterms
+   are rebuilt once per physical subterm outside any binder, so a formula
+   that shares its parts keeps them shared. *)
+let flip_nnf_atoms senv ren t =
+  if Map.Poly.is_empty ren then t
+  else
+    let module PhysTbl = Stdlib.Hashtbl.Make (struct
+      type t = term
+
+      let equal = phys_equal
+      let hash = Common.Ext.Hashtbl.phys_hash
+    end) in
+    let memo = PhysTbl.create 64 in
+    let rec go bound t =
+      if Set.is_empty bound then (
+        match PhysTbl.find_opt memo t with
+        | Some t' -> t'
+        | None ->
+            let t' = node bound t in
+            PhysTbl.add memo t t';
+            t')
+      else node bound t
+    (* [Some (ren(p), u')] when [t] is an application [p(u)] of a key *)
+    and renamed_app bound t =
+      match Term.let_apps t with
+      | Var (p, _), args when Map.Poly.mem ren p && not (Set.mem bound p) ->
+          if
+            List.length args
+            <> List.length (Sort.args_of (Map.Poly.find_exn senv p))
+          then
+            invalid_arg
+              ("flip_nnf_atoms: an unknown not fully applied: "
+             ^ Ident.name_of_tvar p)
+          else
+            Some (Map.Poly.find_exn ren p, List.map args ~f:(go bound))
+      | _ -> None
+    and node bound t =
+      match t with
+      | App ((Con (BoolTerm.Not, _) as n), a, _) -> (
+          match renamed_app bound a with
+          | Some (p', args) -> Term.mk_var_app p' args
+          | None -> Term.mk_app n (go bound a))
+      | App (t1, t2, _) -> (
+          match renamed_app bound t with
+          | Some (p', args) -> BoolTerm.neg_of (Term.mk_var_app p' args)
+          | None -> Term.mk_app (go bound t1) (go bound t2))
+      | Var _ -> (
+          match renamed_app bound t with
+          | Some (p', args) -> BoolTerm.neg_of (Term.mk_var_app p' args)
+          | None -> t)
+      | Con _ -> t
+      | Bin (b, x, s, body, _) -> Term.mk_bind b x s (go (Set.add bound x) body)
+      | Let (v, s, d, b, _) ->
+          Term.mk_let v s (go bound d) (go (Set.add bound v) b)
+      | TyApp (t1, s, _) -> Term.mk_tyapp (go bound t1) s
+      | TyLam (sv, t1, _) -> Term.mk_tylam sv (go bound t1)
+    in
+    go Set.Poly.empty t
+
+(* [uncomplement_clause comps cl]: the clause of the problem before the
+   renaming recorded in [comps] ([Params.complements]) that [cl] came from:
+   each atom of a copy [p'] goes back to the other side as an atom of [p].
+   The identity when [comps] is empty. *)
+let uncomplement_clause comps cl =
+  flip_atoms (Map.Poly.of_alist_exn (List.map (Map.Poly.to_alist comps)
+                ~f:(fun (p, (p', _)) -> (p', p)))) cl
+
+(* [uncomplement_sol comps sol]: the assignment [T(sol)] that gives each
+   renamed [p] whose copy [p'] has a value in [sol] the complement of that
+   value (its recorded definition [fun x. not p'(x)] with [p']'s value
+   substituted), drops [p'], and keeps every other entry.  Then [T(sol)]
+   satisfies a clause [c] of the problem before the renaming iff [sol]
+   satisfies its renamed form, literal by literal; a [p] whose copy has no
+   value gets no entry, so no entry of the result mentions an unknown the
+   input gave no value.  The identity when [comps] is empty. *)
+let uncomplement_sol comps sol =
+  if Map.Poly.is_empty comps then sol
+  else
+    Map.Poly.fold comps ~init:sol ~f:(fun ~key:p ~data:(p', def) acc ->
+        match Map.Poly.find sol p' with
+        | None -> acc
+        | Some v ->
+            Map.Poly.set
+              (Map.Poly.remove acc p')
+              ~key:p
+              ~data:(Logic.Term.subst_rename_on_capture
+                       (Map.Poly.singleton p' v) def))
+
+(* Rename some ordinary unknowns to their complements so that a problem with
+   a disjunctive head becomes Horn: for a set [S] of unknowns, each [p] in [S]
+   is replaced by a fresh [p'] through
+
+     p := fun x. not p'(x)
+
+   so that a positive atom of [p] becomes a negative atom of [p'] and the
+   converse.  [S] is chosen so that every clause of the result has at most
+   one positive atom (Lewis, "Renaming a set of clauses as a Horn set",
+   JACM 25(1), 1978): a clause holds two atoms that would both be positive
+   after the renaming exactly when a 2-CNF over "p is in S" is violated, so
+   [S] is a model of that 2-CNF, found here by unit propagation with each
+   still open unknown tried inside [S] first (Even, Itai and Shamir, SIAM
+   J. Comput. 5(4), 1976: in 2-CNF a propagation that meets no conflict
+   leaves a satisfiable rest whenever the whole was satisfiable).  Inside
+   first because a non-Horn problem of this shape is typically the
+   complement of a Horn one (a greatest-fixpoint reading of least
+   fixpoints), every unknown of which should come back to its positive
+   reading: with two copies [p], [q] of one least fixpoint and a goal
+   [p(a) \/ q(b) \/ phi], renaming [p] alone is also Horn, but leaves [q]
+   defined backwards, from the goal, and function reconstruction refuses
+   [p'] because its goal clause then has [q] in the head.  Any model of the
+   2-CNF gives an exact renaming; the order only picks one.
+
+   Assumes nothing of the input.  Returns [Error why], leaving the problem
+   alone and saying which condition failed, unless some clause of the
+   clausal form has two or more positive atoms and a non-empty [S] makes
+   every clause Horn.  Only an unknown of kind [Ord] that is Boolean-valued,
+   is not in [bpvs] and occurs in no pure part is put in [S]; the atoms of
+   every other unknown, of whatever kind, keep their polarity, so a clause
+   with two positive atoms of such unknowns makes the problem unrenamable.
+
+   Guarantees, on [Ok (pcsp', s)]: [pcsp'] is given as formulas in negation
+   normal form when [pcsp] was given as formulas and the renaming of their
+   atoms passes the check below (see the renaming step), and in clausal form
+   otherwise; every clause of its clausal form (the stable ones included)
+   has at most one positive atom and no pure part of it mentions an unknown
+   (both checked on the output, on the clausal form or on its exact
+   clause-free images, a violation being an [Error] or, on the formulas, the
+   clausal route); [s] is [S], each [p] of [S] is out of [pcsp'] and has
+   the definition above among the definitions read only when the final
+   answer is composed ([sol_for_resolved], with the pair in [complements]),
+   so the final answer gives it the complement of its renamed copy's
+   solution while no candidate carries an entry for it that could mention a
+   copy with no value; and
+   the map sending a solution [sigma] of [pcsp] to [sigma] with each [p']
+   interpreted as the complement of [sigma(p)] is a bijection onto the
+   solutions of [pcsp'], since every ground instance of a clause keeps its
+   truth value, an ordinary unknown carries no condition of its kind, and an
+   unknown of another kind keeps its interpretation and its condition.  So
+   [sat] and [unsat] transfer both ways.  Only kind [Ord] is renamed because
+   the condition of every other kind is not closed under complement: the
+   complement of a well-founded relation is not well-founded, that of a
+   functional or single-valued one is not functional, and the families of
+   the parity and admissibility kinds constrain the relation itself.
+
+   Why it exists: the greatest-fixpoint side of a fixpoint problem reaches
+   the constraint solver as a clause with two atoms of one unknown in its
+   head (the complement of a least fixpoint's step), where reconstruction of
+   recursive functions, the Houdini pre-pass and the Horn-shaped templates
+   do not apply; renamed, the same problem is the least fixpoint's Horn
+   clauses, which they solve.  On a recurrence whose solution is the graph of
+   [x(x+1)/2] the problem as given timed out and the renamed one answered in
+   under a second.
+
+   A candidate sent out by the partial-solution exchange is translated back
+   to [p]'s name at the sender ([uncomplement_sol], [uncomplement_clause]),
+   because the receiver relates unknowns to its own predicates by name.  The
+   renamed problem's hints for [p] (declared candidate atoms, template tiers)
+   and the bounds and seeds the exchange sends in under [p]'s name are not
+   moved to [p']: they are hints and examples only, and a bound for an
+   unknown absent from the problem is not read, so leaving them is sound and
+   loses only their help.
+
+   [~cnf_image] (default off): the refusal "a clause with two positive atoms
+   of unknowns that may not be renamed" is decided on clause-free images of
+   the clausal form, read by the walker that builds it
+   ([BoolTerm.cnf_pure_fvs_of] for the unknowns of the pure parts,
+   [BoolTerm.cnf_has_disjunctive_head ~keep] restricted to the atoms of
+   unknowns that may not be renamed), and the clausal form is built only when
+   that refusal does not hold.  The same answer in every case: on a formula
+   with no [let] level each image is exactly what the clausal form gives
+   that question; on one with a [let] level, or on a problem already in
+   clausal form, the clausal form is built as before.  Why: a disjunction of
+   [k] conjunctions with an unknown in each has at least [2^k] clauses, and
+   building them to read this refusal took 136-251 s on a liveness dual of a
+   TLA+ specification.  When the refusal does not hold, the 2-CNF is set up
+   on images too, under the same switch: the unknowns of the pure parts, the
+   Horn test ([BoolTerm.cnf_has_disjunctive_head]) and which labelled
+   literals share a clause ([BoolTerm.cnf_member_pairs_of]), the stable
+   clauses read as the clauses they are; an image that declines (a [let]
+   level) or a problem already clausal takes the clausal form.  The pairs
+   are a set, read in no particular order, and the 2-CNF's closure under
+   unit propagation does not depend on that order, so [S] is the same as on
+   the clausal form; only which literal a conflict message names may differ.
+   Why: the clausal form of a dual's formulas grew to 2.9-3.7 GB without
+   finishing (generated termination problems, an SSL client model), while
+   the pairs are at most quadratic in the number of unknowns.
+
+   Each step runs under a phase of its own (nnf, walk, image, pairs-image,
+   cnf, pairs, rename-nnf). *)
+let complement_to_horn ?(bpvs = Set.Poly.empty) ?(cnf_image = false) pcsp =
+  let senv = senv_of pcsp in
+  let kind_map = kind_map_of pcsp in
+  (* only an ordinary Boolean-valued unknown may be renamed; an unknown of
+     any other kind or sort stays as it is, its atoms fixed in polarity *)
+  let renamable p =
+    (match Map.Poly.find kind_map p with Some Kind.Ord -> true | _ -> false)
+    && BoolTerm.is_bool_sort (Sort.ret_of (Map.Poly.find_exn senv p))
+  in
+  if Map.Poly.is_empty senv then Error "no unknowns"
+  else if not (List.exists (Map.Poly.keys senv) ~f:renamable) then
+    Error "no ordinary Boolean-valued unknown"
+  else
+    let nnf = Common.PhaseTime.with_phase "nnf" @@ fun () -> to_nnf pcsp in
+    (* the linear walk first: most problems are Horn and stop here without
+       their clausal form *)
+    let disjunctive =
+      Common.PhaseTime.with_phase "walk" @@ fun () ->
+      (* the stable clauses are clauses of the problem too (the query
+         clauses of a fixpoint problem's primal are kept there), but neither
+         form below holds them *)
+      Set.exists (params_of pcsp).Params.stable_clauses
+        ~f:(fun (_, ps, _, _) -> Set.length ps >= 2)
+      ||
+      match nnf with
+      | Raw (phis, _) ->
+          Set.exists phis ~f:(fun (uni_senv, phi) ->
+              match ExtTerm.cnf_has_disjunctive_head senv uni_senv phi with
+              | Some b -> b
+              | None -> true)
+      | Cnf (cls, _) -> Set.exists cls ~f:(fun (_, ps, _, _) -> Set.length ps >= 2)
+    in
+    if not disjunctive then Error "Horn (linear walk)"
+    else
+      let unrenamable_message in_pure =
+        sprintf
+          "a clause with two positive atoms of unknowns that may not be \
+           renamed (not ordinary Boolean-valued, or in a pure part: %s, or \
+           given: %s)"
+          (String.concat ~sep:","
+             (List.map ~f:Ident.name_of_tvar (Set.to_list in_pure)))
+          (String.concat ~sep:","
+             (List.map ~f:Ident.name_of_tvar (Set.to_list bpvs)))
+      in
+      (* [Some why]: the refusal below, read on the images (see the head
+         comment); [None]: not decided there *)
+      let image_refusal =
+        if not cnf_image then None
+        else
+          match nnf with
+          | Cnf _ -> None
+          | Raw (phis, _) -> (
+              Common.PhaseTime.with_phase "image" @@ fun () ->
+              let phis = Set.to_list phis in
+              match
+                Option.all
+                  (List.map phis ~f:(fun (uni_senv, phi) ->
+                       BoolTerm.cnf_pure_fvs_of senv uni_senv phi))
+              with
+              | None -> None
+              | Some fvss ->
+                  let in_pure =
+                    Set.filter (Set.Poly.union_list fvss) ~f:(Map.Poly.mem senv)
+                  in
+                  let fixed a =
+                    let p = Term.pvar_of_atom a in
+                    not
+                      (renamable p
+                      && (not (Set.mem bpvs p))
+                      && not (Set.mem in_pure p))
+                  in
+                  let answers =
+                    List.map phis ~f:(fun (uni_senv, phi) ->
+                        BoolTerm.cnf_has_disjunctive_head ~keep:fixed senv
+                          uni_senv phi)
+                  in
+                  if List.exists answers ~f:(Option.equal Bool.equal (Some true))
+                  then Some (unrenamable_message in_pure)
+                  else None)
+      in
+      match image_refusal with
+      | Some why ->
+          (* counted: the refusal decided on the images, no clausal form built *)
+          Common.PhaseTime.event "cnf-image/complement-to-horn-refused";
+          Error why
+      | None ->
+      let stable = Set.to_list (params_of pcsp).Params.stable_clauses in
+      let flippable_given in_pure p =
+        renamable p && (not (Set.mem bpvs p)) && not (Set.mem in_pure p)
+      in
+      (* the label of a clause member: a literal [(p, b)] reads "p is in S"
+         when [b] and "p is not in S" otherwise, and an atom of [p] with
+         polarity [pos] is NOT positive after the renaming exactly when the
+         literal [(p, pos)] holds; [`Fixed]: positive whatever [S] is; an
+         atom that can never be positive has no label *)
+      let label flippable ~pos a =
+        let p = Term.pvar_of_atom a in
+        if pos then Some (if flippable p then `Lit (p, true) else `Fixed)
+        else if flippable p then Some (`Lit (p, false))
+        else None
+      in
+      let ordered l1 l2 =
+        if Stdlib.compare l1 l2 <= 0 then (l1, l2) else (l2, l1)
+      in
+      (* the label pairs of distinct members of one clause, over [cls] *)
+      let clause_pairs flippable cls =
+        List.fold cls ~init:Set.Poly.empty ~f:(fun acc (_, ps, ns, _) ->
+            let lits =
+              List.filter_map (Set.to_list ps) ~f:(label flippable ~pos:true)
+              @ List.filter_map (Set.to_list ns)
+                  ~f:(label flippable ~pos:false)
+            in
+            let rec go acc = function
+              | [] -> acc
+              | x :: rest ->
+                  go
+                    (List.fold rest ~init:acc ~f:(fun acc y ->
+                         Set.add acc (ordered x y)))
+                    rest
+            in
+            go acc lits)
+      in
+      (* the three things the 2-CNF below is read from: the unknowns in a
+         pure part, whether every clause is Horn, and (when not) the label
+         pairs; on the clausal form (the stable clauses included) *)
+      let on_clauses () =
+        let cls =
+          Common.PhaseTime.with_phase "cnf" @@ fun () ->
+          Set.to_list (clauses_of (to_cnf nnf))
+        in
+        Common.PhaseTime.with_phase "pairs" @@ fun () ->
+        let in_pure =
+          List.fold cls ~init:Set.Poly.empty ~f:(fun acc (_, _, _, phi) ->
+              Set.union acc
+                (Set.filter (Term.fvs_of phi) ~f:(Map.Poly.mem senv)))
+        in
+        let horn =
+          not (List.exists cls ~f:(fun (_, ps, _, _) -> Set.length ps >= 2))
+        in
+        ( in_pure,
+          horn,
+          if horn then Set.Poly.empty
+          else clause_pairs (flippable_given in_pure) cls )
+      in
+      (* the same three on the clause-free images of the formulas' clausal
+         form (see the head comment), the stable clauses read as clauses;
+         [None] when an image declines (a [let] level) *)
+      let on_images () =
+        match nnf with
+        | Raw (phis, _) when cnf_image -> (
+            Common.PhaseTime.with_phase "pairs-image" @@ fun () ->
+            let phis = Set.to_list phis in
+            match
+              Option.all
+                (List.map phis ~f:(fun (uni_senv, phi) ->
+                     BoolTerm.cnf_pure_fvs_of senv uni_senv phi))
+            with
+            | None -> None
+            | Some fvss -> (
+                let in_pure =
+                  Set.filter
+                    (Set.Poly.union_list
+                       (List.map stable ~f:(fun (_, _, _, phi) -> Term.fvs_of phi)
+                       @ fvss))
+                    ~f:(Map.Poly.mem senv)
+                in
+                let flippable = flippable_given in_pure in
+                match
+                  Option.all
+                    (List.map phis ~f:(fun (uni_senv, phi) ->
+                         BoolTerm.cnf_has_disjunctive_head senv uni_senv phi))
+                with
+                | None -> None
+                | Some heads -> (
+                    let horn =
+                      (not (List.exists heads ~f:Fn.id))
+                      && not
+                           (List.exists stable ~f:(fun (_, ps, _, _) ->
+                                Set.length ps >= 2))
+                    in
+                    if horn then Some (in_pure, true, Set.Poly.empty)
+                    else
+                      match
+                        Option.all
+                          (List.map phis ~f:(fun (uni_senv, phi) ->
+                               BoolTerm.cnf_member_pairs_of
+                                 ~classify:(label flippable) senv uni_senv phi))
+                      with
+                      | None -> None
+                      | Some pairss ->
+                          Some
+                            ( in_pure,
+                              false,
+                              Set.Poly.union_list
+                                (clause_pairs flippable stable :: pairss) ))))
+        | _ -> None
+      in
+      let in_pure, horn, pairs =
+        match on_images () with
+        | None -> on_clauses ()
+        | Some ((in_pure, horn, pairs) as r) ->
+            (* counted: the 2-CNF read on the images, no clausal form built *)
+            Common.PhaseTime.event "complement-to-horn/pairs-image";
+            (* COAR_EXACT_CROSSCHECK set: the clausal form is built too and
+               a difference reported on stderr *)
+            if PropLogic.Formula.crosscheck then (
+              PropLogic.Formula.crosscheck_tick ();
+              let in_pure', horn', pairs' = on_clauses () in
+              if
+                Set.equal in_pure in_pure' && Bool.equal horn horn'
+                && Set.equal pairs pairs'
+              then
+                Stdlib.Printf.eprintf
+                  "exact-crosscheck: complement-to-horn pairs same (%d pairs, \
+                   horn %b)\n%!"
+                  (Set.length pairs) horn
+              else
+                Stdlib.Printf.eprintf
+                  "exact-crosscheck: complement-to-horn pairs DIFFERS \
+                   (in_pure %b, horn %b/%b, pairs %d/%d)\n%!"
+                  (Set.equal in_pure in_pure')
+                  horn horn' (Set.length pairs) (Set.length pairs'));
+            r
+      in
+      let flippable = flippable_given in_pure in
+      if horn then Error "Horn (clausal form)"
+      else
+        Common.PhaseTime.with_phase "pairs" @@ fun () ->
+        let exception Unrenamable of string in
+        let two = Hashtbl.Poly.create () and units = ref [] in
+        let add_clause (l1 : Ident.tvar * bool) (l2 : Ident.tvar * bool) =
+          let neg (p, b) = (p, not b) in
+          Hashtbl.add_multi two ~key:(neg l1) ~data:l2;
+          Hashtbl.add_multi two ~key:(neg l2) ~data:l1
+        in
+        (try
+           (* the 2-SAT problem's models do not depend on the order the
+              pairs are read in, so neither does [S] below; only which
+              literal a conflict message names can *)
+           Set.iter pairs ~f:(function
+             | `Fixed, `Fixed ->
+                 raise (Unrenamable (unrenamable_message in_pure))
+             | `Fixed, `Lit l | `Lit l, `Fixed -> units := l :: !units
+             | `Lit l1, `Lit l2 -> add_clause l1 l2);
+           let assign = Hashtbl.Poly.create () in
+           (* sets [l] and what it implies; on a conflict undoes what it set
+              and returns [false] *)
+           let propagate l =
+             let trail = ref [] in
+             let rec go = function
+               | [] -> true
+               | ((p, b) as l) :: rest -> (
+                   match Hashtbl.Poly.find assign p with
+                   | Some b' -> Bool.equal b b' && go rest
+                   | None ->
+                       Hashtbl.Poly.set assign ~key:p ~data:b;
+                       trail := p :: !trail;
+                       go (Hashtbl.Poly.find_multi two l @ rest))
+             in
+             if go [ l ] then true
+             else (
+               List.iter !trail ~f:(Hashtbl.Poly.remove assign);
+               false)
+           in
+           List.iter (List.rev !units) ~f:(fun l ->
+               if not (propagate l) then
+                 raise
+                   (Unrenamable
+                      (sprintf "the forced literals conflict at %s"
+                         (Ident.name_of_tvar (fst l)))));
+           let vars =
+             List.sort ~compare:Ident.tvar_compare
+             @@ List.filter (Map.Poly.keys senv) ~f:flippable
+           in
+           List.iter vars ~f:(fun p ->
+               if not (Hashtbl.Poly.mem assign p) then
+                 if not (propagate (p, true)) then
+                   if not (propagate (p, false)) then
+                     raise
+                       (Unrenamable
+                          (sprintf "no renaming: %s conflicts both ways"
+                             (Ident.name_of_tvar p))));
+           let s =
+             List.filter vars ~f:(fun p ->
+                 Option.value ~default:false (Hashtbl.Poly.find assign p))
+           in
+           if List.is_empty s then Error "empty renaming"
+           else
+             let renamed =
+               List.map s ~f:(fun p ->
+                   ( p,
+                     Ident.mk_fresh_tvar
+                       ~prefix:(Some ("Compl_" ^ Ident.name_of_tvar p ^ "_"))
+                       () ))
+             in
+             let defs =
+               Map.Poly.of_alist_exn
+               @@ List.map renamed ~f:(fun (p, p') ->
+                   let sort = Map.Poly.find_exn senv p in
+                   let xs =
+                     List.map (Sort.args_of sort) ~f:(fun s ->
+                         (Ident.mk_fresh_tvar (), s))
+                   in
+                   ( p,
+                     Term.mk_lambda xs
+                       (BoolTerm.neg_of
+                          (ExtTerm.mk_var_app p'
+                             (List.map xs ~f:(fst >> ExtTerm.mk_var)))) ))
+             in
+             (* The renaming is made on the negation normal forms when the
+                problem is given as formulas, by [flip_nnf_atoms]: each atom
+                of a member of [S] changes polarity and name, so the
+                formulas stay in negation normal form and the problem keeps
+                its size (the clausal form of a disjunction of [k]
+                conjunctions has [2^k] clauses: 4 formulas against 8197
+                clauses on the dual of an LTL product with frozen location
+                facts, whose preprocessing then ran out of memory).  The
+                result is accepted only when the output check below holds on
+                it, read by the clause-free images of its clausal form
+                ([BoolTerm.cnf_pure_fvs_of], [BoolTerm.cnf_has_disjunctive_head]);
+                when an image declines (a [let] level) or the check fails,
+                or the problem is already clausal, the renaming is made on
+                the clausal form the 2-CNF was solved on, as before, and
+                checked there.  Not by substituting [p := fun x. not p'(x)]
+                into the formulas: a negative occurrence would become
+                [not (not p'(t))], outside negation normal form, which a
+                clausal-form reader takes for a pure literal, so the renamed
+                unknown would sit in a pure part.  On a clause each atom of a
+                member of [S] changes side and name and the pure part is
+                untouched, so a pure part mentions an unknown afterwards only
+                if it did before.  The stable clauses are renamed in place
+                and stay stable. *)
+             let ren = Map.Poly.of_alist_exn renamed in
+             let flip = flip_atoms ren in
+             let params0 = params_of pcsp in
+             let stable' =
+               Set.Poly.map params0.Params.stable_clauses ~f:flip
+             in
+             let in_s_key p = Map.Poly.mem ren p in
+             let senv' =
+               List.fold renamed
+                 ~init:(Map.Poly.filter_keys params0.Params.senv
+                          ~f:(Fn.non in_s_key))
+                 ~f:(fun m (p, p') ->
+                   Map.Poly.set m ~key:p' ~data:(Map.Poly.find_exn senv p))
+             in
+             let params' =
+               {
+                 params0 with
+                 Params.senv = senv';
+                 stable_clauses = stable';
+                 kind_map =
+                   List.fold renamed
+                     ~init:
+                       (Map.Poly.filter_keys params0.Params.kind_map
+                          ~f:(Fn.non in_s_key))
+                     ~f:(fun m (_, p') -> Map.Poly.set m ~key:p' ~data:Kind.Ord);
+                 sol_for_resolved =
+                   Map.force_merge params0.Params.sol_for_resolved
+                     (Map.Poly.map defs ~f:Lazy.from_val);
+                 complements =
+                   Map.force_merge params0.Params.complements
+                     (Map.Poly.of_alist_exn
+                        (List.map renamed ~f:(fun (p, p') ->
+                             (p, (p', Map.Poly.find_exn defs p)))));
+               }
+             in
+             (* the output check of the renaming's two guarantees, so that a
+                violation is a refusal and never a wrong problem: every clause
+                has at most one positive atom, and no pure part mentions an
+                unknown of the new signature *)
+             let bad_clause cls =
+               Set.find cls ~f:(fun (_, ps, _, phi) ->
+                   Set.length ps >= 2
+                   || Set.exists (Term.fvs_of phi) ~f:(Map.Poly.mem senv'))
+             in
+             let on_nnf =
+               match nnf with
+               | Cnf _ -> None
+               | Raw (phis, _) -> (
+                   Common.PhaseTime.with_phase "rename-nnf" @@ fun () ->
+                   match
+                     Set.Poly.map phis ~f:(fun (uni_senv, phi) ->
+                         (uni_senv, flip_nnf_atoms senv ren phi))
+                   with
+                   | exception Invalid_argument _ -> None
+                   | phis' ->
+                       let horn (uni_senv, phi) =
+                         match
+                           ( BoolTerm.cnf_pure_fvs_of senv' uni_senv phi,
+                             BoolTerm.cnf_has_disjunctive_head senv' uni_senv
+                               phi )
+                         with
+                         | Some fvs, Some false ->
+                             not (Set.exists fvs ~f:(Map.Poly.mem senv'))
+                         | _ -> false
+                       in
+                       if
+                         Set.for_all phis' ~f:horn
+                         && Option.is_none (bad_clause stable')
+                       then Some phis'
+                       else None)
+             in
+             match on_nnf with
+             | Some phis' ->
+                 (* counted: renamed on the formulas, no clausal form kept *)
+                 Common.PhaseTime.event "complement-to-horn/renamed-nnf";
+                 Ok (of_formulas phis' ~params:params', s)
+             | None -> (
+                 Common.PhaseTime.event "complement-to-horn/renamed-clausal";
+                 let cnf' =
+                   Set.Poly.map
+                     (clauses_of ~full_clauses:false (to_cnf nnf))
+                     ~f:flip
+                 in
+                 match bad_clause (Set.union cnf' stable') with
+                 | Some (_, ps, _, _) ->
+                     Error
+                       (if Set.length ps >= 2 then
+                          "output check: a renamed clause has two positive \
+                           atoms"
+                        else
+                          "output check: a renamed clause mentions an unknown \
+                           in its pure part")
+                 | None -> Ok (of_clauses cnf' ~params:params', s))
+         with Unrenamable why -> Error why)
 
 (* Replace each functional unknown [P(x, r)] whose result the clauses read
    only through finitely many cells by one ordinary "choice" unknown per cell:
@@ -3430,6 +4288,123 @@ let elim_triv_parity_predicate pcsp =
     | Cnf (_, _) -> Cnf (clauses', params)
   else pcsp
 
+(* [underivable_pvars ~bpvs pcsp]: the ordinary and well-founded unknowns
+   occurring in [pcsp]'s clauses that no clause can derive, read syntactically
+   from the clauses' atoms ([ChcCone.derivable]: the least set closed under
+   "a clause whose body unknowns are all in the set puts every head unknown
+   in it").  The closure starts from every unknown whose value is not ours to
+   choose as [false]: one of another kind (a functional, total, non-empty,
+   admissible or family unknown must hold somewhere, or is constrained by a
+   reading other than the least model), one in [bpvs], one of a stable clause
+   and one that a clause's pure part mentions.  Empty when the problem carries
+   dependency-quantified universals, whose clauses this reading does not
+   cover. *)
+let underivable_pvars ?(bpvs = Set.Poly.empty) pcsp =
+  let params = params_of pcsp in
+  if not (Params.is_empty_dq_universals params.Params.dq_universals) then
+    Set.Poly.empty
+  else
+    let clauses =
+      Set.to_list @@ clauses_of ~full_clauses:false
+      @@ if is_cnf pcsp then pcsp else to_cnf @@ to_nnf pcsp
+    in
+    let senv = params.Params.senv in
+    let occurring =
+      List.fold clauses ~init:Set.Poly.empty ~f:(fun acc c ->
+          Set.union acc (Set.union (ChcCone.heads c) (ChcCone.bodies c)))
+    in
+    let seeds =
+      Set.Poly.union_list
+        [
+          Set.filter occurring ~f:(fun pv ->
+              Set.mem bpvs pv
+              ||
+              match Map.Poly.find params.Params.kind_map pv with
+              | Some (Kind.Ord | Kind.WF) -> false
+              | _ -> true);
+          ClauseSet.pvs_of params.Params.stable_clauses;
+          List.fold clauses ~init:Set.Poly.empty ~f:(fun acc (_, _, _, phi) ->
+              Set.union acc
+                (Set.filter (ExtTerm.fvs_of phi) ~f:(Map.Poly.mem senv)));
+        ]
+    in
+    let derivable = ChcCone.derivable ~init:seeds clauses in
+    Set.diff occurring derivable
+
+(* [elim_underivable_pvars ~bpvs pcsp] = [(pcsp', pvs)]: every unknown [pvs]
+   of [underivable_pvars] set to [false], and the clauses with one of them
+   among their premises dropped; [(pcsp, [])], the problem returned as it
+   was, when there is none.
+
+   Contract: [pcsp'] has a solution exactly when [pcsp] has, in every model of
+   the background theory, and a solution of [pcsp'] extended by [P := false]
+   for each [P] in [pvs] is one of [pcsp].
+   - Every clause that mentions some [P] of [pvs] has one among its premises:
+     a clause whose premise unknowns are all derivable puts each of its head
+     unknowns in the derivable set (with several positive literals, all of
+     them), so an underivable head never sits beside a derivable body.  Hence
+     [pcsp'] is [pcsp] minus some clauses (no clause is rewritten), and a
+     refutation of [pcsp'] is one of [pcsp] clause by clause.
+   - Given a solution [s] of [pcsp], let [s'] be [s] with every [P] of [pvs]
+     set to [false].  A clause with such a premise holds under [s'] (its body
+     is false); any other clause has only derivable unknowns, on which [s']
+     agrees with [s], so it holds under [s'] as under [s].  So [s'] solves
+     [pcsp], hence [pcsp'], and conversely a solution of [pcsp'] extended by
+     [false] satisfies the dropped clauses through their false premise.
+   - [false] is admissible for both kinds kept: the empty relation is
+     well-founded; the other kinds were seeds above and are never in [pvs].
+   The definitions [P := false] are recorded in [sol_for_eliminated] with the
+   reason [Underivable] (satisfiability-preserving, not implied by the
+   clauses: the least model has [P] empty, other models need not), and [pvs]
+   leave [senv]; [kind_map] keeps them, as [senv] need only be a subset of
+   it.  No other unknown leaves [senv]. *)
+let elim_underivable_pvars ?(bpvs = Set.Poly.empty) pcsp =
+  let pvs = underivable_pvars ~bpvs pcsp in
+  if Set.is_empty pvs then (pcsp, [])
+  else
+    let cnf = if is_cnf pcsp then pcsp else to_cnf @@ to_nnf pcsp in
+    let clauses' =
+      Set.filter (clauses_of ~full_clauses:false cnf) ~f:(fun c ->
+          Set.is_empty (Set.inter (ChcCone.bodies c) pvs))
+    in
+    let params = params_of pcsp in
+    let falses =
+      Set.to_list pvs
+      |> List.map ~f:(fun pv ->
+          let sort = Map.Poly.find_exn params.Params.senv pv in
+          ( pv,
+            Term.mk_lambda
+              (List.map (Sort.args_of sort) ~f:(fun s ->
+                   (Ident.mk_fresh_tvar (), s)))
+              (BoolTerm.mk_bool false) ))
+    in
+    let params =
+      {
+        params with
+        Params.senv =
+          Map.Poly.filter_keys params.Params.senv ~f:(Fn.non (Set.mem pvs));
+        Params.sol_for_eliminated =
+          List.fold falses ~init:params.Params.sol_for_eliminated
+            ~f:(fun m (k, v) -> Map.Poly.set m ~key:k ~data:v);
+        Params.elimination_reasons =
+          List.fold falses ~init:params.Params.elimination_reasons
+            ~f:(fun m (k, _) ->
+              (* never a premise of another recorded definition's check *)
+              Map.Poly.set m ~key:k
+                ~data:(Params.Underivable, Int.max_value));
+      }
+    in
+    let pcsp' =
+      match pcsp with
+      | Raw (_, _) ->
+          Raw
+            ( Set.Poly.map clauses' ~f:(fun cl ->
+                  (Quadruple.fst cl, Clause.to_formula cl)),
+              params )
+      | Cnf (_, _) -> Cnf (clauses', params)
+    in
+    (pcsp', Set.to_list pvs)
+
 (* With [triv_fn_linear], [elim_triv_fn_predicate] reads the free variables
    of each functional body atom of a clause once, where it read, for each of
    the clause's k such atoms, those of the k - 1 others: O(k) free-variable
@@ -3638,9 +4613,9 @@ let elim_fn_feeding_fn_predicate_once pcsp =
     | Logic.Var _ | Logic.App _ -> (
         match ExtTerm.let_apps t with
         | Logic.Var (pv, _), args when Set.mem fns pv -> (
-            match List.rest_last args with
-            | ins, out -> Some (pv, ins, out)
-            | exception _ -> None)
+            match List.rest_last_opt args with
+            | Some (ins, out) -> Some (pv, ins, out)
+            | None -> None)
         | _ -> None)
     | _ -> None
   in
@@ -3926,9 +4901,9 @@ let restore_witness_universal_once pcsp =
     | Logic.Var _ | Logic.App _ -> (
         match ExtTerm.let_apps t with
         | Logic.Var (pv, _), args when Set.mem fns pv -> (
-            match List.rest_last args with
-            | ins, out -> Some (pv, ins, out)
-            | exception _ -> None)
+            match List.rest_last_opt args with
+            | Some (ins, out) -> Some (pv, ins, out)
+            | None -> None)
         | _ -> None)
     | _ -> None
   in
@@ -4292,6 +5267,29 @@ let check_valid is_valid pcsp sol =
            ExtTerm.to_old_fml (senv_of pcsp) uni_senv phi');*)
       res)
 
+(* [find_invalid check pcsp sol]: [check_valid] that keeps the first failure.
+   [check uni_senv phi'] is [None] when [phi'] (a constraint of [pcsp] with
+   [sol] substituted, its universals typed by [uni_senv]) holds and [Some e]
+   otherwise; the result is [Some (uni_senv, phi', e)] for the first
+   constraint whose check fails, [None] when every check holds.
+   Guarantee: [check] is called on exactly the constraints, and in exactly the
+   order, on which [check_valid (fun u p -> Option.is_none (check u p)) pcsp
+   sol] calls its [is_valid] (the same [Set.for_all], stopping at the same
+   failure), so [Option.is_none (find_invalid check pcsp sol)] is that
+   [check_valid]'s answer with the same calls made. *)
+let find_invalid check pcsp sol =
+  let failure = ref None in
+  ignore
+    (Set.for_all (formulas_of pcsp) ~f:(fun (uni_senv, phi) ->
+         let phi' = Term.subst sol phi in
+         match check uni_senv phi' with
+         | None -> true
+         | Some e ->
+             failure := Some (uni_senv, phi', e);
+             false)
+      : bool);
+  !failure
+
 (* On unless a caller switches it off for the process (PCSat's
    [onepoint_constructor_binders] = false): before [make] skolemises an existential
    (in negation normal form) that has an unknown under it, remove each of its
@@ -4404,11 +5402,7 @@ let pointwise_pre_skolem phi =
     phi3
   else
     let onepoint ~split =
-      let saved = !Evaluator.keep_single_cons_binders in
-      Common.Timer.protect
-        ~finally:(fun () -> Evaluator.keep_single_cons_binders := saved)
-        (fun () ->
-          Evaluator.keep_single_cons_binders := not split;
+      Evaluator.with_keep_single_cons_binders (not split) (fun () ->
           LogicOld.Formula.nnf_of
             (Evaluator.elim_onepoint_and_split_binders phi3))
     in
@@ -4536,11 +5530,13 @@ let make ?(skolem_pred = false) ?(prefix = None) phis (envs : SMT.Problem.envs)
     let size_fenv =
       Z3Smt.Z3interface.generated_size_function_map
       @@ List.map ~f:LogicOld.Datatype.size_fun_of
-      @@ List.filter (Map.Poly.data envs.dtenv)
-           ~f:
-             (Fn.non
-                LogicOld.Datatype.is_poly
-                (*ToDo: generate size functions for polymorphic datatypes*))
+      @@ LogicOld.Datatype.with_reached_instances
+      @@ List.filter (Map.Poly.data envs.dtenv) ~f:(fun dt ->
+          (* an abbreviation ([type 'a q = 'a list ref]) has no constructors
+             to measure: its uses are the sort it abbreviates *)
+          (not (LogicOld.Datatype.is_alias dt))
+          && not (LogicOld.Datatype.is_poly dt)
+          (*ToDo: generate size functions for polymorphic datatypes*))
     in
     Map.force_merge size_fenv
     @@ Map.Poly.filter envs.fenv ~f:Quintuple.fth (*ToDo*)
@@ -4694,7 +5690,7 @@ let make ?(skolem_pred = false) ?(prefix = None) phis (envs : SMT.Problem.envs)
           in
           try Map.of_set_exn senv
           with e ->
-            print_endline
+            eprintf "%s\n%!"
               (LogicOld.str_of_sort_env_list LogicOld.Term.str_of_sort
               @@ Set.to_list senv);
             raise e
@@ -4716,7 +5712,8 @@ let make ?(skolem_pred = false) ?(prefix = None) phis (envs : SMT.Problem.envs)
   in
   let params =
     Common.PhaseTime.with_phase "params" @@ fun () ->
-    Params.make ~kind_map ~fenv ~dtenv:envs.dtenv
+    Params.make ~kind_map ~fenv
+      ~declared_measures:(LogicOld.get_declared_measures ()) ~dtenv:envs.dtenv
       ~candidate_atoms:envs.candidates
     @@ Map.force_merge_list (exi_senv :: fsenvs)
   in

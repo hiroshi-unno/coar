@@ -1,0 +1,6 @@
+// The integral of min(r, 1 - r) over [0, 1] is 1/4, so Z 0 = 1/4 * (1 + 1/2 + 1/4) = 7/16, below 0.6.  Choosing one
+// argument of the minimum for the whole integral gives 1/2 for either choice, and Z 0 = 7/8: a lower bound must
+// not be proved from those choices.
+Z 0.0 >= 0.6
+s.t.
+Z (x : real) : real =mu if x >= 3.0 then 0.0 else (unif r. min r (1.0 - r)) + 0.5 * Z (x + 1.0);

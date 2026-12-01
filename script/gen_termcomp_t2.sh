@@ -12,8 +12,9 @@
 # THE ROUTE, per program: main.exe -c <cfg> -p cterm <program>.c, cfg being
 #   ["Athena", {"integers": ["Unbounded"], "regions": ["Unbounded_regions"], "hoist": ["Hoisted"],
 #               "tail_recursion": ["Accumulated"], "control_flow": ["Simplified"], "work_dir": W}]
-# which is the reading termCOMP's C category is run with (integers without a range and nondeterministic values
-# unbounded, llvm2lts's --mode int-bitwise --unbounded-nondet; the rewriting's --unbounded-regions; llvm2lts's
+# which is the reading termCOMP's C category is run with (integers without a range, and a value from outside the
+# program of its C type's range, as termCOMP's rules give it: llvm2lts's --mode int-bitwise --unbounded-nondet with
+# Athena's nondet_range default Type_range; the rewriting's --unbounded-regions; llvm2lts's
 # --hoist=yes; tail-call elimination also of `return n + f(x);` and `return n * f(x);`, exact with unbounded integers,
 # llvm2lts's --tailcallelim-accumulator=yes; LLVM's simplifycfg before mem2reg, --simplifycfg=yes, which merges the
 # empty block the rewriting's single return point leaves before a void function's return), on the llvm2lts route:
@@ -94,6 +95,32 @@ if [ "${OUTPUT:-t2}" != muclp ] && ! printf '%s' "$CFG_FIELDS" | grep -q '"route
 fi
 
 die() { echo "gen_termcomp_t2: $*" >&2; exit 1; }
+
+# GEN_CHECK_ONLY=1 generates nothing (no Docker, git or SUB needed): it compares an OUT placed earlier (a copy from
+# script/gen_cache.py, which script/fetch_benchmarks.sh checks this way before using it) with PINNED as a generation
+# would -- the pin's lines for the programs OUT/MANIFEST.tsv lists (the run's own list) against every OUT/**/*.EXT by
+# its content, keyed by its program (<stem>.EXT is the output of <stem>.c), so an altered, missing or extra output shows
+# -- and exits 0 when they agree (or there is no pin), 3 when they differ, 1 when OUT has no MANIFEST.tsv.
+if [ -n "${GEN_CHECK_ONLY:-}" ]; then
+  [ -f "$OUT/MANIFEST.tsv" ] || die "$OUT/MANIFEST.tsv is missing: not an output of this script"
+  if [ ! -f "$PINNED" ]; then echo "no pin $PINNED: nothing to check $OUT against"; exit 0; fi
+  W=$(mktemp -d "${TMPDIR:-/tmp}/termcomp_t2_check.XXXXXX") || exit 1
+  trap 'rm -rf "$W"' EXIT
+  grep -v '^#' "$OUT/MANIFEST.tsv" | cut -f1 | sed '/^$/d' | LC_ALL=C sort -u > "$W/list"
+  (cd "$OUT" && find . -type f -name "*.$EXT" | sed 's|^\./||') | while IFS= read -r o; do
+    printf '%s\t%s\n' "${o%."$EXT"}.c" "$(sha256sum < "$OUT/$o" | cut -d' ' -f1)"
+  done | LC_ALL=C sort > "$W/placed"
+  diffs=$(join -t $'\t' -a1 -a2 -e - -o 0,1.2,2.2 \
+            <(grep -v '^#' "$PINNED" | LC_ALL=C sort | join -t $'\t' - "$W/list") "$W/placed" | awk -F'\t' '$2 != $3')
+  if [ -n "$diffs" ]; then
+    echo "$OUT DIFFERS FROM THE PIN $PINNED ($(printf '%s\n' "$diffs" | wc -l) files; pinned, placed):"
+    printf '%s\n' "$diffs" | awk -F'\t' '{ print "  " $1 "  " $2 "  " $3 }'
+    exit 3
+  fi
+  echo "$OUT: every placed output matches the pin $PINNED ($(wc -l < "$W/placed") files)"
+  exit 0
+fi
+
 for t in sha256sum git; do command -v $t >/dev/null || die "$t is needed"; done
 $DOCKER version >/dev/null 2>&1 || die "Docker is needed (DOCKER='$DOCKER' does not answer)"
 [ -f "$DOCKERFILE" ] || die "no $DOCKERFILE (run from the repository root)"
@@ -261,7 +288,8 @@ echo "$OUT: $(grep -c $'\twritten\t' "$M") $EXT files placed; $(grep '^# counts'
 
 if [ -n "${PIN_WRITE:-}" ]; then
   { echo "# $EXT outputs of script/gen_termcomp_t2.sh, pinned: source_path<TAB>sha256 of the output"
-    echo "# from the run of $(sed -n 's/^# date: //p' "$M"), CoAR $commit, image $image_id"
+    echo "# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it"
+    echo "# image $image_id, TIMEOUT=$TIMEOUT"
     echo "# $(sed -n 's/^# \(frama-c: .*\)/\1/p' "$M"); $(sed -n 's/^# \(clang: .*\)/\1/p' "$M"); $(sed -n 's/^# \(llvm: .*\)/\1/p' "$M")"
     awk -F'\t' '$5 != "-" { print $1 "\t" $5 }' "$body"; } > "$PIN_WRITE"
   echo "wrote the pin $PIN_WRITE ($(grep -vc '^#' "$PIN_WRITE") outputs)"

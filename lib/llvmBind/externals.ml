@@ -75,6 +75,13 @@ external declared_arg : Llvm.llvalue -> int = "llvmbind_declared_arg"
 external held_int_kind : Llvm.llvalue -> (int * int) option
   = "llvmbind_held_int_kind"
 
+(* The C integer type of a function's result as its debug information says,
+   as (kind, bits) with kind as for [held_int_kind]; None when the function
+   carries no subprogram (clang gives a declaration one only when it compiles
+   with optimisation), returns void or a type that is not an integer. *)
+external function_result_kind : Llvm.llvalue -> (int * int) option
+  = "llvmbind_function_result_kind"
+
 (* The integer leaves of the C type of the object (a global variable or an
    alloca) that clang's debug information describes: (place in bits within
    the object's first element, kind, bits), kind as for [held_int_kind] and

@@ -1,0 +1,22 @@
+# Source: Watanabe and Unno, "Automated Safety Verification of Posterior Distributions of Probabilistic Programs",
+# IJCAI 2026, pp. 807-816, https://doi.org/10.24963/ijcai.2026/91, benchmark Intro2 (Table 1).
+# Its program is the paper's motivating example (Section 1).
+# Renders QFL/bounds/distribution_bounds/intro_deg2.qhes. The cells are the source's intervals, which on the states the
+# program reaches (x integral) are the paper's cells [x = n]; the first cell a final state satisfies is its cell.
+real x;
+real b;
+real t;
+
+x := 0;
+b := 1;
+t := 0;
+while (b > 0) {
+	{
+		{ { x := 1 } [1/10] { x := 0 } } [] { { x := 2 } [1/10] { x := 0 } };
+		b := 0
+	} [1/100] {
+		t := t + 1
+	}
+}
+
+?Dist[x1: x >= 2.0, x2: x >= 1.0] x1*x1 + x2*x2 <= 0.01

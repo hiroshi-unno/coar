@@ -578,10 +578,10 @@ let refresh_scope_tests () =
         let env,atm = Atom.refresh_tvar (senv,atm) in env,Formula.mk_atom atm);
       "except", (fun () ->
         (* Known background heads are absent from the scalar refresh set. *)
-        let was_defined = Hash_set.mem defined_fvars x in
-        Hash_set.add defined_fvars x;
+        let was_defined = is_defined_fvar x in
+        add_defined_fvar x;
         Exn.protect ~f:(fun () -> Formula.refresh_except Set.Poly.empty input)
-          ~finally:(fun () -> if not was_defined then Hash_set.remove defined_fvars x)) ] in
+          ~finally:(fun () -> if not was_defined then remove_defined_fvar x)) ] in
   List.iter methods ~f:(fun (label,rewrite) ->
       let env,output = rewrite () in
       let fresh = fst (List.hd_exn (Map.Poly.to_alist env)) in

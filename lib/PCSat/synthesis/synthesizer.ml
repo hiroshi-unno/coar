@@ -238,23 +238,23 @@ module Make
   let run_phase iters e =
     if RLCfg.config.enable then (
       if RLCfg.config.show_examples then (
-        RLConfig.lock ();
+        RLConfig.with_lock (fun () ->
         let examples = State.pos_neg_und_examples_of e in
         Debug.print_stdout
         @@ lazy
              (sprintf "examples: %s" @@ Yojson.Safe.to_string
              @@ VersionSpace.to_yojson examples);
-        RLConfig.unlock ());
+        ()));
       if RLCfg.config.show_elapsed_time then (
-        RLConfig.lock ();
+        RLConfig.with_lock (fun () ->
         Debug.print_stdout @@ lazy "begin synthesizer";
-        RLConfig.unlock ());
+        ()));
       let tm = Timer.make () in
       let res = Or_error.(Synthesizer.run_phase iters e >>= check_candidates) in
       if RLCfg.config.show_elapsed_time then (
-        RLConfig.lock ();
+        RLConfig.with_lock (fun () ->
         Debug.print_stdout @@ lazy (sprintf "end synthesizer: %f" (tm ()));
-        RLConfig.unlock ());
+        ()));
       res)
     else Or_error.(Synthesizer.run_phase iters e >>= check_candidates)
 

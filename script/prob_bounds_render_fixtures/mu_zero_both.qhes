@@ -1,0 +1,4 @@
+X 0.0 >= 0.1
+where
+X (x : real) : real =mu
+  (min (X (x + 2.0)) 1.0);

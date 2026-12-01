@@ -1,0 +1,10 @@
+/* Translated from the raw S-expression format of this repository's first MuVal inputs (2018-2019) by a
+   syntax-directed converter: the free variables of the query are universally quantified, each inline
+   fixpoint is a closed equation, and an enclosing fixpoint comes before the ones nested in its body.
+   The original's comments, written beside the S-expression and possibly abbreviating it:
+     exists n. F(n)
+     F x =nu x > 50 /\ exists y. F (x * y)
+   Verdict: VALID */
+(exists (n: int). (F n))
+s.t.
+F (x: int): bool =nu ((x > 50) /\ (exists (y: int). (F (x * y))));

@@ -464,5 +464,46 @@ let () =
   check "a formula counting 8 is counted 8" (C.cnf_size exi_senv uni_senv eight = 8);
   let _, defs8, _ = name_it eight in
   check "a formula counting 8 is named" (not (List.is_empty defs8));
+  (* An operand guarded by the constant [false]: [cnf_size] does not read
+     constants, so six such operands of count 4 make the disjunction count
+     2 * 4^6 = 8192, over the bound, while the formula is equivalent to its
+     two other operands (count 2).  [name_disjunctions] draws no name (its
+     rebuild drops the [false] operands before it decides), and
+     [name_problem] must return that rebuild rather than the formula, whose
+     clausal form would be 8192 clauses. *)
+  let false_guarded =
+    Logic.BoolTerm.mk_apps (Logic.BoolTerm.mk_and ())
+      [
+        Logic.BoolTerm.mk_bool false;
+        Logic.BoolTerm.and_of
+          [ neg 1; neg 2; Logic.BoolTerm.or_of [ neg 3; univ 0 ] ];
+      ]
+  in
+  let guarded_out =
+    Logic.BoolTerm.or_of
+      ([ Logic.ExtTerm.mk_var (List.hd_exn preds);
+         Logic.BoolTerm.and_of [ neg 1; neg 2 ] ]
+      @ List.init 6 ~f:(fun _ -> false_guarded))
+  in
+  let count_in = C.cnf_size exi_senv uni_senv guarded_out in
+  check "false-guarded operands still count" (count_in = 8192);
+  List.iter [ false; true ] ~f:(fun by_size ->
+      let input = problem [ guarded_out ] in
+      let r, n, out = C.name_problem ~by_size ~bound:1000 input in
+      let fs = Set.to_list (PCSP.Problem.formulas_of out) in
+      let tag = sprintf "(by_size=%b)" by_size in
+      check ("false-guarded: no name drawn " ^ tag) (r = 0 && n = 0);
+      check ("false-guarded: one formula, its count 2 " ^ tag)
+        (match fs with
+        | [ (_, t) ] -> C.cnf_size exi_senv uni_senv t = 2
+        | _ -> false);
+      check ("false-guarded: equivalent to the formula " ^ tag)
+        (match fs with
+        | [ (_, t) ] ->
+            List.for_all all_envs ~f:(fun env ->
+                Bool.equal
+                  (eval env Map.Poly.empty t)
+                  (eval env Map.Poly.empty guarded_out))
+        | _ -> false));
   printf "%d ok, %d violations\n" !oks !fails;
   if !fails > 0 then exit 1

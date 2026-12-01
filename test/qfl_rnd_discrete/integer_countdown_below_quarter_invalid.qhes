@@ -2,7 +2,7 @@
    which fails.  The stochastic Horn route relaxes the integer state to a real one; its refutation over the reals
    counts here because from the integer point 2 the relaxed equations reach only integer states (every argument is
    an integer polynomial of the integer parameter), so the relaxed and integer values agree at 2. */
-/* The weighted twin of benchmarks/QFL/stochastic_horn/integer_countdown_below_quarter_invalid.qhes: its discrete draw
+/* The weighted twin of benchmarks/QFL/bounds/exact_values/integer_countdown_below_quarter_invalid.qhes: its discrete draw
    `rnd u in [0.0, 1.0]. if u <= a1 then C1 else ...` written as the weighted sum a1 * C1 + (a2 - a1) * C2 + ...,
    which is the draw's expectation since no branch mentions u (the same equations, so the same least fixpoint). */
 P 2 <= 0.2

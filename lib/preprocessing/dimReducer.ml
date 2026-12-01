@@ -13,10 +13,24 @@ open Ast.LogicOld
    functions once per variable of a clause costs the variables times the
    clause's size, which on a resolvent of tens of thousands of nodes and
    thousands of variables was most of the time of argument reduction.
-   Like them it assumes let-bound names are distinct, and refuses [LetRec]. *)
+   Like them it assumes let-bound names are distinct, and refuses [LetRec].
+
+   Counts saturate at [max_int] where those functions wrap.  A count through
+   a nest of [let]s is a count of the expansion: each use of [v] adds all of
+   [v]'s definition's counts, so the counts grow as the product of the uses
+   along the nest, and a transition relation written as a chain of a few
+   hundred [let]s (a word-level hardware model) passes [max_int].  A wrapped
+   count is any value, negative or 1 included, and the filters below read
+   [count <= 1] as "the argument is a fresh variable": an argument the
+   relation reads was erased, the reduced predicate let its value change
+   freely between steps, and a safe system acquired a counterexample.  Below
+   [max_int] the counts are exact, and every reader asks only [> 1] or
+   [<> 0], which a saturated count answers as the exact one would. *)
 module OccurCounts = struct
   let bump tbl x c =
-    Hashtbl.Poly.update tbl x ~f:(function None -> c | Some c' -> c' + c)
+    Hashtbl.Poly.update tbl x ~f:(function
+      | None -> c
+      | Some c' -> Evaluator.sat_add c' c)
 
   let rec term lets tbl = function
     | Term.Var (tvar, _, _) -> (
@@ -144,20 +158,27 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
   let size_of =
     Map.Poly.fold ~init:0 ~f:(fun ~key:_ ~data -> ( + ) (Set.length data))
 
-  let look_up_occur_time ~f his a x : int =
-    match Hashtbl.Poly.find his (a, x) with
-    | Some times -> times
+  (* [Atom.occur_times] and [Formula.occur_times], saturating at [max_int]
+     where those wrap (see [OccurCounts]); one walk per atom or formula gives
+     the counts of all its variables *)
+  let counts_of ~f his a =
+    match Hashtbl.find his a with
+    | Some tbl -> tbl
     | None ->
-        let times = f x a in
-        Hashtbl.Poly.set his ~key:(a, x) ~data:times;
-        times
+        let tbl = f a in
+        Hashtbl.set his ~key:a ~data:tbl;
+        tbl
 
   let occur_times_in_atoms =
     let check_history = Hashtbl.PolyDeep.create () in
     fun (x : Ident.tvar) (atoms : Atom.t Set.Poly.t) ->
       let ret =
         Set.fold atoms ~init:0 ~f:(fun ret atom ->
-            ret + look_up_occur_time check_history atom x ~f:Atom.occur_times)
+            Evaluator.sat_add ret
+            @@ OccurCounts.find
+                 (counts_of check_history atom ~f:(fun a ->
+                      OccurCounts.of_atoms (Set.Poly.singleton a)))
+                 x)
       in
       (* Debug.print @@ lazy (sprintf "[occur_times_in_atoms] %s : %d" (Ident.name_of_tvar x) ret); *)
       ret
@@ -165,7 +186,11 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
   let occur_times_in_formula =
     let check_history = Hashtbl.PolyDeep.create () in
     fun x phi ->
-      let ret = look_up_occur_time check_history phi x ~f:Formula.occur_times in
+      let ret =
+        OccurCounts.find
+          (counts_of check_history phi ~f:OccurCounts.of_formula)
+          x
+      in
       (* Debug.print @@ lazy (sprintf "[occur_times_in_formula] %s : %d" (Ident.name_of_tvar x) ret); *)
       ret
 
@@ -312,8 +337,9 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
         let (x, _), _ = Term.let_var t in
         if occur_times_in_atoms x ps > 1 then true
         else
-          occur_times_in_atoms x (Lazy.force erased_ns)
-          + occur_times_in_formula x phi
+          Evaluator.sat_add
+            (occur_times_in_atoms x (Lazy.force erased_ns))
+            (occur_times_in_formula x phi)
           <> 0
       else true
     in
@@ -339,11 +365,9 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
      argument only enlarges the reduced signature: every solution of the
      reduced problem is one of the unreduced problem ignoring the argument.
      [false]: every argument is a candidate, as before the switch existed. *)
-  let keep_sequence_args = ref false
-
   let is_sequence_sort = function T_seq.SSeq _ -> true | _ -> false
 
-  let full_erasure_of_atom param_logs _direct bpvs fnpvs = function
+  let full_erasure_of_atom ~keep_sequences param_logs _direct bpvs fnpvs = function
     | Atom.App (Predicate.Var (pvar1, sorts), _, _) ->
         if is_special_pvar bpvs pvar1 || is_special_pvar fnpvs pvar1 then
           (* FN predicates take part in neither FAR nor RAF: erasing an
@@ -361,19 +385,22 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
           Some
             ( pvar1,
               List.foldi sorts ~init:Set.Poly.empty ~f:(fun i ret s ->
-                  if i < bounds && not (!keep_sequence_args && is_sequence_sort s)
+                  if i < bounds && not (keep_sequences && is_sequence_sort s)
                   then Set.add ret (i, src_id_of i param_log)
                   else ret) )
     | _ -> None
 
-  let full_erasure_of param_logs direct bpvs fnpvs =
+  let full_erasure_of ~keep_sequences param_logs direct bpvs fnpvs =
     Set.fold ~init:Map.Poly.empty ~f:(fun ret (ns, ps, _, _) ->
         Set.fold (Set.union ns ps) ~init:ret ~f:(fun ret atom ->
-            match full_erasure_of_atom param_logs direct bpvs fnpvs atom with
+            match
+              full_erasure_of_atom ~keep_sequences param_logs direct bpvs fnpvs
+                atom
+            with
             | None -> ret
             | Some (pvar, is) -> Map.Poly.set ~key:pvar ~data:is ret))
 
-  let raf param_logs bpvs fnpvs clauses : erasure =
+  let raf ~keep_sequences param_logs bpvs fnpvs clauses : erasure =
     let _st_time = ref (Common.Clock.now_float ()) in
     let rec inner (e : erasure) =
       Debug.print @@ lazy (sprintf "[raf] erase (%d)" (size_of e));
@@ -389,9 +416,9 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
             (List.fold_left a ~init:e ~f:(fun e (pvar, uis, is) ->
                  Map.Poly.set e ~key:pvar ~data:(Set.diff is uis)))
     in
-    inner @@ full_erasure_of param_logs RAF bpvs fnpvs clauses
+    inner @@ full_erasure_of ~keep_sequences param_logs RAF bpvs fnpvs clauses
 
-  let far param_logs bpvs fnpvs clauses : erasure =
+  let far ~keep_sequences param_logs bpvs fnpvs clauses : erasure =
     let _st_time = ref (Common.Clock.now_float ()) in
     let rec inner (e : erasure) =
       Debug.print @@ lazy (sprintf "[far] erase (%d)" (size_of e));
@@ -407,13 +434,9 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
             (List.fold_left a ~init:e ~f:(fun e (pvar, uis, is) ->
                  Map.Poly.set e ~key:pvar ~data:(Set.diff is uis)))
     in
-    inner @@ full_erasure_of param_logs FAR bpvs fnpvs clauses
+    inner @@ full_erasure_of ~keep_sequences param_logs FAR bpvs fnpvs clauses
 
-  (* the committed erasures, per predicate in order, by original position *)
-  let trail : (Ident.pvar, ([ `RAF | `FAR ] * int list) list) Map.Poly.t ref =
-    ref Map.Poly.empty
-
-  let record_erasure kind (e : erasure) =
+  let record_erasure trail kind (e : erasure) =
     Map.Poly.iteri e ~f:(fun ~key:pvar ~data:is ->
         if not (Set.is_empty is) then
           let src_ids =
@@ -424,10 +447,11 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
               | None -> [ (kind, src_ids) ]
               | Some l -> l @ [ (kind, src_ids) ]))
 
-  let rec elim_args param_logs bpvs fnpvs senv (clauses : clause Set.Poly.t) =
+  let rec elim_args ~keep_sequences trail param_logs bpvs fnpvs senv
+      (clauses : clause Set.Poly.t) =
     Debug.print @@ lazy "[elim arg] start raf";
-    let e_raf = raf param_logs bpvs fnpvs clauses in
-    record_erasure `RAF e_raf;
+    let e_raf = raf ~keep_sequences param_logs bpvs fnpvs clauses in
+    record_erasure trail `RAF e_raf;
     update_param_logs_with_erasure param_logs e_raf;
     Debug.print @@ lazy "[elim arg] raf end";
     Debug.print
@@ -441,8 +465,8 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
     let senv' = erase_senv e_raf senv in
     let clauses' = Set.Poly.map clauses ~f:(erase_clause e_raf) in
     Debug.print @@ lazy "[elim arg] start far";
-    let e_far = far param_logs bpvs fnpvs clauses' in
-    record_erasure `FAR e_far;
+    let e_far = far ~keep_sequences param_logs bpvs fnpvs clauses' in
+    record_erasure trail `FAR e_far;
     update_param_logs_with_erasure param_logs e_far;
     Debug.print @@ lazy "[elim arg] far end";
     Debug.print
@@ -457,7 +481,7 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
     else
       let senv'' = erase_senv e_far senv' in
       let clauses'' = Set.Poly.map clauses' ~f:(erase_clause e_far) in
-      elim_args param_logs bpvs fnpvs senv'' clauses''
+      elim_args ~keep_sequences trail param_logs bpvs fnpvs senv'' clauses''
 
   let init_time_with_atoms times atoms =
     let tvs = Set.concat_map atoms ~f:Atom.tvs_of in
@@ -465,7 +489,8 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
     Set.iter tvs ~f:(fun tvar ->
         let time = OccurCounts.find (Lazy.force counts) tvar in
         match Hashtbl.Poly.find times tvar with
-        | Some i -> Hashtbl.Poly.set times ~key:tvar ~data:(i + time)
+        | Some i ->
+            Hashtbl.Poly.set times ~key:tvar ~data:(Evaluator.sat_add i time)
         | _ -> Hashtbl.Poly.add_exn times ~key:tvar ~data:time)
 
   let init_time_with_formula times phi =
@@ -473,10 +498,11 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
     Set.iter (Formula.tvs_of phi) ~f:(fun tvar ->
         let time = OccurCounts.find (Lazy.force counts) tvar in
         match Hashtbl.Poly.find times tvar with
-        | Some i -> Hashtbl.Poly.set times ~key:tvar ~data:(i + time)
+        | Some i ->
+            Hashtbl.Poly.set times ~key:tvar ~data:(Evaluator.sat_add i time)
         | _ -> Hashtbl.Poly.add_exn times ~key:tvar ~data:time)
 
-  let elim_args param_logs bpvs fnpvs senv clauses =
+  let elim_args ~keep_sequences trail param_logs bpvs fnpvs senv clauses =
     Set.Poly.map clauses ~f:(fun cl ->
         let times = Hashtbl.Poly.create () in
         let ps, ns, phi = cl in
@@ -489,7 +515,7 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
              ("[#occurrences of each unknown in the clause] "
             ^ str_of_times times);
         cl')
-    |> elim_args param_logs bpvs fnpvs senv
+    |> elim_args ~keep_sequences trail param_logs bpvs fnpvs senv
     |> fun (senv, cls) ->
     Debug.print @@ lazy "*** args eliminated clauses:";
     ( senv,
@@ -498,10 +524,10 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
           (ps, ns, phi)) )
 
   (* Did withholding the sequence positions change the reduction?  With
-     [keep_sequence_args] set, the reduction is computed a second time on the
-     same clauses with the switch cleared, on a copy of the position logs and
-     with the erasure trail saved and restored, so the result that is used is
-     the switched one, computed exactly as without this test.  The two kept
+     [keep_sequences], the reduction is computed a second time on the same
+     clauses with that policy false, on a copy of the position logs and with a
+     separate erasure trail, so the result that is used is the requested one,
+     computed exactly as without this test.  The two kept
      position sets are compared after the real reduction: equal sets mean the
      same arguments were erased, hence the same reduced clauses as with the
      switch off, and only then.  Counted as the event [kept-sequence-arg] and
@@ -511,23 +537,19 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
      is set and the comparison is asked for ([count_kept_sequence_acts]).
      [None]: the switch is clear, the comparison is not asked for, or the second
      computation raised. *)
-  let erasure_without_kept_sequences param_logs bpvs fnpvs senv cls =
-    if (not !keep_sequence_args) || not (Atomic.get count_kept_sequence_acts)
+  let erasure_without_kept_sequences ~keep_sequences trail param_logs bpvs fnpvs
+      senv cls =
+    if (not keep_sequences) || not (Atomic.get count_kept_sequence_acts)
     then None
     else
       let copy =
         Map.Poly.map param_logs ~f:(fun (arr, args) -> (Array.copy arr, args))
       in
-      let saved_trail = !trail in
       try
-        Common.Timer.protect
-          ~finally:(fun () ->
-            keep_sequence_args := true;
-            trail := saved_trail)
-          (fun () ->
-            keep_sequence_args := false;
-            ignore (elim_args copy bpvs fnpvs senv cls);
-            Some copy)
+        let shadow_trail = ref !trail in
+        ignore
+          (elim_args ~keep_sequences:false shadow_trail copy bpvs fnpvs senv cls);
+        Some copy
       with exn when not (Common.Timer.is_async exn) ->
         Debug.print
         @@ lazy
@@ -553,11 +575,11 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                "[kept-sequence-arg] a sequence argument erased with the switch \
                 clear is kept")
 
-  let elim_pcsp_args ?(bpvs = Set.Poly.empty) param_logs pcsp =
+  let elim_pcsp_args ?(bpvs = Set.Poly.empty) ~keep_sequences param_logs pcsp =
     if not enable then pcsp
     else
       let penv = ref (PCSP.Problem.params_of pcsp).senv in
-      trail := (PCSP.Problem.params_of pcsp).erasure_trail;
+      let trail = ref (PCSP.Problem.params_of pcsp).erasure_trail in
       let bpvs =
         Set.filter (PCSP.Problem.pvs_of pcsp) ~f:(fun t ->
             Set.mem bpvs t
@@ -632,8 +654,13 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                            ~f:Ident.name_of_tvar)));
               Set.union bpvs in_pure
             in
-            let shadow = erasure_without_kept_sequences param_logs bpvs fnpvs !penv cls in
-            let res = elim_args param_logs bpvs fnpvs !penv cls in
+            let shadow =
+              erasure_without_kept_sequences ~keep_sequences trail param_logs
+                bpvs fnpvs !penv cls
+            in
+            let res =
+              elim_args ~keep_sequences trail param_logs bpvs fnpvs !penv cls
+            in
             report_kept_sequences param_logs shadow;
             res)
             |> (fun (penv', cls) ->
@@ -677,7 +704,7 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
           erasure_trail = !trail;
         }
 
-  let elim_pcsp_args ?(bpvs = Set.Poly.empty) param_logs pcsp =
+  let elim_pcsp_args ?(bpvs = Set.Poly.empty) ~keep_sequences param_logs pcsp =
     Debug.set_id @@ PCSP.Problem.id_of pcsp;
     if PCSP.Problem.is_cnf pcsp then (
       (* The reduction rewrites the problem's formulas, and a clausal problem
@@ -694,7 +721,7 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
       @@ lazy "[elim_pcsp_args] skipped: the problem is already clausal";
       pcsp)
     else
-      try elim_pcsp_args ~bpvs param_logs pcsp
+      try elim_pcsp_args ~bpvs ~keep_sequences param_logs pcsp
       with exn when not (Common.Timer.is_async exn) ->
         (* a timeout raised inside the reduction must keep propagating; caught
            here it would continue the solve on the unreduced problem as if the
@@ -1140,6 +1167,10 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                               ~f:(fun (k, c) ->
                                 sprintf "x%d = %s" k (Term.str_of c))))));
             let params = PCSP.Problem.params_of pcsp' in
+            (* the declared candidate atoms of [p] go to [q] with each dropped
+               argument replaced by its constant: [P(xs) = P'(rest) /\ x_k = c]
+               makes [phi] a candidate of [P] iff [phi[c/x_k]] is one of [P'],
+               so no atom is lost here *)
             let params =
               List.fold entries ~init:params ~f:(fun params (p, sort, q, _, ks) ->
                   let is = Set.Poly.of_list @@ List.map ks ~f:fst in
@@ -1148,6 +1179,17 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                     ~arity:(List.length (Logic.Sort.args_of sort))
                     ~from:p ~to_:q ~keep
                   @@ PCSP.Params.move_candidate_atoms params ~from:p
+                       ~defs:(fun _ -> ks)
+                       ~on_lost:(fun lost ->
+                         Debug.print
+                         @@ lazy
+                              (sprintf
+                                 "[drop_constant_args] %s: %d declared \
+                                  candidate atom(s) not carried to %s: %s"
+                                 (Ident.name_of_tvar p) (List.length lost)
+                                 (Ident.name_of_tvar q)
+                                 (String.concat_map_list ~sep:" | " lost
+                                    ~f:Formula.str_of)))
                        ~sorts:
                          (List.map (Logic.Sort.args_of sort)
                             ~f:Logic.ExtTerm.to_old_sort)
@@ -1194,6 +1236,21 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
      ("none of them").  A class is split when it is uniform, has a variable
      occurrence somewhere (one that only ever carries a literal is
      [drop_constant_args]'s), and, if it is an integer class, some literal.
+
+     With [literal_positions], a Boolean class whose every occurrence, after
+     the clause's definitions, is a literal, with both truth values
+     occurring, and in which no well-founded unknown has a position, is split
+     too, uniform or not, *per application*: each application of [P] with
+     literal [c] at such a position becomes an application of the copy of
+     [P] for [c] (with the clause's assignment to its other classes), and no
+     clause is instantiated for it.  Exact (both answers): from a solution
+     [s], [P_c(xs) := s(P)(xs with c inserted)] gives each rewritten atom the
+     truth value of the input atom wherever the clause's definitions hold,
+     and the clause is true wherever they fail, by its pure part, which is
+     kept; conversely [P(xs) := \/_c (x_i = c /\ s'(P_c)(xs without x_i))]
+     gives each input atom, whose argument there is [c], the value of the
+     rewritten one.  A position an unknown is only ever applied to one
+     literal at is [drop_constant_args]'s.
 
      The split: for each assignment [w] of values to the split classes, the
      instance of every clause in which each class of the clause has its value
@@ -1357,7 +1414,8 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
      their sorts; the input unchanged and [[]] when no class is split or the
      split is declined.  [bpvs] are never split. *)
   let split_constant_params ?(bpvs = Set.Poly.empty) ?(ints = true)
-      ?(max_literals = 3) ?(max_copies = 8) ?(max_growth = 16) pcsp =
+      ?(literal_positions = false) ?(max_literals = 3) ?(max_copies = 8)
+      ?(max_growth = 16) pcsp =
     let none = (pcsp, []) in
     if PCSP.Problem.is_cnf pcsp then none
     else
@@ -1388,6 +1446,7 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
         let declined = ref false in
         let summary = ref "" in
         let n_classes = ref 0 in
+        let n_per_app = ref 0 in
         try
           let pcsp' =
             PCSP.Problem.map_raw_old_exn pcsp ~f:(fun inp ->
@@ -1417,8 +1476,8 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                   (* each clause's occurrences of candidate positions, with
                      the argument read through the clause's definitions, and
                      the clause's literal tests *)
-                  let occs, tests =
-                    List.unzip
+                  let occs, tests, norms =
+                    List.unzip3
                     @@ List.map cls ~f:(fun (_, (ps, ns, phi)) ->
                         let defs = lazy (ClauseCone.definitions phi) in
                         (* the clause's premises' variable equations, each
@@ -1467,7 +1526,8 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                             | _ -> []),
                           lazy
                             (List.map (literal_tests phi) ~f:(fun (x, c) ->
-                                 ((Lazy.force rep) x, c))) ))
+                                 ((Lazy.force rep) x, c))),
+                          norm ))
                   in
                   (* a position whose argument is neither a variable nor a
                      literal somewhere is not split *)
@@ -1511,6 +1571,11 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                   let broken = Hash_set.Poly.create () in
                   let has_var = Hash_set.Poly.create () in
                   let lits = Hashtbl.Poly.create () in
+                  (* per class: the truth values its Boolean literal
+                     occurrences carry, and whether a well-founded unknown
+                     has a position in it *)
+                  let bool_lits = Hashtbl.Poly.create () in
+                  let has_wf = Hash_set.Poly.create () in
                   let add_lit r c =
                     Hashtbl.Poly.update lits r ~f:(function
                       | None -> [ c ]
@@ -1526,7 +1591,14 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                               List.iter (Lazy.force tests) ~f:(fun (y, c) ->
                                   if Ident.tvar_equal x y then add_lit r c)
                           | `Lit (VInt c) -> add_lit r c
+                          | `Lit (VBool b) ->
+                              Hashtbl.Poly.update bool_lits r ~f:(function
+                                | None -> [ b ]
+                                | Some bs ->
+                                    if List.mem bs b ~equal:Bool.equal then bs
+                                    else b :: bs)
                           | _ -> ());
+                          if is_wf (fst k) then Hash_set.add has_wf r;
                           match Hashtbl.Poly.find per r with
                           | None -> Hashtbl.Poly.set per ~key:r ~data:t
                           | Some t' ->
@@ -1541,9 +1613,28 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                     Term.is_int_sort
                       (Logic.ExtTerm.to_old_sort (List.nth_exn sorts i))
                   in
+                  (* a Boolean class split per application
+                     ([literal_positions]): every occurrence, after the
+                     clause's definitions, is a literal, both truth values
+                     occur, and no well-founded unknown has a position in it
+                     (a slice of such a relation at a pair of distinct values
+                     of a position and its twin is not a union of
+                     well-founded slices); uniformity is not needed, since
+                     each application names its own copy *)
+                  let per_application r =
+                    literal_positions
+                    && (not (Hash_set.mem has_var r))
+                    && (not (Hash_set.mem has_wf r))
+                    && (not (is_int_class r))
+                    &&
+                    match Hashtbl.Poly.find bool_lits r with
+                    | Some [ _; _ ] -> true
+                    | _ -> false
+                  in
                   (* the values of each split class *)
                   let domain r =
-                    if Hash_set.mem broken r || not (Hash_set.mem has_var r) then None
+                    if per_application r then Some [ VBool false; VBool true ]
+                    else if Hash_set.mem broken r || not (Hash_set.mem has_var r) then None
                     else if is_int_class r then
                       match Hashtbl.Poly.find lits r with
                       | Some cs when List.length cs <= max_literals ->
@@ -1564,6 +1655,9 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                   List.iteri roots ~f:(fun j (r, _) ->
                       Hashtbl.Poly.set index ~key:r ~data:j);
                   let domains = Array.of_list (List.map roots ~f:snd) in
+                  let per_app =
+                    Array.of_list (List.map roots ~f:(fst >> per_application))
+                  in
                   let class_no k = Hashtbl.Poly.find index (find k) in
                   (* per unknown: (arity, [(position, class)]) *)
                   let split =
@@ -1577,11 +1671,14 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                   let classes_of pcs =
                     List.dedup_and_sort ~compare:Int.compare (List.map pcs ~f:snd)
                   in
-                  (* the clause's classes with the term each has there *)
+                  (* the clause's classes with the term each has there (a
+                     class split per application has no single term and is
+                     not instantiated: each application picks its copy) *)
                   let clause_classes =
                     List.map occs ~f:(fun os ->
                         List.filter_map os ~f:(fun (k, t) ->
-                            Option.map (class_no k) ~f:(fun j -> (j, t)))
+                            Option.bind (class_no k) ~f:(fun j ->
+                                if per_app.(j) then None else Some (j, t)))
                         |> List.dedup_and_sort ~compare:(fun (a, _) (b, _) ->
                                Int.compare a b))
                   in
@@ -1640,9 +1737,12 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                                        () )) ))
                     in
                     n_classes := List.length roots;
+                    n_per_app := Array.count per_app ~f:Fn.id;
                     summary :=
                       String.concat_map_list ~sep:"; " roots ~f:(fun ((pv, i), d) ->
-                          sprintf "class of %s#%d: %s" (Ident.name_of_pvar pv) i
+                          sprintf "class of %s#%d%s: %s" (Ident.name_of_pvar pv) i
+                            (if per_application (pv, i) then " (per application)"
+                             else "")
                             (String.concat_map_list ~sep:"," d ~f:split_value_tag));
                     found :=
                       Map.Poly.to_alist copies
@@ -1651,11 +1751,27 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                             n,
                             List.map pcs ~f:(fun (i, j) -> (i, j, domains.(j))),
                             qs ));
-                    let rewrite w = function
+                    (* [w] gives the clause's instantiated classes their
+                       values; a class split per application takes the
+                       literal the application itself carries there, read
+                       through the clause's definitions ([norm]) *)
+                    let rewrite norm w = function
                       | Atom.App (Predicate.Var (pv, sorts), ts, info) as a -> (
                           match Map.Poly.find copies pv with
                           | None -> a
                           | Some (_, pcs, qs) ->
+                              let w =
+                                List.fold pcs ~init:w ~f:(fun w (i, j) ->
+                                    if not per_app.(j) then w
+                                    else
+                                      match arg_shape (norm (List.nth_exn ts i)) with
+                                      | `Lit (VBool _ as v) -> Map.Poly.set w ~key:j ~data:v
+                                      | _ ->
+                                          failwith
+                                            "split_constant_params: a \
+                                             per-application position is not \
+                                             a literal")
+                              in
                               let tag = tag_of (classes_of pcs) w in
                               let _, _, is, q =
                                 List.find_exn qs ~f:(fun (tag', _, _, _) ->
@@ -1672,8 +1788,9 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                       | VRest -> assert false
                     in
                     Set.Poly.of_list
-                    @@ List.concat_map (List.zip_exn cls clause_classes)
-                         ~f:(fun ((uni_senv, (ps, ns, phi)), jc) ->
+                    @@ List.concat_map
+                         (List.zip_exn (List.zip_exn cls clause_classes) norms)
+                         ~f:(fun (((uni_senv, (ps, ns, phi)), jc), norm) ->
                            List.filter_map
                              (assignments (List.map jc ~f:fst))
                              ~f:(fun w ->
@@ -1736,8 +1853,8 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                                    if Map.Poly.is_empty sub then a
                                    else Atom.subst sub a
                                  in
-                                 let ps = Set.Poly.map ps ~f:(rewrite w >> inst) in
-                                 let ns = Set.Poly.map ns ~f:(rewrite w >> inst) in
+                                 let ps = Set.Poly.map ps ~f:(rewrite norm w >> inst) in
+                                 let ns = Set.Poly.map ns ~f:(rewrite norm w >> inst) in
                                  let phi =
                                    let phi = Formula.or_of (phi :: ds) in
                                    if Map.Poly.is_empty sub then phi
@@ -1783,6 +1900,9 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                                 Ident.name_of_tvar q)))));
             Common.PhaseTime.event "const-split/fired";
             Common.PhaseTime.event (sprintf "const-split/classes=%d" !n_classes);
+            if !n_per_app > 0 then
+              Common.PhaseTime.event
+                (sprintf "const-split/per-application-classes=%d" !n_per_app);
             Common.PhaseTime.event
               (sprintf "const-split/unknowns=%d" (List.length entries));
             (* [P(xs) := \/_w (xs at the split positions lie in w /\ P_w(rest))] *)
@@ -1820,15 +1940,47 @@ module Make (Verbose : Debug.Config.ConfigType) = struct
                             Logic.ExtTerm.of_old_formula (guard i v dom)))))
             in
             let params = PCSP.Problem.params_of pcsp' in
+            (* the declared candidate atoms of [p] go to each copy [q] with
+               every argument the copy drops replaced by the literal its
+               assignment gives it (the copies drop exactly the positions of
+               the classes given a literal, so none is lost):
+               [P(xs) = \/_w (guards_w /\ P_w(rest))] and [guards_w] fixes
+               each dropped position to its literal *)
+            let defs_of kind n pcs w =
+              List.concat_map pcs ~f:(fun (i, j, _) ->
+                  let lit =
+                    match Map.Poly.find_exn w j with
+                    | VBool b -> Some (T_bool.make b)
+                    | VInt c -> Some (T_int.mk_int c)
+                    | VRest -> None
+                  in
+                  match lit with
+                  | None -> []
+                  | Some t ->
+                      List.map
+                        (if Kind.is_wf kind then [ i; i + (n / 2) ] else [ i ])
+                        ~f:(fun i -> (i, t)))
+            in
             let params =
               List.fold entries ~init:params
-                ~f:(fun params (p, sort, _, _, _, qs) ->
-                  List.fold qs ~init:params ~f:(fun params (_, is, q, _) ->
+                ~f:(fun params (p, sort, kind, n, pcs, qs) ->
+                  List.fold qs ~init:params ~f:(fun params (w, is, q, _) ->
                       let keep i = not (Set.mem is i) in
                       PCSP.Params.move_template_tiers
                         ~arity:(List.length (Logic.Sort.args_of sort))
                         ~from:p ~to_:q ~keep
                       @@ PCSP.Params.move_candidate_atoms params ~from:p
+                           ~defs:(fun _ -> defs_of kind n pcs w)
+                           ~on_lost:(fun lost ->
+                             Debug.print
+                             @@ lazy
+                                  (sprintf
+                                     "[split_constant_params] %s: %d declared \
+                                      candidate atom(s) not carried to %s: %s"
+                                     (Ident.name_of_tvar p) (List.length lost)
+                                     (Ident.name_of_tvar q)
+                                     (String.concat_map_list ~sep:" | " lost
+                                        ~f:Formula.str_of)))
                            ~sorts:
                              (List.map (Logic.Sort.args_of sort)
                                 ~f:Logic.ExtTerm.to_old_sort)

@@ -41,7 +41,50 @@ let check label config on size =
       | None -> "no conversion callback"
       | Some (on, size) -> sprintf "(%b,%d)" on size))
 
+let check_term_equal () =
+  let open Ast.LogicOld in
+  let a = Ast.Ident.Svar "a" in
+  let poly1 = Sort.SPoly (Set.Poly.singleton a, T_int.SInt) in
+  let poly2 =
+    Sort.SPoly (Set.add Set.Poly.empty a, T_int.SInt)
+  in
+  let x = Ast.Ident.Tvar "x"
+  and y = Ast.Ident.Tvar "y"
+  and z = Ast.Ident.Tvar "z" in
+  let t1 = Term.mk_var y poly1 and t2 = Term.mk_var y poly2 in
+  if L.equal_wp_choice_term t1 t2 then incr passed
+  else (
+    incr failed;
+    printf "FAIL shared-choice equality: extensionally equal SPoly terms differ\n");
+  if
+    (not (L.equal_wp_choice_term t1 (Term.mk_var z poly2)))
+    && L.equal_wp_choice_term (T_int.from_int 1) (T_int.from_int 1)
+    && not (L.equal_wp_choice_term (T_int.from_int 1) (T_int.from_int 2))
+  then incr passed
+  else (
+    incr failed;
+    printf "FAIL shared-choice equality: ordinary term controls\n");
+  let phi = Formula.eq (Term.mk_var x poly1) (Term.mk_var x poly1) in
+  let shared =
+    L.wp_choice_shared ~post_clean:false
+      (L.Subst ((x, poly1), t1))
+      (L.Subst ((x, poly2), t2)) phi
+  in
+  let differing =
+    L.wp_choice_shared ~post_clean:false
+      (L.Subst ((x, poly1), t1))
+      (L.Subst ((x, poly2), Term.mk_var z poly2)) phi
+  in
+  if
+    Set.is_empty (Formula.quantified_sort_env_of shared)
+    && not (Set.is_empty (Formula.quantified_sort_env_of differing))
+  then incr passed
+  else (
+    incr failed;
+    printf "FAIL shared-choice equality: common term introduced a binder\n")
+
 let () =
+  check_term_equal ();
   let old_on = Atomic.get L.wp_share_choice in
   let old_size = Atomic.get L.wp_share_choice_min_size in
   Exn.protect

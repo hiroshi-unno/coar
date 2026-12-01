@@ -1,0 +1,6 @@
+// X 0 = 0: no z has max(z, 1 - z) <= 1/4 (the maximum is at least 1/2), so the guard is false and the lower bound
+// 1/2 is false.  Splitting the maximum inside the existential gave two guards, exists z. z <= 1/4 and
+// exists z. 1 - z <= 1/4, each true with its own witness, and each split body is 1.
+X 0.0 >= 0.5
+s.t.
+X (x : real) : real =mu if (exists (z : real). max z (1.0 - z) <= 0.25) then 1.0 else 0.0;

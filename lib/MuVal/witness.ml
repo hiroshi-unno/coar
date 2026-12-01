@@ -14,7 +14,10 @@
      invariant is a formula over the predicate's received parameters (by
      their received names); a parameter the optimizer erased because every
      application passes one constant [c] comes back as the conjunct [x = c]
-     (also listed in [erased]); an erased irrelevant parameter is not
+     (also listed in [erased]), and so does one erased because every
+     application passes the same term [c] of the other parameters (with
+     [erase_determined_args]; [c] then mentions those parameters); an erased
+     irrelevant parameter is not
      mentioned; a predicate the optimizer removed gets its body with the
      other invariants substituted.  Integers are mathematical integers or
      bit-vector terms, as the received problem has them.
@@ -84,7 +87,8 @@ type invariant = {
   kind : Predicate.fixpoint;
   formula : Formula.t;
   erased : (Ident.tvar * Term.t) list;
-      (** the parameters the optimizer erased as constant, with the constant;
+      (** the parameters the optimizer erased as constant, with the constant,
+          or as determined by the other parameters, with the term over them;
           already conjoined into [formula] *)
   status : invariant_status;
 }

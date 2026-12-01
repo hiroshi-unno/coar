@@ -42,9 +42,43 @@ let unsat_in_copy ~id ~ms fenv phi =
       ("weakened-copy/" ^ Option.value answer ~default:"no-answer");
   match answer with Some "unsat" -> true | _ -> false
 
+(* [unsat_here_or_in_copy ~id ~ms fenv phi] is [true] only when [phi] was
+   found unsatisfiable: in this process with a Z3 timeout of [ms] ms when
+   [Z3interface.may_not_return] does not refuse [phi], and otherwise by
+   [unsat_in_copy].  Any other answer, a timeout included, gives [false].
+
+   Why both: a forked copy is the only budget that holds over a refused shape,
+   but OCaml 5.4 refuses to fork a process in which any domain has ever been
+   spawned ("Unix.fork may not be called after any domain has been spawned"),
+   so in a solving run that had started worker domains every copy came back
+   unforked and a dropped conjunct was never shown
+   to hold, although the question asked -- the negation of a closed law, an
+   existential -- was not a refused shape.  A question [may_not_return]
+   accepts is one whose own Z3 timer holds, so it is asked here; the answer
+   is the same question's, only asked where it can be.  With the phase-time
+   report on, an in-process ask is counted as [weakened-here/<answer>]. *)
+let unsat_here_or_in_copy ~id ~ms fenv phi =
+  if Z3Smt.Z3interface.may_not_return phi then unsat_in_copy ~id ~ms fenv phi
+  else
+    let answer =
+      try
+        match
+          Z3Smt.Z3interface.check_sat ~id ~timeout:(Some (max 1 ms)) fenv
+            [ phi ]
+        with
+        | `Unsat -> "unsat"
+        | `Sat _ -> "sat"
+        | `Unknown _ -> "unknown"
+        | `Timeout -> "timeout"
+      with exn when not (Common.Timer.is_async exn) -> "raised"
+    in
+    if !Common.PhaseTime.on then
+      Common.PhaseTime.event_here ("weakened-here/" ^ answer);
+    String.equal answer "unsat"
+
 (** [model_extends ~id ~ms fenv refused model] is [true] only when, for every
     [c] in [refused], [c] with [model]'s values substituted has an
-    unsatisfiable negation (asked by [unsat_in_copy] within [ms]), so that [c]
+    unsatisfiable negation (asked by [unsat_here_or_in_copy] within [ms]), so that [c]
     holds under [model] for every value of whatever [model] leaves unassigned.
     A model of the other conjuncts of a question for which this is [true]
     extends to a model of the whole question. *)
@@ -68,7 +102,7 @@ let model_extends ?ms_left ~id ~ms fenv refused model =
     let ms = match ms_left with Some f -> f () | None -> ms in
     ms > 0
     && Common.PhaseTime.with_phase "refused-copy" (fun () ->
-           unsat_in_copy ~id ~ms fenv (Formula.mk_neg c'))
+           unsat_here_or_in_copy ~id ~ms fenv (Formula.mk_neg c'))
   in
   (* [COAR_WEAKENED_TRACE] set (instrument only): each set-aside conjunct is
      printed on stderr, with the model's values substituted, beside whether it
@@ -210,8 +244,8 @@ let rest_answer ?(copy_ask = `Pooled_unscoped) ~id ~ms ~timeout fenv rest =
       unsatisfiable, so [neg_phi] is;
     - [Some (`Sat m)] only when [m] is [rest]'s model and, for every [c] in
       [refused], [c] with [m]'s values substituted has an unsatisfiable
-      negation (asked by [unsat_in_copy] with [timeout], 10 s when none), so
-      that [c] holds under [m] for every value of whatever [m] leaves
+      negation (asked by [unsat_here_or_in_copy] with [timeout], 10 s when
+      none), so that [c] holds under [m] for every value of whatever [m] leaves
       unassigned, and [m] so extended satisfies [neg_phi];
     - [None] when [refused] or [rest] is empty, [rest] is undecided, or some
       refused conjunct is not shown to hold under [m].  A [None] says nothing
@@ -229,6 +263,14 @@ let rest_answer ?(copy_ask = `Pooled_unscoped) ~id ~ms ~timeout fenv rest =
     - [drop], when given, chooses the conjuncts set aside instead
       ([may_not_return], or [binds_sequence] with [seq_binders_only], when
       not given); [seq_binders_only] still decides how [rest] is asked.
+    - With [Z3interface.self_feeding_refusal] set, a conjunct holding a
+      self-feeding universal ([Z3interface.self_feeding_universal], a law
+      whose instances feed its own trigger) is set aside by either default
+      [drop] ([may_not_return] includes the test then).  Such a conjunct is
+      only ever weakened away: its absence can make [rest] satisfiable where
+      [neg_phi] is not, which is why a [`Sat] is returned only past the
+      check of every set-aside conjunct under the model, and an [`Unsat] of
+      [rest] stands because [neg_phi] implies [rest].
     The contract above holds for any choice of the split: it rests only on
     [neg_phi] being the conjunction of [rest] and [refused] and on each
     refused conjunct being checked under the model, never on why a conjunct
@@ -239,7 +281,10 @@ let decide ?(one_budget = false) ?(seq_binders_only = false) ?rest_copy_ask
     match drop with
     | Some f -> f
     | None ->
-        if seq_binders_only then binds_sequence
+        if seq_binders_only then fun c ->
+          binds_sequence c
+          || Atomic.get Z3Smt.Z3interface.self_feeding_refusal
+             && Z3Smt.Z3interface.self_feeding_universal c
         else Z3Smt.Z3interface.may_not_return
   in
   let refused, rest =

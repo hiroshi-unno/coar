@@ -359,7 +359,19 @@ let child_event_line name =
    that an event inside a copy (a probe's nested solve) is not invisible
    (under COAR_COPY_REPORT also a row of the copy's own account).
    Nothing otherwise. *)
+(* COAR_ROUND_TRACE set: an [event] whose name starts with [synthesis/] (a
+   template restart, a widening, a learnt clause) is also printed at once as
+   [[round-trace-ev] pid=P name], so that a per-round account of the CEGIS
+   loop (the validator's [[round-trace]] lines) reads the template changes in
+   their order; the line ends with [dom=D], the OCaml domain that raised it,
+   so that loops running in parallel domains of one process are told apart.
+   It reads and decides nothing. *)
+let round_trace = Option.is_some (Stdlib.Sys.getenv_opt "COAR_ROUND_TRACE")
+
 let event name =
+  if round_trace && String.starts_with ~prefix:"synthesis/" name then
+    Printf.eprintf "[round-trace-ev] pid=%d %s dom=%d\n%!" (Unix.getpid ()) name
+      (Stdlib.Domain.self () :> int);
   if !on then (
     if trace then Printf.eprintf "event> %s %.3f%s\n%!" name (now () -. t0) (mem_suffix ());
     add name 0.)
@@ -515,6 +527,129 @@ let rec at_report f =
   let old = Atomic.get report_hooks in
   if not (Atomic.compare_and_set report_hooks old (f :: old)) then at_report f
 
+(* [run_report_hooks ()]: the printers of [at_report], newest first; what one
+   raises (but an asynchronous exception) is dropped *)
+let run_report_hooks () =
+  List.iter
+    (fun f -> try f () with e when not (Timer.is_async e) -> ())
+    (Atomic.get report_hooks)
+
+(* The data a report is printed from, taken at one instant: the closed
+   phases' totals and counts, the start of each phase still open, and what
+   the header reads.  Plain data (no closure), so that it can be handed to
+   another image of this program ([ParkedWaiter]) and printed there later:
+   [render] of it with the time of printing gives the very lines [report]
+   would have printed then, provided nothing was accounted in between. *)
+type frozen = {
+  fr_rows : (string * float * int) list;  (** closed phases: path, total, count *)
+  fr_open : (string * float) list;  (** open phases of every domain: path, start *)
+  fr_domains : int;
+  fr_label : string;
+  fr_origin : float;
+  fr_t0 : float;
+  fr_snapshot_dir : string option;
+  fr_copy_id : string;
+}
+
+let freeze () =
+  Stdlib.Mutex.protect mutex @@ fun () ->
+  let rows =
+    Stdlib.Hashtbl.fold (fun k a acc -> (k, a.total, a.count) :: acc) table []
+  in
+  let stacks = Atomic.get stacks in
+  let opens =
+    List.concat_map (fun s -> List.map (fun f -> (f.path, f.start)) !s) stacks
+  in
+  {
+    fr_rows = rows;
+    fr_open = opens;
+    fr_domains = List.length stacks;
+    fr_label = !label;
+    fr_origin = !origin;
+    fr_t0 = t0;
+    fr_snapshot_dir = snapshot_dir;
+    fr_copy_id = !copy_id;
+  }
+
+(* [render fr ~reason ~now ~term_time]: the report's lines for [fr] at time
+   [now] (an open phase is charged up to [now]); [term_time] is the time the
+   first termination signal was handled, [0.] for none *)
+let render fr ~reason ~now ~term_time =
+  let rows =
+    let rows = Stdlib.Hashtbl.create 64 in
+    List.iter (fun (k, t, c) -> Stdlib.Hashtbl.replace rows k (t, c, 0)) fr.fr_rows;
+    List.iter
+      (fun (path, start) ->
+        let t, c, o =
+          Option.value (Stdlib.Hashtbl.find_opt rows path) ~default:(0., 0, 0)
+        in
+        Stdlib.Hashtbl.replace rows path (t +. (now -. start), c, o + 1))
+      fr.fr_open;
+    List.sort compare
+    @@ Stdlib.Hashtbl.fold (fun k v acc -> (k, v) :: acc) rows []
+  in
+  let origin = fr.fr_origin in
+  let wall = now -. origin in
+  let top =
+    List.fold_left
+      (fun acc (k, (t, _, _)) -> if String.contains k '/' then acc else acc +. t)
+      0. rows
+  in
+  let z3t, z3n =
+    List.fold_left
+      (fun (t', n') (k, (t, n, _)) ->
+        if is_z3 k then (t' +. t, n' + n) else (t', n'))
+      (0., 0) rows
+  in
+  let b = Buffer.create 1024 in
+  let lbl = fr.fr_label in
+  Printf.bprintf b
+    "%s: reason=%s%s wall=%.3f top-level=%.3f unaccounted=%.3f z3=%.3f \
+     z3-checks=%d ocaml=%.3f domains=%d%s\n"
+    lbl reason
+    (if origin = fr.fr_t0 then ""
+     else Printf.sprintf " from=%.3f" (origin -. fr.fr_t0))
+    wall top (wall -. top) z3t z3n (wall -. z3t) fr.fr_domains
+    (match term_time with
+    | 0. -> ""
+    | t -> Printf.sprintf " signal=%.3f" (t -. origin));
+  (* the totals, over every path, of the phases named [suffix]: one line
+     for each name in [summed], printed only when such a phase ran *)
+  List.iter
+    (fun suffix ->
+      let t, n =
+        List.fold_left
+          (fun (t', n') (k, (t, n, _)) ->
+            let m = String.length suffix and l = String.length k in
+            if
+              k = suffix
+              || (l > m && String.sub k (l - m - 1) (m + 1) = "/" ^ suffix)
+            then (t' +. t, n' + n)
+            else (t', n'))
+          (0., 0) rows
+      in
+      if n > 0 then
+        Printf.bprintf b "%s: total %s %.3f %d\n" lbl suffix t n)
+    summed;
+  List.iter
+    (fun (k, (t, c, o)) ->
+      Printf.bprintf b "%s: %s %.3f %d%s\n" lbl k t c
+        (if o > 0 then Printf.sprintf " open=%d" o else ""))
+    rows;
+  (match fr.fr_snapshot_dir with
+  | Some dir ->
+      Printf.bprintf b "%s: open-phase snapshots in %s (open.<pid>)\n" lbl dir
+  | None -> ());
+  Buffer.contents b
+
+(* [emit fr text]: print a rendered report as [report] does: at once on
+   stderr, or line by line in a copy under COAR_COPY_REPORT *)
+let emit fr text =
+  if fr.fr_copy_id = "" then (
+    prerr_string text;
+    flush stderr)
+  else write_lines text
+
 let report ~reason =
   (* a report made while a termination signal is being handled says so,
      whichever thread makes it *)
@@ -526,91 +661,21 @@ let report ~reason =
   if (!on || !copy_acc) && Atomic.compare_and_set reported false true then (
     (* the hooks are the process's printers, inherited at the fork: a copy
        that has not taken over the run leaves them to the process *)
-    if not !copy_acc then
-      List.iter
-        (fun f -> try f () with e when not (Timer.is_async e) -> ())
-        (Atomic.get report_hooks);
+    if not !copy_acc then run_report_hooks ();
     let now = now () in
-    let rows, domains =
-      Stdlib.Mutex.protect mutex @@ fun () ->
-        let rows = Stdlib.Hashtbl.create 64 in
-        Stdlib.Hashtbl.iter
-          (fun k a -> Stdlib.Hashtbl.replace rows k (a.total, a.count, 0))
-          table;
-        let domains = List.length (Atomic.get stacks) in
-        List.iter
-          (fun s ->
-            List.iter
-              (fun f ->
-                let t, c, o =
-                  Option.value
-                    (Stdlib.Hashtbl.find_opt rows f.path)
-                    ~default:(0., 0, 0)
-                in
-                Stdlib.Hashtbl.replace rows f.path (t +. (now -. f.start), c, o + 1))
-              !s)
-          (Atomic.get stacks);
-        (rows, domains)
-    in
-    let rows =
-      List.sort compare
-      @@ Stdlib.Hashtbl.fold (fun k v acc -> (k, v) :: acc) rows []
-    in
-    let wall = now -. !origin in
-    let top =
-      List.fold_left
-        (fun acc (k, (t, _, _)) -> if String.contains k '/' then acc else acc +. t)
-        0. rows
-    in
-    let z3t, z3n =
-      List.fold_left
-        (fun (t', n') (k, (t, n, _)) ->
-          if is_z3 k then (t' +. t, n' + n) else (t', n'))
-        (0., 0) rows
-    in
-    let b = Buffer.create 1024 in
-    let lbl = !label in
-    Printf.bprintf b
-      "%s: reason=%s%s wall=%.3f top-level=%.3f unaccounted=%.3f z3=%.3f \
-       z3-checks=%d ocaml=%.3f domains=%d%s\n"
-      lbl reason
-      (if !origin = t0 then ""
-       else Printf.sprintf " from=%.3f" (!origin -. t0))
-      wall top (wall -. top) z3t z3n (wall -. z3t) domains
-      (match Atomic.get term_time with
-      | 0. -> ""
-      | t -> Printf.sprintf " signal=%.3f" (t -. !origin));
-    (* the totals, over every path, of the phases named [suffix]: one line
-       for each name in [summed], printed only when such a phase ran *)
-    List.iter
-      (fun suffix ->
-        let t, n =
-          List.fold_left
-            (fun (t', n') (k, (t, n, _)) ->
-              let m = String.length suffix and l = String.length k in
-              if
-                k = suffix
-                || (l > m && String.sub k (l - m - 1) (m + 1) = "/" ^ suffix)
-              then (t' +. t, n' + n)
-              else (t', n'))
-            (0., 0) rows
-        in
-        if n > 0 then
-          Printf.bprintf b "%s: total %s %.3f %d\n" lbl suffix t n)
-      summed;
-    List.iter
-      (fun (k, (t, c, o)) ->
-        Printf.bprintf b "%s: %s %.3f %d%s\n" lbl k t c
-          (if o > 0 then Printf.sprintf " open=%d" o else ""))
-      rows;
-    (match snapshot_dir with
-    | Some dir ->
-        Printf.bprintf b "%s: open-phase snapshots in %s (open.<pid>)\n" lbl dir
-    | None -> ());
-    if !copy_id = "" then (
-      prerr_string (Buffer.contents b);
-      flush stderr)
-    else write_lines (Buffer.contents b))
+    let fr = freeze () in
+    emit fr (render fr ~reason ~now ~term_time:(Atomic.get term_time)))
+
+(* [take_report ()]: for a process about to hand its report to another image
+   ([ParkedWaiter]): [`Off] when this process prints no report (the account is
+   off and this is no copy under COAR_COPY_REPORT); [`Taken] when it does and
+   the report was not made or claimed yet -- it is claimed now, so [report]
+   in this image prints nothing from here on, and the caller must print it;
+   [`Made] when it was made or is being made already. *)
+let take_report () =
+  if not (!on || !copy_acc) then `Off
+  else if Atomic.compare_and_set reported false true then `Taken
+  else `Made
 
 (* [copy_end ~reason]: in a copy under COAR_COPY_REPORT that has not taken
    over the run, its report, once (labelled [phase-time-copy[<copy_id>]]);
@@ -629,6 +694,43 @@ let signal_hooks : (unit -> unit) list Atomic.t = Atomic.make []
 let rec at_signal f =
   let old = Atomic.get signal_hooks in
   if not (Atomic.compare_and_set signal_hooks old (f :: old)) then at_signal f
+
+(* the hooks of [signal_hooks] that only print (a tally line): run on a
+   termination signal after [signal_hooks].  Kept apart so that a process
+   that hands its report to another image ([ParkedWaiter]) can take their
+   text in advance: they read nothing that changes after a hand-over *)
+let signal_print_hooks : (unit -> unit) list Atomic.t = Atomic.make [] (* global-ok: per process, like at_exit's list *)
+
+let rec at_signal_print f =
+  let old = Atomic.get signal_print_hooks in
+  if not (Atomic.compare_and_set signal_print_hooks old (f :: old)) then
+    at_signal_print f
+
+let run_signal_print_hooks () =
+  List.iter
+    (fun f -> try f () with e when not (Timer.is_async e) -> ())
+    (Atomic.get signal_print_hooks)
+
+(* hooks that print a line about this process's own open work (a call still
+   running when the signal came): run on a termination signal by the
+   process's watcher, after [signal_print_hooks], and also by a forked
+   copy's watcher under COAR_COPY_REPORT ([spawn_copy_watcher]), which runs
+   no other hook.  Kept apart from [signal_print_hooks] so that a copy does
+   not repeat its parent's tally lines, and a [ParkedWaiter] hand-over does
+   not take their text in advance (they read state that changes).  A hook
+   must print only what its own process holds open, since a copy inherits
+   the hook list *)
+let any_signal_print_hooks : (unit -> unit) list Atomic.t = Atomic.make [] (* global-ok: per process, like at_exit's list *)
+
+let rec at_any_signal_print f =
+  let old = Atomic.get any_signal_print_hooks in
+  if not (Atomic.compare_and_set any_signal_print_hooks old (f :: old)) then
+    at_any_signal_print f
+
+let run_any_signal_print_hooks () =
+  List.iter
+    (fun f -> try f () with e when not (Timer.is_async e) -> ())
+    (Atomic.get any_signal_print_hooks)
 
 (* The watcher is a system thread, not a domain: OCaml refuses [Unix.fork]
    in a process that has ever spawned a domain, so a watcher domain made
@@ -650,6 +752,8 @@ let on_term n =
   List.iter
     (fun f -> try f () with e when not (Timer.is_async e) -> ())
     (Atomic.get signal_hooks);
+  run_signal_print_hooks ();
+  run_any_signal_print_hooks ();
   ForkGuard.kill_live ();
   (try flush stdout with Sys_error _ -> ());
   report ~reason:name;
@@ -715,6 +819,7 @@ let spawn_copy_watcher () =
           let code, name =
             if n = Stdlib.Sys.sigint then (130, "sigint") else (143, "sigterm")
           in
+          run_any_signal_print_hooks ();
           (try ForkGuard.kill_live ()
            with e when not (Timer.is_async e) -> ());
           (try flush stdout with Sys_error _ -> ());

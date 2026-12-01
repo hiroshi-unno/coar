@@ -658,7 +658,29 @@ class Z3Box:
                         pass  # keep the quantifier: Z3's elimination gave up or ran out of time
         except z3.Z3Exception:
             out = e
-        return inline_lets(parse(out.sexpr())[0])
+        best = inline_lets(parse(out.sexpr())[0])
+        # Contextual simplification of a quantifier-free result, kept only when it is smaller once its lets are inlined.
+        # Contract: the returned formula is equivalent to f over vs (and the universals' predicates) whichever form is
+        # kept -- ctx-simplify rewrites each subformula under the literals of its enclosing conjunctions and
+        # disjunctions, eliminates no variable and has no model converter, so its goal is equivalent to its input -- and
+        # it is never larger than the plain result.  Why: `simplify` and `qe-light` return a DAG whose shared subterms
+        # are written as lets, and the size of the template after inlining depends on Z3's version: on one least model
+        # (a recursive maximum over a client's list, four Kleene rounds) the Python bindings of Z3 4.15.4 made a
+        # 534,426-character template where 4.12.2 made 15,348, and the instance carrying it was 1.1 MB against 52 KB;
+        # with this pass the instance is 35 KB under 4.15.4 and 44 KB under 4.12.2, the same least model.  Since every
+        # template is a formula equivalent to the one before, the least model s and so the small instance's meaning are
+        # unchanged: only its text is.
+        if not (z3.is_quantifier(out) or "exists" in out.sexpr() or "forall" in out.sexpr()):
+            g3 = z3.Goal()
+            g3.add(out)
+            try:
+                alt = inline_lets(parse(z3.TryFor(z3.Then(z3.Tactic("ctx-simplify"), z3.Tactic("simplify")),
+                                                  QE_MS)(g3).as_expr().sexpr())[0])
+                if len(show(alt)) < len(show(best)):
+                    best = alt
+            except z3.Z3Exception:
+                pass  # keep the plain result: the contextual pass ran out of time
+        return best
 
     def valid(self, c):
         s = z3.Solver()

@@ -290,8 +290,14 @@ let sat_at ?rlimit site ~nvars phi =
   let call () =
     incr (Domain.DLS.get sat_queries_key);
     timed "sat" (fun () ->
+        let smt0 = Atomic.get S.smt_answered in
         match S.sat ?rlimit ~nvars phi with
-        | r -> r
+        | r ->
+            (* the firing count of the SMT-core attempt (statistics: another
+               domain's answer in between can only miscount it) *)
+            if Atomic.get S.smt_answered > smt0 then
+              timed ("sat_smt_answered_" ^ site) ignore;
+            r
         | exception (S.Unknown _ as e) when Option.is_some rlimit ->
             (* the firing count of a resource budget *)
             timed ("sat_budget_unknown_" ^ site) ignore;
@@ -1086,7 +1092,7 @@ let lazard_cover_by_models ~nvars ~nkeep phi =
   count ~by:(List.length !disjuncts) "cover_model_disjuncts";
   current ()
 
-let cover_in ~nvars ~nkeep phi =
+let cover_one ~nvars ~nkeep phi =
   if !(linear_fastpath ()) && Cad.LinearCell.is_linear phi then
     Cad.LinearCell.cover ~nvars ~nkeep phi
   else if !(cover_by_models ()) && (match !(cell_impl ()) with Lazard -> true | Full_cad -> false) then
@@ -1098,6 +1104,80 @@ let cover_in ~nvars ~nkeep phi =
     match !(cell_impl ()) with
     | Lazard -> Cad.LazardCell.cover ~nvars ~nkeep phi
     | Full_cad -> Cad.SingleCell.cover ~nvars ~nkeep phi
+
+(* Whether a covering of a disjunction covers each top-level disjunct on its
+   own and returns the disjunction of the results (the MuCyc field
+   [stochastic_horn_cover_by_disjuncts]).  Exact: exists aux. (A \/ B) is
+   (exists aux. A) \/ (exists aux. B), and each disjunct's covering is a
+   disjunction of cells over the kept variables equivalent to that
+   disjunct's existential, so the union of the results is a disjunction of
+   cells equivalent to the whole existential -- the covering's contract
+   (with nothing to project, each disjunct's covering denotes the disjunct
+   itself, and an empty disjunct's covering is false).  Only the formula
+   denoting the set changes (cells of one decomposition per disjunct instead
+   of cells of one decomposition of all of them), so no bound's meaning
+   changes.  Why: a decomposition is adapted to every polynomial of its
+   formula at once, and Collins-Hong projection relates the polynomials of
+   disjuncts that never meet.  The strongest interpolant's hypograph
+   formulas are disjunctions of the pieces of a piecewise bound, many of
+   them empty (a piece's guard contradicting the region it was read on);
+   one 4-variable covering of such a 15 kB formula, whose disjuncts have
+   about a dozen polynomials each, built 4,461 level-0 polynomials of
+   degree up to 9 and did not finish lifting within 400 s. *)
+let cover_by_disjuncts_key = Domain.DLS.new_key (fun () -> ref false)
+let cover_by_disjuncts () = Domain.DLS.get cover_by_disjuncts_key
+
+(* the top-level disjuncts of [f]: [f] is equivalent to their disjunction,
+   the empty list standing for false *)
+let rec top_disjuncts (f : F.t) =
+  match f with
+  | F.Or l -> List.concat_map top_disjuncts l
+  | F.False -> []
+  | _ -> [ f ]
+
+(* Whether a covering first makes linear forms of two kept variables
+   coordinates ([Cad.Decomp.form_coords]) while that lowers the number of
+   (polynomial, variable) incidences, covers the transformed formula and maps
+   the result back (the MuCyc field [stochastic_horn_cover_coords_forms]);
+   with [cover_by_disjuncts] each disjunct chooses its own change.  Exact:
+   with x = D z and z = U x each other's inverse and fixing every variable
+   from nkeep on, phi'(z) = phi(D z) has a covering chi' with chi'(z) <=>
+   exists aux. phi(D z), so chi'(U x) <=> exists aux. phi(x); the result is a
+   disjunction of the cells mapped back, equivalent to the existential.
+   Why: a piece of a bound composed with an argument x1 + x2 holds cubics
+   that depend on x1 and x2 only through that sum; in the given coordinates
+   one such disjunct (13 polynomials over 4 variables, degree 3) did not
+   cover within 600 s, and [cover_coords_pairs] looks only at forms of the
+   first two variables. *)
+let cover_coords_forms_key = Domain.DLS.new_key (fun () -> ref false)
+let cover_coords_forms () = Domain.DLS.get cover_coords_forms_key
+
+let cover_one_coords ~nvars ~nkeep phi =
+  match
+    if !(cover_coords_forms ()) && nkeep >= 2 then
+      timed "cover_coords_forms" (fun () -> Cad.Decomp.form_coords nkeep (F.polys phi))
+    else None
+  with
+  | None -> cover_one ~nvars ~nkeep phi
+  | Some k ->
+      count "cover_forms_recoordinated";
+      let n = Array.length k.Cad.Decomp.down in
+      let down w = if w < n then k.Cad.Decomp.down.(w) else v w in
+      let up w = if w < n then k.Cad.Decomp.up.(w) else v w in
+      subst_formula up (cover_one ~nvars ~nkeep (subst_formula down phi))
+
+let cover_in ~nvars ~nkeep phi =
+  match if !(cover_by_disjuncts ()) then top_disjuncts phi else [ phi ] with
+  | [] -> F.False
+  | [ _ ] -> cover_one_coords ~nvars ~nkeep phi
+  | ds ->
+      count "cover_by_disjuncts";
+      count ~by:(List.length ds) "cover_disjuncts_in";
+      (* flattened, so the result is one disjunction of cells as a single
+         covering returns it *)
+      let cells = List.concat_map (fun d -> top_disjuncts (cover_one_coords ~nvars ~nkeep d)) ds in
+      count ~by:(List.length cells) "cover_disjuncts_out";
+      F.or_ cells
 
 let cover ~nvars ~nkeep phi =
   (* STOCHASTIC_HORN_DUMP_SLOW_COVER=s: print the formula of every covering
@@ -1839,12 +1919,9 @@ type weakest_by = By_covering | By_reading | By_elimination
 let weakest_by_key = Domain.DLS.new_key (fun () -> ref By_elimination)
 let weakest_by () = Domain.DLS.get weakest_by_key
 
-(* [stochastic_horn_nonpoly_bound]; read by [integrate_whole] (see there)
-   and by [mbp]: with it on, a single-cell construction of Lazard's method
-   that meets a zero requirement falls back to the cell of a full
-   decomposition (the same contract: a cell around the model on which the
-   formula is invariant) instead of stopping the search; the bounded
-   integrals put such polynomials in the frames *)
+(* [stochastic_horn_nonpoly_bound]; read by [integrate_whole] (see there):
+   with it on, the bounded integrals put polynomials with the drawn variable
+   in a denominator in the frames *)
 let nonpoly_bound_key = Domain.DLS.new_key (fun () -> ref false)
 let nonpoly_bound () = Domain.DLS.get nonpoly_bound_key
 
@@ -1857,9 +1934,24 @@ let mbp ~nkeep phi (m : Ran.t array) =
   timed "mbp" @@ fun () ->
   match !(cell_impl ()) with
   | Lazard -> (
+      (* Lazard's single cell assumes irreducible input polynomials: then
+         every requirement it emits (a leading or trailing coefficient, a
+         discriminant, a resultant of two distinct factors) is a nonzero
+         polynomial.  When the factoriser gives up on a large factor, the
+         factor kept may be reducible -- divisible by the level's variable,
+         whose trailing coefficient is then zero, or sharing a factor with
+         another, whose resultant is then zero -- and the construction
+         raises [Zero_requirement] rather than build a cell on a premise
+         that does not hold.  That is a refusal of this construction, not of
+         the question: the cell of a full decomposition adapted to the
+         implicant ([Cad.SingleCell.mbp]) meets the same contract at the
+         same model -- the model satisfies the result, the result implies
+         (exists nkeep .. n-1. phi), finitely many results per formula, a
+         function of (formula, model) -- so it answers instead, and the
+         covering or the search that asked goes on.  Only that exception is
+         caught: a timeout or any other exception passes through. *)
       try Cad.LazardCell.mbp ~nkeep phi m
-      with Cad.LazardCell.Zero_requirement _ when !(nonpoly_bound ()) ->
-        (* see [nonpoly_bound_key] *)
+      with Cad.LazardCell.Zero_requirement _ ->
         timed "mbp_lazard_zero_fallback" ignore;
         Cad.SingleCell.mbp ~nkeep phi m)
   | Full_cad -> Cad.SingleCell.mbp ~nkeep phi m
@@ -4156,8 +4248,11 @@ let cancel_density () = Domain.DLS.get cancel_density_key
    every integrand the search integrates takes values in [0, 1] and the
    density is nonnegative on its support: the upper result exceeds the exact
    integral by at most twice the density's mass on [r1, r2], the lower result
-   is below it by at most that much.  A boundary depending on x is refused
-   as before. *)
+   is below it by at most that much -- provided the stand-in lies in the
+   sector's fibre at every point of the base cell, not only at its sample,
+   which the integration checks when the sector's other end depends on x
+   (and splits the cell, or refuses, where it does not hold).  A boundary
+   depending on x is refused as before. *)
 let bracket_width_key = Domain.DLS.new_key (fun () -> ref None)
 let bracket_width () = Domain.DLS.get bracket_width_key
 
@@ -4231,6 +4326,168 @@ let integrate_coords_pairs_key = Domain.DLS.new_key (fun () -> ref false)
 let integrate_coords_pairs () = Domain.DLS.get integrate_coords_pairs_key
 
 let integral_memo_key = Domain.DLS.new_key (fun () -> IntegralMemo.create 64)
+
+(* whether an integral whose polynomials are all linear is computed over the
+   faces of a hyperplane arrangement instead of a cylindrical decomposition
+   (the MuCyc field [stochastic_horn_integrate_linear_cells]; see
+   [integrate_linear_cells]) *)
+let integrate_linear_cells_key = Domain.DLS.new_key (fun () -> ref false)
+let integrate_linear_cells_flag () = Domain.DLS.get integrate_linear_cells_key
+
+(* [integrate_linear_cells ~n r f]: the integral over the drawn variable
+   z = x_n of [f] times the density, as [integrate_whole_gen] computes it,
+   when every polynomial of [f]'s formulas and denominators has total degree
+   at most one, no denominator mentions z, and every variable is at most n;
+   [None] otherwise or when the arrangement is too large (the caller then
+   uses the decomposition).
+
+   Procedure.  Each polynomial p mentioning z reads p = c z + q(x) with c a
+   nonzero rational, so its zero in z is the affine function
+   rho_p = -q / c, and p's sign at (x, z) is sign(c) sign(z - rho_p(x)).
+   The planes are the x-only polynomials and the nonconstant differences
+   rho_p - rho_q of every two roots, the ends lo and hi of the draw's
+   interval counted as roots.  On a face C of their arrangement every x-only
+   polynomial has one sign and the roots have one order with ties, so the
+   open intervals between consecutive distinct roots correspond across C and
+   on each of them every polynomial of [f] keeps its sign: each piece's
+   formula has one truth value there, read at the face's rational point and
+   the interval's midpoint.  The integral over C is then, for x in C, the sum
+   over the intervals inside (lo, hi) of A(x, rho_b(x)) - A(x, rho_a(x)),
+   with A the antiderivative in z of the interval's piece times the density,
+   a rational function valid on all of C (its denominator is the piece's,
+   an x-only polynomial of one sign on C, checked nonzero at the point; the
+   roots themselves have measure zero).  The faces partition the space, so
+   the cells handed to [group_cells] (one sign vector over the same planes
+   per face) are a partition, sign-invariant for the planes as that function
+   requires.  The result is the same function as the decomposition's, on a
+   coarser partition: on the integration it replaces (four variables, 38
+   linear polynomials) the decomposition had 1,386,613 leaf cells, the
+   arrangement in the three remaining variables 24 planes and 443 regions.
+   Sectors of one piece that follow each other are integrated as one, since
+   the antiderivative's differences add up exactly. *)
+let integrate_linear_cells ~n (r : rnd) (f : pw) : pw option =
+  let z = v n in
+  let mentions_z p = List.mem n (P.vars p) in
+  let polys =
+    List.filter
+      (fun p -> not (P.is_const p))
+      (List.concat_map (fun (phi, rt) -> rt.den :: F.polys phi) f
+      @ [ P.sub z (qc r.lo); P.sub z (qc r.hi) ])
+  in
+  let module A = Cad.Arrangement in
+  let affs = List.map (A.of_poly (n + 1)) polys in
+  if
+    List.exists Option.is_none affs
+    || List.exists (fun (_, rt) -> mentions_z rt.den || P.level rt.num > n) f
+    || P.level r.density > n
+  then None
+  else
+    let affs = List.map Option.get affs in
+    (* roots in z: (rho as a form over x, the polynomial c z + q) *)
+    let roots =
+      List.fold_left
+        (fun acc ((h : A.aff), p) ->
+          let c = h.a.(n) in
+          if Q.sign c = 0 then acc
+          else
+            let rho =
+              { A.a = Array.init n (fun i -> Q.neg (Q.div h.a.(i) c)); k = Q.neg (Q.div h.k c) }
+            in
+            if List.exists (fun (rho', _) -> A.equal rho rho') acc then acc
+            else acc @ [ (rho, p) ])
+        [] (List.combine affs polys)
+    in
+    let planes =
+      let add acc h =
+        match A.normalize h with
+        | Some h when not (List.exists (A.equal h) acc) -> acc @ [ h ]
+        | _ -> acc
+      in
+      let xonly =
+        List.fold_left
+          (fun acc (h : A.aff) ->
+            if Q.sign h.a.(n) <> 0 then acc
+            else add acc { A.a = Array.sub h.a 0 n; k = h.k })
+          [] affs
+      in
+      let rec pairs acc = function
+        | [] -> acc
+        | (ra, _) :: rest ->
+            pairs
+              (List.fold_left
+                 (fun acc (rb, _) -> add acc (A.add ra (A.scale Q.minus_one rb)))
+                 acc rest)
+              rest
+      in
+      pairs xonly roots
+    in
+    match timed "integrate_linear_faces" (fun () -> A.faces ~n planes) with
+    | exception A.Too_large ->
+        count "integrate_linear_too_large";
+        None
+    | faces ->
+        let exception Declined in
+        let density = Cad.RootTerm.of_poly (n + 1) r.density in
+        let at_root q = Cad.RootTerm.At_root { q; var = n; index = 0 } in
+        let plane_polys = List.map A.to_poly planes in
+        (try
+           let cells =
+             List.map
+               (fun (signs, s) ->
+                 (* the roots at the face's point, sorted, ties merged (a
+                    tie at the point is a tie on the whole face) *)
+                 let vals =
+                   List.sort_uniq
+                     (fun (a, _) (b, _) -> Q.compare a b)
+                     (List.map (fun (rho, p) -> (A.eval rho s, p)) roots)
+                 in
+                 let inside =
+                   List.filter (fun (x, _) -> Q.geq x r.lo && Q.leq x r.hi) vals
+                 in
+                 let piece_at zm =
+                   let env w = if w < n then s.(w) else zm in
+                   let rec go = function
+                     | [] -> raise (Unknown "a point outside every piece")
+                     | (phi, rt) :: rest -> if F.eval_q env phi then rt else go rest
+                   in
+                   go f
+                 in
+                 (* maximal runs of consecutive intervals in one piece *)
+                 let rec runs acc = function
+                   | (a, pa) :: ((b, _) :: _ as rest) -> (
+                       let rt = piece_at (Q.div (Q.add a b) (Q.of_int 2)) in
+                       match acc with
+                       | (pa', _, rt') :: acc' when rt' == rt -> runs ((pa', rest, rt) :: acc') rest
+                       | _ -> runs ((pa, rest, rt) :: acc) rest)
+                   | _ -> List.rev acc
+                 in
+                 let total =
+                   List.fold_left
+                     (fun acc (plo, rest, (rt : rat)) ->
+                       let phi_hi = snd (List.hd rest) in
+                       if P.is_zero rt.num then acc
+                       else (
+                         if Q.sign (P.eval (fun w -> s.(w)) rt.den) = 0 then raise Declined;
+                         let t = { Cad.RootTerm.nvars = n + 1; atoms = [||]; num = rt.num; den = rt.den } in
+                         let i =
+                           Cad.RootTerm.integrate ~var:n ~lo:(at_root plo) ~hi:(at_root phi_hi) ~density t
+                         in
+                         if Array.length i.atoms > 0 then raise Declined;
+                         radd acc { num = i.num; den = i.den }))
+                     (rconst Q.zero) (runs [] inside)
+                 in
+                 let formula =
+                   F.and_
+                     (List.mapi (fun i p -> F.atom p (F.rel_of_sign signs.(i))) plane_polys)
+                 in
+                 (formula, total))
+               faces
+           in
+           count "integrate_linear_cells";
+           Some (group_cells cells)
+         with Declined ->
+           count "integrate_linear_declined";
+           None)
 let integral_memo_off = Sys.getenv_opt "STOCHASTIC_HORN_NO_INTEGRAL_MEMO" <> None
 
 let rec integrate_whole ?side ~n (r : rnd) (f : pw) : pw =
@@ -4309,6 +4566,11 @@ and integrate_whole_given ?side ~n (r : rnd) (f : pw) : pw =
   (* the bound of [nonpoly_bound] is tried only after the exact integration
      refused a piece with z in its denominator, and only when the caller
      names the side it needs *)
+  match
+    if !(integrate_linear_cells_flag ()) then integrate_linear_cells ~n r f else None
+  with
+  | Some g -> g
+  | None -> (
   try attempt ~bound_nonpoly:false
   with
   | Unknown m
@@ -4316,7 +4578,7 @@ and integrate_whole_given ?side ~n (r : rnd) (f : pw) : pw =
   ->
     timed "integrate_nonpoly_retry" ignore;
     nonpoly_note "retry";
-    attempt ~bound_nonpoly:true
+    attempt ~bound_nonpoly:true)
 
 and integrate_whole_gen ~factor ~bound_nonpoly ?side ~n (r : rnd) (f : pw) :
     pw =
@@ -4463,7 +4725,7 @@ and integrate_whole_gen ~factor ~bound_nonpoly ?side ~n (r : rnd) (f : pw) :
     go [] None slabs
   in
   group_cells
-    (List.map
+    (List.concat_map
        (fun base ->
          let formula =
            match base with None -> F.True | Some c -> c.Cad.Decomp.formula
@@ -4502,7 +4764,42 @@ and integrate_whole_gen ~factor ~bound_nonpoly ?side ~n (r : rnd) (f : pw) :
                      { q = P.sub z (qc q); var = n; index = 0 }
                  in
                  (* [brk b ~is_lo]: a rational bound replacing an irrational
-                    constant root [b], and the interval [r1, r2] around it *)
+                    constant root [b], the interval [r1, r2] around it, and
+                    where on the base cell the replacement is valid.
+                    Contract (lower end, [is_lo]; the upper end is the
+                    mirror): the stand-in r0 > xi may replace xi at a base
+                    point x only if r0 lies in the sector's fibre there,
+                    r0 < hi(x).  Then [xi, r0] lies in the sector, where the
+                    piece is in [0, 1] and the density nonnegative, so the
+                    integral from r0 is below the exact one by at most the
+                    density's mass on [xi, r0].  Where hi(x) <= r0 instead,
+                    the integral from r0 runs over [hi(x), r0], outside the
+                    sector, where the piece's polynomial is bounded by
+                    nothing and the result can fall on either side (with the
+                    piece x - z on the sector between sqrt 2 and x, a lower
+                    result (x - r0)^2 / 2 above the exact (x - sqrt 2)^2 / 2
+                    for x just above sqrt 2).  The sample point alone does
+                    not decide this when the other end depends on x, so:
+                    - the other end constant or infinite: the sample decides
+                      (r0 is between xi and the sample's z);
+                    - otherwise, r0 < hi(x) on the whole base cell when
+                      hi(x) = r0 has no solution there, since the base cell
+                      is connected, hi is continuous on it and r0 < hi at
+                      the sample; asked as "q'(x, r0) = 0 is unsatisfiable on
+                      the cell", q' the other end's polynomial (a stronger
+                      question, so never a wrong yes);
+                    - failing that, an other end linear in z, a(x) z + b(x),
+                      splits the cell by the sign of a(x) q'(x, r0) (for the
+                      lower end r0 < hi(x) iff a (a r0 + b) < 0, a nonzero on
+                      the cell since the root exists on all of it): on the
+                      part where r0 is outside the fibre, the whole sector
+                      lies in [xi, r0], so 0 bounds its integral from below
+                      and the mass on [r1, r2] from above;
+                    - any other case: no stand-in, the boundary is refused as
+                      it is with the bracket off.
+                    The result's third component is [None] when the stand-in
+                    is valid on the whole cell, [Some (good, bad, good_sat)]
+                    for a split. *)
                  let brk b ~is_lo =
                    match (b, side, !(bracket_width ())) with
                    | Cad.Decomp.Root (q, j), Some _, Some w
@@ -4513,8 +4810,8 @@ and integrate_whole_gen ~factor ~bound_nonpoly ?side ~n (r : rnd) (f : pw) :
                            match Ran.alg_of xi with
                            | None ->
                                let q0, _ = Ran.bounds xi in
-                               Some (rat_bound q0, None)
-                           | Some al ->
+                               Some (rat_bound q0, None, None)
+                           | Some al -> (
                                let inside q0 =
                                  let c = Ran.compare (Ran.of_q q0) zs in
                                  if is_lo then c < 0 else c > 0
@@ -4530,27 +4827,98 @@ and integrate_whole_gen ~factor ~bound_nonpoly ?side ~n (r : rnd) (f : pw) :
                                    narrow (k + 1))
                                in
                                let r0 = narrow 0 in
-                               if not (inside r0) then None
-                               else (
-                                 timed "integrate_bracket" ignore;
-                                 Some
-                                   ( rat_bound r0,
-                                     Some (Q.max al.lo r.lo, Q.min al.hi r.hi)
-                                   ))))
+                               let other = if is_lo then s.hi else s.lo in
+                               let on_cell =
+                                 if not (inside r0) then `Refuse
+                                 else
+                                   match other with
+                                   | Cad.Decomp.Minus_inf | Cad.Decomp.Plus_inf
+                                     ->
+                                       `Whole
+                                   | Cad.Decomp.Root (q', _)
+                                     when List.for_all (fun u -> u = n)
+                                            (P.vars q') ->
+                                       `Whole
+                                   | Cad.Decomp.Root (q', _) -> (
+                                       let qr = P.subst n (qc r0) q' in
+                                       if
+                                         not
+                                           (satisfiable ~site:"bracket_cell"
+                                              ~nvars:n
+                                              (F.and_
+                                                 [ formula; F.atom qr F.Eq ]))
+                                       then `Whole
+                                       else
+                                         match P.coeffs_in n q' with
+                                         | [| _; a |] ->
+                                             let sg = P.mul a qr in
+                                             let good =
+                                               F.atom sg
+                                                 (if is_lo then F.Lt else F.Gt)
+                                             and bad =
+                                               F.atom sg
+                                                 (if is_lo then F.Ge else F.Le)
+                                             in
+                                             if
+                                               not
+                                                 (satisfiable
+                                                    ~site:"bracket_cell"
+                                                    ~nvars:n
+                                                    (F.and_ [ formula; bad ]))
+                                             then `Whole
+                                             else
+                                               `Split
+                                                 ( good,
+                                                   bad,
+                                                   satisfiable
+                                                     ~site:"bracket_cell"
+                                                     ~nvars:n
+                                                     (F.and_ [ formula; good ])
+                                                 )
+                                         | _ -> `Refuse)
+                               in
+                               let iv =
+                                 Some (Q.max al.lo r.lo, Q.min al.hi r.hi)
+                               in
+                               match on_cell with
+                               | `Refuse ->
+                                   if inside r0 then
+                                     timed "integrate_bracket_refused" ignore;
+                                   None
+                               | `Whole ->
+                                   timed "integrate_bracket" ignore;
+                                   Some (rat_bound r0, iv, None)
+                               | `Split (good, bad, good_sat) ->
+                                   timed "integrate_bracket_split" ignore;
+                                   Some
+                                     ( rat_bound r0,
+                                       iv,
+                                       Some (good, bad, good_sat) ))))
                    | _ -> None
                  in
-                 let lo_b, lo_iv =
+                 let lo_b, lo_iv, lo_split =
                    match brk s.lo ~is_lo:true with
-                   | Some (b, iv) -> (b, iv)
-                   | None -> (Cad.RootTerm.bound_of_decomp n s.lo, None)
+                   | Some (b, iv, sp) -> (b, iv, sp)
+                   | None -> (Cad.RootTerm.bound_of_decomp n s.lo, None, None)
                  in
-                 let hi_b, hi_iv =
+                 let hi_b, hi_iv, hi_split =
                    match brk s.hi ~is_lo:false with
-                   | Some (b, iv) -> (b, iv)
-                   | None -> (Cad.RootTerm.bound_of_decomp n s.hi, None)
+                   | Some (b, iv, sp) -> (b, iv, sp)
+                   | None -> (Cad.RootTerm.bound_of_decomp n s.hi, None, None)
+                 in
+                 (* at most one end splits: a split end's other end depends
+                    on x, so it is not a constant root and is not
+                    bracketed *)
+                 let split =
+                   match (lo_split, hi_split) with
+                   | Some sp, _ | None, Some sp -> Some sp
+                   | None, None -> None
                  in
                  (* the density's mass on the bracketing intervals, added on
-                    the upper side *)
+                    the upper side.  The density of the draw, not the one
+                    [cancel_density] leaves (1, with the density moved into
+                    the numerator): the integrand on [r1, r2] is at most
+                    the draw's density there, which can exceed 1. *)
                  let extra =
                    match side with
                    | Some `Upper ->
@@ -4560,7 +4928,9 @@ and integrate_whole_gen ~factor ~bound_nonpoly ?side ~n (r : rnd) (f : pw) :
                            | Some (a, b) when Q.lt a b ->
                                let m =
                                  Cad.RootTerm.integrate ~var:n ~lo:(rat_bound a)
-                                   ~hi:(rat_bound b) ~density
+                                   ~hi:(rat_bound b)
+                                   ~density:
+                                     (Cad.RootTerm.of_poly (n + 1) r.density)
                                    (Cad.RootTerm.of_poly (n + 1) P.one)
                                in
                                radd acc { num = m.num; den = m.den }
@@ -4750,11 +5120,39 @@ and integrate_whole_gen ~factor ~bound_nonpoly ?side ~n (r : rnd) (f : pw) :
                                     (P.to_string q.den))
                                 f))));
                    raise (Unknown algebraic_bound_msg));
-                 radd (radd acc extra) { num = i.num; den = i.den })
-             (rconst Q.zero)
+                 let value = radd extra { num = i.num; den = i.den } in
+                 match split with
+                 | None -> List.map (fun (gs, t) -> (gs, radd t value)) acc
+                 | Some (good, bad, good_sat) ->
+                     (* where the stand-in is outside the fibre ([bad]) the
+                        sector lies inside the bracket interval: [extra]
+                        alone, 0 on the lower side and the interval's mass
+                        on the upper side *)
+                     if not good_sat then
+                       List.map (fun (gs, t) -> (gs, radd t extra)) acc
+                     else
+                       let both =
+                         List.concat_map
+                           (fun (gs, t) ->
+                             [
+                               (good :: gs, radd t value);
+                               (bad :: gs, radd t extra);
+                             ])
+                           acc
+                       in
+                       (* a second split crosses the first: keep the parts
+                          that meet the cell *)
+                       if List.length acc = 1 then both
+                       else
+                         List.filter
+                           (fun (gs, _) ->
+                             satisfiable ~site:"bracket_cell" ~nvars:n
+                               (F.and_ (formula :: gs)))
+                           both)
+             [ ([], rconst Q.zero) ]
              (runs (Cad.Decomp.slabs cad n base))
          in
-         (formula, total))
+         List.map (fun (gs, t) -> (F.and_ (formula :: gs), t)) total)
        bases)
 
 (* the pointwise sum of two partitions of the same domain: the
@@ -11737,10 +12135,10 @@ let solve_qfl ?(stats = false) ?(cell = Lazard) ?(itp = Strongest) ?portfolio_se
     ?portfolio_slice
     ?(tighten = true) ?(linear = false) ?(weakest = By_elimination) ?(simplify = true) ?(lower = true)
     ?(constant_calls = true) ?(callee_structure = false) ?(water_level = false)
-    ?(lower_share = 0.25) ?(strongest = Strongest_by_elimination) ?(cancel = false) ?(sat_attempt_work = 0) ?(nlsat_fixed_tactic = false) ?(budget_strict_late_on = false) ?(bracket = 0)
+    ?(lower_share = 0.25) ?(strongest = Strongest_by_elimination) ?(cancel = false) ?(sat_attempt_work = 0) ?(nlsat_fixed_tactic = false) ?(sat_smt_work = 0) ?(budget_strict_late_on = false) ?(bracket = 0)
     ?(nonpoly = false) ?(nonpoly_parts = 1)
     ?(candidates = false) ?(exact_requests = false) ?(candidates_scaled = false) ?(depth_turns = false)
-    ?(max_cells = 0) ?(partial_cells_on = false) ?(reading_coords_on = false) ?(reading_coords_pairs_on = false) ?(cover_coords_pairs_on = false) ?(cover_by_models_on = false) ?(cover_incremental_on = false) ?(reading_by_models_on = false) ?(reading_by_models_signs_on = false) ?(reading_by_models_min_polys_n = 0) ?(integrate_coords_pairs_on = false) ?(coarsen_budget_n = 0) ?(coarsen_ladder_n = 0) ?(coarsen_box_grid_n = 0) ?(box_integrate_on = false) ?(query_lemma_on = false) ?(query_lemma_learnt_on = false) ?(cover_coords_pairs_skip_base_on = false) ?(certificate = false)
+    ?(max_cells = 0) ?(partial_cells_on = false) ?(reading_coords_on = false) ?(reading_coords_pairs_on = false) ?(cover_coords_pairs_on = false) ?(cover_by_models_on = false) ?(cover_by_disjuncts_on = false) ?(cover_coords_forms_on = false) ?(cover_incremental_on = false) ?(reading_by_models_on = false) ?(reading_by_models_signs_on = false) ?(reading_by_models_min_polys_n = 0) ?(integrate_coords_pairs_on = false) ?(integrate_linear_cells_on = false) ?(coarsen_budget_n = 0) ?(coarsen_ladder_n = 0) ?(coarsen_box_grid_n = 0) ?(box_integrate_on = false) ?(query_lemma_on = false) ?(query_lemma_learnt_on = false) ?(cover_coords_pairs_skip_base_on = false) ?(certificate = false)
     ?(localise = false) ?(zero_set = false) ?(compose_calls_on = false) ?(strategy = false)
     ?(budget_strict_on = false) ?(budget_cap_on = false) ?(budget_uniform_on = false)
     ?(budget_anchor_on = false) ?(zero_step_k = 0)
@@ -11784,11 +12182,14 @@ let solve_qfl ?(stats = false) ?(cell = Lazard) ?(itp = Strongest) ?portfolio_se
   reading_coords_pairs () := reading_coords_pairs_on;
   cover_coords_pairs () := cover_coords_pairs_on;
   cover_by_models () := cover_by_models_on;
+  cover_by_disjuncts () := cover_by_disjuncts_on;
+  cover_coords_forms () := cover_coords_forms_on;
   cover_incremental () := cover_incremental_on;
   reading_by_models () := reading_by_models_on;
   reading_by_models_signs () := reading_by_models_signs_on;
   reading_by_models_min_polys () := (if reading_by_models_min_polys_n > 0 then reading_by_models_min_polys_n else max_int);
   integrate_coords_pairs () := integrate_coords_pairs_on;
+  integrate_linear_cells_flag () := integrate_linear_cells_on;
   coarsen_budget () := coarsen_budget_n;
   coarsen_ladder () := coarsen_ladder_n;
   coarsen_box_grid () := coarsen_box_grid_n;
@@ -11799,6 +12200,7 @@ let solve_qfl ?(stats = false) ?(cell = Lazard) ?(itp = Strongest) ?portfolio_se
   cancel_density () := cancel;
   S.set_attempt_work (if sat_attempt_work > 0 then Some sat_attempt_work else None);
   S.set_fixed_tactic nlsat_fixed_tactic;
+  S.set_smt_work (if sat_smt_work > 0 then Some sat_smt_work else None);
   nonpoly_bound () := nonpoly;
   nonpoly_split () := nonpoly_parts;
   IntegralMemo.reset (Domain.DLS.get integral_memo_key);

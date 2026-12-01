@@ -1,0 +1,4 @@
+X 0.0 >= 0.1
+where
+X (x : real) : real =mu
+  (0.5 * (X (x + 1.0)));

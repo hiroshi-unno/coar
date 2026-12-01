@@ -1,0 +1,9 @@
+// Read over bit-vectors (t2_integers Bit_vector): three 1-bit variables, never assigned, compared pairwise
+// unequal.  A 1-bit variable has two values, so no state satisfies the loop's guard and every run ends at once.
+// Reading the variables as unbounded integers gives them three distinct values and an infinite run.
+// expected: -p ltsterm YES under t2_integers Bit_vector (NO under the integer reading)
+START: 0;
+TYPE x: bv(1);
+TYPE y: bv(1);
+TYPE z: bv(1);
+FROM: 0; assume(x != y); assume(y != z); assume(x != z); TO: 0;

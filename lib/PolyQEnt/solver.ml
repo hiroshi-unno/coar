@@ -22,12 +22,52 @@ open Common.Ext
 open Ast
 open Ast.Logic
 
+(* What a native call learned besides its answer.
+
+   [cex_point]: a failed answer check.  A model the encoding returned, with
+   its values substituted, was not proved valid: [constr] is the first
+   constraint (the candidate substituted) whose validity check came back
+   [Invalid], and [point] the values the negation's model gives that
+   constraint's universals -- a point where the candidate violates it.
+   [where] names the check: an encoding stage, ["int rounding"] (a real model
+   rounded for an Int unknown) or ["candidate"] (a candidate file's values).
+   Guarantee: [constr] is false at [point] according to the checking solver's
+   model; nothing re-checks it.
+
+   [evidence]: [refuted] is [solve_native_classified]'s flag (the last
+   encoding was unsatisfiable at stage [full] while complete, so the problem
+   has no solution over the reals; or, with [native_sample_refuter], finitely
+   many instances of it had no common solution, so it has none over the
+   declared sorts); [account] the completeness of the last
+   encoding asked; [points] every [cex_point] of the call in the order found;
+   [undecided] the failed checks that gave no point (the check's [unknown], or
+   an exception it raised).  Answer-neutral: gathering it changes no check,
+   no call and no answer. *)
+type cex_point = {
+  where : string;
+  constr : LogicOld.Formula.t;
+  point : LogicOld.model;
+}
+
+type evidence = {
+  refuted : bool;
+  account : string;
+  points : cex_point list;
+  undecided : int;
+}
+
 module type SolverType = sig
   val solve :
     ?timeout:int option ->
     ?print_sol:bool ->
+    ?objective:LogicOld.Term.t ->
     PCSP.Problem.t ->
     PCSP.Problem.solution Or_error.t
+  (** [objective]: a term over the problem's unknowns whose least value the
+      native back end asks for wherever the encoded system is linear
+      ([Native.linear_goal]); elsewhere, and on the other back ends, it is
+      ignored and any model is returned, as without it.  Every answer is
+      checked as without it. *)
 
   val solve_standalone :
     ?timeout:int option ->
@@ -37,6 +77,18 @@ module type SolverType = sig
       [-p pqe]): the native back end also answers [Unsat] where its encoding
       is complete (see [solve_native_classified]); the string is a one-line
       account of the completeness of the last encoding asked, for stderr *)
+
+  val solve_with_evidence :
+    ?timeout:int option ->
+    ?print_sol:bool ->
+    ?objective:LogicOld.Term.t ->
+    PCSP.Problem.t ->
+    (PCSP.Problem.solution * evidence option) Or_error.t
+  (** [solve] that also returns what the call learned ([evidence]).
+      Contract: the answer is exactly the one [solve] returns on the same
+      problem, through the same calls; the evidence is [Some] only when the
+      configured back end is [Native] and the problem is one it is asked
+      (every unknown of sort Real or Int), [None] otherwise. *)
 end
 
 (* the number of queries copied so far by this process.  At the top level
@@ -154,6 +206,49 @@ let shadow_read (s : race_shadow) ~leader_pid k digest =
       None
 
 let query_copies = Atomic.make 0 (* global-ok: a per-process counter that names copies apart; an atomic, so domains share it safely *)
+
+(* The copied native calls of this process that have not yet printed their
+   closing line ([query_copy_dir], an instrument): the copy's name, the
+   call's start, and what the refuter has done so far.  Kept so that a call
+   that does not return -- the run stopped by a termination signal while the
+   call's encoding was still running, which is how a whole-file run at its
+   time limit ends -- still prints one closing line, from the termination
+   signal's print hooks ([PhaseTime.at_any_signal_print]).  Those hooks run
+   only when the run's phase account is on (a run without it dies by the
+   signal and prints nothing), and in a raced or forked copy only under
+   COAR_COPY_REPORT, whose copies have a watcher of their own; a copy killed
+   outright prints nothing.  A raced copy's line reaches the run's standard
+   error behind the copy's name ("[negation] PQE native call ..."), as every
+   line such a copy writes does.
+   Contract: a call is in the list from its copy until its closing line, and
+   the hook removes what it prints, so no call is closed twice by the hook;
+   diagnostics only, nothing reads the list but the printers. *)
+let open_native_calls : (string * float * string ref) list Atomic.t =
+  Atomic.make [] (* global-ok: per process, like at_exit's list; an atomic, so domains share it safely *)
+
+let rec update_open_native_calls f =
+  let old = Atomic.get open_native_calls in
+  if not (Atomic.compare_and_set open_native_calls old (f old)) then
+    update_open_native_calls f
+
+(* the closing line of a copied native call; its format is read by the
+   measurement scripts: name, what the call ended with, its seconds, and the
+   refuter's account *)
+let print_native_call_end name what secs refuter_said =
+  prerr_endline
+    (sprintf "PQE native call %s: %s in %.2f s; refuter %s" name what secs
+       refuter_said)
+
+(* the termination signal's print hook, registered once per process at the
+   first copied call: one closing line for every call still open *)
+let open_native_calls_hook =
+  lazy
+    (PhaseTime.at_any_signal_print (fun () ->
+         let now = Core_unix.gettimeofday () in
+         let calls = Atomic.exchange open_native_calls [] in
+         List.iter (List.rev calls) ~f:(fun (name, t0, refuter_said) ->
+             print_native_call_end name "stopped by a termination signal"
+               (now -. t0) !refuter_said)))
 
 module Make (Config : Config.ConfigType) : SolverType = struct
   let config = Config.config
@@ -635,8 +730,8 @@ module Make (Config : Config.ConfigType) : SolverType = struct
         unregister ();
         disarm_signals ())
       (fun () ->
-        Common.Util.Command.read_process (group_command cmd) ~f:(fun cin ->
-            let e = (Pid.to_int @@ Core_unix.getpid (), Caml_unix.process_in_pid cin) in
+        Common.Util.Command.read_process (group_command cmd) ~f:(fun child cin ->
+            let e = (Pid.to_int @@ Core_unix.getpid (), Pid.to_int child) in
             entry := Some e;
             update_groups (List.cons e);
             match f cin with
@@ -764,6 +859,98 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             [ (usenv, phi) ]
           else kept
 
+  (* [polyqent_text pqes]: [pqes] as the SMT-LIB text PolyQEnt reads (and
+     [-p pqe] reads back), with the inverse of the renaming it is printed
+     under, by which a name in PolyQEnt's model is read back.  Assumes every
+     unknown has sort Real and every division is between numerals (the
+     callers check both first); a violation raises.  Pure. *)
+  let polyqent_text pqes =
+    if true then (
+      let pqes =
+        PCSP.Problem.elim_ite_quant @@ PCSP.Problem.remove_unused_params pqes
+      in
+      Debug.print ~id:None
+      @@ lazy
+           (sprintf "******* if-eliminated PQEs:\n%s"
+           @@ PCSP.Problem.str_of pqes);
+      let esenv = PCSP.Problem.senv_of pqes in
+      let formulas =
+        List.map (Set.to_list (PCSP.Problem.formulas_of pqes))
+          ~f:(fun (usenv, c) ->
+            (* total here: a division [divisions_by_constants] refuses
+               was refused above, before anything was written *)
+            ( usenv,
+              match
+                divisions_by_constants
+                  (Logic.ExtTerm.to_old_fml esenv usenv c)
+              with
+              | Ok phi -> phi
+              | Error d ->
+                  failwith
+                    ("PolyQEnt printing: a division by a non-constant \
+                      that the check before printing let through: "
+                    ^ LogicOld.Term.str_of d) ))
+      in
+      let formulas =
+        if config.prune_infeasible_guards then
+          let memo = Hashtbl.create (module String) in
+          List.concat_map formulas ~f:(fun (usenv, phi) ->
+              prune_infeasible_guards memo usenv phi)
+        else formulas
+      in
+      let names =
+        Set.Poly.union_list
+        @@ Map.key_set esenv
+           :: List.concat_map formulas ~f:(fun (usenv, phi) ->
+               [ Map.key_set usenv; LogicOld.Formula.tvs_of phi ])
+      in
+      let renaming = polyqent_names names in
+      let name_of x =
+        Ident.name_of_tvar
+        @@ Option.value (Map.Poly.find renaming x) ~default:x
+      in
+      String.concat
+        ((Map.data
+         @@ Map.Poly.mapi esenv ~f:(fun ~key ~data ->
+             assert (ExtTerm.is_real_sort data);
+             "(declare-const " ^ name_of key ^ " Real)\n"))
+        @ Set.to_list
+            (Set.Poly.of_list @@ List.filter_map formulas
+               ~f:(fun (usenv, phi) ->
+                 if LogicOld.Formula.is_true @@ Evaluator.simplify phi then
+                   None
+                 else
+                   let phi = LogicOld.Formula.rename renaming phi in
+                   Option.return
+                   @@ sprintf "(assert %s)\n"
+                        (let s =
+                           SMT.Smtlib2.str_of_formula
+                           @@ assertion_body
+                                ~quantified:(not (Map.is_empty usenv))
+                                phi
+                         in
+                         if Map.is_empty usenv then s
+                         else
+                           sprintf "(forall (%s) %s)"
+                             (String.concat_map_list ~sep:" "
+                                (Map.Poly.to_alist usenv) ~f:(fun (x, sort) ->
+                                  sprintf "(%s %s)" (name_of x)
+                                    (SMT.Smtlib2.str_of_sort
+                                       (ExtTerm.to_old_sort sort))))
+                             s)))
+        @ [ "(check-sat)\n"; "(get-model)\n" ]),
+        let original =
+          Map.Poly.of_alist_exn
+          @@ List.map (Map.Poly.to_alist renaming) ~f:(fun (x, y) ->
+              (Ident.name_of_tvar y, x))
+        in
+        fun v ->
+          Option.value (Map.Poly.find original v) ~default:(Ident.Tvar v) )
+    else
+      ( Printer.Smtlib2.of_pcsp ~id:None (*ToDo*) ~add_missing_forall:false
+          pqes,
+        fun v -> Ident.Tvar v )
+
   (* [solve_native ~timeout pqes]: [pqes] decided by [Native]'s encoding and
      the Z3 CoAR links instead of PolyQEnt.  The entailments are prepared as
      for PolyQEnt (if-then-else eliminated, unused unknowns removed, the
@@ -777,7 +964,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      [Unknown] (an unsatisfiable encoding included: it is a degree-bounded
      relaxation, and over the reals only).  A problem outside the polynomial
      fragment is an [Error], as an input PolyQEnt cannot read is. *)
-  let solve_native_classified ~timeout pqes =
+  let solve_native_classified ?objective ~timeout pqes =
     let now () = Core_unix.gettimeofday () in
     let t0 = now () in
     match unprintable_universal pqes with
@@ -788,6 +975,29 @@ module Make (Config : Config.ConfigType) : SolverType = struct
           (Ident.name_of_tvar x)
           (LogicOld.Term.str_of_sort (ExtTerm.to_old_sort sort))
     | None -> (
+        (* with [query_copy_dir] (an instrument), the call's problem as
+           [-p pqe] reads it, so that one native call can be replayed alone
+           under another configuration, and one line when the call returns
+           (below); a problem PolyQEnt's text cannot carry (an unknown not of
+           sort Real, a division by a non-numeral) is not copied *)
+        let copy_name =
+          Option.bind config.query_copy_dir ~f:(fun copy_dir ->
+              if not (List.is_empty (non_real_unknowns pqes)) then None
+              else
+                match polyqent_text pqes with
+                | exception exn_ when not (Timer.is_async exn_) -> None
+                | text, _ ->
+                    let copy =
+                      Filename.concat copy_dir
+                        (sprintf "pqe_p%d_%d.smt2"
+                           (Pid.to_int @@ Core_unix.getpid ())
+                           (Atomic.fetch_and_add query_copies 1))
+                    in
+                    Out_channel.write_all copy ~data:(text ^ "\n");
+                    prerr_endline ("PQE native query copied to " ^ copy);
+                    Some (Filename.basename copy))
+        in
+        let call_t0 = now () in
         let pqes' =
           PCSP.Problem.elim_ite_quant @@ PCSP.Problem.remove_unused_params pqes
         in
@@ -796,6 +1006,10 @@ module Make (Config : Config.ConfigType) : SolverType = struct
           List.map (Set.to_list (PCSP.Problem.formulas_of pqes'))
             ~f:(fun (usenv, c) -> (usenv, Logic.ExtTerm.to_old_fml esenv usenv c))
         in
+        (* the constraints as read, before the pruning below: what the SDP
+           check of [native_sdp] certifies, so that its certificate is about
+           the constraints themselves *)
+        let sdp_formulas = formulas in
         let formulas =
           if config.prune_infeasible_guards then
             let memo = Hashtbl.create (module String) in
@@ -843,6 +1057,9 @@ module Make (Config : Config.ConfigType) : SolverType = struct
            [account]: the completeness of the last encoding asked *)
         let refuted = ref false in
         let account = ref "" in
+        (* the call's failed answer checks ([evidence]), newest first *)
+        let points = ref [] in
+        let undecided = ref 0 in
         let wall_ms =
           match timeout with Some _ -> timeout | None -> config.timeout_ms
         in
@@ -917,21 +1134,53 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                                 LogicOld.T_real.SReal))))
                 ^ "(check-sat)\n")
         in
-        (* every constraint of [pqes] proved valid by Z3 under [sol] *)
-        let valid sol =
+        (* every constraint of [pqes] proved valid by Z3 under [sol]; a
+           failure is kept in [points] (with the negation's model restricted
+           to the constraint's universals) or counted in [undecided].  The
+           checks are exactly those of [PCSP.Problem.check_valid] over
+           [Z3interface.is_valid_exn], in the same order: [find_invalid]
+           makes [check_valid]'s calls, and [check_valid] is the call
+           [is_valid_exn] makes, read without discarding the model *)
+        let valid ~where sol =
           let senv = PCSP.Problem.senv_of pqes in
           let fenv = PCSP.Problem.fenv_of pqes in
-          PCSP.Problem.check_valid
-            (fun uni_senv t ->
-              let phi = Logic.ExtTerm.to_old_fml senv uni_senv t in
-              try
-                Z3Smt.Z3interface.is_valid_exn
-                  ~timeout:(Some config.native_check_timeout_ms)
-                  ~id:None fenv phi
-              with
-              | Z3Smt.Z3interface.Unknown -> false
-              | exn_ when not (Timer.is_async exn_) -> false)
-            pqes sol
+          match
+            PCSP.Problem.find_invalid
+              (fun uni_senv t ->
+                let phi = Logic.ExtTerm.to_old_fml senv uni_senv t in
+                match
+                  Z3Smt.Z3interface.check_valid
+                    ~timeout:(Some config.native_check_timeout_ms)
+                    ~id:None fenv phi
+                with
+                | `Valid -> None
+                | `Invalid model ->
+                    Some
+                      (`Point
+                         ( phi,
+                           List.filter model ~f:(fun ((x, _), _) ->
+                               Map.Poly.mem uni_senv x) ))
+                | _ -> Some `Undecided
+                | exception exn_ when not (Timer.is_async exn_) ->
+                    Some `Undecided)
+              pqes sol
+          with
+          | None -> true
+          | Some (_, _, `Point (constr, point)) ->
+              ActCensus.note "pqe_native.cex.check_point";
+              points := { where; constr; point } :: !points;
+              Debug.print
+              @@ lazy
+                   (sprintf
+                      "PQE native check (%s) refuted at %s: %s"
+                      where
+                      (LogicOld.str_of_model point)
+                      (LogicOld.Formula.str_of constr));
+              false
+          | Some (_, _, `Undecided) ->
+              ActCensus.note "pqe_native.cex.check_undecided";
+              incr undecided;
+              false
         in
         (* the preparation's time, added to the first attempt's derive time
            only *)
@@ -941,13 +1190,16 @@ module Make (Config : Config.ConfigType) : SolverType = struct
            i.e. Motzkin's transposition theorem, makes degree 1 exact for each
            value of the unknowns, emptiness certificates included), every
            universal is real (the theorem is over the reals), no premise atom
-           was rounded to the integers, and no case was kept without its
+           was rounded to the integers, no case has a premise [is_int x]
+           (which restricts the case to integer points the real encoding
+           cannot see), and no case was kept without its
            emptiness certificate on an undecided satisfiability question (the
            only case left without one is then one whose unknown-free premise
            has a real point, where none exists).  Rests on the solver's
            [unsat] of the encoded system, which is not re-checked. *)
         let complete (st : Native.stats) =
           all_real && (not config.native_int_tighten)
+          && st.Native.tightened = 0 && st.Native.int_premises = 0
           && st.Native.undecided = 0
           && st.Native.affine = st.Native.cases - st.Native.dropped
         in
@@ -969,7 +1221,53 @@ module Make (Config : Config.ConfigType) : SolverType = struct
               (if all_real then "" else "; integer universals")
               (if config.native_int_tighten then "; integer rounding on" else "")
         in
+        (* A system with no unknown left after the unused ones are removed,
+           every constraint a Boolean combination of linear comparisons: its
+           only possible model is the empty one, and the check every model
+           passes before it is answered ([valid]) decides it on its own, so
+           it is asked first.  The encoding would pay for the certificates'
+           multipliers before reaching the same check: on a 91-entailment
+           system of this kind (an upper bound whose recursive functions were
+           all inlined) Z3 took 0.30 s to solve the encoded system and 0.07 s
+           to check the empty model.  Exact: [Sat] is answered only after
+           [valid], as on every other path; when the check does not pass,
+           the call goes on as without this step (so an unsatisfiable
+           encoding is still reported as [refuted] where it is complete).
+           Linearity is decided from the shape before the call, so the
+           extra check cannot be a non-linear question that holds the call
+           back. *)
+        let parameter_free_valid =
+          Map.is_empty esenv
+          && List.for_all formulas ~f:(fun (_, phi) -> Native.linear_goal phi)
+          &&
+          (ActCensus.note "pqe_native.param_free.asked";
+           valid ~where:"parameter-free" (sol_of []))
+        in
+        if parameter_free_valid then (
+          ActCensus.note "pqe_native.param_free.valid";
+          account :=
+            "completeness: no unknown; the constraints were checked valid";
+          Debug.print
+          @@ lazy
+               "PQE native: no unknown and every constraint linear; checked \
+                valid without an encoding";
+          Ok
+            ( PCSP.Problem.Sat (sol_of []),
+              true,
+              {
+                refuted = !refuted;
+                account = !account;
+                points = List.rev !points;
+                undecided = !undecided;
+              } ))
+        else
         let prep_counted = ref false in
+        (* the counts of the last attempt's encoding when the solver answered
+           [unsat] on it ([None] for any other verdict, or an attempt not
+           asked), and of the stage [full]'s encoding when it was answered
+           [unsat]: what the affine refutation below reads *)
+        let last_unsat : Native.stats option ref = ref None in
+        let full_unsat : Native.stats option ref = ref None in
         (* the values of the last checked model, which a race's leader
            records ([race_shadow]) *)
         let checked_values = ref None in
@@ -986,11 +1284,15 @@ module Make (Config : Config.ConfigType) : SolverType = struct
            multiplier is not asked: it would be the unrestricted system,
            which the later stages ask in their own order. *)
         let attempt ?(fix = false) ?(sos = false) ?(putinar = 0)
-            ?(putinar_atoms = true) ?(raise = true) ~stage ~infeasibility () =
+            ?(putinar_atoms = true) ?(raise = true) ?(only_affine = false)
+            ~stage ~infeasibility () =
           let t1 = now () in
+          last_unsat := None;
           let system, st =
             Native.encode ~degree:config.native_degree ~infeasibility
-              ~sos ~putinar ~putinar_atoms ~raise_degree:raise
+              ~sos ~putinar ~putinar_atoms
+              ~univariate_skip:config.native_putinar_univariate_skip
+              ~raise_degree:raise ~only_affine
               ~int_tighten:config.native_int_tighten
               ~linear_emptiness:config.native_linear_emptiness
               ~fix_multipliers:fix ~unknowns ents
@@ -1005,6 +1307,21 @@ module Make (Config : Config.ConfigType) : SolverType = struct
             Debug.print
             @@ lazy
                  (sprintf "PQE native %s: no certificate degree raised; not asked"
+                    stage);
+            None)
+          else if
+            config.native_putinar_univariate_skip && putinar >= 2
+            && putinar_atoms && st.atom_blocks = 0
+          then (
+            (* no case kept a multiplier on a premise atom, so this system
+               is the one asked without [putinar_atoms] (stage [putinar0]),
+               up to the names of fresh multipliers *)
+            ActCensus.note "pqe_native.putinar.atoms_stage_skipped";
+            Debug.print
+            @@ lazy
+                 (sprintf
+                    "PQE native %s: no premise-atom multiplier kept, the \
+                     system without them was asked; not asked"
                     stage);
             None)
           else (
@@ -1136,7 +1453,28 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                   match config.native_smt with
                   | Z3 -> (
                       match beside with
-                      | [] -> Native.solve ~timeout:wall_ms ~unknowns script
+                      | [] ->
+                          (* the least value of the caller's objective,
+                             asked only of a linear system: there the
+                             optimiser's answer is exact, and elsewhere the
+                             question is asked as without it *)
+                          let objective =
+                            Option.bind objective ~f:(fun obj ->
+                                if Native.linear_goal goal then
+                                  Native.objective_text ?pre goal obj
+                                else None)
+                          in
+                          if Option.is_some objective then (
+                            ActCensus.note "pqe_native.objective.asked";
+                            Debug.print
+                            @@ lazy
+                                 (sprintf
+                                    "PQE native %s: asking Z3's optimiser for \
+                                     the least value of the objective (linear \
+                                     system)"
+                                    stage));
+                          Native.solve ?objective ~timeout:wall_ms ~unknowns
+                            script
                       | hs ->
                           Native.solve_with_search hs ~timeout:wall_ms
                             ~unknowns script)
@@ -1220,7 +1558,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                           else (x, v))
                     in
                     say "the real model is not integral; checking it rounded";
-                    if valid (sol_of rounded) then `Sat rounded
+                    if valid ~where:"int rounding" (sol_of rounded) then `Sat rounded
                     else (
                       say "the rounded model fails the check; asking with is_int";
                       ask_int ())
@@ -1248,21 +1586,24 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                      bound or rounding, passes an exact check. *)
                   let approximate = rational values in
                   let sol = sol_of approximate in
-                  if valid sol then (
+                  if valid ~where:stage sol then (
                     checked_values := Some approximate;
                     ("sat", "valid", Some sol))
                   else if has_algebraic values then (
                     ActCensus.note "pqe_native.algebraic.checked";
                     let sol = sol_of values in
-                    if valid sol then (
+                    if valid ~where:(stage ^ " (algebraic)") sol then (
                       ActCensus.note "pqe_native.algebraic.answered";
                       checked_values := Some values;
                       ("sat", "valid (algebraic values)", Some sol))
                     else ("sat", "FAILED (algebraic values too)", None))
                   else ("sat", "FAILED", None))
               | `Unsat ->
-                  if String.equal stage "full" && complete st then
-                    refuted := true;
+                  if String.equal stage "full" && complete st then (
+                    ActCensus.note "pqe_native.refuted_complete";
+                    refuted := true);
+                  last_unsat := Some st;
+                  if String.equal stage "full" then full_unsat := Some st;
                   ("unsat", "none", None)
               | `Unknown reason -> ("unknown (" ^ reason ^ ")", "none", None)
             in
@@ -1396,14 +1737,70 @@ module Make (Config : Config.ConfigType) : SolverType = struct
               | Some sol -> Some sol
               | None -> if after_first then fixed () else None
           in
+          (* With [native_affine_refutation], when the stage [full] answered
+             [unsat] on a system with both affine and non-affine cases, the
+             system of its affine cases alone is asked (stage [affine]); its
+             [unsat], with every unknown-free premise decided, ends the call
+             as the later stages would have ended it, with no checked model.
+             Why exact: a model of any later stage's system (sum-of-squares
+             addends or Putinar multipliers on the same cases, the same
+             premise atoms) holds every case at its unknowns' values, and
+             there an affine case that holds has a degree-1 certificate by
+             Farkas's lemma and Motzkin's transposition theorem -- the
+             emptiness disjunct where the premise is empty, which is in the
+             encoding wherever the premise mentions an unknown, and otherwise
+             the premise was proved satisfiable -- so that model would give
+             one of the [affine] system.  Those stages could therefore only
+             answer [unsat] or fail to return, and on systems whose
+             non-affine cases carry hundreds of Gram multipliers they did
+             not return within minutes where this question took a fraction
+             of a second.  A model of the [affine] system is checked like
+             every answer.  [account] stays the [full] stage's. *)
+          let affine_refuted () =
+            match !full_unsat with
+            | Some st
+              when config.native_affine_refutation
+                   && (config.native_sos || config.native_putinar >= 2)
+                   && st.Native.affine > 0
+                   && st.Native.affine < st.Native.cases - st.Native.dropped
+              -> (
+                ActCensus.note "pqe_native.affine_refutation.asked";
+                let saved = !account in
+                match
+                  attempt ~only_affine:true ~stage:"affine"
+                    ~infeasibility:true ()
+                with
+                | Some sol ->
+                    ActCensus.note "pqe_native.affine_refutation.answered";
+                    `Answer sol
+                | None -> (
+                    match !last_unsat with
+                    | Some ast when ast.Native.undecided = 0 ->
+                        account := saved;
+                        ActCensus.note "pqe_native.affine_refuted";
+                        Debug.print
+                        @@ lazy
+                             (sprintf
+                                "PQE native affine: unsat with %d non-affine \
+                                 case(s) left out; the sos and putinar stages \
+                                 are skipped"
+                                ast.Native.omitted);
+                        `Refuted
+                    | _ -> `Go_on))
+            | _ -> `Go_on
+          in
           (* a complete refutation needs no further stage *)
           match plain with
           | Some sol -> Some sol
           | None when !refuted -> None
           | None -> (
-              match sos_stage () with
-              | Some sol -> Some sol
-              | None -> putinar_stage ())
+              match affine_refuted () with
+              | `Answer sol -> Some sol
+              | `Refuted -> None
+              | `Go_on -> (
+                  match sos_stage () with
+                  | Some sol -> Some sol
+                  | None -> putinar_stage ()))
         in
         (* the race's two copies ([race_shadow]): this call's number, and the
            problem's digest that keys the leader's record of it *)
@@ -1501,6 +1898,60 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                         "PQE native candidate: %d of %d unknowns not given, \
                          taken as 0"
                         filled (Set.length unknowns));
+              (* [sdp_certify ~where v]: every constraint certified at the
+                 values [v] by [SdpCheck] (an unknown [v] does not name is
+                 0, and an unknown of sort Int takes the integer [sol_of]
+                 gives it); one line on stderr says how many were *)
+              let sdp_certify ~where v =
+                ActCensus.note "pqe_native.sdp.asked";
+                if not (Sys_unix.file_exists_exn config.native_sdp_path) then (
+                  ActCensus.note "pqe_native.sdp.no_csdp";
+                  prerr_endline
+                    (sprintf
+                       "PQE native SDP (%s): skipped, no SDP solver at %s"
+                       where config.native_sdp_path);
+                  false)
+                else
+                  let t = now () in
+                  let value x =
+                    if not (Set.mem unknowns x) then None
+                    else
+                      let q =
+                        Option.value ~default:Q.zero
+                          (List.Assoc.find v ~equal:String.equal x)
+                      in
+                      Some
+                        (if Set.mem int_names x then Q.of_bigint (Q.num q)
+                         else q)
+                  in
+                  let stats = SdpCheck.new_stats () in
+                  let n = List.length sdp_formulas in
+                  let whys = ref [] in
+                  let k =
+                    List.count sdp_formulas ~f:(fun (_, phi) ->
+                        match
+                          SdpCheck.check_formula ~csdp:config.native_sdp_path
+                            ~degree:config.native_degree ~sos:config.native_sos
+                            ~putinar:config.native_putinar ~value stats phi
+                        with
+                        | SdpCheck.Certified -> true
+                        | SdpCheck.Not_certified why ->
+                            whys := why :: !whys;
+                            false)
+                  in
+                  prerr_endline
+                    (sprintf
+                       "PQE native SDP (%s): %d of %d constraints certified; \
+                        %s; %.2f s%s"
+                       where k n
+                       (SdpCheck.str_of_stats stats)
+                       (now () -. t)
+                       (match List.rev !whys with
+                        | [] -> ""
+                        | why :: _ -> "; first failure: " ^ why));
+                  if k = n then ActCensus.note "pqe_native.sdp.certified_all";
+                  k = n
+              in
               List.find_map (Candidate.schedule values) ~f:(fun v ->
                   let t1 = now () in
                   let fixed =
@@ -1521,7 +1972,92 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                     List.map v ~f:(fun (x, q) -> (x, Native.Rat q))
                   in
                   let sol = sol_of rational_v in
-                  let ok = ask && valid sol in
+                  let undecided_before = !undecided in
+                  let ok = ask && valid ~where:"candidate" sol in
+                  let undecided_now = !undecided > undecided_before in
+                  (* With [native_sos] or [native_putinar], when the values
+                     are valid and the fixed system above has no model, they
+                     are asked of
+                     the system with the sum-of-squares addends and the
+                     Putinar multipliers of the last stages (their models
+                     include the plain system's).  Diagnostic only: it says
+                     whether the richer certificate space expresses a
+                     certificate at values already proved, and decides nothing
+                     (the answer is the [valid] above); its own call is
+                     bounded by two minutes, which bounds how long it delays
+                     the answer but does not keep it from delaying it. *)
+                  (* With [native_sdp]: values whose [valid] check above was
+                     undecided are answered when every constraint is
+                     certified at them by an exact rational certificate
+                     ([SdpCheck]), a proof of validity for every model;
+                     values [valid] refuted are never asked *)
+                  let ok =
+                    ok
+                    || ask && config.native_sdp && undecided_now
+                       && sdp_certify ~where:"candidate, undecided" v
+                  in
+                  if ok && undecided_now then
+                    ActCensus.note "pqe_native.sdp.promoted";
+                  (* Both diagnostics below are gated by
+                     [native_candidate_diagnostic] (off by default): they run
+                     after the answer is decided and before it is returned,
+                     so each holds back a checked answer for as long as it
+                     takes (the Z3 one up to its two-minute bound) while
+                     deciding nothing.  The promotion above is not gated. *)
+                  (match fixed with
+                   | `Sat _ -> ()
+                   | `Unsat | `Unknown _
+                     when not config.native_candidate_diagnostic ->
+                       if
+                         ok
+                         && ((config.native_sdp && not undecided_now)
+                            || config.native_sos || config.native_putinar >= 2)
+                       then ActCensus.note "pqe_native.candidate.diagnostic_off"
+                   | `Unsat | `Unknown _ ->
+                       if ok && config.native_sdp && not undecided_now then
+                         (* in place of the Z3 diagnostic below: whether the
+                            exact SDP certificate covers values already
+                            proved; decides nothing *)
+                         ignore
+                           (sdp_certify ~where:"candidate, diagnostic" v
+                             : bool)
+                       else if ok && (config.native_sos || config.native_putinar >= 2)
+                       then (
+                         let t = now () in
+                         let rich, _ =
+                           Native.encode ~degree:config.native_degree
+                             ~infeasibility:config.native_infeasibility
+                             ~sos:config.native_sos
+                             ~putinar:config.native_putinar
+                             ~int_tighten:config.native_int_tighten
+                             ~linear_emptiness:config.native_linear_emptiness
+                             ~unknowns ents
+                         in
+                         let r =
+                           try
+                             Native.solve
+                               ~timeout:
+                                 (Some
+                                    (Option.value_map wall_ms ~default:120_000
+                                       ~f:(Int.min 120_000)))
+                               ~unknowns:Set.Poly.empty
+                               (Native.smtlib_of
+                                  (Native.fix_unknowns v
+                                     (LogicOld.Formula.and_of
+                                        (plain @ [ rich ]))))
+                           with exn_ when not (Timer.is_async exn_) ->
+                             `Unknown (Exn.to_string exn_)
+                         in
+                         prerr_endline
+                           (sprintf
+                              "PQE native candidate: fixed system with sos=%b \
+                               putinar=%d: %.2f s: %s"
+                              config.native_sos config.native_putinar
+                              (now () -. t)
+                              (match r with
+                               | `Sat _ -> "sat"
+                               | `Unsat -> "unsat"
+                               | `Unknown why -> "unknown (" ^ why ^ ")"))));
                   Debug.print
                   @@ lazy
                        (sprintf
@@ -1540,10 +2076,108 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                     Some sol)
                   else None)
         in
-        let outcome () =
-          match candidate () with
-          | Some sol -> Some sol
-          | None -> (
+        (* [native_sample_refuter]: [true] when finitely many instances of
+           the system were found jointly unsatisfiable ([Samples.refute]),
+           which shows the system has no solution over the declared sorts,
+           and then the call is [refuted].  Asked only after the encoding
+           gave no checked model ([outcome] below).  Assumes: no stage has
+           answered and the encoding did not already refute the system.
+           Guarantees: on [true], [refuted] and [account] say so; on [false],
+           nothing of the call's answer or evidence changes but
+           [refuter_said] *)
+        let refuter_said =
+          ref (if config.native_sample_refuter then "not asked" else "off")
+        in
+        let sample_refuted () =
+          config.native_sample_refuter
+          &&
+          let old_env =
+            List.map ~f:(fun (x, s) -> (x, ExtTerm.to_old_sort s))
+          in
+          let sample_ents =
+            List.filter_map formulas ~f:(fun (usenv, phi) ->
+                if Map.is_empty usenv then None
+                else
+                  Some
+                    {
+                      Samples.universals = old_env (Map.Poly.to_alist usenv);
+                      body = phi;
+                    })
+          in
+          (* [native_sample_gate]: decided from the shape alone, before the
+             refuter asks anything; a declined call goes on as without the
+             refuter.  One line per call says which way and why *)
+          let gate_asks =
+            (not config.native_sample_gate)
+            ||
+            match
+              Samples.gate ~unknowns:(Map.key_set esenv) sample_ents
+            with
+            | `Ask why ->
+                ActCensus.note "pqe_native.samples.gate_asked";
+                Debug.print @@ lazy ("PQE samples gate: asked: " ^ why);
+                true
+            | `Decline why ->
+                ActCensus.note "pqe_native.samples.gate_declined";
+                Debug.print @@ lazy ("PQE samples gate: declined: " ^ why);
+                false
+          in
+          gate_asks
+          &&
+          (ActCensus.note "pqe_native.samples.asked";
+           let refuter_t0 = now () in
+           match
+             Samples.refute ~max_rounds:config.native_sample_rounds
+               ~max_conjuncts:config.native_sample_conjuncts
+               ~check_timeout_ms:config.native_check_timeout_ms
+               ~print:Debug.print ~fenv:(PCSP.Problem.fenv_of pqes)
+               ~unknowns:(old_env (Map.Poly.to_alist esenv))
+               ~plain:
+                 (List.filter_map formulas ~f:(fun (usenv, phi) ->
+                      if Map.is_empty usenv then Some phi else None))
+               sample_ents
+           with
+           | Samples.Refuted { rounds; points = n; core } ->
+               ActCensus.note "pqe_native.samples.refuted";
+               refuter_said :=
+                 sprintf "refuted in %.2f s (%d round(s), %d point(s))"
+                   (now () -. refuter_t0) rounds n;
+               refuted := true;
+               account :=
+                 sprintf
+                   "refuted by finite instantiation: %d point(s) in %d \
+                    round(s), a confirmed unsatisfiable core of %d \
+                    conjunct(s); no certificate of any degree exists"
+                   n rounds (List.length core);
+               true
+           | Samples.Open { rounds; points = n; reason } ->
+               ActCensus.note "pqe_native.samples.open";
+               refuter_said :=
+                 sprintf "open in %.2f s (%d round(s), %d point(s): %s)"
+                   (now () -. refuter_t0) rounds n reason;
+               false)
+        in
+        (* The order of a call: the candidate file's vectors, then the
+           encoding's stages, then (with [native_sample_refuter]) the
+           refuter, asked only when the encoding gave no checked model and
+           did not refute the system itself.  Contract: the answer is the
+           encoding's -- a [sat] only for values checked against every
+           constraint -- and the refuter can add nothing but the [refuted]
+           flag.  Why this order changes no answer the refuter-first order
+           gave: a system the refuter refutes has no solution over the
+           declared sorts, so no stage can give a checked model of it and
+           each stage answers [unsat], [unknown] or nothing; asked first, the
+           refuter only skipped those stages.  Why the encoding goes first:
+           on calls the encoding decides, it decided most within a second,
+           while the refuter on the same calls could spend its whole round
+           and size bounds without deciding (measured: one input's open
+           calls spent minutes in the refuter where the encoding decided
+           each within seconds).  What moves is time only: a call whose
+           encoding runs out of the call's time no longer reaches the
+           refuter, so a refutation the refuter found behind such an
+           encoding is lost.  A system the encoding cannot read goes to the
+           refuter too, so a refutation of it is kept *)
+        let encoding () =
           match policy with
           | Before_first -> (
               match fixed () with
@@ -1566,7 +2200,22 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                       | Some None -> None
                       | None -> staged ())
                   | _ -> staged ()))
-          | Off | After_first -> staged ())
+          | Off | After_first -> staged ()
+        in
+        let outcome () =
+          match candidate () with
+          | Some sol -> Some sol
+          | None -> (
+              match encoding () with
+              | Some sol -> Some sol
+              | None ->
+                  if config.native_sample_refuter && !refuted then
+                    refuter_said := "not asked (the encoding refuted the system)"
+                  else ignore (sample_refuted () : bool);
+                  None
+              | exception Native.Unreadable _
+                when (not !refuted) && sample_refuted () ->
+                  None)
         in
         (* the leader records every call's outcome, a raised one with a
            digest no call has, so that the shadow computes it itself *)
@@ -1596,24 +2245,75 @@ module Make (Config : Config.ConfigType) : SolverType = struct
                   raise exn_)
           | _ -> outcome ()
         in
+        let evidence () =
+          {
+            refuted = !refuted;
+            account = !account;
+            points = List.rev !points;
+            undecided = !undecided;
+          }
+        in
+        (* the line closing a copied call: its answer, its time, and what
+           the refuter did.  Printed on every exit of the call, a raised one
+           included, unless the termination signal's hook has already printed
+           it; the call leaves the open list first *)
+        let ended what =
+          Option.iter copy_name ~f:(fun name ->
+              let still_open = ref false in
+              update_open_native_calls (fun calls ->
+                  still_open :=
+                    List.exists calls ~f:(fun (n, _, _) -> String.equal n name);
+                  List.filter calls ~f:(fun (n, _, _) ->
+                      not (String.equal n name)));
+              if !still_open then
+                print_native_call_end name what (now () -. call_t0)
+                  !refuter_said)
+        in
+        (* a copied call is open from here until its closing line ([ended]
+           below, or the termination signal's hook); the preparation above
+           runs before, so a call stopped there prints no closing line *)
+        Option.iter copy_name ~f:(fun name ->
+            Lazy.force open_native_calls_hook;
+            update_open_native_calls (fun calls ->
+                (name, call_t0, refuter_said) :: calls));
         match outcome () with
         | exception Native.Unreadable msg ->
+            ended "unreadable";
             Or_error.errorf "PQE native: cannot read this problem: %s" msg
-        | Some sol -> Ok (PCSP.Problem.Sat sol, true, !account)
-        | None -> Ok (PCSP.Problem.Unknown, !refuted, !account))
+        (* a call stopped from outside (an enclosing budget's timeout, a
+           break) or by an error of its own: the closing line says so and
+           the exception goes on unchanged *)
+        | exception exn_ ->
+            ended
+              (if Timer.is_async exn_ then
+                 "stopped by " ^ String.prefix (Exn.to_string exn_) 80
+               else "raised " ^ String.prefix (Exn.to_string exn_) 80);
+            raise exn_
+        | Some sol ->
+            ended "sat";
+            Ok (PCSP.Problem.Sat sol, true, evidence ())
+        | None ->
+            ended (if !refuted then "unknown (refuted)" else "unknown");
+            Ok (PCSP.Problem.Unknown, !refuted, evidence ()))
 
   (* [solve_native]: [solve_native_classified] read as the answer every
      caller inside the tool takes: [sat] or [unknown], never [unsat] (a
      caller that turns a missing certificate into a verdict of its own would
      otherwise need the completeness premises too) *)
-  let solve_native ~timeout pqes =
-    Or_error.map (solve_native_classified ~timeout pqes) ~f:(fun (s, _, _) -> s)
+  let solve_native ?objective ~timeout pqes =
+    Or_error.map (solve_native_classified ?objective ~timeout pqes)
+      ~f:(fun (s, _, _) -> s)
+
+  (* [solve_native] that keeps the evidence ([evidence]); the same call *)
+  let solve_native_evidence ?objective ~timeout pqes =
+    Or_error.map (solve_native_classified ?objective ~timeout pqes)
+      ~f:(fun (s, _, ev) -> (s, ev))
 
   (* [solve_with ~native ~timeout ~print_sol pqes]: [solve] with the backend
      read from [native] ([`Native], [`Then_external] or [`External]) rather
      than from the configuration, so that [Native_then_external] can ask the
      external path itself *)
-  let rec solve_with ~native ~timeout ~print_sol pqes =
+  let rec solve_with ?objective ~native ~timeout ~print_sol pqes =
     match non_real_unknowns pqes with
     | _ :: _ as unknowns ->
         Or_error.error_string
@@ -1625,7 +2325,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
              (List.length unknowns)
              (String.concat ~sep:", " (List.rev_map unknowns ~f:Ident.name_of_tvar))
     | [] when (match native with `Native -> true | `Then_external | `External -> false) ->
-        Or_error.map (solve_native ~timeout pqes) ~f:(fun sol ->
+        Or_error.map (solve_native ?objective ~timeout pqes) ~f:(fun sol ->
             if print_sol then
               print_endline (PCSP.Problem.str_of_sol_with_witness sol);
             sol)
@@ -1637,7 +2337,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
        answers *)
     | [] when (match native with `Then_external -> true | `Native | `External -> false) -> (
         let t0 = Core_unix.gettimeofday () in
-        match solve_native ~timeout pqes with
+        match solve_native ?objective ~timeout pqes with
         | Ok (PCSP.Problem.Sat _ as sol) ->
             if print_sol then
               print_endline (PCSP.Problem.str_of_sol_with_witness sol);
@@ -1738,93 +2438,7 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       Debug.print @@ lazy "");
     (* output generated PQEs, and the inverse of the renaming they were printed
        under, by which a name in PolyQEnt's model is read back *)
-    let s, model_name =
-      if true then (
-        let pqes =
-          PCSP.Problem.elim_ite_quant @@ PCSP.Problem.remove_unused_params pqes
-        in
-        Debug.print ~id:None
-        @@ lazy
-             (sprintf "******* if-eliminated PQEs:\n%s"
-             @@ PCSP.Problem.str_of pqes);
-        let esenv = PCSP.Problem.senv_of pqes in
-        let formulas =
-          List.map (Set.to_list (PCSP.Problem.formulas_of pqes))
-            ~f:(fun (usenv, c) ->
-              (* total here: a division [divisions_by_constants] refuses
-                 was refused above, before anything was written *)
-              ( usenv,
-                match
-                  divisions_by_constants
-                    (Logic.ExtTerm.to_old_fml esenv usenv c)
-                with
-                | Ok phi -> phi
-                | Error d ->
-                    failwith
-                      ("PolyQEnt printing: a division by a non-constant \
-                        that the check before printing let through: "
-                      ^ LogicOld.Term.str_of d) ))
-        in
-        let formulas =
-          if config.prune_infeasible_guards then
-            let memo = Hashtbl.create (module String) in
-            List.concat_map formulas ~f:(fun (usenv, phi) ->
-                prune_infeasible_guards memo usenv phi)
-          else formulas
-        in
-        let names =
-          Set.Poly.union_list
-          @@ Map.key_set esenv
-             :: List.concat_map formulas ~f:(fun (usenv, phi) ->
-                 [ Map.key_set usenv; LogicOld.Formula.tvs_of phi ])
-        in
-        let renaming = polyqent_names names in
-        let name_of x =
-          Ident.name_of_tvar
-          @@ Option.value (Map.Poly.find renaming x) ~default:x
-        in
-        String.concat
-          ((Map.data
-           @@ Map.Poly.mapi esenv ~f:(fun ~key ~data ->
-               assert (ExtTerm.is_real_sort data);
-               "(declare-const " ^ name_of key ^ " Real)\n"))
-          @ Set.to_list
-              (Set.Poly.of_list @@ List.filter_map formulas
-                 ~f:(fun (usenv, phi) ->
-                   if LogicOld.Formula.is_true @@ Evaluator.simplify phi then
-                     None
-                   else
-                     let phi = LogicOld.Formula.rename renaming phi in
-                     Option.return
-                     @@ sprintf "(assert %s)\n"
-                          (let s =
-                             SMT.Smtlib2.str_of_formula
-                             @@ assertion_body
-                                  ~quantified:(not (Map.is_empty usenv))
-                                  phi
-                           in
-                           if Map.is_empty usenv then s
-                           else
-                             sprintf "(forall (%s) %s)"
-                               (String.concat_map_list ~sep:" "
-                                  (Map.Poly.to_alist usenv) ~f:(fun (x, sort) ->
-                                    sprintf "(%s %s)" (name_of x)
-                                      (SMT.Smtlib2.str_of_sort
-                                         (ExtTerm.to_old_sort sort))))
-                               s)))
-          @ [ "(check-sat)\n"; "(get-model)\n" ]),
-          let original =
-            Map.Poly.of_alist_exn
-            @@ List.map (Map.Poly.to_alist renaming) ~f:(fun (x, y) ->
-                (Ident.name_of_tvar y, x))
-          in
-          fun v ->
-            Option.value (Map.Poly.find original v) ~default:(Ident.Tvar v) )
-      else
-        ( Printer.Smtlib2.of_pcsp ~id:None (*ToDo*) ~add_missing_forall:false
-            pqes,
-          fun v -> Ident.Tvar v )
-    in
+    let s, model_name = polyqent_text pqes in
     (* why PolyQEnt gave no answer, for the error message: a non-zero exit
        (its own parse error on a non-polynomial term is the usual case) or no
        output at all *)
@@ -2106,9 +2720,9 @@ module Make (Config : Config.ConfigType) : SolverType = struct
      process): a census of a switch acting inside the PQE solver can then
      tell a run that never called it from one whose calls gave the switch
      nothing to act on.  Answer-neutral: the note only prints. *)
-  let solve ?(timeout = None) ?(print_sol = false) pqes =
+  let solve ?(timeout = None) ?(print_sol = false) ?objective pqes =
     ActCensus.note "pqe.call_reached";
-    solve_with
+    solve_with ?objective
       ~native:
         (match config.backend with
         | Native -> `Native
@@ -2117,17 +2731,38 @@ module Make (Config : Config.ConfigType) : SolverType = struct
       ~timeout ~print_sol pqes
 
   (* the standalone reading: with [Native], a call whose last system was
-     unsatisfiable while complete ([solve_native_classified]) is [Unsat] *)
+     unsatisfiable while complete, or whose finitely many instances had no
+     common solution ([native_sample_refuter]), is [Unsat]
+     ([solve_native_classified]) *)
   let solve_standalone ?(timeout = None) pqes =
     match (config.backend, non_real_unknowns pqes) with
     | Native, [] ->
         ActCensus.note "pqe.call_reached";
         Or_error.map (solve_native_classified ~timeout pqes)
-          ~f:(fun (sol, refuted, account) ->
+          ~f:(fun (sol, refuted, ev) ->
             match sol with
-            | PCSP.Problem.Unknown when refuted -> (PCSP.Problem.Unsat None, account)
-            | _ -> (sol, account))
+            | PCSP.Problem.Unknown when refuted ->
+                (PCSP.Problem.Unsat None, ev.account)
+            | _ -> (sol, ev.account))
     | _ -> Or_error.map (solve ~timeout pqes) ~f:(fun sol -> (sol, ""))
+
+  (* [solve] keeping the native call's evidence: the arm of [solve_with] that
+     [solve] takes for [Native] on a problem it asks (every unknown of sort
+     Real or Int), with [solve_native_evidence] in place of [solve_native];
+     every other configuration and problem goes through [solve] itself *)
+  let solve_with_evidence ?(timeout = None) ?(print_sol = false) ?objective
+      pqes =
+    match (config.backend, non_real_unknowns pqes) with
+    | Native, [] ->
+        ActCensus.note "pqe.call_reached";
+        Or_error.map (solve_native_evidence ?objective ~timeout pqes)
+          ~f:(fun (sol, ev) ->
+            if print_sol then
+              print_endline (PCSP.Problem.str_of_sol_with_witness sol);
+            (sol, Some ev))
+    | _ ->
+        Or_error.map (solve ~timeout ~print_sol ?objective pqes) ~f:(fun sol ->
+            (sol, None))
 end
 
 let make (config : Config.t) =

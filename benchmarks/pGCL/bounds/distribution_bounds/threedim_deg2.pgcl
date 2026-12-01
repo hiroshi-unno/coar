@@ -1,0 +1,13 @@
+# Source: Watanabe and Unno, "Automated Safety Verification of Posterior Distributions of Probabilistic Programs",
+# IJCAI 2026, pp. 807-816, https://doi.org/10.24963/ijcai.2026/91, benchmark 3Dim2 (Table 1).
+# Its program is the paper's Example 2.
+# Renders QFL/bounds/distribution_bounds/threedim_deg2.qhes. The cells are the source's intervals, which on the states the
+# program reaches (x integral) are the paper's cells [x = n]; the first cell a final state satisfies is its cell.
+real x;
+
+x := 4;
+while (x >= 4) {
+	{ { skip } [1/2] { { x := 0 } [1/8] { { x := 1 } [4/7] { { x := 2 } [1/3] { x := 3 } } } } } [] { { skip } [1/2] { { x := 0 } [1/2] { { x := 1 } [1/4] { { x := 2 } [1/3] { x := 3 } } } } }
+}
+
+?Dist[x1: 0.0 <= x & x < 1.0, x2: 1.0 <= x & x < 2.0, x3: 2.0 <= x & x < 3.0] x1 * x1 + x2 * x2 + x3 * x3 <= 10 / 16

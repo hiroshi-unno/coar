@@ -1,0 +1,7 @@
+# x := demonic(a, b): the scheduler chooses x in [a, b] against the claim; against an upper bound that is the
+# supremum over the interval. The largest reachable x is 1, so E[x] <= 1 holds for every choice.
+real x;
+
+x := demonic(0, 1);
+
+?Ex[x] <= 1

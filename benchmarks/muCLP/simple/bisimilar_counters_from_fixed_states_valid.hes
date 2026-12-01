@@ -1,0 +1,9 @@
+/* Translated from the raw S-expression format of this repository's first MuVal inputs (2018-2019) by a
+   syntax-directed converter: the free variables of the query are universally quantified, each inline
+   fixpoint is a closed equation, and an enclosing fixpoint comes before the ones nested in its body.
+   The original's comments, written beside the S-expression and possibly abbreviating it:
+     check B(0,1,1,2) in section 4.4
+   Verdict: VALID */
+(B 0 1 1 2)
+s.t.
+B (x1: int) (y1: int) (x2: int) (y2: int): bool =nu (((forall (x1': int) (y1': int). ((((x1' = (x1 + 1)) /\ (y1' = y1)) /\ (x1' <= y1')) => (exists (x2': int) (y2': int). ((((x2' = (x2 + 1)) /\ (y2' = y2)) /\ (x2' <= y2')) /\ (B x1' y1' x2' y2'))))) /\ (forall (x1': int) (y1': int). ((((x1' = (x1 - 1)) /\ (y1' = y1)) /\ (x1' >= y1')) => (exists (x2': int) (y2': int). ((((x2' = (x2 - 1)) /\ (y2' = y2)) /\ (x2' >= y2')) /\ (B x1' y1' x2' y2')))))) /\ ((forall (x2': int) (y2': int). ((((x2' = (x2 + 1)) /\ (y2' = y2)) /\ (x2' <= y2')) => (exists (x1': int) (y1': int). ((((x1' = (x1 + 1)) /\ (y1' = y1)) /\ (x1' <= y1')) /\ (B x1' y1' x2' y2'))))) /\ (forall (x2': int) (y2': int). ((((x2' = (x2 - 1)) /\ (y2' = y2)) /\ (x2' >= y2')) => (exists (x1': int) (y1': int). ((((x1' = (x1 - 1)) /\ (y1' = y1)) /\ (x1' >= y1')) /\ (B x1' y1' x2' y2')))))));

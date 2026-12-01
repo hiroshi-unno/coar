@@ -20,6 +20,7 @@
             "sat": false,
             "unsat": ["Not_recorded"]
         },
-        "probes": {"least_definition": {"mode": ["Sequential"]}, "true_precondition": {"mode": ["Sequential"]}}
+        "probes": {"least_definition": {"mode": ["Sequential"]}, "true_precondition": {"mode": ["Sequential"]}},
+        "recursive_functions": {"lemmas": {"closed_form": ["Closed_form", {}]}}
     }
 ]

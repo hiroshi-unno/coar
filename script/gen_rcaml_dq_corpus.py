@@ -14,7 +14,7 @@ rests on evidence about the instance itself.  Two kinds of evidence are accepted
          with the evaluator).  The program is then unsafe, and by the contrapositive of the encoding's soundness
          the instance is unsat.  Used only when the program yields exactly one instance, so the run and the
          instance are about the same assertion.
-  unsat  (a functor's witness bundle; accepted by the maintainer on 2026-11-10) RCaml's evaluator does not run a
+  unsat  (a functor's witness bundle) RCaml's evaluator does not run a
          functor body, whose members have no definitions.  For a program FILE.ml with a bundle
          script/functor_witnesses/<basename of FILE>.{ml,smt2} (concrete modules for the parameters, applied to the
          functor, and the same members as define-funs under the negated contracts), script/functor_witness_replay.py
@@ -55,7 +55,7 @@ rests on evidence about the instance itself.  Two kinds of evidence are accepted
          first-order argument), which the argument does not use.  A definition checked once with polymorphic
          recursion (`polymorphic_recursion_check_once`; the record says `recursive=poly`) fails `rec` under every
          encoding: its recursive calls are typed at other instances, and exactness is not claimed for it.
-  unsat  (a refutation of SPEC; accepted by the maintainer on 2026-11-11, "verify the refutation and make it a rule")
+  unsat  (a refutation of SPEC, verified step by step)
          script/rcaml_dq_small.py --refute-spec FILE prints `unsat verified:N`: SPEC(FILE) (each dependent unknown
          specialised at the instances it is used with; the small instances' paragraph below) is unsat for Z3's Horn
          engine, run again with proofs on, and every step of the ground derivation of false that its proof gives is
@@ -79,7 +79,7 @@ For each program FILE.ml:
   3. labels as above (the program-verdict `sat` needs one more printer run, with `verbose`);
   4. the instance is written to OUT/<class>/rcaml_generated/<name>_<label>.smt2 (with OUT = benchmarks, the corpus
      directory of its class, as the least-class rule places files), where <name> is the program's path below
-     benchmarks/OCaml (in the layout before 2026-11-09) with every character other than a letter, a digit or '_' turned into '_' (and __<k> for the
+     benchmarks/OCaml (in an earlier layout of that tree, see RENAMED below) with every character other than a letter, a digit or '_' turned into '_' (and __<k> for the
      k-th instance of a program with several), and a manifest row is written: instance, source, class, features,
      Horn shape, label, evidence, solver answer, and the program-verdict check (`prog`: `pass: ...` with the
      definitions checked, or `fail: <condition> ...`, or `-` when not reached).
@@ -339,8 +339,8 @@ def split_instances(dump):
     return ["\n".join(i) + "\n" for i in insts]
 
 
-# The instance names are the program paths of the benchmark layout before 2026-11-09 (below benchmarks/OCaml/), so
-# that a regenerated instance keeps the name of the tracked one; the directories that moved then are mapped back.
+# The instance names are the program paths of an earlier benchmark layout (below benchmarks/OCaml/), so that a
+# regenerated instance keeps the name of the tracked one; the directories that have moved since are mapped back.
 RENAMED = [("OCaml/safety/effects/", "effects/"), ("OCaml/safety/functors/", "functors/"),
            ("OCaml/safety/pred_poly/", "pred_poly/"), ("OCaml/safety/popl24/", "popl24/"),
            ("OCaml/temporal/oopsla24/", "oopsla24/"), ("OCaml/temporal/oopsla25/", "oopsla25/"),
@@ -356,9 +356,9 @@ def instance_name(src):
     else:
         rel = rel[len("OCaml/"):] if rel.startswith("OCaml/") else rel
     rel = re.sub(r"\.ml$", "", rel)
-    # The in-house OCaml programs' verdict suffixes `_sat`/`_unsat` became `_valid`/`_invalid` on 2026-11-19 (the
-    # program-level answer RCaml prints); every OCaml program so suffixed is one of them, and its instance keeps the
-    # earlier suffix, as the moved directories above keep their earlier names.
+    # The in-house OCaml programs carry the verdict suffixes `_valid`/`_invalid` (the program-level answer RCaml
+    # prints), where their instances' names were first made with `_sat`/`_unsat`; every OCaml program so suffixed is
+    # one of them, and its instance keeps the earlier suffix, as the moved directories above keep their earlier names.
     if src.split("benchmarks/", 1)[-1].startswith("OCaml/"):
         rel = re.sub(r"_valid$", "_sat", rel)
         rel = re.sub(r"_invalid$", "_unsat", rel)

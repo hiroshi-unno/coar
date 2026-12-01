@@ -12,10 +12,13 @@
 # the aeval submodule out), and it is always checked against its manifest before anything is translated, so the
 # outputs are known to come from the pinned programs.
 #
-# THE READING is termCOMP's C reading, gen_termcomp_t2.sh's default: integers without a range and nondeterministic
-# values unbounded.  It is the reading the programs are meant under (their terminating loops rely on no overflow), and
-# the one of the T2 files this set replaces, which llvm2kittel wrote with mathematical integers.  One set, solved
-# with -p ltsterm / ltsnterm.
+# THE READING: integers without a range, and every value the program receives from outside (a __VERIFIER_nondet_T,
+# an uninitialised cell, a declared-only function's result) any integer whatever its C type -- Athena's nondet_range
+# Unconstrained, llvm2lts's --unbounded-nondet with --nondet-range any -- where gen_termcomp_t2.sh's default gives such
+# a value its C type's range (termCOMP's rules).  This set is the one compared with the ICSE 2022 termination paper
+# (Xu, Chen, He) and MuVal of CAV 2021, which read the llvm2kittel T2 files of these programs, where every such value is
+# an unbounded nondet(), so that the comparison reads the programs as the compared tools did.  The programs'
+# terminating loops rely on no overflow.  One set, solved with -p ltsterm / ltsnterm.
 #
 # THE PIN, script/fetch/cav2018term-t2.pinned (tracked): one line per written T2 file, source_path <TAB> sha256 of the
 # output, as script/gen_termcomp_t2.sh writes and compares them; PIN_WRITE=FILE writes it instead.  Exit status as
@@ -26,6 +29,9 @@
 set -u
 export LC_ALL=C
 OUT=${1:-benchmarks/LTS/termination/cav2018term_llvm2lts}
+# GEN_CHECK_ONLY=1 generates nothing: it compares an OUT placed earlier with the pin by gen_termcomp_t2.sh's check mode
+# (exit 0 agree, 3 differ, 1 no OUT/MANIFEST.tsv); the programs are not materialised.
+if [ -n "${GEN_CHECK_ONLY:-}" ]; then PINNED=script/fetch/cav2018term-t2.pinned exec script/gen_termcomp_t2.sh "$OUT"; fi
 SRC=benchmarks/C/termination/cav2018term
 if [ ! -d "$SRC" ]; then
   script/fetch_benchmarks.sh cav2018term || { echo "gen_cav2018term_t2: cannot materialise $SRC" >&2; exit 1; }
@@ -38,7 +44,7 @@ trap 'rm -f "$L"' EXIT
 (cd "$SRC" && ls -- *.c) | sort > "$L"
 [ -s "$L" ] || { echo "gen_cav2018term_t2: no programs in $SRC" >&2; exit 1; }
 SUB=$SRC DIRS=. LIST=$L PINNED=script/fetch/cav2018term-t2.pinned IMAGE_PREFIX=coar_athena_t2 \
-  CFG_FIELDS='"integers": ["Unbounded"], "regions": ["Unbounded_regions"], "hoist": ["Hoisted"], "tail_recursion": ["Accumulated"], "control_flow": ["Simplified"], "wrap_form": ["Wrap_modulo"]' \
+  CFG_FIELDS='"integers": ["Unbounded"], "nondet_range": ["Unconstrained"], "regions": ["Unbounded_regions"], "hoist": ["Hoisted"], "tail_recursion": ["Accumulated"], "control_flow": ["Simplified"], "wrap_form": ["Wrap_modulo"]' \
   SOURCE_DESC="$SRC, materialised from the aeval submodule at ${aeval:-unknown} with script/fetch/cav2018term.patch" \
   TITLE="CAV 2018 (FreqTerm) termination C programs as T2 transition systems" \
   UPSTREAM=https://github.com/grigoryfedyukovich/aeval \

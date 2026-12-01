@@ -136,7 +136,7 @@ let rec query_of_formula ((eparams, econstr) as exists) fml =
 %token COLON SEMI PERIOD COMMA BAR ARROW
 %token NOT
 %token AND OR IMPLY IFF
-%token MINUS ADD MULT DIV MOD MAX MIN UNIF SUP RND IN TILDE DRAW
+%token MINUS ADD MULT DIV MOD MAX MIN UNIF SUP INF RND IN TILDE DRAW
 %token <Ast.LogicOld.pred_sym> PREDSYM
 %token <int> INTL
 %token <string> REALL
@@ -147,13 +147,16 @@ let rec query_of_formula ((eparams, econstr) as exists) fml =
 %token IF THEN ELSE
 
 %start toplevel
-%type <Problem.t> toplevel
+%type <Problem.t list> toplevel
 %start query
 %type <Problem.query> query
 %%
 
+/* [Q1; ...; Qn s.t. F1; ...; Fm]: several queries of one system of
+   equations, one problem each, in the order written */
 toplevel:
-    query=Query WHERE preds=Funs EOF { Problem.make preds query }
+    queries=separated_nonempty_list(SEMI, Query) WHERE preds=Funs EOF {
+      List.map queries ~f:(Problem.make preds) }
 
 query:
     query=Query EOF { query }
@@ -284,6 +287,9 @@ T_num:
      atom (a number, a variable or a parenthesised term), so that the period
      after it is unambiguous. */
   | SUP x=ID PERIOD t=T_num { StochBinders.mk_sup (Ident.Tvar x) t }
+  /* [inf z in [a, b]. F]: scopes like [sup]; worth 0 when [a > b] */
+  | INF x=ID IN LBRACKET lo=T_num COMMA hi=T_num RBRACKET PERIOD t=T_num {
+      StochBinders.mk_inf (Ident.Tvar x) lo hi t }
   | RND x=ID IN LBRACKET lo=T_num COMMA hi=T_num RBRACKET PERIOD t=T_num {
       StochBinders.mk_rnd (Ident.Tvar x) lo hi t }
   | RND x=ID IN LBRACKET lo=T_num COMMA hi=T_num RBRACKET TILDE d=T_numAtom PERIOD t=T_num {

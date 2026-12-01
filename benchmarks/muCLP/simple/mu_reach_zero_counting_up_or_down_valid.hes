@@ -1,0 +1,10 @@
+/* Translated from the raw S-expression format of this repository's first MuVal inputs (2018-2019) by a
+   syntax-directed converter: the free variables of the query are universally quantified, each inline
+   fixpoint is a closed equation, and an enclosing fixpoint comes before the ones nested in its body.
+   The original's comments, written beside the S-expression and possibly abbreviating it:
+     (mu X(x). x=0 or X(x-1))(n) \/ (mu X(x). x=0 or X(x+1))(n)
+   Verdict: VALID */
+forall (n: int). ((X n) \/ (X_2 n))
+s.t.
+X (x: int): bool =mu ((x = 0) \/ (X (x + 1)));
+X_2 (x: int): bool =mu ((x = 0) \/ (X_2 (x - 1)));

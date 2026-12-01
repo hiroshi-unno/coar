@@ -698,7 +698,9 @@ module Make (Cfg : Config.ConfigType) = struct
                 | Ttype_variant tds ->
                     {
                       dt with
-                      conses = List.map tds ~f:(MBcgen.cons_of dtenv datatypes);
+                      conses =
+                        List.map tds
+                          ~f:(MBcgen.cons_of ~owner:dt dtenv datatypes);
                     }
                 | _ -> dt)
           in

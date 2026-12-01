@@ -1,0 +1,19 @@
+// Read over the integers (t2_integers Mathematical, the default of config/solver/muval.json): x is an
+// unbounded integer, and zero_extend(8, 32, extract(7, 0, x)) is the unsigned value of its low byte, in
+// [0, 256).  The loop runs while that value equals x, which a negative x never satisfies, so every run
+// from a negative x leaves the loop at once.  Reading extract and zero_extend as the identity makes the
+// guard x == x and the loop endless.  Expected: YES under -p ltsterm, NO under -p ltsnterm.
+START: 0;
+
+FROM: 0;
+x := nondet();
+assume(x < 0);
+TO: 1;
+
+FROM: 1;
+assume(zero_extend(8, 32, extract(7, 0, x)) == x);
+TO: 1;
+
+FROM: 1;
+assume(zero_extend(8, 32, extract(7, 0, x)) != x);
+TO: 2;

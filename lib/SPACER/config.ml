@@ -131,6 +131,21 @@ type t = {
           bit-vector body with many nested [ite]s the hoisted body can make
           every query of the search much dearer at the same search, and the
           first reachability query may then not return within the budget. *)
+  arith_solver : int option; [@default None]
+      (** [Some n] sets Z3's [spacer.arith.solver] to [n]; [None] keeps
+          Z3's default for Spacer, [2] (the older simplex-based arithmetic
+          solver, whose nonlinear reasoning is a Groebner-basis procedure),
+          while Z3's own default for its other solvers ([smt.arith.solver])
+          is [6] (the newer LRA solver with its own nonlinear module).  Both
+          decide the same theory, so a decided answer is the same; what
+          changes is which of Spacer's internal checks decide within the
+          budget.  Why: a strategy check of a game whose rule bodies hold
+          nonlinear integer equalities (x = n^3, y = 3n^2 + 3n + 1) was not
+          decided within 300 s with the default solver in 6 of 6 replays
+          (Z3 5.1.0), its time in the older solver's Groebner basis, and was
+          decided in under a second with [6] in 3 of 3; it also decides with
+          the older solver's nonlinear module switched off, so its linear
+          part alone refutes it. *)
   query_as_relation : bool; [@default false]
       (** [false] poses the goal clauses (those without a positive literal)
           to Z3 as a formula, [Fixedpoint.query (exists V. body)]. Z3 then

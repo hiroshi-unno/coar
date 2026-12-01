@@ -1,0 +1,10 @@
+/* A draw z on [1, 2]; when z^2 >= 2 and z <= x a second draw w on [0, 1] succeeds iff z + w <= x, so the value is the
+   integral over z of the piece x - z on the sector sqrt 2 <= z <= x (for x in [sqrt 2, 2]):
+   P(x) = (x - sqrt 2)^2 / 2, at x = 1.9 about 0.117994, so the bound 0.12 holds; the sibling
+   linear_piece_above_root_two_at_nineteen_tenths_below_exact_invalid.qhes asks 1/10.  The sector's lower end sqrt 2 is
+   irrational: proving needs an upper bound of the integral that brackets that end by a rational, valid at x = 1.9
+   although not on the whole cell sqrt 2 < x < 2. */
+P 1.9 <= 0.12
+s.t.
+P (x : real) : real =mu
+  rnd z in [1.0, 2.0]. if z * z >= 2.0 and z <= x then (rnd w in [0.0, 1.0]. if z + w <= x then 1.0 else 0.0) else 0.0;

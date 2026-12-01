@@ -1,6 +1,14 @@
 [
     "MuVal",
     {
-        "qfl": { "adm_clauses": ["Adm_only"], "adm_refute_by_negation": true }
+        "qfl": {
+            "adm_clauses": ["Adm_only"],
+            "templates": {
+                "prefp": { "num_conds": 1, "use_orig_ite": false },
+                "rank": { "num_conds": 1, "use_orig_ite": false },
+                "postfp": { "num_conds": 1, "use_orig_ite": false }
+            },
+            "adm_refute_by_negation": true
+        }
     }
 ]

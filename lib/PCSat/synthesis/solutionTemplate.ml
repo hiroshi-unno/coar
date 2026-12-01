@@ -1,7 +1,10 @@
-(* Three mechanisms in this subsystem are switched off in every shipped
+(* Three mechanisms in this subsystem are switched off in the default
    configuration -- the index/value cells, the QSAT clause-constraint route
    and the quantifier-prefix synthesis -- and some definitions have no caller
-   at all.  Three markers
+   at all.  The cells are not off everywhere: an entry configuration whose
+   synthesizer sets [celled_examples] runs them (the TLA+ MuVal configuration
+   does), so code marked for them below runs in shipped configurations.
+   Three markers
    say which code is which, and every one of them carries the reason it is
    where it is:
 
@@ -39,6 +42,20 @@ type candidate =
   | Refuted
       (** the examples have no solution whatever the templates: the unsat
           witness is recorded in the version space ([adm_bottom_refutation]) *)
+
+(* Exact equality for the argument-sort lists used to decide whether class-row
+   owned positions align.  [Sort.SPoly] contains a [Set.Poly] comparator closure,
+   so polymorphic equality is partial here. *)
+let equal_sort_lists_exact left right =
+  let equal_sort left right =
+    phys_equal left right
+    ||
+    try
+      Sexp.equal (Datatype.structural_sort_key left)
+        (Datatype.structural_sort_key right)
+    with exn when not (Common.Timer.is_async exn) -> false
+  in
+  List.equal equal_sort left right
 
 type candidate_or_unsat_core =
   | Candidate of Logic.cand_map * (Ident.tvar * KindCert.t) list
@@ -92,10 +109,38 @@ type smt_solver_instance = {
           constraint of [solver] asked with pinned parameters replaced, the
           keys of the pins it used, which an unsat core holding the key must
           hold as well.  Emptied with the solver. *)
+  mutable relevancy : int option;
+      (** Z3's [smt.relevancy] for every check of [solver], chosen when the
+          solver is created or renewed and never changed while it lives: the
+          solver internalizes its assertions under the level in force at a
+          check, so one solver must be asked at one level. *)
+  mutable arith_solver : int option;
+      (** Z3's [smt.arith.solver] for every check of [solver], set when the
+          solver is created ([synthesis_arith_solver]) or renewed
+          ([synthesis_arith_solver_after_timeout]) and never changed while it
+          lives: Z3 picks the arithmetic theory when a solver's core is first
+          set up, so a solver asked under another setting afterwards would
+          keep the first one. *)
+  mutable timed_out_since_renew : bool;
+      (** whether a check of [solver] has ended in its own budget
+          ([`Timeout]) since the solver was created or last renewed; read
+          when the solver is renewed ([synthesis_relevancy_after_timeout],
+          [synthesis_arith_solver_after_timeout]) and cleared there. *)
 }
 
 module Config = struct
   type pex_strategy = Quantify | InstDefault | InstRand of int
+  [@@deriving yojson]
+
+  (* How the one-point rule ([fn_one_point_open_heads]) reads a head on
+     another unknown that takes a witness's result [r] as an argument -- the
+     example the validator's [examples.fn_results_open_heads] leaves open.
+     [OpenHeadsOff]: such a clause is declined, as before.
+     [OpenHeadsSymbolic]: the head is read with its holes' qualifiers left
+     symbolic in [r].  [OpenHeadsCells]: the head is read by the cells of
+     its qualifiers on the integer line where that is exact, and
+     symbolically elsewhere. *)
+  type fn_open_heads = OpenHeadsOff | OpenHeadsSymbolic | OpenHeadsCells
   [@@deriving yojson]
 
   (* How the synthesis query states a goal clause whose body is functional
@@ -114,6 +159,26 @@ module Config = struct
        validation like every other one, and enters the loop as examples. *)
   type fn_goal_constraint = Existential | Universal | Omit
   [@@deriving yojson]
+
+  (* How a part of that constraint carries each application's result.
+     - [Substitute]: the result variable [r] of an application is replaced by
+       the predicate's function template [t] wherever the part mentions it,
+       and the part is then simplified.
+     - [Bind]: [r] is renamed to a variable [r'] private to the part, and the
+       part states [r' = t] beside the rest instead of substituting; under
+       [Existential] [r'] is left free (so existential), under [Universal] it
+       is bound by [forall r'. r' = t => ...] inside the clause's closure.
+     Exactness of [Bind]: by the one-point rule, [exists r'. r' = t /\ c(r')]
+     and [forall r'. r' = t => c(r')] are both [c(t)] for a term [t] in which
+     [r'] does not occur, and a variable private to one part is shared with no
+     other part, so each part states what [Substitute] states, in every model.
+     Why it exists: a function template is a conditional over its qualifiers,
+     and simplifying a part with that conditional substituted at every
+     occurrence of [r] lifts it out of each atom and application around it; on
+     one goal clause a substituted part of 1,565 nodes simplified to 35
+     million nodes in 80 s.  With [Bind] the conditional occurs once, in its
+     own equation. *)
+  type fn_goal_result = Substitute | Bind [@@deriving yojson]
 
   (* See the [quantified_away_components] field. *)
   type quantified_away_components = Keep | Avoid_unguarded | Avoid_self_guarded
@@ -300,6 +365,46 @@ module Config = struct
             undecided ([unknown], a timeout) of a fresh solver, once, at the
             same budget.  A decided answer is the incremental one; the fresh
             one is the same question *)
+  [@@deriving yojson]
+
+  (** Whether a check of the synthesis query is asked as independent parts:
+      the tracked constraints and the solver's other assertions grouped so
+      that no two groups share a template parameter (or any other symbol a
+      model chooses), asked smallest first, each of a fresh solver
+      ([Z3interface.incr_check_sat_unsat_core ~split_components], where the
+      contract is).  Exact: an unsat part's core is a core of the question,
+      and the union of the parts' models is a model of it. *)
+  type synthesis_split =
+    | Split_off  (** every check as [synthesis_solver] says *)
+    | Split_after_undecided
+        (** a question the configured check leaves undecided ([unknown], a
+            timeout) is asked again as its parts, once, at the same budget *)
+    | Split_first
+        (** a question of two or more parts is asked as its parts instead of
+            as configured *)
+  [@@deriving yojson]
+
+  (** The search for an unsatisfiable relaxation of a synthesis query the
+      configured check left undecided: relaxations keeping every constraint
+      that is not an example's and at most [max_examples] of the example
+      constraints, fewest first, each asked of a fresh solver at most
+      [each_ms], all within [total_ms]
+      ([Z3interface.incr_check_sat_unsat_core ~relaxed_core], where the
+      contract is); the examples of the last relaxation found unsatisfiable
+      are asked first when the query holds them all.  Exact: a subset of a question's constraints that has no
+      model means the question has none, and its core is a core of the
+      question; a relaxation's [sat] is never read. *)
+  type synthesis_relaxed_core = {
+    total_ms : int; [@default 0]
+        (** the whole search's budget, capped by the query's own budget (so
+            the search adds at most that much to an undecided query); 0 never
+            searches *)
+    each_ms : int; [@default 2000]
+        (** the budget of one relaxation's check *)
+    max_examples : int; [@default 2]
+        (** the most example constraints a relaxation keeps (always fewer
+            than all of them) *)
+  }
   [@@deriving yojson]
 
   (** Which consistent candidate a decided synthesis question returns.  A
@@ -653,6 +758,23 @@ module Config = struct
             the default (an exact rewrite: on every input where it acted the
             answer stayed the same, and validation and synthesis got faster);
             [false] keeps the learned formula as it is. *)
+    qual_novelty_modulo_equiv : bool; [@default false]
+        (** decide whether a qualifier learned from an unsat core is new up
+            to equivalence ([qual_novelty_key]) rather than structurally: its
+            boolean quantifiers expanded into their two instances, simplified,
+            normalised and its bound variables renamed canonically, and a
+            qualifier that is then constant or closed is not new at all.  A
+            structural test counts every renaming of a bound variable and
+            every absorption variant as new, so the learning step can succeed
+            at every round with a qualifier equivalent to one already held,
+            and the round never reaches the step that grows the template's
+            shape: measured on one input, about 680 learned qualifiers, all
+            equivalent to [false], in one CEGIS iteration with the number of
+            disjuncts stuck at one.  The qualifiers it rejects are equivalent
+            to held ones or constant, so the hypothesis space -- Boolean
+            combinations of the qualifiers -- is unchanged; what changes is
+            when the shape grows.  [false], the default, keeps the structural
+            test. *)
   }
   [@@deriving yojson]
 
@@ -692,6 +814,7 @@ module Config = struct
       where batch drivers locate this record by it) *)
   type parametric = {
     fn_goal_constraint : fn_goal_constraint; [@default Existential]
+    fn_goal_result : fn_goal_result; [@default Substitute]
     (* [true]: for a *parametric* example atom, do not decide the qualifier
        holes from the truth table on an instantiated copy of the atom; keep the
        qualifiers themselves, applied to the atom's symbolic arguments, so that
@@ -1375,6 +1498,56 @@ module Config = struct
             replaced by the witness's template term, so the constraint is the
             clause's pure part at the example's arguments, exactly, whatever
             [pex_strategy] says.  Any other clause keeps the paths below. *)
+    fn_one_point_closed_atoms : bool; [@default false]
+        (** with [fn_result_one_point], also read by the one-point rule a
+            clause whose other atoms -- premises or heads on other unknowns --
+            are applications at points that mention none of the clause's
+            parameters: each keeps its ordinary reading as a disjunct beside
+            the one-point formula, which is exact because the results do not
+            occur in it.  Why: the counterexamples of a violated clause with
+            witnesses of functional unknowns usually carry such atoms (the
+            callers' invariants at the model's points), and without this the
+            rule declined them, so each example fixed every witness at the
+            candidate's own values and removed one joint choice of witnesses
+            per round. *)
+    fn_one_point_open_heads : fn_open_heads; [@default OpenHeadsOff]
+        (** with [fn_result_one_point], also read by the one-point rule a
+            clause whose heads on other unknowns take a result [r] as an
+            argument (see [fn_open_heads]).  Each result such a clause binds
+            is then named rather than substituted: the reading is
+            [exists r. r = t /\ pure(r)], equal to [pure(t)] in every model
+            since [r] does not occur in [t], with [t] written once.  Why:
+            the head's template reads [r] in every qualifier of every hole,
+            and substituting a witness's template term for it copied that
+            term hundreds of times per example (512 copies of a 9,866-node
+            term on one forall-exists benchmark).  With [OpenHeadsCells] the
+            head [P(.., r, ..)], when every hole qualifier reading [r] is
+            affine in [r] at the example's other arguments and the template
+            reads [r] only through its holes, is
+            [\/_C (r in C /\ P_C)] over the cells [C] of the integer line
+            cut at the qualifiers' thresholds, [P_C] the ordinary
+            truth-table reading of the head at a point of [C]: exact, since
+            each qualifier is constant on each cell, and [P_C] is the same
+            term for every example reaching [C].  Meant to be switched with
+            the validator's [examples.fn_results_open_heads]. *)
+    fn_one_point_universals : bool; [@default false]
+        (** with [fn_result_one_point], read an array-sorted parameter left
+            in the one-point formula -- a universally quantified predicate
+            the validator's [examples.fn_universals_open] leaves open -- by
+            eliminating its universal ([ackermann_bool_reads]) instead of
+            grounding it at the default value: when every occurrence of the
+            parameter is the base of a chain of reads ending at a Boolean,
+            [forall U. phi(U[i_1], ..., U[i_k])] is the conjunction, over the
+            2^k Boolean assignments [b], of [phi(b)] or some pair of reads
+            given different values being at equal indices.  Exact, and
+            quantifier-free when [phi] is.  Declined (the default grounding
+            kept) when another occurrence is left or [k] exceeds
+            [ackermann_max_reads].  Why: the model of a counterexample makes
+            such a predicate false exactly at the candidate's witness values,
+            so the grounded example says only "avoid this point"; the
+            eliminated one says what the clause demands for every predicate,
+            typically that the witness equals the point another literal of
+            the clause reads. *)
     parametric : parametric; [@default Common.Util.config_default parametric_of_yojson "{}"]
         (** parametric examples, beside [pex_strategy] *)
     (* [true]: once per run, in a round whose example set is non-empty and has
@@ -1744,6 +1917,15 @@ module Config = struct
             of the first ask; it is repeated while the budget can still grow,
             and a timeout at the cap, or any other answer, goes on as before.
             Off, nothing changes. *)
+    timeout_rebuild_reuses_constraints : bool; [@default false]
+        (** when a synthesis query that only ran out of time leads to a
+            template rebuild and the rebuilt templates equal the previous ones
+            up to the fresh names each side drew, hand the renewed solver the
+            constraints generated for the previous templates, with those names
+            replaced, instead of generating them again from every example.
+            Exact: the constraints asserted are those a fresh generation would
+            produce, up to the names it draws itself (the contract is at
+            [timeout_reuse_store]).  Off, nothing changes. *)
     reset_replaced_solver : bool; [@default true]
         (** when [renew_smt_instance] replaces a synthesis instance's solver,
             [Z3.Solver.reset] the old one first.  A check that ran to its
@@ -1765,19 +1947,51 @@ module Config = struct
         (** the cap on the synthesis query's budget kept across a
             timeout-only rebuild (see [renew_smt_instance]), in milliseconds;
             [None] means four times [smt_timeout]. *)
-    synthesis_relevancy : int option; [@default None]
+    synthesis_relevancy : int option; [@default Some 0]
         (** Z3's [smt.relevancy] for the synthesis query (and its one-shot
             attempt), set as [synthesis_arith_solver] is
             ([Z3interface.add_relevancy_param]); [None] leaves Z3's default
-            (2).  The question is the same, so only its time and model can
+            (2), and [Some 0], the default, turns the filter off.  The question is the same, so only its time and model can
             change.  Why it exists: on template-coefficient queries over many
             examples, every example constraint is a wide disjunction over the
             same parameter-sign atoms, and Z3's relevancy filter rescans each
             disjunction containing an atom whenever that atom is assigned; in
             stack samples of one such run more than half of the check's time
             was that rescan.  Applied only to a problem none of whose
-            unknowns takes a real, floating-point or bit-vector argument
-            ([synthesis_relevancy_of_problem]); elsewhere Z3's default stays. *)
+            unknowns takes or returns a real, floating-point or bit-vector
+            value, or a value whose sort mentions a sort variable
+            ([synthesis_relevancy_of_problem]); elsewhere Z3's default
+            stays. *)
+    synthesis_relevancy_after_timeout : int option; [@default Some 2]
+        (** Z3's [smt.relevancy] level ([Some 2] is Z3's default) at which a
+            synthesis solver is renewed by a timeout-only rebuild when its own
+            last check ran out of its budget and it was asked at the level
+            [synthesis_relevancy] chose; a solver so renewed that times out
+            again goes back to that level, so the two levels alternate along a
+            run of timeouts.  Any other rebuild puts back the chosen level.
+            Acts only where [synthesis_relevancy] chose a level for the problem
+            ([synthesis_relevancy_of_problem]); [Some 2], the default,
+            alternates with Z3's default level; [None] never changes the
+            level.
+            Contract: the level changes no answer of a decided query (see
+            [synthesis_relevancy]), so a candidate or an unsat core obtained at
+            either level is one the other could have returned; only which
+            query is decided within the budget, and which model comes back,
+            can change.  Why it exists: a timeout labels every predicate
+            [TimeOut], which no template module reads, so a timeout-only
+            rebuild regenerates the same templates over the same examples and
+            asks the same question at a doubled budget.  When it is the level
+            that makes that question slow, every re-ask at the same level is
+            slow too: on one termination input five consecutive checks of one
+            question ran out of 16, 32, 64, 64 and 64 s at level 0, while
+            replays of dumped queries of that run were decided at Z3's default
+            level in 0.15-8.5 s where level 0 took 0.65-48 s.  An undecided
+            check says nothing about the template, so the re-ask is the place
+            to vary how the solver searches, not what it is asked.  Over
+            2,830 runs of termination and muCLP inputs it acted in 55; at
+            300 s, one input went from 0 of 3 answered to 3 of 3, and no
+            input it acted on lost an answer in repeats (one timeout in six
+            runs on one input, against six of six). *)
     synthesis_arith_solver : int option; [@default Some 2]
         (** Z3's [smt.arith.solver] for the synthesis query (and its one-shot
             attempt): [Some 2] asks it with the simplex-based [theory_arith]
@@ -1800,6 +2014,45 @@ module Config = struct
             uninterpreted sort bound by [forall], or a [Quantify] reading.
             That is the class the gain was measured on, so no shape test on
             the problem separates the gain from that risk. *)
+    synthesis_arith_solver_after_timeout : int option; [@default Some 6]
+        (** Z3's [smt.arith.solver] ([Some 6] is Z3's default, the [lp]-based
+            [theory_lra]) with which a synthesis solver is renewed by a
+            timeout-only rebuild when its own last check ran out of its budget
+            and it was asked with the core [synthesis_arith_solver] chose; a
+            solver so renewed that times out again goes back to that core, so
+            the two cores alternate along a run of timeouts.  Where
+            [synthesis_relevancy_after_timeout] acts, the core changes only at
+            every second such rebuild, after both relevancy levels have run
+            out under the current core, so the run cycles through the four
+            combinations, the relevancy alternation alone first.  Any
+            other rebuild puts back the chosen core.  Acts only where
+            [synthesis_arith_solver] is [Some n] with [n] different from this
+            value; [None] never changes the core.
+            Contract: both cores are decision procedures for linear
+            arithmetic, so a candidate or an unsat core obtained under either
+            is one the other could have returned on the same question; only
+            which question is decided within the budget, and which model comes
+            back, can change.  The renewed solver is asked the same question
+            in the same incremental way (tracked labels assumed, unsat cores
+            on), so nothing else about the query changes; the unsat-core
+            searches that follow an unsat answer are asked under the core the
+            default solver holds ([fresh_ucore_instance]).
+            Why it exists: a timeout-only rebuild asks the same question again
+            at a doubled budget (see [synthesis_relevancy_after_timeout]), and
+            when the incremental simplex core is what makes that question
+            slow, every re-ask under it is slow too.  On one termination
+            input, an unsat question that a one-shot check decides in 1-2 s
+            ran out of 16, 32, 64 and 128 s in process at both relevancy
+            levels; replayed in the same incremental form with Z3 5.1.0 it was
+            not decided within 120 s under [smt.arith.solver=2] and was
+            decided in 0.8-3.7 s under the default core.  The relevancy
+            alternation goes first because on another input the question
+            that timed out was decided at Z3's default level under the chosen
+            core, and not under the default core, in every run observed.  Neither core
+            dominates: of 1,544 synthesis questions of termination and muCLP
+            runs replayed in that form at 30 s, the default core was more
+            than three times faster on 8 and the simplex core on 53, and no
+            question got two different answers. *)
     synthesis_pin_substitution : bool; [@default false]
         (** ask the synthesis query with every template parameter that a
             tracked constraint of the solver pins to a numeral ([p = n], alone
@@ -1886,6 +2139,14 @@ module Config = struct
             decided a template question, each later round's question timed out
             again in process (16-66 s) before its own re-ask.  0 changes
             nothing. *)
+    synthesis_relaxed_core : synthesis_relaxed_core;
+        [@default Common.Util.config_default synthesis_relaxed_core_of_yojson "{}"]
+        (** a synthesis query left undecided is searched for an
+            unsatisfiable relaxation that keeps only a few of its example
+            constraints ([Z3interface.incr_check_sat_unsat_core]'s
+            [relaxed_core], whose contract makes such an [unsat] the query's,
+            with a core of the query); [total_ms] 0, the default, changes
+            nothing *)
     synthesis_reparsed_first_min_bytes : int; [@default 0]
         (** the text length from which [synthesis_reparsed_first_ms] applies;
             0 with a nonzero budget makes the attempt on every query *)
@@ -1963,6 +2224,24 @@ module Config = struct
             20 s, by seed), while each instance and each check is linear and
             quantifier-free in the parameters.  false: the universals are
             asserted as they are. *)
+    open_term_free_point : bool; [@default false]
+        (** under [pex_strategy = InstDefault], where grounding an example
+            clause's parameters at the default point makes a term the theory
+            leaves open ([SharedParams.formula_has_open]: a division by
+            literal zero, a selector off its constructor, a read off a
+            literal sequence), ground the integer, real and datatype
+            parameters at another fixed point instead ([open_term_free_point]
+            below: [1], [1.0], the first constructor with fields) and use
+            that instance when its constraint has no open term and it makes
+            no more atoms vacuous than the default point does.  Any point of
+            a parametric example is a consequence of it, so no solution is
+            lost and a core over the instance is a core of the example; what
+            is given up is the default point's constraint, universal over the
+            open term's value, which the new instance neither implies nor is
+            implied by.  Why: that universal multiplies template parameters
+            by the bound variable, an exists-forall question in nonlinear
+            arithmetic that Z3 left open for 16-64 s per check on inputs
+            dividing by a variable.  false: the default point, as before. *)
     synthesis_unsat_memo : unsat_memo; [@default Memo_off]
         (** the candidate search's question just after a template rebuild,
             when it is one already answered unsat in this run (see
@@ -1982,8 +2261,37 @@ module Config = struct
     synthesis_solver : synthesis_solver; [@default Incremental]
         (** which solver each check of the synthesis query is asked of (see
             [synthesis_solver]) *)
+    synthesis_split_components : synthesis_split; [@default Split_off]
+        (** whether a check of the synthesis query is asked as independent
+            parts (see [synthesis_split]).  Why: a question that is a
+            conjunction of sub-problems over disjoint template parameters ran
+            out of its 32-128 s budgets in process, while each large part
+            alone was decided within 2.5 s. *)
+    synthesis_ematching_off_quantified : bool; [@default false]
+        (** when the synthesis query carries a quantifier, ask it first with
+            Z3's [smt.ematching] off (instantiation by MBQI alone), under half
+            of the query's budget, and ask it as before only when that attempt
+            is left undecided.  Exact: the setting changes how Z3 instantiates
+            quantifiers, never the question -- an [unsat] (with its core) is a
+            refutation of the same assertions and a [sat] a model MBQI has
+            checked against every quantifier.  Why: on a template query of 804
+            parameters and 153 quantifiers over sort variables, sequences and
+            arrays, Z3 5.1.0 alone (a fresh process) ran out of 120 s with the
+            default setting, pushed, and with MBQI off, while with E-matching
+            off it answered [unsat] in 0.24 s; in the run the query stayed in
+            Z3 for minutes.  false: every query is asked once, as before. *)
     sync_threshold : int option; [@default None]
-    restart_threshold : int option; [@default Some 20]
+    restart_threshold : int option; [@default Some 30]
+        (** after this many consecutive rounds without a template update, the
+            synthesizer restarts (every template is updated with no unsat core,
+            as its update strategy defines a restart) and a new epoch begins;
+            [None] never restarts.  Why 30 and not 20: on the inputs where an
+            epoch reaches 20 rounds (CAV 2021 relational pairs, termination of
+            C loops, the fixpoint chain's muCLP inputs), epochs of 30 answered
+            inputs that epochs of 20 did not -- a search that needs 21-29
+            rounds of examples in one shape was cut short by the earlier
+            restart -- and lost none beyond what a rebuild of the same program
+            with other fresh-name draws also moves. *)
     rotate_undecided_grow_too : bool; [@default false]
         (** with [rotate_undecided_tries] > 0: when the plain synthesis
             question returned the candidate of the round before and rotation
@@ -2164,6 +2472,104 @@ end
    also never be recognised as already learned. *)
 let params_only_quals ~(params : sort_env_list) quals =
   Templ.quals_over_set quals params
+
+(* [expand_bool_binders phi] is equivalent to [phi], with each boolean
+   variable of a [forall] (an [exists]) replaced by the conjunction
+   (disjunction) of the body's two instances at [true] and [false]:
+   [forall b:bool. psi] is exactly [psi[true/b] /\ psi[false/b]].  Bodies are
+   expanded first, so nested binders are expanded too.  A binder is left as
+   it is when its variables are not distinct names, when it binds more than
+   six booleans, or when the instances would exceed 20000 nodes: the
+   expansion is exponential in the number of variables, and leaving a binder
+   unexpanded only makes the result less canonical, never inequivalent.
+   [Random] binders, [let] and [let rec] are not entered.  A binder inside a
+   formula embedded as a term ([T_bool.Formula]) is not entered either. *)
+let rec expand_bool_binders phi =
+  match phi with
+  | Formula.Bind (((Formula.Forall | Formula.Exists) as binder), senv, body, info)
+    ->
+      let body = expand_bool_binders body in
+      let bools, others = List.partition_tf senv ~f:(snd >> Term.is_bool_sort) in
+      let n = List.length bools in
+      let distinct =
+        not
+        @@ List.contains_dup ~compare:Ident.tvar_compare (List.map senv ~f:fst)
+      in
+      if n = 0 || n > 6 || (not distinct)
+         || Formula.ast_size body lsl n > 20000
+      then Formula.mk_bind ~info binder senv body
+      else
+        let insts =
+          List.fold bools ~init:[ body ] ~f:(fun acc (x, _) ->
+              List.concat_map acc ~f:(fun psi ->
+                  [
+                    Formula.subst (Map.Poly.singleton x (T_bool.mk_true ())) psi;
+                    Formula.subst (Map.Poly.singleton x (T_bool.mk_false ())) psi;
+                  ]))
+        in
+        let body =
+          match binder with
+          | Formula.Forall -> Formula.and_of insts
+          | _ -> Formula.or_of insts
+        in
+        if List.is_empty others then body
+        else Formula.mk_bind ~info binder others body
+  | Formula.UnaryOp (op, psi, info) ->
+      Formula.mk_unop ~info op (expand_bool_binders psi)
+  | Formula.BinaryOp (op, psi1, psi2, info) ->
+      Formula.mk_binop ~info op (expand_bool_binders psi1)
+        (expand_bool_binders psi2)
+  | _ -> phi
+
+(* [canon_bound_names phi] is [phi] with the variables of every [Bind] node
+   renamed, in the order a depth-first traversal meets them, to [#nq1],
+   [#nq2], ...  Two alpha-equivalent formulas whose binders appear in the same
+   positions become structurally equal.  Precondition: no free variable of
+   [phi] is spelled [#nq<k>] (no name drawn elsewhere has that prefix);
+   the renaming is a capture-avoiding [Formula.subst]. *)
+let canon_bound_names phi =
+  let n = ref 0 in
+  let rec go = function
+    | Formula.Bind (binder, senv, body, info) ->
+        let senv' =
+          List.map senv ~f:(fun (_, s) ->
+              incr n;
+              (Ident.Tvar (sprintf "#nq%d" !n), s))
+        in
+        (* a name bound twice in one binder refers to its last binding *)
+        let sub =
+          Map.Poly.of_alist_reduce ~f:(fun _ last -> last)
+          @@ List.map2_exn senv senv' ~f:(fun (x, _) (y, s) ->
+                 (x, Term.mk_var y s))
+        in
+        Formula.mk_bind ~info binder senv' (go (Formula.subst sub body))
+    | Formula.UnaryOp (op, psi, info) -> Formula.mk_unop ~info op (go psi)
+    | Formula.BinaryOp (op, psi1, psi2, info) ->
+        Formula.mk_binop ~info op (go psi1) (go psi2)
+    | phi -> phi
+  in
+  go phi
+
+(* [qual_novelty_key q] is [None] when the qualifier [q] is constant or
+   closed, and otherwise [Some k] where [k] is equivalent to [q]: boolean
+   binders expanded ([expand_bool_binders]), then [Evaluator.simplify] and
+   [Normalizer.normalize], then bound variables renamed canonically
+   ([canon_bound_names]).  Every step preserves meaning and free variables
+   are never renamed, so two qualifiers with equal keys are equivalent over
+   the same free variables, and alpha-variants have equal keys.  A closed
+   qualifier has one truth value in each model and so tells no two states
+   apart: as a qualifier it is a constant.  When simplification raises, the
+   key is [q] itself with its bound variables renamed (the structural test up
+   to renaming). *)
+let qual_novelty_key q =
+  let k =
+    try
+      canon_bound_names @@ Normalizer.normalize @@ Evaluator.simplify
+      @@ expand_bool_binders q
+    with exn_ when not (Common.Timer.is_async exn_) -> canon_bound_names q
+  in
+  if Formula.is_true k || Formula.is_false k || Formula.is_ground k then None
+  else Some k
 
 (* An example clause's constraint, assembled from per-atom parts that can be
    shared between clauses.
@@ -2814,6 +3220,24 @@ module type SolutionTemplateType = sig
   val init_incr : unit -> unit
 end
 
+type learned_qualifier_effect = No_new | Retained_unread | Progress
+
+let qualifier_change_is_read (module FT : Template.Function.Type) ~changed =
+  changed && FT.reads_learned_qualifiers ()
+
+(* A learned qualifier is progress only when the current template shape reads
+   it.  [Retained_unread] keeps the qualifier for a later shape growth without
+   repeating the same candidate search or resetting its failure count. *)
+let learned_qualifier_effect ft ~has_new =
+  if not has_new then No_new
+  else if qualifier_change_is_read ft ~changed:true then Progress
+  else Retained_unread
+
+(* Vocabulary reduction changes the current candidate space when a term was
+   removed, or when a removed qualifier is read by the current shape. *)
+let reduced_vocabulary_is_progress ft ~quals_changed ~terms_changed =
+  terms_changed || qualifier_change_is_read ft ~changed:quals_changed
+
 module Make
     (RLCfg : RLConfig.ConfigType)
     (Cfg : Config.ConfigType)
@@ -3046,6 +3470,12 @@ module Make
   let problem_formulas =
     lazy (Set.to_list (PCSP.Problem.old_formulas_of APCSP.problem))
 
+  (* whether the problem has a well-founded unknown; the kind map keeps the
+     unknowns preprocessing eliminated, so this is the input's shape *)
+  let problem_has_wf =
+    lazy
+      (Map.Poly.exists (PCSP.Problem.kind_map_of APCSP.problem) ~f:Kind.is_wf)
+
   (* the problem's clauses, forced only by a template that reads its
      self-loops *)
   let problem_clauses =
@@ -3223,6 +3653,7 @@ module Make
           let problem_int_consts = problem_int_consts
           let problem_formulas = problem_formulas
           let problem_clauses = problem_clauses
+          let problem_has_wf = problem_has_wf
 
           (* the path list is one contract between the template and the
              example expansion, so the array template takes its sequence
@@ -3382,7 +3813,7 @@ module Make
                       let aligned =
                         List.for_all members ~f:(fun p ->
                             List.length (owned_of p) = List.length (owned_of rep)
-                            && Stdlib.( = ) (sorts_of (owned_of p))
+                            && equal_sort_lists_exact (sorts_of (owned_of p))
                                  (sorts_of (owned_of rep)))
                       in
                       {
@@ -3968,16 +4399,35 @@ module Make
       | None | Some "" -> false | Some _ -> true)
     let names = [| "expand"; "parts"; "witness"; "assemble"; "convert"; "close";
                    "seqinst"; "string"; "row"; "holemap"; "tsubst"; "hsubst";
-                   "shared"; "derive" |]
+                   "shared"; "derive"; "fngoal"; "fntempl"; "fnconv"; "fnpart";
+                   "bounds" |]
     let times = Array.create ~len:(Array.length names) 0.
     let clauses = ref 0
     let celled = ref 0
     let memo_hits = ref 0
     let memo_misses = ref 0
+    (* the parameter constraints a call asserts when its templates were
+       (re)initialised, which no example drives: [fngoal] is the whole fn-goal
+       part (inclusive of [fntempl], the fn templates with their holes
+       filled, [fnconv], each fn atom turned into its result equation, and
+       [fnpart], each part substituted, simplified and closed); [bounds] the
+       template-parameter bounds.  Counted alongside: fn-goal clauses and
+       their body atoms, parts and their total size, the fn templates' total
+       size, bounds constraints kept and their total size. *)
+    let fn_clauses = ref 0
+    let fn_atoms = ref 0
+    let fn_parts = ref 0
+    let fn_part_size = ref 0
+    let fn_templ_n = ref 0
+    let fn_templ_size = ref 0
+    let bounds_n = ref 0
+    let bounds_size = ref 0
     let reset () =
       Array.fill times ~pos:0 ~len:(Array.length times) 0.;
       PCSatCommon.SharedParams.profile_reset ();
-      clauses := 0; celled := 0; memo_hits := 0; memo_misses := 0
+      clauses := 0; celled := 0; memo_hits := 0; memo_misses := 0;
+      fn_clauses := 0; fn_atoms := 0; fn_parts := 0; fn_part_size := 0;
+      fn_templ_n := 0; fn_templ_size := 0; bounds_n := 0; bounds_size := 0
     let time i f =
       if not (Lazy.force on) then f ()
       else
@@ -3989,12 +4439,102 @@ module Make
     let report ~incremental total =
       if Lazy.force on then
         Stdlib.prerr_endline
-        @@ sprintf "[cgen-profile] incremental %b sample %d celled %d memo %d/%d total %.3f %s"
+        @@ sprintf "[cgen-profile] incremental %b sample %d celled %d memo %d/%d total %.3f %s | fn-clauses %d fn-atoms %d fn-templates %d fn-template-size %d fn-parts %d fn-part-size %d bounds %d bounds-size %d"
              incremental !clauses !celled !memo_hits (!memo_hits + !memo_misses) total
-        @@ String.concat ~sep:" "
+             (String.concat ~sep:" "
         @@ (fun l -> l @ [ "|"; PCSatCommon.SharedParams.profile_report () ])
         @@ Array.to_list
-        @@ Array.mapi names ~f:(fun i n -> sprintf "%s %.3f" n times.(i))
+        @@ Array.mapi names ~f:(fun i n -> sprintf "%s %.3f" n times.(i)))
+             !fn_clauses !fn_atoms !fn_templ_n !fn_templ_size !fn_parts
+             !fn_part_size !bounds_n !bounds_size
+
+    (* The fn-goal census, under the same variable: per generation (one
+       fn-goal clause processed), one [fn-templ-census] line per substituted
+       result variable (its template's size and [ite] count) and one
+       [fn-part-census] line per part, giving the part before substitution,
+       after substitution and after [Evaluator.simplify]: tree size, [ite]
+       occurrences, atoms, atoms containing an [ite], [Case] occurrences, the
+       number of conditional-free atoms that lifting every [ite] and [Case]
+       out of the atoms gives ([lift-bound], before any pruning), and how many
+       occurrences of a result variable the part had; with
+       COAR_STEP_EXACT_CENSUS set too, the sharing census of the largest part
+       after substitution and after simplification.  Tree size after
+       substitution is the size before plus, per result-variable occurrence,
+       its template's size less one, so a part larger than that after
+       simplification grew in the simplifier.  Read-only: it walks values the
+       generation already built. *)
+    let fn_gen = ref 0
+
+    type census = {
+      mutable ites : int;
+      mutable atoms : int;
+      mutable atoms_ite : int;
+      mutable res_occ : int;
+      mutable cases : int;
+      mutable lift_bound : int;
+    }
+
+    let census ?(is_res = fun _ -> false) phi =
+      let c =
+        { ites = 0; atoms = 0; atoms_ite = 0; res_occ = 0; cases = 0;
+          lift_bound = 0 }
+      in
+      (* [copies t]: how many conditional-free terms lifting every [ite] and
+         [Case] out of [t] gives, before any pruning -- a branch's copies
+         add, an application's arguments' copies multiply; saturated *)
+      let add a b = if a > Int.max_value - b then Int.max_value else a + b in
+      let mul a b = if b <> 0 && a > Int.max_value / b then Int.max_value else a * b in
+      let rec copies = function
+        | Term.FunApp (T_bool.IfThenElse, [ _; a; b ], _) ->
+            add (copies a) (copies b)
+        | Term.FunApp (T_int.Case _, _ :: bs, _) ->
+            List.fold bs ~init:0 ~f:(fun acc b -> add acc (copies b))
+        | Term.FunApp (T_bool.Formula _, _, _) -> 1
+        | Term.FunApp (_, args, _) ->
+            List.fold args ~init:1 ~f:(fun acc a -> mul acc (copies a))
+        | Term.Var _ | Term.LetTerm _ -> 1
+      in
+      let rec term t =
+        match t with
+        | Term.Var (x, _, _) -> if is_res x then c.res_occ <- c.res_occ + 1
+        | Term.FunApp (sym, args, _) ->
+            (match sym with
+            | T_bool.IfThenElse -> c.ites <- c.ites + 1
+            | T_int.Case _ -> c.cases <- c.cases + 1
+            | T_bool.Formula phi -> fml phi
+            | _ -> ());
+            List.iter args ~f:term
+        | Term.LetTerm (_, _, d, b, _) ->
+            term d;
+            term b
+      and fml phi =
+        match phi with
+        | Formula.Atom (Atom.App (_, args, _), _) ->
+            let before = c.ites in
+            c.atoms <- c.atoms + 1;
+            List.iter args ~f:term;
+            if c.ites > before then c.atoms_ite <- c.atoms_ite + 1;
+            c.lift_bound <-
+              add c.lift_bound
+                (List.fold args ~init:1 ~f:(fun acc a -> mul acc (copies a)))
+        | Formula.Atom (_, _) ->
+            c.atoms <- c.atoms + 1;
+            c.lift_bound <- add c.lift_bound 1
+        | Formula.UnaryOp (_, g, _) | Formula.Bind (_, _, g, _) -> fml g
+        | Formula.BinaryOp (_, g, h, _) ->
+            fml g;
+            fml h
+        | Formula.LetFormula (_, _, d, g, _) ->
+            term d;
+            fml g
+        | Formula.LetRec (_, g, _) -> fml g
+      in
+      fml phi;
+      c
+
+    let str_of_census size c =
+      sprintf "size %d ite %d atoms %d atoms-ite %d case %d lift-bound %d"
+        size c.ites c.atoms c.atoms_ite c.cases c.lift_bound
   end
 
   (* A census of one constraint's sharing, printed when the environment
@@ -4200,10 +4740,11 @@ module Make
      one has to stay, because the labeler refutes from concrete atoms and the
      candidate shapes that quantify nothing are still in the search space.
 
-     The two are distinguished by the key the table is looked up under, which
-     costs no change of type: tables are created on demand per predicate.
-     Nothing outside this module uses the extended key, so the labeler and the
-     resolver go on seeing exactly the table they saw before. *)
+     The two are distinguished by an internal key containing the source
+     predicate and a view tag.  A spelling convention is not injective because
+     source predicates may themselves use generated-looking names.  Tables
+     are created on demand per key. Nothing outside this module requests the
+     celled view, so the labeler and resolver keep seeing the ordinary table. *)
   (* The arity is the DECLARED one, read off the problem: a celled example
      atom carries its cell columns among its own sorts, so its sort list is as
      long as the template's binders and would say "no cells". *)
@@ -4220,7 +4761,7 @@ module Make
   (* [celled]: whether the predicate's template took cell columns
      ([CellArray.table_key]). *)
   let table_of ~celled vs pvar =
-    TruthTable.get_table vs.VersionSpace.truth_table
+    TruthTable.get_table_by_key vs.VersionSpace.truth_table
       (CellArray.table_key ~celled_examples:config.celled_examples ~celled pvar)
 
   let eval_qual (tt : TruthTable.table) row polarity (key, (qi, _params, phi)) =
@@ -5088,7 +5629,24 @@ module Make
      conversion fails.  Each conjunct is a question [witness_satisfiable]
      already asks alone, with no limit, for every example that has one, so
      the conjunction is of a shape the default path asks; it is not refused
-     for a sequence-sorted binder as [may_not_return] would. *)
+     for a sequence-sorted binder as [may_not_return] would.
+
+     The question is asked first with Z3's E-matching off
+     ([Z3interface.with_ematching false]: quantifiers instantiated by
+     model-based instantiation only) and, when that leaves it undecided, as
+     before, each ask under the same resource limit.  Both asks put the same
+     assertions, and an [unsat] or a [sat] of either is a decision of that
+     question, so the answer read is never other than the plain ask's would
+     be where that one decides; the order only decides which strategy is
+     tried first.  Why first: the witnesses quantify over the uninterpreted
+     sorts the examples share and over ownership-carrier arrays from them,
+     and on such conjunctions the matching rules keep producing instances
+     until the limit runs out, so the plain ask came back undecided on
+     every conflicting set met on a Rust-derived input (14 of 14 questions,
+     each also undecided at 60 s in a fresh process) while the same
+     questions with E-matching off were [unsat] within the limit; an
+     undecided answer leaves the examples shared, and the synthesis round
+     then fails the same way at every widening of the templates. *)
   let witnesses_satisfiable ws =
     match
       Formula.and_of
@@ -5096,18 +5654,33 @@ module Make
     with
     | exception exn_ when not (Common.Timer.is_async exn_) -> None
     | phi -> (
-        match
-          Common.PhaseTime.with_phase "synthesis/carrier-conflict-check"
-            (fun () ->
-              Z3Smt.Z3interface.with_rlimit ~label:"carrier-conflict"
-                (Some 4_000_000) (fun () ->
-                  Z3Smt.Z3interface.check_sat ~id (LogicOld.get_fenv ())
-                    [ phi ]))
-        with
-        | `Unsat -> Some false
-        | `Sat _ -> Some true
-        | _ -> None
-        | exception exn_ when not (Common.Timer.is_async exn_) -> None)
+        let ask ~ematching_off =
+          match
+            Common.PhaseTime.with_phase "synthesis/carrier-conflict-check"
+              (fun () ->
+                (if ematching_off then Z3Smt.Z3interface.with_ematching false
+                 else fun f -> f ())
+                @@ fun () ->
+                Z3Smt.Z3interface.with_rlimit ~label:"carrier-conflict"
+                  (Some 4_000_000) (fun () ->
+                    Z3Smt.Z3interface.check_sat ~id (LogicOld.get_fenv ())
+                      [ phi ]))
+          with
+          | `Unsat -> Some false
+          | `Sat _ -> Some true
+          | _ -> None
+          | exception exn_ when not (Common.Timer.is_async exn_) -> None
+        in
+        match ask ~ematching_off:true with
+        | Some b ->
+            Common.PhaseTime.event
+              (if b then "synthesis/carrier-conflict-ematching-off/sat"
+               else "synthesis/carrier-conflict-ematching-off/unsat");
+            Some b
+        | None ->
+            Common.PhaseTime.event
+              "synthesis/carrier-conflict-ematching-off/undecided";
+            ask ~ematching_off:false)
 
   (* Called on an unsat core of a synthesis query.  When the guard witnesses
      of the examples that still share the query's carriers are jointly
@@ -5383,6 +5956,352 @@ module Make
      truth-table row gives them, which is so when no hole qualifier of [F]
      reads the result position (a row is taken with the parameters at their
      defaults). *)
+  (* A shape gate on the size of the elimination below: 2^k conjuncts for k
+     reads.  Not a time budget: past it the clause keeps the default reading,
+     a sound instance. *)
+  let ackermann_max_reads = 6
+
+  (* Eliminate [forall u. phi] for each [u] of [us] (array-sorted variables)
+     by Ackermann's reduction over its Boolean reads.
+
+     Assumes: [us] are variables of array sorts free in [phi].  Returns
+     [Some psi] with [psi] equivalent to [forall us. phi] in the theory of
+     arrays, when every occurrence of each [u] in [phi] outside binders is
+     the base of a chain [select (... (select u i_1) ...) i_n] whose sort is
+     Boolean, no index mentions a [u] or a read, no [u] occurs under a binder,
+     and there are at most [ackermann_max_reads] distinct reads; [None]
+     otherwise.  Why it is exact: an array (curried, for a chain) is a total
+     function, and any assignment of Booleans to finitely many reads that
+     gives equal values to reads at equal index tuples extends to one, so
+     [forall u. phi(u[I_1], ..., u[I_k])] holds iff for every [b] in
+     {true,false}^k, [phi(b)] holds or two reads given different values are at
+     equal index tuples (the same [u], componentwise equal indices).  No
+     quantifier is added, so the result is quantifier-free when [phi] is. *)
+  let ackermann_bool_reads us phi =
+    let rec chain t idxs =
+      match t with
+      | Term.FunApp (T_array.ASelect _, [ a; i ], _) -> chain a (i :: idxs)
+      | Term.Var (u, _, _) when Set.mem us u -> Some (u, idxs)
+      | _ -> None
+    in
+    let reads = (* global-ok: local to one call *) ref [] in
+    let ok = (* global-ok: local to one call *) ref true in
+    (* Reads sit inside Boolean terms embedded in atoms ([T_bool.Formula],
+       the clause's [= true (u x)]), which a scope-aware rewrite does not
+       enter; so the rewrite enters every subterm, and is used only on a
+       formula with no quantifier and no [let], and every index must be built
+       from variables free in [phi] -- an index under an array lambda that
+       mentions its bound variable is not, and makes the elimination
+       decline *)
+    let free = Formula.tvs_of phi in
+    if not (Formula.is_quantifier_free phi && Formula.is_let_free phi) then
+      ok := false;
+    let phi' =
+      if not !ok then phi
+      else
+      Formula.map_term phi ~f:(fun t ->
+          match t with
+          | Term.FunApp (T_array.ASelect _, _, _) -> (
+              match Term.sort_of t with
+              | T_bool.SBool -> (
+                  match chain t [] with
+                  | None -> t
+                  | Some (u, idxs) -> (
+                      if
+                        List.exists idxs ~f:(fun i ->
+                            Set.exists (Term.tvs_of i) ~f:(fun x ->
+                                Set.mem us x || (not (Set.mem free x))
+                                || List.exists !reads ~f:(fun (_, _, b) ->
+                                       Ident.tvar_equal x b)))
+                      then (
+                        ok := false;
+                        t)
+                      else
+                        match
+                          List.find !reads ~f:(fun (u', idxs', _) ->
+                              Ident.tvar_equal u u'
+                              && List.equal Stdlib.( = ) idxs idxs')
+                        with
+                        | Some (_, _, b) -> Term.mk_var b T_bool.SBool
+                        | None ->
+                            let b = Ident.mk_fresh_tvar () in
+                            reads := (u, idxs, b) :: !reads;
+                            Term.mk_var b T_bool.SBool))
+              | _ -> t)
+          | _ -> t)
+    in
+    let reads = List.rev !reads in
+    (* act counters naming why the elimination declined *)
+    if not !ok then (
+      Common.PhaseTime.event "synthesis/fn-one-point/universals-declined/index";
+      None)
+    else if List.length reads > ackermann_max_reads then (
+      Common.PhaseTime.event "synthesis/fn-one-point/universals-declined/reads";
+      None)
+    else if Set.exists (Formula.tvs_of phi') ~f:(Set.mem us) then (
+      Common.PhaseTime.event
+        "synthesis/fn-one-point/universals-declined/other-occurrence";
+      Debug.print
+      @@ lazy
+           ("[fn-one-point/universals] declined, other occurrence in: "
+          ^ Formula.str_of phi');
+      None)
+    else
+      let rec assignments = function
+        | [] -> [ [] ]
+        | r :: rs ->
+            let tl = assignments rs in
+            List.map tl ~f:(fun a -> (r, true) :: a)
+            @ List.map tl ~f:(fun a -> (r, false) :: a)
+      in
+      let conjuncts =
+        List.map (assignments reads) ~f:(fun asg ->
+            let sub =
+              Map.Poly.of_alist_exn
+              @@ List.map asg ~f:(fun ((_, _, b), v) ->
+                  (b, if v then T_bool.mk_true () else T_bool.mk_false ()))
+            in
+            let collisions =
+              List.concat_mapi asg ~f:(fun i ((u, idxs, _), v) ->
+                  List.filter_mapi asg ~f:(fun j ((u', idxs', _), v') ->
+                      if
+                        j <= i || Bool.equal v v'
+                        || (not (Ident.tvar_equal u u'))
+                        || List.length idxs <> List.length idxs'
+                      then None
+                      else
+                        Some
+                          (Formula.and_of
+                             (List.map2_exn idxs idxs' ~f:Formula.eq))))
+            in
+            Formula.or_of (Formula.subst sub phi' :: collisions))
+      in
+      Some (Formula.and_of conjuncts)
+
+  (* [cell_cuts x phi]: for a qualifier [phi] whose only free variable is the
+     integer [x], integers [b_1, ..., b_m] such that every atom of [phi] has
+     one truth value on each integer interval free of them; [None] when an
+     atom mentioning [x] is not a comparison of terms affine in [x] (or a
+     binder, a let, an uninterpreted application is met).  For an atom
+     [d(x) op 0] with [d(x) = c * x + k], [c <> 0], the truth value changes
+     only across [-k / c]; its floor and ceiling are both returned, so an
+     interval free of both lies strictly on one side of it. *)
+  let cell_cuts x phi =
+    let affine_cuts t1 t2 acc =
+      if not (Set.mem (Term.tvs_of t1) x || Set.mem (Term.tvs_of t2) x) then
+        Some acc
+      else if not (Term.is_int_sort (Term.sort_of t1)) then None
+      else
+        let d = T_int.mk_sub t1 t2 in
+        match AffineTerm.exact_coeff_of x T_int.SInt d with
+        | Some (Value.Int c) when Z.equal c Z.zero -> Some acc
+        | Some (Value.Int c) -> (
+            match
+              try
+                Some
+                  (Evaluator.eval_term
+                     (Term.subst (Map.Poly.singleton x (T_int.zero ())) d))
+              with exn_ when not (Common.Timer.is_async exn_) -> None
+            with
+            | Some (Value.Int k) ->
+                let num = Z.neg k in
+                Some (Z.fdiv num c :: Z.cdiv num c :: acc)
+            | _ -> None)
+        | _ -> None
+    in
+    let rec go acc = function
+      | Formula.Atom ((Atom.True _ | Atom.False _), _) -> Some acc
+      | Formula.Atom
+          ( Atom.App
+              ( Predicate.Psym
+                  ( T_int.Leq | T_int.Geq | T_int.Lt | T_int.Gt | T_bool.Eq
+                  | T_bool.Neq ),
+                [ t1; t2 ],
+                _ ),
+            _ ) ->
+          if not (Set.is_empty (Term.fvar_apps_of t1) && Set.is_empty (Term.fvar_apps_of t2))
+          then None
+          else affine_cuts t1 t2 acc
+      | Formula.Atom _ as phi ->
+          if Set.mem (Formula.tvs_of phi) x then None else Some acc
+      | Formula.UnaryOp (Formula.Not, phi, _) -> go acc phi
+      | Formula.BinaryOp (_, phi1, phi2, _) ->
+          Option.bind (go acc phi1) ~f:(fun acc -> go acc phi2)
+      | phi -> if Set.mem (Formula.tvs_of phi) x then None else Some acc
+    in
+    go [] phi
+
+  (* The integer cells of the line cut at the sorted, duplicate-free [cuts]:
+     each a constraint on [x] and a point satisfying it.  The singletons
+     [{b_i}], the gaps between consecutive cuts when non-empty, and the two
+     rays.  They partition the integers. *)
+  let cells_of_cuts x cuts =
+    let v = Term.mk_var x T_int.SInt in
+    let le a b = Formula.leq a b in
+    let int n = T_int.mk_int n in
+    match cuts with
+    | [] -> [ (Formula.mk_true (), Z.zero) ]
+    | first :: _ ->
+        let last = List.last_exn cuts in
+        let rec gaps = function
+          | b1 :: (b2 :: _ as tl) ->
+              let gap =
+                if Z.(geq (sub b2 b1) (of_int 2)) then
+                  [ ( Formula.and_of
+                        [ le (int Z.(b1 + one)) v; le v (int Z.(b2 - one)) ],
+                      Z.(b1 + one) ) ]
+                else []
+              in
+              gap @ gaps tl
+          | _ -> []
+        in
+        ((le v (int Z.(first - one)), Z.(first - one))
+         :: List.map cuts ~f:(fun b -> (Formula.eq v (int b), b)))
+        @ gaps cuts
+        @ [ (le (int Z.(last + one)) v, Z.(last + one)) ]
+
+  (* The cell reading of an open head (see [fn_one_point_open_heads]):
+     [Some phi] with [phi] equivalent to the head [P(.., r, ..)] at every
+     integer [r], or [None] when its conditions do not hold.  Conditions: the
+     atom's guard is true, its only parameter is one integer result [r] of
+     the clause, occurring bare at exactly one argument position [j] and
+     nowhere else; the other arguments are ground; [P]'s template applies
+     each hole to its own parameters in order ([holes_applied_to_params]),
+     takes no tuple-table specialisation or cell columns, and mentions its
+     [j]-th parameter only inside hole applications; every qualifier of every
+     hole that reads that parameter is, at the other arguments, a formula
+     whose atoms are affine in it ([cell_cuts]).  Then the template's value
+     at [r] depends on [r] only through those qualifiers, which are constant
+     on each cell, so [P(.., r, ..) <=> \/_C (r in C /\ P(.., v_C, ..))].
+     Building each [P(.., v_C, ..)] registers its row in the truth table. *)
+  let open_head_cells vs template_map qualifiers_map unknowns param_senv
+      temp_param_senv senv ~results atm =
+    match atm with
+    | ExAtom.PPApp ((ps, guard), ((pvar, sorts), args))
+      when Formula.is_true guard -> (
+        match Map.Poly.to_alist ps with
+        | [ (r, srt) ] when Map.Poly.mem results r && Term.is_int_sort srt -> (
+            let is_r = function
+              | Term.Var (y, _, _) -> Ident.tvar_equal y r
+              | _ -> false
+            in
+            let positions =
+              List.filter_mapi args ~f:(fun i t ->
+                  if is_r t then Some i else None)
+            in
+            let others_ground =
+              List.for_all args ~f:(fun t ->
+                  is_r t
+                  || Set.is_empty (Term.tvs_of t)
+                     && Set.is_empty (Term.fvar_apps_of t))
+            in
+            let tvar = Ident.pvar_to_tvar pvar in
+            match
+              ( positions,
+                Map.Poly.find template_map tvar,
+                Map.Poly.find qualifiers_map tvar )
+            with
+            | [ j ], Some template, Some hole_qualifiers_map
+              when others_ground
+                   && (not (Map.Poly.mem !tuple_tables tvar))
+                   && (not (template_has_cells template_map pvar))
+                   && holes_applied_to_params template_map hole_qualifiers_map
+                        pvar (List.length args) -> (
+                let tparams, body = Logic.Term.let_lam template in
+                let xj = fst (List.nth_exn tparams j) in
+                let holes =
+                  Set.Poly.of_list (List.map hole_qualifiers_map ~f:fst)
+                in
+                (* whether [xj] occurs in [t] outside the hole applications *)
+                let rec outside t =
+                  match t with
+                  | Logic.Var (y, _) -> Ident.tvar_equal y xj
+                  | Logic.Con _ -> false
+                  | Logic.App _ -> (
+                      let h, targs = Logic.Term.let_apps t in
+                      match h with
+                      | Logic.Var (y, _) when Set.mem holes y -> false
+                      | _ -> outside h || List.exists targs ~f:outside)
+                  | Logic.Bin (_, y, _, t', _) ->
+                      (not (Ident.tvar_equal y xj)) && outside t'
+                  | Logic.Let (y, _, t1, t2, _) ->
+                      outside t1 || ((not (Ident.tvar_equal y xj)) && outside t2)
+                  | Logic.TyApp (t', _, _) | Logic.TyLam (_, t', _) -> outside t'
+                in
+                if outside body then None
+                else
+                  let arity = List.length args in
+                  let cuts =
+                    List.fold hole_qualifiers_map ~init:(Some [])
+                      ~f:(fun acc (_, quals) ->
+                        List.fold quals ~init:acc
+                          ~f:(fun acc (_, (_, qsenv, qphi)) ->
+                            Option.bind acc ~f:(fun acc ->
+                                if List.length qsenv <> arity then None
+                                else
+                                  let formals = List.map qsenv ~f:fst in
+                                  let x = List.nth_exn formals j in
+                                  if not (Set.mem (Formula.tvs_of qphi) x) then
+                                    Some acc
+                                  else
+                                    let sub =
+                                      Map.Poly.of_alist_exn
+                                      @@ List.filter_mapi
+                                           (List.zip_exn formals args)
+                                           ~f:(fun i (y, t) ->
+                                             if i = j then None else Some (y, t))
+                                    in
+                                    Option.map
+                                      (cell_cuts x (Formula.subst sub qphi))
+                                      ~f:(fun cs -> cs @ acc))))
+                  in
+                  match cuts with
+                  | None -> None
+                  | Some cuts ->
+                      let cuts = List.dedup_and_sort cuts ~compare:Z.compare in
+                      Some
+                        (Formula.or_of
+                        @@ List.map (cells_of_cuts r cuts) ~f:(fun (in_c, v) ->
+                               let atm_c =
+                                 ExAtom.PApp
+                                   ( (pvar, sorts),
+                                     List.mapi args ~f:(fun i t ->
+                                         if i = j then T_int.mk_int v else t) )
+                               in
+                               Formula.and_of
+                                 [
+                                   in_c;
+                                   Logic.ExtTerm.to_old_fml Map.Poly.empty senv
+                                   @@ cgen_from_exatom vs template_map
+                                        qualifiers_map unknowns param_senv
+                                        temp_param_senv true atm_c;
+                                 ])))
+            | _ -> None)
+        | _ -> None)
+    | _ -> None
+
+  (* The reading of a head on another unknown that takes a result as an
+     argument ([fn_one_point_open_heads]): by cells where [open_head_cells]
+     applies under [OpenHeadsCells], otherwise with the holes' qualifiers
+     symbolic in the parameters. *)
+  let open_head_reading vs template_map qualifiers_map unknowns param_senv
+      temp_param_senv senv ~params:_ ~results atm =
+    match
+      match config.fn_one_point_open_heads with
+      | OpenHeadsCells ->
+          open_head_cells vs template_map qualifiers_map unknowns param_senv
+            temp_param_senv senv ~results atm
+      | OpenHeadsOff | OpenHeadsSymbolic -> None
+    with
+    | Some phi ->
+        Common.PhaseTime.event "synthesis/fn-one-point/open-head-cells";
+        phi
+    | None ->
+        Common.PhaseTime.event "synthesis/fn-one-point/open-head-symbolic";
+        Logic.ExtTerm.to_old_fml Map.Poly.empty senv
+        @@ cgen_from_exatom ~symbolic:true vs template_map qualifiers_map
+             unknowns param_senv temp_param_senv true atm
+
   let fn_one_point vs template_map qualifiers_map unknowns temp_param_senv
       clause =
     let params = ExClause.params_of clause in
@@ -5395,6 +6314,25 @@ module Make
         Set.to_list (Set.union clause.ExClause.positive clause.ExClause.negative)
       in
       let mentions x t = Set.mem (Term.tvs_of t) x in
+      (* [fn_one_point_open_heads]: a head on another unknown may take a
+         result as an argument; it is read below ([open_head_reading]) *)
+      let open_heads =
+        match config.fn_one_point_open_heads with
+        | OpenHeadsOff -> false
+        | OpenHeadsSymbolic | OpenHeadsCells -> true
+      in
+      (* An application of another unknown at a point that mentions none of
+         the clause's parameters ([fn_one_point_closed_atoms]).  The results
+         [r] do not occur in it ([result_of] checks every other atom), so the
+         clause [forall r. \/_i r_i <> t_i \/ pure(r) \/ A] with [A] free of
+         [r] is [pure(t) \/ A]: such an atom keeps its ordinary reading as a
+         disjunct beside the one-point formula. *)
+      let closed atm =
+        config.fn_one_point_closed_atoms
+        && (not (ExAtom.is_fcon atm))
+        && Map.Poly.is_empty (ExAtom.params_of atm)
+        && not (Set.exists (ExAtom.tvs_of atm) ~f:(Map.Poly.mem params))
+      in
       let result_of atm =
         match atm with
         | ExAtom.PPApp ((ps, _), ((pvar, _), args))
@@ -5405,6 +6343,10 @@ module Make
                    && (not (List.exists rest ~f:(mentions r)))
                    && List.for_all all_atoms ~f:(fun other ->
                           phys_equal other atm
+                          || open_heads
+                             && Set.mem clause.ExClause.positive other
+                             && (not (ExAtom.is_fcon other))
+                             && not (closed other)
                           || not
                                (List.exists (args_of_atom other) ~f:(mentions r)))
               ->
@@ -5412,11 +6354,28 @@ module Make
             | _ -> None)
         | _ -> None
       in
-      let negs = Set.to_list clause.ExClause.negative in
+      let negs, closed_negs =
+        List.partition_tf (Set.to_list clause.ExClause.negative) ~f:(fun atm ->
+            Option.is_some (result_of atm) || not (closed atm))
+      in
+      let closed_poss =
+        List.filter (Set.to_list clause.ExClause.positive) ~f:closed
+      in
+      (* the heads on other unknowns that are neither pure nor closed: read
+         only under [fn_one_point_open_heads] *)
+      let open_poss =
+        if not open_heads then []
+        else
+          List.filter (Set.to_list clause.ExClause.positive) ~f:(fun atm ->
+              not (ExAtom.is_fcon atm || closed atm))
+      in
       let results = List.map negs ~f:(fun atm -> (atm, result_of atm)) in
       if
-        (not (List.for_all results ~f:(fun (_, r) -> Option.is_some r)))
-        || Set.exists clause.ExClause.positive ~f:(Fn.non ExAtom.is_fcon)
+        List.is_empty negs
+        || (not (List.for_all results ~f:(fun (_, r) -> Option.is_some r)))
+        || ((not open_heads)
+           && Set.exists clause.ExClause.positive ~f:(fun atm ->
+                  not (ExAtom.is_fcon atm || closed atm)))
       then None
       else
         try
@@ -5460,13 +6419,90 @@ module Make
               List.map negs ~f:(fun atm ->
                   let _, cond, _ = ExAtom.to_old_formula_and_cond atm in
                   Formula.mk_neg cond)
-              @ List.map (Set.to_list clause.ExClause.positive) ~f:(fun atm ->
-                  let _, phi, _ = ExAtom.to_old_formula_and_cond atm in
-                  phi)
+              @ List.filter_map (Set.to_list clause.ExClause.positive)
+                  ~f:(fun atm ->
+                    if not (ExAtom.is_fcon atm) then None
+                    else
+                      let _, phi, _ = ExAtom.to_old_formula_and_cond atm in
+                      Some phi)
+              @ List.map open_poss ~f:(fun atm ->
+                  open_head_reading vs template_map qualifiers_map unknowns
+                    param_senv temp_param_senv senv ~params ~results:sub atm)
             in
-            let phi = Formula.subst sub (Formula.or_of disjuncts) in
             let rest =
               Map.Poly.filter_keys params ~f:(Fn.non (Map.Poly.mem sub))
+            in
+            (* The results named instead of substituted (see
+               [fn_one_point_open_heads]), in a clause with an open head
+               only: [exists r. (/\_i r_i = t_i) /\ pure(r)] is [pure(t)] in
+               every model because no [r_i] occurs in any [t_i] (checked
+               above) and the existential is [r]'s only binder.  Taken only
+               where nothing is left universally quantified ([kept] empty,
+               decided below; otherwise the existential would sit under the
+               universal) and where the universals step cannot apply (it
+               reads the substituted formula) *)
+            let name_ok =
+              (not (List.is_empty open_poss))
+              && not
+                   (config.fn_one_point_universals
+                   && Map.Poly.exists rest ~f:Term.is_array_sort)
+            in
+            let phi =
+              if name_ok then Formula.or_of disjuncts
+              else Formula.subst sub (Formula.or_of disjuncts)
+            in
+            (* the open universal predicates ([fn_one_point_universals]):
+               their universal eliminated where [ackermann_bool_reads]
+               applies, otherwise left to the reading below *)
+            let rest, phi =
+              let arrs =
+                if config.fn_one_point_universals then
+                  Map.Poly.filter rest ~f:Term.is_array_sort
+                else Map.Poly.empty
+              in
+              (* Exactness needs the witnesses' terms to read the open array
+                 only through the formula: a hole qualifier of a witness's
+                 template that reads an array argument is evaluated in its
+                 truth-table row with the parameters at their defaults, so the
+                 witness term would see the default array while the clause
+                 reads every array, and the elimination would demand of the
+                 template what no template can give (observed: a template
+                 whose guard reads the predicate at the argument, the
+                 solution the control finds, excluded round after round). *)
+              let hole_reads_array =
+                List.exists results ~f:(fun (atm, _) ->
+                    match atm with
+                    | ExAtom.PPApp (_, ((pvar, _), _)) -> (
+                        match
+                          Map.Poly.find qualifiers_map
+                            (Ident.pvar_to_tvar pvar)
+                        with
+                        | None -> false
+                        | Some hqs ->
+                            List.exists hqs ~f:(fun (_, quals) ->
+                                List.exists quals
+                                  ~f:(fun (_, (_, qsenv, qphi)) ->
+                                    let fv = Formula.tvs_of qphi in
+                                    List.exists qsenv ~f:(fun (x, srt) ->
+                                        Term.is_array_sort srt && Set.mem fv x))))
+                    | _ -> false)
+              in
+              if Map.Poly.is_empty arrs then (rest, phi)
+              else if hole_reads_array then (
+                Common.PhaseTime.event
+                  "synthesis/fn-one-point/universals-declined/hole-reads-array";
+                (rest, phi))
+              else
+                match ackermann_bool_reads (Map.key_set arrs) phi with
+                | Some phi ->
+                    Common.PhaseTime.event "synthesis/fn-one-point/universals";
+                    ( Map.Poly.filter_keys rest
+                        ~f:(Fn.non (Map.Poly.mem arrs)),
+                      phi )
+                | None ->
+                    Common.PhaseTime.event
+                      "synthesis/fn-one-point/universals-declined";
+                    (rest, phi)
             in
             let ground, kept =
               match config.pex_strategy with
@@ -5474,6 +6510,18 @@ module Make
               | InstDefault | InstRand _ ->
                   Map.Poly.partition_tf rest ~f:(fun srt ->
                       not (Sort.is_svar srt || T_dt.is_sus srt))
+            in
+            let named = name_ok && Map.Poly.is_empty kept in
+            let phi =
+              if not name_ok then phi
+              else if named then
+                Formula.and_of
+                  (List.map defs ~f:(fun (r, e) ->
+                       Formula.eq
+                         (Term.mk_var r (Map.Poly.find_exn params r))
+                         e)
+                  @ [ phi ])
+              else Formula.subst sub phi
             in
             let phi =
               Formula.subst
@@ -5498,11 +6546,35 @@ module Make
                 | T_int.Case _ -> true
                 | _ -> false)
             then raise Stdlib.Exit;
+            let phi =
+              if not named then phi
+              else (
+                Common.PhaseTime.event "synthesis/fn-one-point/named-results";
+                Formula.mk_exists_if_bounded
+                  (List.map defs ~f:(fun (r, _) ->
+                       (r, Map.Poly.find_exn params r)))
+                  phi)
+            in
+            (* the closed atoms' ordinary readings, built only now that the
+               rule applies: building one registers its rows in the truth
+               tables *)
+            let closed_terms =
+              List.map closed_poss ~f:(fun atm ->
+                  cgen_from_exatom vs template_map qualifiers_map unknowns
+                    param_senv temp_param_senv true atm)
+              @ List.map closed_negs ~f:(fun atm ->
+                  cgen_from_exatom vs template_map qualifiers_map unknowns
+                    param_senv temp_param_senv false atm)
+            in
             Common.PhaseTime.event "synthesis/fn-one-point";
+            if not (List.is_empty closed_terms) then
+              Common.PhaseTime.event "synthesis/fn-one-point/closed-atoms";
             Some
-              (Logic.BoolTerm.forall
-                 (Map.Poly.to_alist (Logic.of_old_sort_env_map kept))
-                 (Logic.ExtTerm.of_old_formula phi))
+              (Logic.BoolTerm.or_of
+                 (Logic.BoolTerm.forall
+                    (Map.Poly.to_alist (Logic.of_old_sort_env_map kept))
+                    (Logic.ExtTerm.of_old_formula phi)
+                 :: closed_terms))
         with
         | Stdlib.Exit ->
             Common.PhaseTime.event "synthesis/fn-one-point-declined";
@@ -5901,6 +6973,59 @@ module Make
     @@ cgen_from_pex_parts vs template_map qualifiers_map unknowns
          temp_param_senv clause
 
+  (* [Config.open_term_free_point]'s point: [Some (d, a)] with [a] the
+     clause with each integer parameter at [1], each real one at [1.0] and
+     each datatype one at the first constructor with fields (its fields at
+     their defaults), and [d] the same parameters at the default point
+     [InstDefault] takes; the other parameters stay as they are and are
+     read by the strategy as before.  [None] when no parameter is of those
+     sorts or the strategy is not [InstDefault].  A cell index of an exact
+     step expansion is never grounded, as in the strategy.
+
+     Contract: [a] and [d] are instances of [clause] (a parameter replaced
+     by a closed term of its sort), so each is a consequence of it.  The
+     values are fixed, not drawn, so the choice is deterministic: [1] is
+     the least integer at which a division or a remainder by the
+     parameter is defined, and a constructor with fields is the least
+     change at which a selector of that constructor is defined. *)
+  let open_term_free_point clause =
+    match config.pex_strategy with
+    | Quantify | InstRand _ -> None
+    | InstDefault ->
+        let alternative = function
+          | T_int.SInt -> Some (T_int.one ())
+          | T_real.SReal -> Some (T_real.rone ())
+          | T_dt.SDT dt when Datatype.is_dt dt -> (
+              match
+                List.find (Datatype.conses_of dt) ~f:(fun cons ->
+                    not (List.is_empty (Datatype.sels_of_cons cons)))
+              with
+              | None -> None
+              | Some cons -> (
+                  try
+                    Some
+                      (T_dt.mk_cons dt
+                         (Datatype.name_of_cons cons)
+                         (List.map (Datatype.sorts_of_cons dt cons)
+                            ~f:T_dt.mk_dummy))
+                  with exn_ when not (Common.Timer.is_async exn_) -> None))
+          | _ -> None
+        in
+        let alt, default =
+          Map.Poly.fold (ExClause.params_of clause)
+            ~init:(Map.Poly.empty, Map.Poly.empty)
+            ~f:(fun ~key ~data (alt, default) ->
+              if Hash_set.mem exact_step_indices key then (alt, default)
+              else
+                match alternative data with
+                | None -> (alt, default)
+                | Some t ->
+                    ( Map.Poly.set alt ~key ~data:t,
+                      Map.Poly.set default ~key ~data:(Term.mk_dummy data) ))
+        in
+        if Map.Poly.is_empty alt then None
+        else Some (ExClause.subst default clause, ExClause.subst alt clause)
+
   (* An example clause's constraint as the synthesis query receives it:
      [cgen_from_pex]'s term, converted and simplified, with every ground term
      the theory leaves open bound universally ([SharedParams.close_open_terms],
@@ -5936,6 +7061,7 @@ module Make
       @@ Logic.ExtTerm.to_old_fml Map.Poly.empty temp_param_senv term
     in
     let convert term = CgenProfile.time 4 (fun () -> convert term) in
+    let build clause =
     let phi, string_free =
       match
         CgenProfile.time 1 (fun () ->
@@ -5984,6 +7110,54 @@ module Make
               Common.PhaseTime.event "synthesis-range-expansion";
             phi'
     in
+    (phi, string_free)
+    in
+    let phi, string_free = build clause in
+    (* [Config.open_term_free_point]: the clause at another point when the
+       default point makes a term the theory leaves open.  Any point of a
+       parametric example is a consequence of it, so the instance's constraint
+       is implied by the example's and a solution of the problem satisfies it;
+       the clause key the caller tracks stays [clause], and a core holding the
+       instance is a core of [clause] for the same reason.  Taken only when
+       the instance has no open term (otherwise the default point's
+       universal, the exact reading there, is kept) and when it makes no more
+       atoms vacuous than the default point does, so the instance constrains
+       at least as many atoms; with the counterexample's other values fixed, a
+       parameter is a variable the model left don't-care, so every point
+       satisfying the guards is a point at which the candidate fails the
+       clause and the instance still excludes it. *)
+    let phi, string_free =
+      if
+        (not config.open_term_free_point)
+        || not (SharedParams.formula_has_open phi)
+      then (phi, string_free)
+      else
+        match open_term_free_point clause with
+        | None ->
+            Common.PhaseTime.event "synthesis/open-term-point/no-parameter";
+            (phi, string_free)
+        | Some (default_instance, instance) ->
+            let vacuous c =
+              Set.count
+                (Set.union c.ExClause.positive c.ExClause.negative)
+                ~f:ExAtom.guard_is_false
+            in
+            if vacuous instance > vacuous default_instance then (
+              Common.PhaseTime.event "synthesis/open-term-point/vacuous";
+              (phi, string_free))
+            else
+              let phi2, string_free2 = build instance in
+              if SharedParams.formula_has_open phi2 then (
+                Common.PhaseTime.event "synthesis/open-term-point/still-open";
+                (phi, string_free))
+              else (
+                Common.PhaseTime.event "synthesis/open-term-point/rechosen";
+                Debug.print
+                @@ lazy
+                     (sprintf "[open-term point] %s read at %s"
+                        (ExClause.str_of clause) (ExClause.str_of instance));
+                (phi2, string_free2))
+    in
     let phi' = CgenProfile.time 5 (fun () -> SharedParams.close_open_terms ~temp_param_senv phi) in
     if not (phys_equal phi' phi) then
       Debug.print
@@ -6021,11 +7195,32 @@ module Make
      check (on one input the candidates grew from at most five literals to
      up to twelve, and its validation checks took 113 s instead of 24 s); a
      bit-vector literal is bit-blasted the same way.  On unknowns over the
-     reals the template coefficients are real and the synthesis queries
+     reals, and on real-valued unknowns -- the nullary real parameters of a
+     template a caller fixed itself, as the quantitative fixpoint solver
+     does -- the template coefficients are real and the synthesis queries
      themselves slowed (one input: the slowest query 0.2 s -> 5.2 s, and
      the answer within 120 s lost on most runs).  The gains the option was
      built for are on integer, Boolean, array and datatype unknowns, so the
-     filter is turned off there only. *)
+     filter is turned off there only.
+     An unknown with an argument or result whose sort mentions a sort
+     variable keeps Z3's default too: its examples are parametric over
+     uninterpreted carriers, so the synthesis query binds those carriers'
+     elements under quantifiers, and with the filter off the incremental
+     synthesis solver answered such queries "timeout" or "unknown
+     (incomplete quantifiers)" after 10-30 s where the default level answered
+     every query of the run in under half a second; each undecided query
+     counts as a failed template search, so the synthesizer kept widening
+     templates and learning qualifiers (one input: a synthesis call open
+     after 160-290 s with 30 checks and 29 qualifier-learning rounds, against
+     16-21 s over four calls at the default level, in every run of three).
+     The same query text, asked of a fresh solver, was decided at both
+     levels in about a second, so it is the solver's accumulated state that
+     the filter-off level mishandles, and only the level can be chosen before
+     the first check.  Over the generated Rust-verification inputs (862 run,
+     most of them declaring sort variables) the default level answered seven
+     inputs the filter-off level did not in one run each -- two of those
+     where this gate applies 3 of 3 against 0 of 3 in repeats -- and lost
+     none in repeats. *)
   let synthesis_relevancy_of_problem =
     match config.synthesis_relevancy with
     | None -> None
@@ -6036,11 +7231,48 @@ module Make
           | _ -> false
           | exception exn_ when not (Common.Timer.is_async exn_) -> false
         in
+        let polymorphic_arg s =
+          match Logic.ExtTerm.svs_of_sort s with
+          | svs -> not (Set.is_empty svs)
+          | exception exn_ when not (Common.Timer.is_async exn_) -> false
+        in
+        let senv = PCSP.Problem.senv_of APCSP.problem in
         if
-          Map.Poly.exists (PCSP.Problem.senv_of APCSP.problem) ~f:(fun sort ->
-              List.exists (Logic.Sort.args_of sort) ~f:costly_arg)
+          Map.Poly.exists senv ~f:(fun sort ->
+              let args, ret = Logic.Sort.args_ret_of sort in
+              List.exists (ret :: args) ~f:costly_arg)
         then None
+        else if
+          Map.Poly.exists senv ~f:(fun sort ->
+              let args, ret = Logic.Sort.args_ret_of sort in
+              List.exists (ret :: args) ~f:polymorphic_arg)
+        then (
+          Common.PhaseTime.event "synthesis/relevancy-default-kept-polymorphic";
+          None)
         else level
+
+  (* The Boolean alternation depth of the current templates
+     ([templates_bool_depth]), set at each template rebuild before the
+     synthesis solvers are renewed, so that each new solver's level is chosen
+     from the templates it will be asked about. *)
+  let template_bool_depth = ref 0 (* global-ok: one per [Make] instance *)
+
+  (* Experimental, off unless [COAR_RELEV_MAX_DEPTH=k]: keep Z3's default
+     level for a solver created while the templates' alternation depth is
+     above [k]. *)
+  let relevancy_max_depth =
+    Option.bind (Sys.getenv "COAR_RELEV_MAX_DEPTH") ~f:Int.of_string_opt
+
+  (* the level of a synthesis solver created now *)
+  let synthesis_relevancy_now () =
+    match synthesis_relevancy_of_problem with
+    | None -> None
+    | Some _ as level -> (
+        match relevancy_max_depth with
+        | Some k when !template_bool_depth > k ->
+            Common.PhaseTime.event "synthesis/relevancy-default-kept-deep";
+            None
+        | _ -> level)
 
   let create_smt_instance ?(ucore = true) ?(collect = true) () =
     (* Qualifier searches and template rebuilds drop whole native contexts.
@@ -6098,6 +7330,9 @@ module Make
       open_universals = Hashtbl.create (module String);
       pin_values = Hashtbl.Poly.create ();
       pin_users = Hashtbl.create (module String);
+      relevancy = synthesis_relevancy_now ();
+      arith_solver = config.synthesis_arith_solver;
+      timed_out_since_renew = false;
     }
 
   (* Declares in [inst]'s context the defined functions [phis] reach that it
@@ -6138,7 +7373,28 @@ module Make
      needs the template-parameter bounds every time -- which is exactly what the
      module counter could not say, being non-zero whenever the loop had
      iterated.  Naming the two together keeps them from drifting apart again. *)
-  let fresh_ucore_instance ~ucore () = create_smt_instance ~ucore ()
+  (* The arithmetic core of such a solver is the one the default synthesis
+     solver holds now ([synthesis_arith_solver_after_timeout]): the searches
+     ask the template question of an unsat answer again on fewer examples or
+     other templates, so when the default solver was renewed with the other
+     core because the question timed out under the chosen one, these
+     questions are asked under the core that decided it.  Exact for the same
+     reason as the switch: both cores decide linear arithmetic.  Why: on one
+     termination input, once the switched solver had decided the question
+     that timed out, the five learning searches that followed ran out of
+     their budgets under the chosen core (about 230 s of a 300 s run) at a
+     minor-heap size where the run never answered; with this rule it answered
+     in 53-69 s in five of five runs. *)
+  let fresh_ucore_instance ~ucore () =
+    let inst = create_smt_instance ~ucore () in
+    if
+      not
+        (Option.equal Int.equal inst.arith_solver
+           default_smt_instance.arith_solver)
+    then
+      Common.PhaseTime.event "synthesis/arith-solver-after-timeout/ucore-follows";
+    inst.arith_solver <- default_smt_instance.arith_solver;
+    inst
 
   (* superseded by [has_param_bounds] on the instance itself; kept because the
      reset path still clears it and nothing else reads it *)
@@ -6163,6 +7419,57 @@ module Make
      query again at the budget it has just run out of -- the doubling set at
      the timeout would never be read.  Any other rebuild (a changed shape,
      new qualifiers, new examples) returns to [smt_timeout]. *)
+  (* The level of a renewed synthesis solver ([synthesis_relevancy_after_timeout]).
+     [chosen] is the level a solver created now gets, [current] the level of
+     the solver being replaced, [timed_out] whether that solver's own check
+     ran out of its budget since it was created.  Returns [chosen] except on
+     a timeout-only rebuild of a solver that timed out, where the level
+     alternates between [chosen] and the configured other level.  Assumes
+     nothing of the arguments; guarantees the result is [chosen] or the
+     configured other level, and [chosen] whenever the option is [None] or
+     [chosen] is [None] (the problem's shape kept Z3's default). *)
+  let relevancy_on_renew ~reason ~timed_out ~chosen ~current =
+    match (config.synthesis_relevancy_after_timeout, chosen, reason) with
+    | Some alt, Some level, SynthesisBudget.Timeout_only
+      when timed_out && alt <> level ->
+        if Option.equal Int.equal current chosen then (
+          Common.PhaseTime.event "synthesis/relevancy-after-timeout/alternate";
+          Some alt)
+        else (
+          Common.PhaseTime.event "synthesis/relevancy-after-timeout/back";
+          chosen)
+    | _ -> chosen
+
+  (* The arithmetic core of a renewed synthesis solver
+     ([synthesis_arith_solver_after_timeout]), in the shape of
+     [relevancy_on_renew]: [chosen] is the core a solver created now gets,
+     [current] that of the solver being replaced, [timed_out] whether that
+     solver's own check ran out of its budget since it was created, and
+     [hold] whether this rebuild is the one at which the relevancy
+     alternation moves that solver to its other level.  Returns [chosen]
+     except on a timeout-only rebuild of a solver that timed out, where the
+     core is kept ([current]) if [hold] and alternates between [chosen] and
+     the configured other one otherwise: where the relevancy alternation acts,
+     the four combinations are tried in turn -- chosen level and core, other
+     level, chosen level with the other core, other level and core -- so a
+     question the other level decides under the chosen core is asked as
+     before, and the core changes only once both levels have run out under
+     it.  Assumes nothing of the arguments; guarantees the result is
+     [chosen], [current] or the configured other core, and [chosen] whenever
+     the option or [chosen] is [None]. *)
+  let arith_solver_on_renew ~reason ~timed_out ~hold ~chosen ~current =
+    match (config.synthesis_arith_solver_after_timeout, chosen, reason) with
+    | Some alt, Some core, SynthesisBudget.Timeout_only
+      when timed_out && alt <> core ->
+        if hold then current
+        else if Option.equal Int.equal current chosen then (
+          Common.PhaseTime.event "synthesis/arith-solver-after-timeout/alternate";
+          Some alt)
+        else (
+          Common.PhaseTime.event "synthesis/arith-solver-after-timeout/back";
+          chosen)
+    | _ -> chosen
+
   let renew_smt_instance ~reason instance =
     if config.reset_replaced_solver then
       Common.PhaseTime.with_phase "reset-replaced-solver" (fun () ->
@@ -6181,7 +7488,21 @@ module Make
     instance.tracked_labels := [];
     Hashtbl.clear instance.open_universals;
     Hashtbl.clear instance.pin_values;
-    Hashtbl.clear instance.pin_users
+    Hashtbl.clear instance.pin_users;
+    let relevancy' =
+      relevancy_on_renew ~reason ~timed_out:instance.timed_out_since_renew
+        ~chosen:instance'.relevancy ~current:instance.relevancy
+    in
+    (* the relevancy alternation moves this solver to its other level now *)
+    let hold =
+      Option.equal Int.equal instance.relevancy instance'.relevancy
+      && not (Option.equal Int.equal relevancy' instance'.relevancy)
+    in
+    instance.relevancy <- relevancy';
+    instance.arith_solver <-
+      arith_solver_on_renew ~reason ~timed_out:instance.timed_out_since_renew
+        ~hold ~chosen:instance'.arith_solver ~current:instance.arith_solver;
+    instance.timed_out_since_renew <- false
 
   (* The collection the new contexts would have made on creation is made
      after they have replaced the old ones, when nothing here holds the old
@@ -6192,7 +7513,14 @@ module Make
      queries ran out of 32 s and 64 s budgets the resident set after a renewal
      was 3.3-4.0 GB, and the next query's growth reached a 6 GB cap.  The
      questions asked are the same; only when memory is released changes. *)
+  (* how many constraint generations of the synthesis loop's main question
+     have been handed to [default_smt_instance] since its solver was last
+     renewed; read by the timeout-only reuse ([timeout_reuse_store]), which
+     starts its store at the first and adds the later ones to it *)
+  let default_cgens_since_renew = ref 0 (* global-ok: one functor application per solve *)
+
   let renew_all_smt_instances ~reason () =
+    default_cgens_since_renew := 0;
     renew_smt_instance ~reason default_smt_instance;
     Map.Poly.iter partial_sol_smt_instance ~f:(renew_smt_instance ~reason);
     Hash_set.clear partial_sol_instances_with_bounds;
@@ -6209,6 +7537,11 @@ module Make
      not raise the budget.  The process timer's [Timer.Timeout] never sets it:
      [csolve] re-raises that exception to its caller. *)
   let last_query_timed_out = ref false
+
+  (* Whether the last [csolve] answered unsat: [UnsatCore] is also the
+     answer to a timeout or an [unknown], with every predicate labelled
+     [TimeOut]. *)
+  let last_query_unsat = ref false (* global-ok: one functor application per solve, read right after the call that set it *)
 
   (* An answer that taught nothing but that the query ran out of time: no
      core, and every predicate labelled [TimeOut] alone. *)
@@ -6227,6 +7560,14 @@ module Make
 
   (* for unsat-core-based qualifier learning *)
   let ref_key_clause_map = ref Map.Poly.empty
+
+  (* the example clauses of the last relaxation
+     [Config.synthesis_relaxed_core] found unsatisfiable: a later query
+     holding them all asks that relaxation first.  Only the order of the
+     relaxations depends on it, never an answer, so it is kept across
+     template updates and samples (a relaxation that is no longer
+     unsatisfiable costs one check and the search goes on as without it). *)
+  let ref_relaxed_core_examples : ExClause.t list ref = ref [] (* global-ok: per functor instance; a stale value only reorders *)
 
   (* for incremental solving *)
   let prev_sample = ref Set.Poly.empty
@@ -6306,10 +7647,55 @@ module Make
     learn_whole_formula : bool;
     ask_for_core : bool;
     mutable templates : shaped_templates;
+    mutable summed_templates : shaped_templates option;
+        (* for a strategy that asks for a core, when [templates] has atoms in
+           the one-term (chain) form: the same templates with summed atoms,
+           built from the same hypothesis spaces at the same time.  The core
+           of an unsat answer is asked again of these
+           ([learn_quals_from_ucore]) *)
   }
 
   let no_templates () : shaped_templates =
     (Map.Poly.empty, Map.Poly.empty, Map.Poly.empty, Map.Poly.empty)
+
+  (* The largest number of alternations between conjunction and disjunction
+     on a path from the root of a template body to an atom, negation pushed
+     inward (an implication read as a disjunction, an if-then-else counted as
+     one alternation); 0 for an atom, 1 for a flat conjunction or
+     disjunction.  Reads the templates only. *)
+  let templates_bool_depth ((_, templates, _, _) : shaped_templates) =
+    let rec go ~pos last t =
+      match t with
+      | Logic.Bin (_, _, _, body, _) -> go ~pos last body
+      | Logic.Let (_, _, def, body, _) ->
+          max (go ~pos last def) (go ~pos last body)
+      | _ -> (
+          let h, args = Logic.Term.let_apps t in
+          let step op =
+            (if Stdlib.(last = Some op) then 0 else 1)
+            + List.fold args ~init:0 ~f:(fun acc a ->
+                  max acc (go ~pos (Some op) a))
+          in
+          match h with
+          | Logic.Con (Logic.BoolTerm.And, _) -> step (if pos then `And else `Or)
+          | Logic.Con (Logic.BoolTerm.Or, _) -> step (if pos then `Or else `And)
+          | Logic.Con (Logic.BoolTerm.Imply, _) -> step (if pos then `Or else `And)
+          | Logic.Con (Logic.BoolTerm.IfThenElse, _) -> step `Ite
+          | Logic.Con (Logic.BoolTerm.Not, _) ->
+              List.fold args ~init:0 ~f:(fun acc a ->
+                  max acc (go ~pos:(not pos) last a))
+          | _ -> 0)
+    in
+    Map.Poly.fold templates ~init:0 ~f:(fun ~key:_ ~data:(_, (_, t)) acc ->
+        max acc (go ~pos:true None t))
+
+  (* whether some template of the set has atoms in the one-term (chain) form,
+     which its coefficient bound's label says *)
+  let has_chain_atoms ((_, _, temp_param_cnstrs, _) : shaped_templates) =
+    Map.Poly.exists temp_param_cnstrs ~f:(fun cnstrs ->
+        Set.exists cnstrs ~f:(function
+          | _, BoundOfSingleTermAtoms _, _ -> true
+          | _ -> false))
 
   (* The five strategies, tried in this order: a single atom first, then the
      boolean disjunction, then wider conjunctions, and last the one shape whose
@@ -6324,6 +7710,7 @@ module Make
         learn_whole_formula = false;
         ask_for_core = false;
         templates = no_templates ();
+        summed_templates = None;
       };
       {
         name = "ucore2";
@@ -6337,6 +7724,7 @@ module Make
         learn_whole_formula = true;
         ask_for_core = false;
         templates = no_templates ();
+        summed_templates = None;
       };
       {
         name = "ucore3";
@@ -6346,6 +7734,7 @@ module Make
         learn_whole_formula = false;
         ask_for_core = false;
         templates = no_templates ();
+        summed_templates = None;
       };
       {
         name = "ucore4";
@@ -6355,6 +7744,7 @@ module Make
         learn_whole_formula = false;
         ask_for_core = false;
         templates = no_templates ();
+        summed_templates = None;
       };
       {
         name = "ucore5";
@@ -6364,6 +7754,7 @@ module Make
         learn_whole_formula = false;
         ask_for_core = true;
         templates = no_templates ();
+        summed_templates = None;
       };
     ]
 
@@ -7485,10 +8876,20 @@ module Make
     let keep = Logic.Sort.arity_of sort - n in
     if n <= 0 || keep < 0 then sort else inner sort keep
 
-  (* UNREACHABLE BY DEFAULT (cells). The last step of the mechanism: a
-     candidate learned over cell columns is rewritten into one over reads of
-     the array, and loses the cell binders, so it has the predicate's own
-     arity again. *)
+  (* UNREACHABLE BY DEFAULT (cells), and only by default: [celled_examples]
+     is 0 in the default configuration, but an entry configuration whose
+     synthesizer sets it runs this on every candidate (the TLA+ MuVal
+     configuration is one).  The last step of the mechanism: a candidate
+     learned over cell columns is rewritten into one over reads of the array,
+     and loses the cell binders, so it has the predicate's own arity again.
+
+     Contract: for each predicate, [sort] and [term] are the template's own,
+     extended by [with_cells_in_sort] -- the declared arguments, then [qpa]
+     cells per path of [array_paths_of_sorts] over the DECLARED argument
+     sorts, each cell its index binders and then its value binder.  The
+     result has the declared arity and mentions no cell binder.  A predicate
+     whose term has no binder beyond its declared arity is returned as
+     given. *)
   let cell_to_array (cand : Logic.cand_map) : Logic.cand_map =
     Map.Poly.mapi cand ~f:(fun ~key:pred ~data:(sort, term) ->
         (* a predicate whose template took no cell columns is left exactly as
@@ -7503,12 +8904,18 @@ module Make
           (sort, term)
         else
         let args = fst @@ Logic.Term.let_lam term in
-        (* the paths are taken from the ORIGINAL arguments; the cell columns
-           appended after them are integers and reach no array, so counting
-           over all of them gives the same answer and is simpler to state *)
+        (* The paths are taken from the DECLARED arguments only, as the
+           template took them when it appended the cells.  A cell's value
+           column has the array's element sort, which need not be a scalar:
+           for an array of a one-constructor datatype with array fields
+           ([Array Int D], D holding two arrays) the value column is itself a
+           D, so a walk over every binder finds two more arrays in each value
+           column, counts a width larger than the cells appended, and the
+           offset of the first cell comes out negative. *)
         let paths =
           array_paths_of_sorts
-          @@ List.map args ~f:(snd >> Logic.ExtTerm.to_old_sort)
+          @@ List.map (List.take args declared_arity)
+               ~f:(snd >> Logic.ExtTerm.to_old_sort)
         in
         let width = CellQual.total_cell_width paths in
         let qpa =
@@ -8599,14 +10006,14 @@ module Make
                     constr
             in
             if RLCfg.config.enable && RLCfg.config.show_unsat_core then (
-              RLConfig.lock ();
+              RLConfig.with_lock (fun () ->
               Debug.print_stdout
               @@ lazy
                    (sprintf "labeled constraint: %s"
                    @@ Yojson.Safe.to_string
                    @@ lc_to_yojson { label = key; constr = Formula.str_of constr }
                    );
-              RLConfig.unlock ());
+              ()));
             if print_log then
               Debug.print
               @@ lazy (sprintf "** constr: [%s] %s" key (Formula.str_of constr));
@@ -8660,9 +10067,29 @@ module Make
          instance; a caller using another instance must ask for them itself *)
       if add_param_cnstrs then
         let key_constr_map, key_tvar_update_list_map =
-          let constr, tvs =
+          (* The fn-goal constraint is asserted in parts, each under its own
+             tracking key labelled with the fn unknowns it concerns, so that an
+             unsat core names (and the update grows) only those unknowns.
+
+             Contract: the conjunction of the parts is equivalent to the
+             constraint asserted as one formula, [forall uni. eqs => phi] for
+             every fn-goal clause [neg => phi]; only the granularity of the
+             unsat core changes.  Argument: [eqs => C1 /\ ... /\ Cn] is
+             [(eqs => C1) /\ ... /\ (eqs => Cn)], and both the substitution and
+             the universal closure distribute over a conjunction (a variable a
+             conjunct does not mention is closed over vacuously).
+
+             Labels: a conjunct is labelled with the fn unknowns whose result
+             variable it mentions; the conjuncts mentioning none share one part
+             labelled with all of the clause's fn unknowns, as the whole
+             constraint was.  With one key for the whole constraint every core
+             naming it grew every fn unknown's template, and each grown query
+             was larger again: the per-unknown Skolem template copies of one
+             clause multiplied with each refinement. *)
+          let parts =
+            CgenProfile.time 14 @@ fun () ->
             if Stdlib.(config.parametric.fn_goal_constraint = Config.Omit) then
-              (Formula.mk_true (), Set.Poly.empty)
+              []
             else if
               Map.Poly.existsi templates ~f:(fun ~key ~data:_ ->
                   match
@@ -8670,9 +10097,10 @@ module Make
                   with
                   | Some k -> Kind.(is_int_fun k || is_real_fun k || is_regex k)
                   | _ -> false)
-            then (Formula.mk_true (), Set.Poly.empty)
+            then []
             else
               let fn_templates =
+                CgenProfile.time 15 @@ fun () ->
                 Map.Poly.filter_mapi templates
                   ~f:(fun ~key:tvar ~data:(sort, term) ->
                     match
@@ -8691,10 +10119,15 @@ module Make
                         Some (sort, Logic.ExtTerm.subst hole_template_map term)
                     | _ -> None)
               in
-              let fmls, tvss =
-                List.unzip @@ Set.to_list
-                @@ Set.Poly.filter_map (PCSP.Problem.clauses_of APCSP.problem)
-                     ~f:(fun (uni_senv, pos, neg, phi) ->
+              if Lazy.force CgenProfile.on then (
+                CgenProfile.fn_templ_n := Map.Poly.length fn_templates;
+                CgenProfile.fn_templ_size :=
+                  Map.Poly.fold fn_templates ~init:0
+                    ~f:(fun ~key:_ ~data:(_, t) acc ->
+                      acc + Logic.ExtTerm.ast_size t));
+              List.concat_map
+                (Set.to_list (PCSP.Problem.clauses_of APCSP.problem))
+                ~f:(fun (uni_senv, pos, neg, phi) ->
                        if
                          FnGoalClosure.is_fn_goal_clause
                            ~is_fn:(fun tvar ->
@@ -8714,11 +10147,14 @@ module Make
                                    (Clause.str_of
                                       (PCSP.Problem.senv_of APCSP.problem)
                                       (uni_senv, pos, neg, phi)));
-                         let eqs, sub =
-                           let map =
-                             Set.to_list
-                             @@ Set.Poly.map neg
-                                  ~f:
+                         (* an fn atom [F(a)] to [(r, t)], [r = t] being the
+                            atom with [F]'s template substituted *)
+                         if Lazy.force CgenProfile.on then (
+                           incr CgenProfile.fn_clauses;
+                           incr CgenProfile.fn_gen;
+                           CgenProfile.fn_atoms :=
+                             !CgenProfile.fn_atoms + Set.length neg);
+                         let fngoal_conv0 =
                                     ( Logic.ExtTerm.subst
                                         (Map.Poly.map fn_templates ~f:snd)
                                     >> Logic.ExtTerm.to_old_fml Map.Poly.empty
@@ -8737,6 +10173,13 @@ module Make
                                                     (Term.str_of t));
                                           (x, t)
                                       | _ -> assert false )
+                         in
+                         let fngoal_conv a =
+                           CgenProfile.time 16 (fun () -> fngoal_conv0 a)
+                         in
+                         let eqs, sub =
+                           let map =
+                             Set.to_list @@ Set.Poly.map neg ~f:fngoal_conv
                            in
                            List.fold ~init:([], Map.Poly.empty)
                              ~f:(fun (eqs, map) -> function
@@ -8762,28 +10205,17 @@ module Make
                                 (fun (x1, _) (x2, _) -> Ident.tvar_equal x1 x2)
                                 map
                          in
-                         let fml =
-                           Evaluator.simplify (*@@ Formula.elim_ite*)
-                           @@ Formula.subst sub
-                           @@ Formula.mk_imply (Formula.and_of eqs)
-                           @@ Logic.ExtTerm.to_old_fml
-                                (PCSP.Problem.senv_of APCSP.problem)
-                                uni_senv phi
-                         in
-                         (* the clause's variables the substitution left are
-                            universal in the clause; free here they would be
-                            existential to the solver *)
-                         let fml =
-                           match config.parametric.fn_goal_constraint with
-                           | Config.Universal ->
-                               FnGoalClosure.close ~uni_senv fml
-                           | Config.Existential | Config.Omit -> fml
-                         in
-                         if false then
-                           Debug.print
-                           @@ lazy
-                                (sprintf "fn pred constr: %s"
-                                   (Formula.str_of fml));
+                         if Lazy.force CgenProfile.on then
+                           Map.Poly.iteri sub ~f:(fun ~key:x ~data:t ->
+                               let c =
+                                 CgenProfile.census
+                                   (Formula.eq (Term.mk_var x (Term.sort_of t)) t)
+                               in
+                               Stdlib.prerr_endline
+                               @@ sprintf "[fn-templ-census] gen %d var %s eqs %d term-size %d ite %d atoms-in-conds %d case %d copies %d"
+                                    !CgenProfile.fn_gen (Ident.name_of_tvar x)
+                                    (List.length eqs) (Term.ast_size t) c.ites
+                                    (c.atoms - 1) c.cases c.lift_bound);
                          let tvs =
                            Set.Poly.filter_map neg
                              ~f:
@@ -8800,26 +10232,173 @@ module Make
                                      | _ -> None)
                                  | _ -> None )
                          in
-                         Some (fml, tvs))
-                       else None)
-              in
-              (Formula.and_of fmls, Set.Poly.union_list tvss)
+                         (* the clause's variables the substitution left are
+                            universal in the clause; free here they would be
+                            existential to the solver *)
+                         let close fml =
+                           match config.parametric.fn_goal_constraint with
+                           | Config.Universal ->
+                               FnGoalClosure.close ~uni_senv fml
+                           | Config.Existential | Config.Omit -> fml
+                         in
+                         (* the census's view of the last [Substitute] part:
+                            the part before and after substitution *)
+                         let census_pre = ref None in
+                         let census_largest = ref (0, None) in
+                         let rec part c =
+                           let r = CgenProfile.time 17 (fun () -> part0 c) in
+                           if Lazy.force CgenProfile.on then (
+                             incr CgenProfile.fn_parts;
+                             let size_r = Formula.ast_size r in
+                             CgenProfile.fn_part_size :=
+                               !CgenProfile.fn_part_size + size_r;
+                             let is_res x = Map.Poly.mem sub x in
+                             let cr = CgenProfile.census r in
+                             let pre =
+                               match !census_pre with
+                               | None -> "pre - | subst -"
+                               | Some (fml, s) ->
+                                   let cf = CgenProfile.census ~is_res fml in
+                                   let cs = CgenProfile.census s in
+                                   sprintf "res-occ %d pre %s | subst %s"
+                                     cf.res_occ
+                                     (CgenProfile.str_of_census
+                                        (Formula.ast_size fml) cf)
+                                     (CgenProfile.str_of_census
+                                        (Formula.ast_size s) cs)
+                             in
+                             if Lazy.force SharingCensus.on
+                                && size_r > fst !census_largest then
+                               census_largest :=
+                                 (size_r, Some (r, Option.map ~f:snd !census_pre));
+                             census_pre := None;
+                             Stdlib.prerr_endline
+                             @@ sprintf "[fn-part-census] gen %d part %d %s | simp %s"
+                                  !CgenProfile.fn_gen !CgenProfile.fn_parts pre
+                                  (CgenProfile.str_of_census size_r cr));
+                           r
+                         and part0 c =
+                           let fml =
+                             Formula.mk_imply (Formula.and_of eqs) c
+                           in
+                           match config.parametric.fn_goal_result with
+                           | Config.Substitute ->
+                               let s = Formula.subst sub fml in
+                               if Lazy.force CgenProfile.on then
+                                 census_pre := Some (fml, s);
+                               close
+                               @@ Evaluator.simplify (*@@ Formula.elim_ite*)
+                               @@ s
+                           | Config.Bind ->
+                               (* [fn_goal_result] in Config: each result
+                                  variable the part mentions is renamed to a
+                                  variable private to the part and equated
+                                  with its template; one not mentioned is
+                                  dropped, since [exists r'. r' = t] and
+                                  [forall r'. r' = t => true] add nothing *)
+                               let fv = Formula.tvs_of fml in
+                               let binds =
+                                 Map.Poly.fold sub ~init:[]
+                                   ~f:(fun ~key:x ~data:t acc ->
+                                     if Set.mem fv x then
+                                       (x, Ident.mk_fresh_tvar (), t) :: acc
+                                     else acc)
+                               in
+                               let ren =
+                                 Map.Poly.of_alist_exn
+                                 @@ List.map binds ~f:(fun (x, x', t) ->
+                                     (x, Term.mk_var x' (Term.sort_of t)))
+                               in
+                               let defs =
+                                 Formula.and_of
+                                 @@ List.map binds ~f:(fun (_, x', t) ->
+                                     Formula.eq
+                                       (Term.mk_var x' (Term.sort_of t))
+                                       t)
+                               in
+                               let body = Formula.subst ren fml in
+                               (match
+                                  config.parametric.fn_goal_constraint
+                                with
+                               | Config.Universal ->
+                                   close
+                                   @@ Formula.mk_forall_if_bounded
+                                        (List.map binds ~f:(fun (_, x', t) ->
+                                             (x', Term.sort_of t)))
+                                   @@ Evaluator.simplify
+                                   @@ Formula.mk_imply defs body
+                               | Config.Existential | Config.Omit ->
+                                   Evaluator.simplify
+                                   @@ Formula.mk_and defs body)
+                         in
+                         let ret_of =
+                           List.filter_map (Set.to_list neg) ~f:(fun a ->
+                               match Logic.Term.let_apps a with
+                               | Var (tvar, _), _ when Set.mem tvs tvar ->
+                                   Some (tvar, fst (fngoal_conv a))
+                               | _ -> None)
+                         in
+                         let with_ret, without =
+                           List.partition_map
+                             (Formula.conjuncts_list_of
+                             @@ Logic.ExtTerm.to_old_fml
+                                  (PCSP.Problem.senv_of APCSP.problem)
+                                  uni_senv phi)
+                             ~f:(fun c ->
+                               let fv = Formula.tvs_of c in
+                               let ts =
+                                 Set.Poly.of_list
+                                 @@ List.filter_map ret_of ~f:(fun (tv, r) ->
+                                     if Set.mem fv r then Some tv else None)
+                               in
+                               if Set.is_empty ts then Either.Second c
+                               else Either.First (part c, ts))
+                         in
+                         let parts =
+                           with_ret
+                           @ (if List.is_empty without then []
+                              else [ (part (Formula.and_of without), tvs) ])
+                         in
+                         (* the sharing census interns every node of the
+                            largest part, tens of millions after a few
+                            widenings, so it has its own switch *)
+                         (if Lazy.force CgenProfile.on
+                             && Lazy.force SharingCensus.on then
+                            match !census_largest with
+                            | _, Some (r, s) ->
+                                Option.iter s ~f:(fun s ->
+                                    SharingCensus.run
+                                      ~label:
+                                        (sprintf "fn-part-largest-subst gen %d"
+                                           !CgenProfile.fn_gen)
+                                      s);
+                                SharingCensus.run
+                                  ~label:
+                                    (sprintf "fn-part-largest-simp gen %d"
+                                       !CgenProfile.fn_gen)
+                                  r
+                            | _, None -> ());
+                         parts)
+                       else [])
           in
-          if Formula.is_true constr then
-            (key_constr_map, key_tvar_update_list_map)
-          else
-            let key = get_key () in
-            if print_log then
-              Debug.print
-              @@ lazy
-                   (sprintf "** fn pred constr: [%s] %s" key
-                      (Formula.str_of constr));
-            ( Map.Poly.add_exn key_constr_map ~key ~data:constr,
-              Map.Poly.add_exn key_tvar_update_list_map ~key
-                ~data:
-                  (Set.to_list
-                  @@ Set.Poly.map tvs ~f:(fun tvar -> (tvar, Shape))) )
+          List.fold parts ~init:(key_constr_map, key_tvar_update_list_map)
+            ~f:(fun (key_constr_map, key_tvar_update_list_map) (constr, tvs) ->
+              if Formula.is_true constr then
+                (key_constr_map, key_tvar_update_list_map)
+              else
+                let key = get_key () in
+                if print_log then
+                  Debug.print
+                  @@ lazy
+                       (sprintf "** fn pred constr: [%s] %s" key
+                          (Formula.str_of constr));
+                ( Map.Poly.add_exn key_constr_map ~key ~data:constr,
+                  Map.Poly.add_exn key_tvar_update_list_map ~key
+                    ~data:
+                      (Set.to_list
+                      @@ Set.Poly.map tvs ~f:(fun tvar -> (tvar, Shape))) ))
         in
+        CgenProfile.time 18 @@ fun () ->
         Map.Poly.fold temp_param_cnstrs
           ~init:(key_constr_map, key_tvar_update_list_map)
           ~f:(fun ~key:tvar ~data (key_constr_map, key_tvar_update_list_map) ->
@@ -8845,8 +10424,12 @@ module Make
                 then (key_constr_map, key_tvar_update_list_map)
                 else
                   let key = get_key () in
+                  if Lazy.force CgenProfile.on then (
+                    incr CgenProfile.bounds_n;
+                    CgenProfile.bounds_size :=
+                      !CgenProfile.bounds_size + Formula.ast_size param_constr);
                   if RLCfg.config.enable && RLCfg.config.show_unsat_core then (
-                    RLConfig.lock ();
+                    RLConfig.with_lock (fun () ->
                     Debug.print_stdout
                     @@ lazy
                          (sprintf "labeled bounds constraint: %s"
@@ -8856,7 +10439,7 @@ module Make
                                 label = key;
                                 constr = Formula.str_of param_constr;
                               });
-                    RLConfig.unlock ());
+                    ()));
                   if print_log then
                     Debug.print
                     @@ lazy
@@ -8922,6 +10505,13 @@ module Make
     Hashtbl.clear template_shape_ok;
     Hashtbl.clear guard_entries;
     CgenProfile.reset ();
+    (* the call's start on the phase-time clock, so that a generation still
+       running when the run is killed is placed and told apart *)
+    if Lazy.force CgenProfile.on then
+      Stdlib.prerr_endline
+      @@ sprintf "[cgen-profile] start at %.2f incremental %b"
+           (Common.PhaseTime.now () -. Common.PhaseTime.t0)
+           (Option.value incremental ~default:false);
     let t0 = Common.Clock.now_float () in
     let draws0 = !cell_random_draws in
     Exn.protect
@@ -8936,6 +10526,459 @@ module Make
         Common.PhaseTime.with_phase "cgen" (fun () ->
             cgen_body ?incremental ?temporary_sample ?add_param_cnstrs sample vs
               arg))
+
+  (* Reusing the constraints across a timeout-only rebuild
+     ([timeout_rebuild_reuses_constraints]).
+
+     A synthesis question that ran out of its budget teaches nothing, so the
+     rebuild it leads to regenerates the templates from the same hypothesis
+     spaces and the constraints from the same examples, and asks the same
+     question again under template parameters drawn afresh.  The constraint
+     generation is the costly part of that cycle (40-50 s over 281 examples
+     on one liveness input, where the cycle repeated until the run's end), and
+     what it changes is the names.
+
+     [timeout_reuse_store] holds the output of the generations the default
+     solver's question was built from since that solver was renewed, with the
+     templates and the sample they were generated for.  It starts at the first
+     generation into the renewed solver, over the whole sample (nothing
+     generated incrementally before it), with the parameter bounds included,
+     no random cell draw made during it, and no partial-solution solver to
+     fill.  Each later generation into the same solver is added to it -- the
+     union of the samples, the union of the outputs, whose keys are distinct
+     because every key is drawn afresh -- when it is made under the very same
+     templates (physically equal), over exactly the examples not yet in the
+     store (the previous sample is the stored one), without the parameter
+     bounds (already among the stored constraints) and without a random cell
+     draw; any other generation into the same solver drops the store.  Why the
+     later generations: a round that answers adds its examples by an
+     incremental generation, so after a few rounds the question is the sum of
+     several, and keeping only the first made the first timeout-only rebuild
+     regenerate the whole sum -- 484 examples in 35 s, 603 in 174 s, on one
+     liveness input.
+
+     Contract of the accumulation: constraint generation is a function of the
+     templates and each example alone (the memo tables of one call only share
+     work; a fresh name drawn for one example is bound inside that example's
+     constraint), so the output of a generation over a union of samples is the
+     union of the outputs over the parts, up to the names generation draws.
+
+     A timeout-only rebuild whose new templates equal the stored ones up to a
+     renaming of names private to each side ([templates_renaming]) hands the
+     stored constraints, renamed, to the renewed solver instead of generating
+     them again ([take_timeout_reuse]).
+
+     Contract (exactness): the constraints handed over are those the stored
+     generation produced with each private name of the old templates replaced
+     by its counterpart in the new ones, over the same examples; constraint
+     generation is a function of the templates and the examples up to the
+     names it draws itself, so these are the constraints a fresh generation
+     would produce, up to those names.  The new templates, not the old, become
+     the current ones, so every table the rebuild updated (truth-table
+     columns, certificate templates) agrees with them.  This is checked, not
+     only argued: with COAR_TIMEOUT_REUSE_CHECK=1 every reuse also generates
+     the constraints afresh and prints one [timeout-reuse-check] line saying
+     whether the two agree up to fresh names. *)
+  let timeout_reuse_store = ref None (* global-ok: one functor application per solve *)
+  let timeout_reuse_pending = ref None (* global-ok: one functor application per solve *)
+
+  let timeout_reuse_check_on =
+    lazy
+      (match Sys.getenv "COAR_TIMEOUT_REUSE_CHECK" with
+      | Some ("" | "0") | None -> false
+      | Some _ -> true)
+
+  (* [s] cut into maximal runs of identifier characters and runs of the
+     others, in order, each tagged with whether it is an identifier run *)
+  let ident_runs s =
+    let is_ident c =
+      Char.is_alphanum c
+      || List.mem [ '_'; '#'; '\''; '.'; '$'; '@'; '!' ] c ~equal:Char.equal
+    in
+    let n = String.length s in
+    let rec go i acc =
+      if i >= n then List.rev acc
+      else
+        let id = is_ident s.[i] in
+        let j = ref i in
+        while !j < n && Bool.equal (is_ident s.[!j]) id do
+          incr j
+        done;
+        go !j ((id, String.sub s ~pos:i ~len:(!j - i)) :: acc)
+    in
+    go 0 []
+
+  (* a name of the shape fresh names have: at least one run of digits and at
+     least one character that is not a digit, the digits being the counter a
+     fresh name draws (["#paramvar12"], ["cell_idx7"], and a name derived from
+     a fresh one by a suffix, ["hole728607_y"], which a qualifier hole's
+     parameters carry); [Some shape] is the name with each maximal run of
+     digits replaced by one ['%'] (not an identifier character, so no name
+     has it), and two fresh names may be paired only when their shapes agree *)
+  let fresh_shaped tok =
+    let n = String.length tok in
+    let b = Buffer.create n in
+    let digits = ref false and other = ref false in
+    String.iteri tok ~f:(fun i c ->
+        if Char.is_digit c then (
+          digits := true;
+          if i = 0 || not (Char.is_digit tok.[i - 1]) then Buffer.add_char b '%')
+        else (
+          other := true;
+          Buffer.add_char b c));
+    if !digits && !other then Some (Buffer.contents b) else None
+
+  (* [match_renaming fwd bwd old_s new_s]: whether [new_s] is [old_s] with
+     some identifiers renamed, extending the renaming in [fwd] (old to new)
+     and its inverse [bwd].  Every identifier met is recorded on both sides,
+     unchanged ones as themselves, so a name both sides share at matching
+     positions (a function symbol, a variable of the problem) is never
+     renamed, and only names of the same fresh shape ([fresh_shaped]) are
+     paired.  A consistent swap of two shared names passes here; the caller
+     ([templates_renaming]) refuses a pairing that renames a name the other
+     side also has.
+     A refusal leaves the tables partly extended; the caller then gives up.
+     On a refusal [why] is set to the first token pair that refused it and
+     the kind of refusal: [text] (two different non-identifier runs, or an
+     identifier against a non-identifier run), [not-fresh] (two different
+     identifiers not both of one fresh shape and prefix), [conflict] (a pair
+     contradicting one already recorded, which is printed beside it) or
+     [length] (one side ran out of tokens first). *)
+  let match_renaming ?(why = ref None) fwd bwd old_s new_s =
+    let refuse kind a b =
+      why := Some (sprintf "%s old=%S new=%S" kind a b);
+      false
+    in
+    let record a b =
+      let ok tbl k v =
+        match Hashtbl.find tbl k with
+        | Some v' -> String.equal v v'
+        | None ->
+            Hashtbl.set tbl ~key:k ~data:v;
+            true
+      in
+      if ok fwd a b && ok bwd b a then true
+      else
+        refuse
+          (sprintf "conflict(recorded %s->%s, %s<-%s)" a
+             (Option.value ~default:"-" (Hashtbl.find fwd a))
+             b
+             (Option.value ~default:"-" (Hashtbl.find bwd b)))
+          a b
+    in
+    let rec go = function
+      | [], [] -> true
+      | (ia, a) :: ra, (ib, b) :: rb when Bool.equal ia ib ->
+          (if not ia then String.equal a b || refuse "text" a b
+           else if String.equal a b then record a b
+           else
+             match (fresh_shaped a, fresh_shaped b) with
+             | Some pa, Some pb when String.equal pa pb -> record a b
+             | _ -> refuse "not-fresh" a b)
+          && go (ra, rb)
+      | (_, a) :: _, (_, b) :: _ -> refuse "text" a b
+      | (_, a) :: _, [] -> refuse "length" a ""
+      | [], (_, b) :: _ -> refuse "length" "" b
+    in
+    go (ident_runs old_s, ident_runs new_s)
+
+  (* [s] with every identifier [fwd] renames replaced *)
+  let apply_renaming_str fwd s =
+    String.concat
+    @@ List.map (ident_runs s) ~f:(fun (id, tok) ->
+        if id then Option.value ~default:tok (Hashtbl.find fwd tok) else tok)
+
+  (* [templates_renaming old_t new_t]: the renaming of names private to each
+     side under which [new_t] is [old_t], if there is one, as a map from old
+     to new names (only the names that change).  Decided on the printed
+     forms: the templates of each predicate (key, sort, term, and the
+     template's update label compared as a value) and its qualifiers (hole
+     and selector names, environment and formula; not the truth-table column,
+     which a renamed qualifier occupies afresh) fix the renaming in their own
+     order; the parameter constraints and the parameter sorts, which sets and
+     maps keyed by names would list in a name-dependent order, are then
+     compared as sorted lists after renaming.  [Error (part, detail)]
+     whenever anything differs otherwise, which only gives the reuse up:
+     [part] names the first component that differed -- [template-keys],
+     [qualifier-keys], [constraint-keys] (the predicates or parameters
+     present), [template-update], [template-sort], [template-term],
+     [qualifier-count], [qualifier], [shared-name-renamed] (a pairing that
+     renames a name the other side also has), [parameter-constraints],
+     [parameter-sorts] -- and [detail] the predicate and the first token pair
+     or element that differed, for a trace. *)
+  let templates_renaming
+      ((old_senv, old_tmpl, old_cnstrs, old_quals) : shaped_templates)
+      ((new_senv, new_tmpl, new_cnstrs, new_quals) : shaped_templates) =
+    let fwd = Hashtbl.create (module String) in
+    let bwd = Hashtbl.create (module String) in
+    let keys_diff m1 m2 =
+      let k1 = Map.Poly.keys m1 and k2 = Map.Poly.keys m2 in
+      if List.equal Ident.tvar_equal k1 k2 then None
+      else
+        let names ks = String.concat ~sep:"," (List.map ks ~f:Ident.name_of_tvar) in
+        let only a b =
+          names (List.filter a ~f:(fun k -> not (List.mem b k ~equal:Ident.tvar_equal)))
+        in
+        Some
+          (sprintf "old %d new %d; only-old [%s] only-new [%s]" (List.length k1)
+             (List.length k2) (only k1 k2) (only k2 k1))
+    in
+    let str_of_quals quals =
+      String.concat ~sep:";"
+      @@ List.map quals ~f:(fun (hole, sels) ->
+          Ident.name_of_tvar hole ^ "{"
+          ^ String.concat ~sep:","
+              (List.map sels ~f:(fun (sel, (_qi, env, phi)) ->
+                   sprintf "%s:%s:%s" (Ident.name_of_tvar sel)
+                     (str_of_sort_env_list Term.str_of_sort env)
+                     (Formula.str_of phi)))
+          ^ "}")
+    in
+    (* the first position at which two sorted lists differ, as a detail *)
+    let first_sorted_diff olds news =
+      let rec go i = function
+        | a :: ra, b :: rb ->
+            if String.equal a b then go (i + 1) (ra, rb)
+            else sprintf "at %d: old=%S new=%S" i a b
+        | a :: _, [] -> sprintf "at %d: old=%S new=(end)" i a
+        | [], b :: _ -> sprintf "at %d: old=(end) new=%S" i b
+        | [], [] -> "equal"
+      in
+      sprintf "old %d new %d; %s" (List.length olds) (List.length news)
+        (go 0 (olds, news))
+    in
+    let ( let* ) r f = match r with Ok x -> f x | Error e -> Error e in
+    let check_keys part m1 m2 =
+      match keys_diff m1 m2 with
+      | None -> Ok ()
+      | Some d -> Error (part, d)
+    in
+    let* () = check_keys "template-keys" old_tmpl new_tmpl in
+    let* () = check_keys "qualifier-keys" old_quals new_quals in
+    let* () = check_keys "constraint-keys" old_cnstrs new_cnstrs in
+    let* () =
+      List.fold2_exn (Map.Poly.to_alist old_tmpl) (Map.Poly.data new_tmpl)
+        ~init:(Ok ())
+        ~f:(fun acc (pvar, (s1, (u1, t1))) (s2, (u2, t2)) ->
+          let* () = acc in
+          let pred = Ident.name_of_tvar pvar in
+          let why = ref None in
+          let detail () =
+            sprintf "%s: %s" pred (Option.value ~default:"-" !why)
+          in
+          if not (Stdlib.( = ) u1 u2) then
+            Error ("template-update", pred ^ ": update labels differ")
+          else if
+            not
+              (match_renaming ~why fwd bwd (Logic.ExtTerm.str_of_sort s1)
+                 (Logic.ExtTerm.str_of_sort s2))
+          then Error ("template-sort", detail ())
+          else if
+            not
+              (match_renaming ~why fwd bwd (Logic.ExtTerm.str_of t1)
+                 (Logic.ExtTerm.str_of t2))
+          then Error ("template-term", detail ())
+          else Ok ())
+    in
+    let* () =
+      List.fold2_exn (Map.Poly.to_alist old_quals) (Map.Poly.data new_quals)
+        ~init:(Ok ())
+        ~f:(fun acc (pvar, q1) q2 ->
+          let* () = acc in
+          let pred = Ident.name_of_tvar pvar in
+          let why = ref None in
+          if List.length q1 <> List.length q2 then
+            Error
+              ( "qualifier-count",
+                sprintf "%s: old %d new %d holes" pred (List.length q1)
+                  (List.length q2) )
+          else if
+            not (match_renaming ~why fwd bwd (str_of_quals q1) (str_of_quals q2))
+          then
+            Error
+              ("qualifier", sprintf "%s: %s" pred (Option.value ~default:"-" !why))
+          else Ok ())
+    in
+    (* a renamed name must be private to its side: an old name that also
+       occurs in the new templates, or a new one that also occurs in the old,
+       would make the pairing a permutation of shared names (two names
+       swapped consistently passes [match_renaming]), not a renaming of
+       private ones *)
+    let* () =
+      match
+        Hashtbl.fold fwd ~init:None ~f:(fun ~key ~data acc ->
+            match acc with
+            | Some _ -> acc
+            | None ->
+                if String.equal key data then None
+                else if Hashtbl.mem bwd key || Hashtbl.mem fwd data then
+                  Some (sprintf "old=%S new=%S" key data)
+                else None)
+      with
+      | None -> Ok ()
+      | Some d -> Error ("shared-name-renamed", d)
+    in
+    let cnstr_strs ren m =
+      List.concat_map (Map.Poly.to_alist m) ~f:(fun (tvar, set) ->
+          List.map (Set.to_list set) ~f:(fun (hard, upd, term) ->
+              ( ren
+                  (sprintf "%s %b %s" (Ident.name_of_tvar tvar) hard
+                     (Logic.ExtTerm.str_of term)),
+                upd )))
+    in
+    let sorted_pairs l =
+      List.sort l ~compare:(fun (a, _) (b, _) -> String.compare a b)
+    in
+    let olds = sorted_pairs (cnstr_strs (apply_renaming_str fwd) old_cnstrs) in
+    let news = sorted_pairs (cnstr_strs Fn.id new_cnstrs) in
+    let* () =
+      if
+        List.length olds = List.length news
+        && List.for_all2_exn olds news ~f:(fun (a, u1) (b, u2) ->
+               String.equal a b && Stdlib.( = ) u1 u2)
+      then Ok ()
+      else
+        Error
+          ( "parameter-constraints",
+            first_sorted_diff (List.map olds ~f:fst) (List.map news ~f:fst) )
+    in
+    let senv_strs ren m =
+      List.sort ~compare:String.compare
+      @@ List.map (Map.Poly.to_alist m) ~f:(fun (x, s) ->
+          ren (Ident.name_of_tvar x) ^ ":" ^ Logic.ExtTerm.str_of_sort s)
+    in
+    let old_senv_s = senv_strs (apply_renaming_str fwd) old_senv in
+    let new_senv_s = senv_strs Fn.id new_senv in
+    if List.equal String.equal old_senv_s new_senv_s then
+      Ok
+        (Hashtbl.fold fwd ~init:Map.Poly.empty ~f:(fun ~key ~data acc ->
+             if String.equal key data then acc
+             else Map.Poly.set acc ~key:(Ident.Tvar key) ~data:(Ident.Tvar data)))
+    else Error ("parameter-sorts", first_sorted_diff old_senv_s new_senv_s)
+
+  (* [stored_arg] (a [cgen] output) with every name [ren] renames replaced in
+     its constraints, and its template components taken from [templates],
+     as [cgen_body] derives them.  [None] when a renamed name is still free
+     in a constraint afterwards (a name the printed forms showed but the
+     terms hold differently), which gives the reuse up. *)
+  let renamed_cgen_output ren (templates : shaped_templates) stored_arg =
+    let temporary_constrs, key_constr_map, key_tvar_update_list_map,
+        key_clause_map, _, _, _, _ =
+      stored_arg
+    in
+    let temp_param_senv, template_map, _, qualifiers_map = templates in
+    let rename = Formula.rename ren in
+    let temporary_constrs = Set.Poly.map temporary_constrs ~f:rename in
+    let key_constr_map = Map.Poly.map key_constr_map ~f:rename in
+    let stale =
+      List.exists
+        (Set.to_list temporary_constrs @ Map.Poly.data key_constr_map)
+        ~f:(fun phi ->
+          Set.exists (Formula.tvs_of phi) ~f:(Map.Poly.mem ren))
+    in
+    if stale then None
+    else
+      Some
+        ( temporary_constrs,
+          key_constr_map,
+          key_tvar_update_list_map,
+          key_clause_map,
+          Map.Poly.map template_map ~f:(fun (sort, (_, term)) -> (sort, term)),
+          Map.Poly.map template_map ~f:(snd >> fst),
+          temp_param_senv,
+          qualifiers_map )
+
+  (* The output of a generation over the stored sample followed by one over
+     the examples after it, as one output ([timeout_reuse_store]): the
+     constraints and the two key maps are unions, their keys being distinct
+     because each generation draws its keys afresh; the template components
+     are the later output's, which equal the earlier's since both were made
+     under the same templates. *)
+  let union_cgen_outputs stored_arg arg =
+    let tc1, kcm1, ktu1, kc1, _, _, _, _ = stored_arg in
+    let tc2, kcm2, ktu2, kc2, tmpls, tum, tpsenv, qmap = arg in
+    let union a b = Map.Poly.merge_skewed a b ~combine:(fun ~key:_ _ y -> y) in
+    ( Set.union tc1 tc2,
+      union kcm1 kcm2,
+      union ktu1 ktu2,
+      union kc1 kc2,
+      tmpls,
+      tum,
+      tpsenv,
+      qmap )
+
+  (* For COAR_TIMEOUT_REUSE_CHECK: the constraints of a [cgen] output as a
+     sorted list of strings, one per tracked constraint (the constraint, the
+     example it came from, the predicates and update labels it blames), with
+     the template parameters numbered in their order in [templates] and every
+     other fresh-shaped name numbered in its order within its own string, so
+     that two outputs agree exactly when they agree up to fresh names.  The
+     template components are one more string. *)
+  let canonical_cgen_output (templates : shaped_templates) arg =
+    let _, key_constr_map, key_tvar_update_list_map, key_clause_map, tmpls,
+        tvar_update_map, temp_param_senv, _ =
+      arg
+    in
+    let _, template_map, _, _ = templates in
+    let global = Hashtbl.create (module String) in
+    List.iter (Map.Poly.data template_map) ~f:(fun (_, (_, term)) ->
+        List.iter (ident_runs (Logic.ExtTerm.str_of term)) ~f:(fun (id, tok) ->
+            if
+              id
+              && Map.Poly.mem temp_param_senv (Ident.Tvar tok)
+              && not (Hashtbl.mem global tok)
+            then Hashtbl.set global ~key:tok ~data:(Hashtbl.length global)));
+    let canon s =
+      let local = Hashtbl.create (module String) in
+      String.concat
+      @@ List.map (ident_runs s) ~f:(fun (id, tok) ->
+          if not id then tok
+          else
+            match Hashtbl.find global tok with
+            | Some g -> sprintf "#G%d" g
+            | None -> (
+                match fresh_shaped tok with
+                | None -> tok
+                | Some _ ->
+                    let l =
+                      match Hashtbl.find local tok with
+                      | Some l -> l
+                      | None ->
+                          let l = Hashtbl.length local in
+                          Hashtbl.set local ~key:tok ~data:l;
+                          l
+                    in
+                    sprintf "#L%d" l))
+    in
+    let upd_name u =
+      Stdlib.Obj.Extension_constructor.(name (of_val u))
+    in
+    let constrs =
+      List.sort ~compare:String.compare
+      @@ List.map (Map.Poly.to_alist key_constr_map) ~f:(fun (key, phi) ->
+          canon
+            (sprintf "%s || %s || %s" (Formula.str_of phi)
+               (match Map.Poly.find key_clause_map key with
+               | Some cl -> ExClause.str_of cl
+               | None -> "-")
+               (match Map.Poly.find key_tvar_update_list_map key with
+               | Some l ->
+                   String.concat ~sep:","
+                     (List.map l ~f:(fun (tvar, u) ->
+                          Ident.name_of_tvar tvar ^ "/" ^ upd_name u))
+               | None -> "-")))
+    in
+    let tmpl_str =
+      canon
+        (String.concat ~sep:"\n"
+           (List.map (Map.Poly.to_alist tmpls) ~f:(fun (tvar, (sort, term)) ->
+                sprintf "%s : %s := %s / %s" (Ident.name_of_tvar tvar)
+                  (Logic.ExtTerm.str_of_sort sort) (Logic.ExtTerm.str_of term)
+                  (match Map.Poly.find tvar_update_map tvar with
+                  | Some u -> upd_name u
+                  | None -> "-"))))
+    in
+    tmpl_str :: constrs
 
   (* Contract: [model] is a model of the query [inst]'s solver holds
      together with [temporary_constrs]; the result is a model of the same
@@ -9572,7 +11615,7 @@ module Make
                       Z3Smt.Z3interface.add_arith_solver_param ctx2 params
                         config.synthesis_arith_solver;
                       Z3Smt.Z3interface.add_relevancy_param ctx2 params
-                        synthesis_relevancy_of_problem;
+                        (synthesis_relevancy_now ());
                       Z3.Params.add_int params
                         (Z3.Symbol.mk_string ctx2 "timeout") budget;
                       Z3.Solver.set_parameters s2 params;
@@ -9736,7 +11779,11 @@ module Make
      with many holes over many qualifiers is that product in size, and this
      says which unknown and which holes it is, at the cost of one traversal
      of the three constraints, where the full query dump
-     (COAR_DUMP_SYNTH_QUERY) prints every query. *)
+     (COAR_DUMP_SYNTH_QUERY) prints every query.  It sees the constraints
+     of this query only: in the default round the query is incremental,
+     built over the examples not asserted before into a map that starts
+     empty, so its counts are the round's new examples and never the size
+     of the example store. *)
   let size_probe_on =
     Lazy.from_val
       (match Sys.getenv "COAR_SYNTH_SIZE_PROBE" with
@@ -10434,6 +12481,7 @@ module Make
        selects [synthesis_oneshot_after_timeout_ms] below *)
     let after_timeout = !last_query_timed_out in
     last_query_timed_out := false;
+    last_query_unsat := false;
     if Lazy.force size_probe_on then
       report_query_sizes qualifiers_map key_constr_map key_clause_map;
     declare_reached_in smt_solver_instance
@@ -10612,6 +12660,42 @@ module Make
               (match config.synthesis_solver with
               | Fresh_after_undecided -> true
               | Incremental | Fresh_per_check -> false)
+            ~split_components:
+              (match config.synthesis_split_components with
+              | Split_off -> `Off
+              | Split_after_undecided -> `After_undecided
+              | Split_first -> `First)
+            ~relaxed_core:
+              (let rc = config.synthesis_relaxed_core in
+               if rc.total_ms <= 0 then None
+               else
+                 (* the droppable constraints are the examples' (the keys
+                    of [key_clause_map]); the template's bound constraints
+                    are kept in every relaxation *)
+                 let first =
+                   (* the keys, in this query, of the examples last found
+                      contradictory; none unless every one of them is here *)
+                   let keys =
+                     List.map !ref_relaxed_core_examples ~f:(fun ex ->
+                         Map.Poly.to_alist key_clause_map
+                         |> List.find_map ~f:(fun (key, ex') ->
+                                if ExClause.equal ex ex' then Some key
+                                else None))
+                   in
+                   if List.for_all keys ~f:Option.is_some then
+                     List.filter_opt keys
+                   else []
+                 in
+                 Some
+                   ( rc.total_ms,
+                     rc.each_ms,
+                     rc.max_examples,
+                     (fun key -> Map.Poly.mem key_clause_map key),
+                     first,
+                     fun keys ->
+                       ref_relaxed_core_examples :=
+                         List.filter_map keys ~f:(Map.Poly.find key_clause_map)
+                   ))
             ~core_minimize:config.synthesis_core_minimize
             ~oneshot_first_ms:
               (if after_timeout && config.synthesis_oneshot_after_timeout_ms > 0
@@ -10648,8 +12732,8 @@ module Make
                        x :: acc
                      else acc)
                else [])
-            ~arith_solver:config.synthesis_arith_solver
-            ~relevancy:synthesis_relevancy_of_problem
+            ~arith_solver:smt_solver_instance.arith_solver
+            ~relevancy:smt_solver_instance.relevancy
             ~qvars:
               (if not config.parametric.quantifier_prefix then Map.Poly.empty
                else
@@ -10717,10 +12801,45 @@ module Make
           (* after a hinted attempt, the tracked constraints are in the solver:
              that attempt asserted them, and its hints were in a scope it
              popped, so asking with [~asserted:true] is the plain query *)
+          (* [synthesis_ematching_off_quantified]: the same question with
+             E-matching off first, half of the budget (as the hinted attempt
+             above, and for the same reason: the plain ask after it keeps its
+             whole budget); a decided answer is the query's answer *)
+          let ematching_off =
+            match plain_timeout () with
+            | Some t
+              when config.synthesis_ematching_off_quantified && t / 2 > 0
+                   && (not config.parametric.quantifier_prefix)
+                   && (Map.Poly.exists key_constr_map ~f:(fun phi ->
+                           Formula.number_of_quantifiers phi > 0)
+                      || Set.exists temporary_constrs ~f:(fun phi ->
+                             Formula.number_of_quantifiers phi > 0)) -> (
+                Common.PhaseTime.with_phase "ematching-off" @@ fun () ->
+                let asserted = again || !attempted in
+                attempted := true;
+                match
+                  Z3Smt.Z3interface.with_ematching false (fun () ->
+                      ask ~hints:[] ~asserted ~timeout:(Some (t / 2)))
+                with
+                | `Sat _ as r ->
+                    Common.PhaseTime.event "synthesis/ematching-off/sat";
+                    Some r
+                | `Unsat _ as r ->
+                    Common.PhaseTime.event "synthesis/ematching-off/unsat";
+                    Some r
+                | _ ->
+                    Common.PhaseTime.event
+                      "synthesis/ematching-off/undecided";
+                    None)
+            | _ -> None
+          in
           let r =
-            ask ~hints:[]
-              ~asserted:(again || !attempted)
-              ~timeout:(plain_timeout ())
+            match ematching_off with
+            | Some r -> r
+            | None ->
+                ask ~hints:[]
+                  ~asserted:(again || !attempted)
+                  ~timeout:(plain_timeout ())
           in
           (* [cardinality_split_sorts]: an undecided query asked once per case
              of the split ([cardinality_cases], whose contract makes each
@@ -10800,8 +12919,8 @@ module Make
                               (Set.union
                                  (Set.Poly.map temporary_constrs ~f:inst)
                                  (Set.Poly.of_list case))
-                            ~arith_solver:config.synthesis_arith_solver
-                            ~relevancy:synthesis_relevancy_of_problem
+                            ~arith_solver:smt_solver_instance.arith_solver
+                            ~relevancy:smt_solver_instance.relevancy
                             solver smt_solver_instance.ctx
                             smt_solver_instance.z3fenv
                             smt_solver_instance.z3dtenv
@@ -10939,10 +13058,36 @@ module Make
         Candidate (cand, certs)
         end
     | `Unsat unsat_keys ->
+        last_query_unsat := true;
         Debug.print
         @@ lazy ("unsat, reason:" ^ String.concat ~sep:"," unsat_keys);
         let unsat_keys =
-          if ucore && config.compute_ucores then unsat_keys
+          if ucore && config.compute_ucores then
+            (* a core through an example whose atoms need their coefficient
+               bound names that bound too; still a core of this question
+               ([Function.with_atom_bounds] says why).  Atoms are instantiated
+               only in the examples' constraints ([key_clause_map], refined
+               instances included) and in the unkeyed temporary ones; every
+               other key bounds template parameters, or (the functional-goal
+               constraint) instantiates functional templates, which have no
+               chain atoms *)
+            let keys = Map.Poly.to_alist key_tvar_update_list_map in
+            let core =
+              with_atom_bounds ~keys ~atoms_in:(Map.Poly.mem key_clause_map)
+                ~atoms_everywhere:(not (Set.is_empty temporary_constrs))
+                unsat_keys
+            in
+            if List.length core > List.length unsat_keys then
+              Common.PhaseTime.event "synthesis/core-atom-bounds"
+            else if
+              (* the extension a core naming only an unknown's bounds would
+                 have had, counted to tell the two rules apart *)
+              List.length
+                (with_atom_bounds ~keys ~atoms_in:(fun _ -> true)
+                   ~atoms_everywhere:false unsat_keys)
+              > List.length unsat_keys
+            then Common.PhaseTime.event "synthesis/core-atom-bounds-not-needed";
+            core
           else Map.Poly.keys key_clause_map (* ToDo *)
         in
         let ucores =
@@ -10954,18 +13099,19 @@ module Make
           Debug.print
           @@ lazy (sprintf "*** unsat cores:\n%s" (ExClauseSet.str_of ucores));
         if RLCfg.config.enable && RLCfg.config.show_unsat_core then (
-          RLConfig.lock ();
+          RLConfig.with_lock (fun () ->
           Debug.print_stdout
           @@ lazy
                (sprintf "unsat cores: %s" @@ Yojson.Safe.to_string
                @@ ucores_to_yojson unsat_keys);
-          RLConfig.unlock ());
+          ()));
         let pvar_labels_map =
           List.fold unsat_keys ~init:Map.Poly.empty ~f:(fun map key ->
               match Map.Poly.find key_tvar_update_list_map key with
               | Some pvar_update_list ->
                   List.fold pvar_update_list ~init:map
                     ~f:(fun map (pvar, label) ->
+                      let label = strip_atom_bound label in
                       Map.Poly.update map pvar ~f:(function
                         | Some labels -> Set.add labels label
                         | None -> Set.Poly.singleton label))
@@ -10997,7 +13143,8 @@ module Make
                   lazy
                     (Map.Poly.fold key_tvar_update_list_map
                        ~init:Set.Poly.empty ~f:(fun ~key:_ ~data acc ->
-                         List.fold data ~init:acc ~f:Set.add))
+                         List.fold data ~init:acc ~f:(fun acc (pvar, label) ->
+                             Set.add acc (pvar, strip_atom_bound label))))
             in
             Template.Function.relax_starved
               ~template_of:(Map.Poly.find template_modules)
@@ -11095,6 +13242,7 @@ module Make
         smt_solver_instance.smt_timeout <-
           SynthesisBudget.after_timeout ~keep:true ~cap:synthesis_timeout_cap
             smt_solver_instance.smt_timeout;
+        smt_solver_instance.timed_out_since_renew <- true;
         last_query_timed_out := true;
         UnsatCore
           ( Set.Poly.empty,
@@ -11468,29 +13616,31 @@ module Make
 
   let reduce_quals_terms vs =
     if config.learning.reduce_quals_terms then (
-      let reduced_quals_map =
-        Hashtbl.Poly.map vs.VersionSpace.truth_table ~f:(fun tt ->
-            let qlist = List.init (TruthTable.length_of_quals tt) ~f:Fn.id in
-            let alist =
-              Map.Poly.of_alist_exn
-              @@ List.init (TruthTable.length_of_atoms tt) ~f:(fun i ->
-                  (i, 0 (* dummy *)))
-            in
-            Set.Poly.of_list
-            @@ List.map ~f:(IncrArray.get tt.qarr)
-            @@ TruthTable.reduced_qlist_of ~require_evidence:true tt (qlist, alist))
+      let reduced_quals pvar =
+        let tt = TruthTable.get_table vs.VersionSpace.truth_table pvar in
+        let qlist = List.init (TruthTable.length_of_quals tt) ~f:Fn.id in
+        let alist =
+          Map.Poly.of_alist_exn
+          @@ List.init (TruthTable.length_of_atoms tt) ~f:(fun i ->
+              (i, 0 (* dummy *)))
+        in
+        Set.Poly.of_list
+        @@ List.map ~f:(IncrArray.get tt.qarr)
+        @@ TruthTable.reduced_qlist_of ~require_evidence:true tt (qlist, alist)
       in
       let reduced_terms_map = VersionSpace.terms_map_of (*ToDo*) vs in
       let changed = ref false in
       Map.Poly.iteri template_modules ~f:(fun ~key ~data:(module FT) ->
           let pvar = Ident.tvar_to_pvar key in
-          let reduced_quals = Hashtbl.Poly.find_exn reduced_quals_map pvar in
+          let reduced_quals = reduced_quals pvar in
           let reduced_terms = Hashtbl.Poly.find_exn reduced_terms_map pvar in
           let hspace = VersionSpace.hspace_of_pvar pvar vs in
+          let quals_changed = not (Set.eqlen reduced_quals hspace.quals) in
+          let terms_changed = not (Set.eqlen reduced_terms hspace.terms) in
           changed :=
             !changed
-            || (not (Set.eqlen reduced_quals hspace.quals))
-            || not (Set.eqlen reduced_terms hspace.terms);
+            || reduced_vocabulary_is_progress (module FT) ~quals_changed
+                 ~terms_changed;
           let hspace =
             { hspace with quals = reduced_quals; terms = reduced_terms }
           in
@@ -11929,7 +14079,10 @@ module Make
       in
       let rand_examples (* positive examples used instead of query claues *) =
         let get_random_parameter bound pvar sargs vs =
-          let table = Hashtbl.Poly.find_exn vs.VersionSpace.truth_table pvar in
+          let table =
+            Option.value_exn
+            @@ TruthTable.find_table vs.VersionSpace.truth_table pvar
+          in
           List.mapi sargs ~f:(fun i s ->
               if Array.length table.aarr <= 0 then
                 Logic.ExtTerm.random_term_of bound s
@@ -12037,11 +14190,11 @@ module Make
      ([SeparatingQuals.atoms]) added to the predicate's qualifiers.  An atom
      whose argument count is not the predicate's parameter count (a celled
      atom, which carries cell columns) is left out.  Returns
-     whether any qualifier was added; every added one is new, so a run of
-     rounds that keeps returning [true] keeps enlarging a finite set of atoms
-     over the examples' values.  At most [per_predicate] atoms a predicate a
-     round, since every one becomes a hole in every disjunct.  Counted as
-     [synthesis/separated] (rounds) and [synthesis/separated-atoms]. *)
+     whether an added qualifier is read by the current template shape.  An
+     unread qualifier is retained for later shape growth but is not progress.
+     At most [per_predicate] atoms a predicate a round, since every one becomes
+     a hole in every disjunct.  Counted as [synthesis/separated] (rounds) and
+     [synthesis/separated-atoms]. *)
   let separate_examples ucores =
     let per_predicate = 8 in
     let units sign =
@@ -12061,6 +14214,7 @@ module Make
     in
     let pos = units `Pos and neg = units `Neg in
     let changed = ref false in
+    let retained_unread = ref false in
     Map.Poly.iteri template_modules ~f:(fun ~key ~data:(module FT) ->
         let of_key = List.filter_map ~f:(fun (k, args) ->
             if Ident.tvar_equal k key then Some args else None)
@@ -12089,7 +14243,12 @@ module Make
                 else phi :: acc)
           in
           if not (List.is_empty added) then (
-            changed := true;
+            (match
+               learned_qualifier_effect (module FT) ~has_new:true
+             with
+            | Progress -> changed := true
+            | Retained_unread -> retained_unread := true
+            | No_new -> assert false);
             ref_quals := Set.union !ref_quals (Set.Poly.of_list added);
             List.iter added ~f:(fun _ ->
                 Common.PhaseTime.event "synthesis/separated-atoms");
@@ -12099,8 +14258,52 @@ module Make
                     (Ident.name_of_tvar key)
                     (String.concat_map_list ~sep:"\n" ~f:Formula.str_of
                        (List.rev added))))));
+    if (not !changed) && !retained_unread then
+      Common.PhaseTime.event "synthesis/learned-unread-only";
     if !changed then Common.PhaseTime.event "synthesis/separated";
     !changed
+
+  (* [qual_novelty_key] of each qualifier met, remembered: the held
+     qualifiers of a predicate are keyed again at every learning round *)
+  let qual_novelty_keys = Common.Ext.Hashtbl.PolyDeep.create ()
+
+  let qual_novelty_key_memo q =
+    Hashtbl.find_or_add qual_novelty_keys q ~default:(fun () ->
+        qual_novelty_key q)
+
+  (* [novel_modulo_equiv ~known quals]: the qualifiers of [quals] that are
+     new up to equivalence ([qual_novelty_key]) with respect to [known] and
+     to each other, one per key, taken in [quals]'s order.  Postcondition: a
+     subset of [quals] holding no constant or closed qualifier and none whose
+     key is that of a qualifier of [known]; every qualifier of [quals] left
+     out is equivalent to one of [known], to one kept, or to a constant.  The
+     phase report counts each kind as synthesis/qual-novelty/{new,known,
+     constant}, and counts as synthesis/qual-novelty/differs each qualifier
+     left out that is not a member of [known] itself: the result differs
+     from [Set.diff quals known] exactly when that count is not zero. *)
+  let novel_modulo_equiv ~known quals =
+    let seen = Common.Ext.Hashtbl.PolyDeep.create () in
+    Set.iter known ~f:(fun q ->
+        Option.iter (qual_novelty_key_memo q) ~f:(fun k ->
+            Hashtbl.set seen ~key:k ~data:()));
+    let dropped q =
+      if not (Set.mem known q) then
+        Common.PhaseTime.event "synthesis/qual-novelty/differs"
+    in
+    Set.fold quals ~init:Set.Poly.empty ~f:(fun acc q ->
+        match qual_novelty_key_memo q with
+        | None ->
+            Common.PhaseTime.event "synthesis/qual-novelty/constant";
+            dropped q;
+            acc
+        | Some k when Hashtbl.mem seen k ->
+            Common.PhaseTime.event "synthesis/qual-novelty/known";
+            dropped q;
+            acc
+        | Some k ->
+            Hashtbl.set seen ~key:k ~data:();
+            Common.PhaseTime.event "synthesis/qual-novelty/new";
+            Set.add acc q)
 
   let learn_quals_from_ucore ~strategy ucores0 vs pvar_labels_map0 =
     let label = strategy.name in
@@ -12108,15 +14311,49 @@ module Make
     match
       Common.PhaseTime.with_phase ("learn/" ^ label) @@ fun () ->
       let inst = fresh_ucore_instance ~ucore:strategy.ask_for_core () in
-      csolve ~ucore:strategy.ask_for_core inst
-      @@ cgen ~incremental:false ~add_param_cnstrs:(take_param_cnstrs inst)
-           ucores0 vs strategy.templates
+      let res =
+        csolve ~ucore:strategy.ask_for_core inst
+        @@ cgen ~incremental:false ~add_param_cnstrs:(take_param_cnstrs inst)
+             ucores0 vs strategy.templates
+      in
+      match (res, strategy.summed_templates) with
+      | UnsatCore (core_examples, _), Some summed
+        when !last_query_unsat && not (Set.is_empty core_examples) -> (
+          (* The chain form decides faster; the summed form is asked again
+             for the core, on the core's examples only, so that what the core
+             blames is what the summed question blames.  That question is
+             unsat: its assumptions (the core's examples and every bound,
+             each chain atom's coefficient bound among them) include the
+             core extended by [Function.with_atom_bounds], which is a core of
+             the summed question too.  Its own core is then a core of the
+             summed question over all of [ucores0], since an example left
+             out is an assumption not made.  When it does not decide (the
+             solver's budget), the extended chain core stands. *)
+          let inst = fresh_ucore_instance ~ucore:true () in
+          match
+            csolve ~ucore:true inst
+            @@ cgen ~incremental:false
+                 ~add_param_cnstrs:(take_param_cnstrs inst) core_examples vs
+                 summed
+          with
+          | UnsatCore _ as summed_res when !last_query_unsat ->
+              Common.PhaseTime.event "synthesis/ucore-summed-reask/unsat";
+              summed_res
+          | Candidate _ ->
+              (* excluded by the argument above *)
+              Common.PhaseTime.event "synthesis/ucore-summed-reask/sat";
+              res
+          | _ ->
+              Common.PhaseTime.event "synthesis/ucore-summed-reask/undecided";
+              res)
+      | _ -> res
     with
     | Candidate (learned, certs) ->
         VersionSpace.set_kind_certs vs certs;
         Debug.print
         @@ lazy (sprintf "*** qualifiers learned from unsat core [%s]" label);
         let changed = ref false in
+        let retained_unread = ref false in
         Map.Poly.iteri template_modules ~f:(fun ~key ~data:(module FT) ->
             if check_kind (module FT) then () (*ToDo*)
             else
@@ -12198,12 +14435,23 @@ module Make
                   (* what counts as new is decided against the whole set,
                      the deferred build included *)
                   if not (Set.is_empty new_quals) then force_pending_quals key;
-                  let new_quals = Set.diff new_quals !ref_quals in
+                  let new_quals =
+                    if not config.learning.qual_novelty_modulo_equiv then
+                      Set.diff new_quals !ref_quals
+                    else novel_modulo_equiv ~known:!ref_quals new_quals
+                  in
                   if Set.is_empty new_quals then
                     Debug.print @@ lazy (sprintf "no new qualifier learned\n")
                   else (
-                    changed := true;
+                    (match
+                       learned_qualifier_effect (module FT) ~has_new:true
+                     with
+                    | Progress -> changed := true
+                    | Retained_unread -> retained_unread := true
+                    | No_new -> assert false);
                     ref_quals := Set.union !ref_quals new_quals));
+        if (not !changed) && !retained_unread then
+          Common.PhaseTime.event "synthesis/learned-unread-only";
         if !changed then `Learned (true, Map.Poly.empty)
         else (* ToDo: reachable? *)
           `Learned (false, pvar_labels_map0 (*dummy*))
@@ -12719,6 +14967,9 @@ module Make
           ref_templates :=
             Common.PhaseTime.with_phase "templates" (fun () ->
                 initialize_templates ~ucore:None vs);
+          template_bool_depth := templates_bool_depth !ref_templates;
+          Common.PhaseTime.event
+            (sprintf "synthesis/template-bool-depth-%d" !template_bool_depth);
           let t3 = stamp () in
           if config.learn_quals_from_ucores then
             Common.PhaseTime.with_phase "ucore-templates" (fun () ->
@@ -12729,8 +14980,26 @@ module Make
                         ~ucore:
                           (Some
                              (strategy.shape, strategy.eq_atom, strategy.only_bools,
-                             not strategy.ask_for_core))
-                        vs));
+                             (* every strategy's question asserts the
+                                coefficient bounds, and a core asked of it is
+                                extended below ([Function.with_atom_bounds]) *)
+                             true))
+                        vs;
+                    strategy.summed_templates <-
+                      (if
+                         strategy.ask_for_core
+                         && has_chain_atoms strategy.templates
+                       then
+                         Some
+                           (initialize_templates
+                              ~ucore:
+                                (Some
+                                   ( strategy.shape,
+                                     strategy.eq_atom,
+                                     strategy.only_bools,
+                                     false ))
+                              vs)
+                       else None)));
           if Lazy.force CgenProfile.on then
             Stdlib.prerr_endline
             @@ sprintf
@@ -12743,6 +15012,30 @@ module Make
             else SynthesisBudget.Other
           in
           rebuild_after_timeout_only := false;
+          (* the timeout-only reuse ([timeout_reuse_store]): a rebuild of any
+             other kind, or one whose templates differ by more than fresh
+             names, drops the stored generation *)
+          timeout_reuse_pending := None;
+          (match (reason, !timeout_reuse_store) with
+          | SynthesisBudget.Timeout_only, Some (old_templates, sample, arg) -> (
+              match templates_renaming old_templates !ref_templates with
+              | Ok ren -> (
+                  match renamed_cgen_output ren !ref_templates arg with
+                  | Some arg' ->
+                      Common.PhaseTime.event "synthesis/timeout-reuse/same-templates";
+                      timeout_reuse_pending := Some (sample, arg')
+                  | None ->
+                      Common.PhaseTime.event "synthesis/timeout-reuse/rename-incomplete";
+                      timeout_reuse_store := None)
+              | Error (part, detail) ->
+                  Common.PhaseTime.event
+                    ("synthesis/timeout-reuse/other-templates/" ^ part);
+                  if Lazy.force timeout_reuse_check_on then
+                    Stdlib.prerr_endline
+                    @@ sprintf "[timeout-reuse-check] refused part=%s %s" part
+                         (String.prefix detail 3000);
+                  timeout_reuse_store := None)
+          | _ -> timeout_reuse_store := None);
           Common.PhaseTime.with_phase "renew-smt" (fun () ->
               renew_all_smt_instances ~reason ());
           Debug.print @@ lazy "solver initialized"));
@@ -12770,7 +15063,9 @@ module Make
             in
             let qlist = List.init (TruthTable.length_of_quals data) ~f:Fn.id in
             Debug.print
-            @@ lazy ("\n" ^ TruthTable.str_of (key, data) (qlist, alist)));
+            @@ lazy
+                 ("\n"
+                 ^ TruthTable.str_of (key.CellArray.source, data) (qlist, alist)));
       if quals_terms_changed then (
         Debug.print @@ lazy "#quals has changed by the qualifier reduction";
         init_incr ();
@@ -12785,7 +15080,7 @@ module Make
             match out_space_of () with [] -> inner () | outs -> OutSpace outs)
         | _ -> (
             if RLCfg.config.enable && RLCfg.config.ask_smt_timeout then (
-              RLConfig.lock ();
+              RLConfig.with_lock (fun () ->
               Debug.print_stdout
               @@ lazy
                    (sprintf "current timeout: %s"
@@ -12796,7 +15091,7 @@ module Make
               Out_channel.flush Out_channel.stdout;
               default_smt_instance.smt_timeout <-
                 int_of_string_opt @@ In_channel.input_line_exn In_channel.stdin;
-              RLConfig.unlock ());
+              ()));
             match
               if rotation_plan.allow_auxiliary then
                 Common.PhaseTime.with_phase "wf-lp" (fun () -> wf_lp_round vs)
@@ -12837,9 +15132,81 @@ module Make
                is in [arg] then, and it is the one a futile round repeats *)
             let memo_round = !iters_after_updated = 0 in
             let arg =
-              cgen ~incremental:true
-                ~add_param_cnstrs:(take_param_cnstrs default_smt_instance)
-                diff_sample vs !ref_templates
+              match !timeout_reuse_pending with
+              | Some (sample, arg')
+                when !default_cgens_since_renew = 0
+                     && Set.is_empty !prev_sample
+                     && Set.equal sample diff_sample
+                     && take_param_cnstrs default_smt_instance ->
+                  (* the stored generation, renamed to the rebuilt templates,
+                     stands for this one ([timeout_reuse_store]); its
+                     parameter bounds are among its constraints *)
+                  timeout_reuse_pending := None;
+                  incr default_cgens_since_renew;
+                  let _, _, ktu, kc, _, _, _, _ = arg' in
+                  ref_key_tvar_update_list_map := ktu;
+                  ref_key_clause_map := kc;
+                  Common.PhaseTime.event "synthesis/timeout-reuse/reused";
+                  (if Lazy.force timeout_reuse_check_on then
+                     let fresh =
+                       cgen ~incremental:false ~add_param_cnstrs:true
+                         diff_sample vs !ref_templates
+                     in
+                     let a = canonical_cgen_output !ref_templates arg' in
+                     let b = canonical_cgen_output !ref_templates fresh in
+                     let first_diff =
+                       List.find_map (List.zip_with_remainder a b |> fst)
+                         ~f:(fun (x, y) ->
+                           if String.equal x y then None else Some (x, y))
+                     in
+                     Stdlib.prerr_endline
+                     @@ sprintf "[timeout-reuse-check] %s reused %d fresh %d%s"
+                          (if List.equal String.equal a b then "equal"
+                           else "DIFFERENT")
+                          (List.length a) (List.length b)
+                          (match first_diff with
+                          | None -> ""
+                          | Some (x, y) ->
+                              sprintf " first: reused [%s] fresh [%s]"
+                                (String.prefix x 400) (String.prefix y 400)));
+                  timeout_reuse_store := Some (!ref_templates, diff_sample, arg');
+                  arg'
+              | _ ->
+                  timeout_reuse_pending := None;
+                  let first =
+                    !default_cgens_since_renew = 0 && Set.is_empty !prev_sample
+                  in
+                  let add_param_cnstrs = take_param_cnstrs default_smt_instance in
+                  let draws = !cell_random_draws in
+                  let arg =
+                    cgen ~incremental:true ~add_param_cnstrs diff_sample vs
+                      !ref_templates
+                  in
+                  incr default_cgens_since_renew;
+                  timeout_reuse_store :=
+                    if
+                      (not config.timeout_rebuild_reuses_constraints)
+                      || !cell_random_draws <> draws
+                      || not (Map.Poly.is_empty partial_sol_smt_instance)
+                    then None
+                    else if first then
+                      if add_param_cnstrs then
+                        Some (!ref_templates, diff_sample, arg)
+                      else None
+                    else
+                      (* a later generation into the same solver joins the
+                         store ([timeout_reuse_store]) *)
+                      (match !timeout_reuse_store with
+                      | Some (tmpls, sample, stored_arg)
+                        when phys_equal tmpls !ref_templates
+                             && (not add_param_cnstrs)
+                             && Set.equal sample !prev_sample ->
+                          Some
+                            ( tmpls,
+                              Set.union sample diff_sample,
+                              union_cgen_outputs stored_arg arg )
+                      | _ -> None);
+                  arg
             in
             match
               SynthesisBudget.ask_reasking
@@ -13061,6 +15428,9 @@ module Make
                 let widen_shape () =
                   let t0 = Common.Clock.now_float () in
                   incr template_updates;
+                  (* level 3 reached: the phase report's count of shape
+                     growths *)
+                  Common.PhaseTime.event "synthesis/widen-shape";
                   coupled_update template_modules num_iters state
                     (Some pvar_labels_map);
                   if Lazy.force CgenProfile.on then

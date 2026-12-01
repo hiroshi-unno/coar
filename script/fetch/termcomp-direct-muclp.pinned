@@ -1,5 +1,6 @@
 # hes outputs of script/gen_termcomp_t2.sh, pinned: source_path<TAB>sha256 of the output
-# from the run of 2026-11-23T16:18:37Z, CoAR 68b93e9d59 (branch tct2pin-1123: origin/develop c523682033 + TIMEOUT 900) (a public-path snapshot of it, same lib, config, script, main.ml, dune and CoAR.opam trees), image sha256:cb539580eb0fd7783cc9c0b7a144244c4f87fe73f2c94c1d4ae6ae7a15bb8269
+# rewritten by a run with PIN_WRITE=<this file>; every regeneration compares its outputs with it
+# image sha256:cb539580eb0fd7783cc9c0b7a144244c4f87fe73f2c94c1d4ae6ae7a15bb8269, TIMEOUT=900
 # frama-c: 33.0 (Arsenic) (opam 33.0 ); clang: Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2); llvm: 19.1.1; OCaml bindings: llvm 19-shared 
 C/AProVE_memory_alloca/svcomp_Avery-2006FLOPS-Tabel1_true-alloca.c	f14dbebafbb6762759fbae1fa3d14f4397b31299841b79867b9e9a361aea371c
 C/AProVE_memory_alloca/svcomp_Ben-Amram-2010LMCS-Ex2.3_true-alloca.c	f0c4203f27c48e6c54d8cc3a0a52fc9c0d62a019edd7afca83462264392dfc8a

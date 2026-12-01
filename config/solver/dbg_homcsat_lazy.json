@@ -1,0 +1,10 @@
+[
+    "HOMCSat",
+    {
+        "verbose": true,
+        "solver": [
+            "Filename",
+            "./config/solver/dbg_horsat2_lazy.json"
+        ]
+    }
+]

@@ -1,0 +1,41 @@
+{
+ "cex_strategy": [
+  "AllExamples"
+ ],
+ "check_part_sol_with_lbs": false,
+ "houdini": {
+  "candidates": {
+   "concat_equations": 24,
+   "goal_witnesses": 96,
+   "clause_conjuncts": 64,
+   "affix_elements": 24,
+   "prefix_difference_elements": 24,
+   "exists_memberships": 160,
+   "head_premises": 16,
+   "single_index_clauses": 1024
+  },
+  "goal_witnesses_first": true,
+  "goal_witnesses_race": true,
+  "clause_conjuncts_first": true,
+  "clause_conjuncts_raced": true,
+  "clause_conjuncts_restricted_only": true,
+  "clause_conjuncts_run_frame_families": true,
+  "clause_conjuncts_run_pointwise": 16,
+  "clause_conjuncts_run_reached_history": true,
+  "clause_conjuncts_run_second_pass": true,
+  "restricted_keep_undecided": true,
+  "restricted_keep_undecided_forall_exists": true,
+  "definition_check_ms": 60000,
+  "questions": {
+   "fork_on_ignore_timeout": true,
+   "weakened_shared_budget": true,
+   "retry_existential_alone": true
+  },
+  "clause_conjuncts_question_ms": 3000,
+  "final_check": {
+   "cvc5_arrays_exp_ms": 5000,
+   "cvc5_arrays_exp_first": true,
+   "seq_head_witnesses": true
+  }
+ }
+}

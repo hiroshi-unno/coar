@@ -29,4 +29,8 @@ CAMLprim value caml_bitframe_set_decision_var(value block, value v_var,
   bitframe_solver(block)->setDecisionVar(Int_val(v_var), Bool_val(v_b));
   return Val_unit;
 }
+
+CAMLprim value caml_bitframe_decision_var(value block, value v_var) {
+  return Val_bool(bitframe_solver(block)->decisionVar(Int_val(v_var)));
+}
 }

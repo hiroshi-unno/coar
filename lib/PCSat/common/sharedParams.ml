@@ -150,9 +150,27 @@ let ids_of_atom ~clause_params ~dummies atom =
               Map.Poly.set acc ~key:id ~data:s
           | _ -> acc))
 
-(* the variable standing for a dummy constant that no parameter of the clause
-   names; deterministic, so that the same clause gives the same constraint *)
-let var_for_dummy (Ident.Tvar d) = Ident.Tvar ("#shared_" ^ d)
+(* A deterministic allocator for helper variables that enter a source
+   constraint's namespace. The preferred spelling is retained when free;
+   collisions get the first free numeric suffix. *)
+let name_allocator taken =
+  let taken = Hash_set.Poly.of_list (Set.to_list taken) in
+  fun preferred ->
+    let rec draw n =
+      let name =
+        if n = 0 then preferred else sprintf "%s_%d" preferred n
+      in
+      let x = Ident.Tvar name in
+      if Hash_set.mem taken x then draw (n + 1)
+      else (
+        Hash_set.add taken x;
+        x)
+    in
+    draw 0
+
+(* The variable standing for a dummy constant that no parameter of the clause
+   names.  [fresh] owns the complete clause namespace. *)
+let var_for_dummy fresh (Ident.Tvar d) = fresh ("#shared_" ^ d)
 
 (* The original atom a cell-route copy was made from.  The cell expansion
    appends the cell columns PAST the predicate's declared arity and keeps the
@@ -208,6 +226,21 @@ let analyse ?(arity_of = fun _ -> None) (clause : ExClause.t) : analysis option
     List.fold (get_dummy_term_senv ()) ~init:Map.Poly.empty
       ~f:(fun acc (x, s) -> Map.Poly.set acc ~key:x ~data:s)
   in
+  let occupied =
+    List.fold lits
+      ~init:(Set.union (Map.key_set clause_params) (Map.key_set dummies))
+      ~f:(fun names (_, atom) ->
+        let ts, cond = terms_of_atom atom in
+        let atom_names =
+          Set.Poly.union_list
+            (Option.value_map cond ~default:Set.Poly.empty
+               ~f:Formula.names_spelled_in
+            :: List.map ts ~f:(fun t ->
+                   Formula.names_spelled_in (Formula.eq t t)))
+        in
+        Set.union names atom_names)
+  in
+  let fresh_name = name_allocator occupied in
   (* original (with its polarity) -> its copies, in the clause's order *)
   let groups =
     List.fold lits ~init:Map.Poly.empty ~f:(fun acc ((pol, a) as lit) ->
@@ -259,11 +292,13 @@ let analyse ?(arity_of = fun _ -> None) (clause : ExClause.t) : analysis option
               else
                 match Map.Poly.find dummies x with
                 | Some s when symbolic_sort s ->
-                    Map.Poly.set acc ~key:x
-                      ~data:
-                        (Option.value
-                           (param_named_by clause_params x)
-                           ~default:(var_for_dummy x))
+                    if Map.Poly.mem acc x then acc
+                    else
+                      Map.Poly.set acc ~key:x
+                        ~data:
+                          (Option.value
+                             (param_named_by clause_params x)
+                             ~default:(var_for_dummy fresh_name x))
                 | _ -> acc))
     in
     (* the ids of [vars] that are dummy constants are renamed the same way *)
@@ -300,7 +335,8 @@ exception Decline
    variables [seqs].  Returns the rewritten formula, the fresh variables with
    their sorts, and the premises the fresh variables are read under, or [None]
    when some occurrence of a variable in [seqs] is neither an observation nor
-   one of the two equalities below.
+   one of the two equalities below.  Every returned variable is distinct from
+   every name in [phi] and from every other returned variable.
 
    An equality between a variable [v] of [seqs] and a sequence LITERAL of [n]
    elements is exactly [len v = n /\ nth v 0 = t0 /\ ...], and is rewritten so.
@@ -318,6 +354,7 @@ exception Decline
 let abstract_observations (seqs : sort_env_map) phi =
   if Map.Poly.is_empty seqs then Some (phi, [], [])
   else
+    let fresh_name = name_allocator (Formula.names_spelled_in phi) in
     let mentions t = Set.exists (Term.tvs_of t) ~f:(Map.Poly.mem seqs) in
     let var_of = function
       | Term.Var (v, _, _) when Map.Poly.mem seqs v -> Some v
@@ -330,8 +367,9 @@ let abstract_observations (seqs : sort_env_map) phi =
       | Some (b, _) -> b
       | None ->
           let b =
-            Ident.Tvar
-              (sprintf "#eq_%s_%s" (Ident.name_of_tvar v) (Ident.name_of_tvar w))
+            fresh_name
+              (sprintf "#eq_%s_%s" (Ident.name_of_tvar v)
+                 (Ident.name_of_tvar w))
           in
           pairs := Map.Poly.set !pairs ~key:(v, w) ~data:(b, se);
           b
@@ -434,7 +472,7 @@ let abstract_observations (seqs : sort_env_map) phi =
           match Map.Poly.find !fresh key with
           | Some (v, s) -> Term.mk_var v s
           | None ->
-              let v = Ident.Tvar name in
+              let v = fresh_name name in
               fresh := Map.Poly.set !fresh ~key ~data:(v, sort);
               Term.mk_var v sort
         in

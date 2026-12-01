@@ -655,14 +655,27 @@ let total_atm_vars totpvs atm =
    | PPApp of ppapp (* parametric atom *)
 *)
 let equal atm1 atm2 =
+  (* [SPoly] stores its bound variables in [Set.Poly], whose comparator is a
+     closure.  Equality here is used as a lookup/filter, so an unsupported
+     closure-bearing formula may conservatively miss; predicate applications
+     can be compared exactly through their declared sorts and arguments. *)
+  let safe_structural_equal a b =
+    phys_equal a b
+    || try Stdlib.(a = b)
+       with exn when not (Common.Timer.is_async exn) -> false
+  in
+  let equal_target (p1, sorts1) (p2, sorts2) =
+    Ident.pvar_equal p1 p2 && List.equal Evaluator.equal_sorts sorts1 sorts2
+  in
+  let equal_terms = List.equal Evaluator.equal_terms in
   match (atm1, atm2) with
-  | FCon (_, phi1), FCon (_, phi2) -> Stdlib.(phi1 = phi2)
+  | FCon (_, phi1), FCon (_, phi2) -> safe_structural_equal phi1 phi2
   | PApp (target1, ts1), PApp (target2, ts2) ->
-      Stdlib.(target1 = target2) && Stdlib.(ts1 = ts2)
+      equal_target target1 target2 && equal_terms ts1 ts2
   | PPApp ((_, phi1), (target1, ts1)), PPApp ((_, phi2), (target2, ts2)) ->
-      Stdlib.(phi1 = phi2)
-      && Stdlib.(target1 = target2)
-      && Stdlib.(ts1 = ts2)
+      safe_structural_equal phi1 phi2
+      && equal_target target1 target2
+      && equal_terms ts1 ts2
   | _, _ -> false
 
 (* Do two argument lists of one predicate fail to meet for a reason visible without a solver?

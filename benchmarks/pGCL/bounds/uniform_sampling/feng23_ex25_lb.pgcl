@@ -1,0 +1,32 @@
+# Source: S. Feng, M. Chen, H. Su, B. L. Kaminski, J.-P. Katoen, N. Zhan, "Lower Bounds for Possibly Divergent
+# Probabilistic Programs", OOPSLA 2023 (PACMPL 7, OOPSLA1, Article 99), https://doi.org/10.1145/3586051:
+# Example 25 (continuous sampling), written by hand from the example as a pGCL program (n an integer, b real).
+# Program: while (n > 0) { p :~ uniform(0, 1); { n := n - 1; b := b + uniform(0, 1) } [p]
+#   { n := n + 1; b := b - uniform(0, 1) } }; post-expectation b.
+# Translation: each uniform(0, 1) is a draw r := unif_c(0, 1) of its own.
+# Value: the example proves l = [n < 0] b + [n >= 0] (b + n/2) a lower bound on wp(b); from (n, b) = (1, 0) it is
+#   1/2. b goes negative on reachable states, which a QFL value cannot (values lie in [0, oo]); the program is kept
+#   as the example writes it.
+#
+# This file: asked as a lower bound at 1/2.
+# Expected: outside QFL (b negative); the example's claim is valid.
+int n;
+real b;
+real p;
+real r;
+
+n := 1;
+b := 0;
+while (n > 0) {
+	p := unif_c(0, 1);
+	{
+		r := unif_c(0, 1);
+		n := n - 1;
+		b := b + r;
+	}[p]{
+		r := unif_c(0, 1);
+		n := n + 1;
+		b := b - r;
+	}
+}
+?Ex[b] >= 1 / 2

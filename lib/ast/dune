@@ -22,17 +22,21 @@
   propLogic
   logic
   logicOld
+  termShare
   definitionalCnf
   subtermOrder
+  totalityMeasure
   simpleFormula
   typeinf
   affine
   affineTerm
   polyTerm
   evaluator
+  equationBinders
   storeChainEq
   seqAsArray
   arrayAsFun
+  arrayLengthRestrict
   arrayPointwise
   onePointRule
   seqExistInst
@@ -48,6 +52,7 @@
   fpRelaxation
   arithShape
   mbp
+  linearQe
   qelim
   stratSynth
   generator

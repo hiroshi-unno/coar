@@ -1,0 +1,40 @@
+[
+  "PCSat",
+  {
+    "preprocessor": [
+      "Filename",
+      "./config/pcsat/preprocessor/dbg_enable_fn_skolem_wf_goals.json"
+    ],
+    "coordinator": [
+      "Filename",
+      "./config/pcsat/coordinator/dbg_tbq_ar_preimage_quals_scalar_affine.json"
+    ],
+    "sol_printer": [
+      "Filename",
+      "./config/pcsat/sol_printer/enable.json"
+    ],
+    "load_oracle_sol": false,
+    "check_problem": true,
+    "check_solution": true,
+    "probes": {
+      "inner_skolem": {
+        "mode": [
+          "Raced"
+        ]
+      },
+      "fn_assumption": {
+        "mode": [
+          "Raced"
+        ]
+      }
+    },
+    "recursive_functions": {
+      "lemmas": {
+        "closed_form": [
+          "Closed_form",
+          {}
+        ]
+      }
+    }
+  }
+]
